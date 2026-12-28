@@ -285,3 +285,39 @@ fn qwen4exp_vulkan_slots_save_restore_and_resave_identically() {
     b.slot_save(&file).expect("resave");
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
 }
+
+#[test]
+fn qwen4exp_vulkan_f16_kv_matches_the_cpu_engine_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = strata_testkit::device::qwen4::Cfg4 {
+        state: 128,
+        vocab: 256,
+        extra_meta: byte_tokenizer_meta(),
+        ..strata_testkit::device::qwen4::Cfg4::base(
+            7,
+            strata_testkit::device::qwen4::Kinds4::a(),
+            strata_gguf::GgmlType::Bf16,
+        )
+    };
+    let path = dir.path().join("synthetic-qwen4exp-f16.gguf");
+    std::fs::write(&path, strata_testkit::device::qwen4::write(&cfg)).unwrap();
+    let cpu: Arc<dyn Engine> = Arc::new(CpuEngine::open_lazy(&path, "m", 64).unwrap());
+    let options = VulkanOptions {
+        kv: strata_vulkan::KvKind::F16,
+        ..VulkanOptions::default()
+    };
+    let vk: Arc<dyn Engine> =
+        Arc::new(VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap());
+    let req = request_greedy(PROMPT.to_vec(), 8);
+    let run = |e: &dyn Engine| {
+        let mut out = Vec::new();
+        e.generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
+            .expect("generate");
+        out
+    };
+    assert_eq!(
+        run(vk.as_ref()),
+        run(cpu.as_ref()),
+        "f16 KV Vulkan tokens vs CPU"
+    );
+}

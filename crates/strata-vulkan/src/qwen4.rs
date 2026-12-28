@@ -6,7 +6,7 @@
 //! attention/router/MoE kernels, QSA indexer with radix cell selection and cell-list attention, a fixed-slot expert
 //! pool in segment buffers with an LRU, a host-memory expert LRU behind it, and optional profile preload. State round
 //! trips through the CPU `qwen4` slot kind; mark/rollback and per-token residual streams serve verify windows and the
-//! MTP draft head. Open limits are listed in `ai-docs/research/qwen4-vulkan-port.md` (f32 KV only, speed against HIP).
+//! MTP draft head. Open limits are listed in `ai-docs/research/qwen4-vulkan-port.md` (f32/f16 KV, speed against HIP).
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -20,7 +20,9 @@ use strata_engine::rope::{Sections, pair_on_extra_track};
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
-use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader};
+use crate::{
+    Bind, Buffer, HostBuffer, KvKind, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader,
+};
 
 /// The most prompt rows one prefill chunk carries; scratch is sized for it.
 pub const CHUNK: usize = 256;
@@ -663,11 +665,15 @@ struct Pipes {
     attn_split: Pipeline,
     rope: Pipeline,
     copy_rows: Pipeline,
+    rope_f16: Pipeline,
+    copy_rows_f16: Pipeline,
     attention: Pipeline,
+    attention_f16: Pipeline,
     qsa_key: Pipeline,
     qsa_score: Pipeline,
     qsa_select: Pipeline,
     attention_cells: Pipeline,
+    attention_cells_f16: Pipeline,
     quant_q8_0: Pipeline,
     quant_q8_k: Pipeline,
     sgate: Pipeline,
@@ -746,6 +752,7 @@ pub struct Qwen4Vk<'a> {
     w: Box<Weights>,
     sc: Box<Scratch>,
     csc: Box<ChunkScratch>,
+    kv: KvKind,
     pos: u32,
     prev: Vec<i64>,
     mark_pos: Cell<Option<u32>>,
@@ -1301,17 +1308,33 @@ fn route_host(logits: &[f32], k: usize, norm: bool) -> (Vec<usize>, Vec<f32>) {
 impl<'a> Qwen4Vk<'a> {
     /// Opens a `qwen4exp` GGUF set on the Vulkan device with the default 4 GiB expert cache and no profile preload.
     pub fn open(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
-        Self::open_with(set, max_ctx, 4096 << 20, None)
+        Self::open_with_kv(set, max_ctx, 4096 << 20, None, KvKind::F32)
     }
 
-    /// Opens a `qwen4exp` GGUF set with an expert-cache budget and an optional learned expert profile (hottest first,
-    /// preloaded until the budget is full).
+    /// Opens a `qwen4exp` GGUF set with an expert-cache budget, an optional learned expert profile (hottest first,
+    /// preloaded until the budget is full) and the f32 KV cache.
     pub fn open_with(
         set: &'a GgufSet,
         max_ctx: usize,
         expert_cache_bytes: u64,
         profile: Option<&strata_engine::expert_plan::Profile>,
     ) -> Result<Self, VkError> {
+        Self::open_with_kv(set, max_ctx, expert_cache_bytes, profile, KvKind::F32)
+    }
+
+    /// Opens a `qwen4exp` GGUF set with an explicit KV cache format (f32 or f16).
+    pub fn open_with_kv(
+        set: &'a GgufSet,
+        max_ctx: usize,
+        expert_cache_bytes: u64,
+        profile: Option<&strata_engine::expert_plan::Profile>,
+        kv: KvKind,
+    ) -> Result<Self, VkError> {
+        if !matches!(kv, KvKind::F32 | KvKind::F16) {
+            return Err(VkError::new(format!(
+                "qwen4exp on Vulkan supports f32 and f16 KV caches only ({kv:?})"
+            )));
+        }
         let cpu = Qwen4Exp::load(set).map_err(|e| VkError::new(format!("qwen4exp load: {e}")))?;
         if max_ctx > cpu.hp.dense_limit {
             return Err(VkError::new(format!(
@@ -1345,11 +1368,15 @@ impl<'a> Qwen4Vk<'a> {
             attn_split: glsl(&vk, "attn_split", 3, 12, None)?,
             rope: glsl(&vk, "rope_neox", 3, 24, None)?,
             copy_rows: glsl(&vk, "copy_rows", 2, 12, None)?,
+            rope_f16: glsl(&vk, "rope_neox_f16", 3, 24, None)?,
+            copy_rows_f16: glsl(&vk, "copy_rows_f16", 2, 12, None)?,
             attention: rust(&vk, "attention::attention_decode", 6, 48, None)?,
+            attention_f16: rust(&vk, "attention_f16::attention_decode_f16", 6, 48, None)?,
             qsa_key: rust(&vk, "qsa::qsa_key", 4, 32, None)?,
             qsa_score: rust(&vk, "qsa::qsa_score", 3, 16, None)?,
             qsa_select: rust(&vk, "qsa_select::qsa_select", 2, 24, None)?,
             attention_cells: rust(&vk, "attention_cells::attention_cells", 6, 24, None)?,
+            attention_cells_f16: rust(&vk, "attention_f16::attention_cells_f16", 6, 24, None)?,
             quant_q8_0: rust(&vk, "q8k::quant_q8_0", 3, 16, None)?,
             quant_q8_k: rust(&vk, "q8k::quant_q8_k", 3, 16, None)?,
             sgate: glsl(&vk, "sigmoid_gate", 2, 4, None)?,
@@ -1358,6 +1385,11 @@ impl<'a> Qwen4Vk<'a> {
             moe_combine_t: rust(&vk, "moe::moe_combine_t", 6, 32, None)?,
         });
         let hp = &cpu.hp;
+        if kv == KvKind::F16 && !(hp.n_head_kv * hp.head_dim).is_multiple_of(2) {
+            return Err(VkError::new(
+                "the f16 KV cache needs an even key/value row width".into(),
+            ));
+        }
         let (e, hc, he, rank) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.hc_rank);
         let (nh, nkv, hd, n_rot) = (hp.n_head, hp.n_head_kv, hp.head_dim, hp.n_rot);
         let lin = &hp.linear;
@@ -1420,8 +1452,12 @@ impl<'a> Qwen4Vk<'a> {
                 let q_norm = load_vec(&vk, set, &t("attn_q_norm.weight"))?;
                 let k_norm = load_vec(&vk, set, &t("attn_k_norm.weight"))?;
                 let kvcells = max_ctx * nkv * hd;
-                let kc = alloc_zero(&vk, kvcells)?;
-                let vc = alloc_zero(&vk, kvcells)?;
+                let kv_bpe = if kv == KvKind::F16 { 2 } else { 4 };
+                let kv_bytes = ((kvcells * kv_bpe).next_multiple_of(4).max(4)) as u64;
+                let kc = vk.buffer(kv_bytes)?;
+                vk.fill_zero(&kc)?;
+                let vc = vk.buffer(kv_bytes)?;
+                vk.fill_zero(&vc)?;
                 let ratio = hp.ratios.get(il).copied().unwrap_or(0);
                 let qsa = match (
                     hp.index,
@@ -1650,6 +1686,7 @@ impl<'a> Qwen4Vk<'a> {
             }),
             sc,
             csc,
+            kv,
             pos: 0,
             prev: Vec::new(),
             mark_pos: Cell::new(None),
@@ -1702,7 +1739,8 @@ impl<'a> Qwen4Vk<'a> {
         let pos = self.pos as usize;
         let width = hp.n_head_kv * hp.head_dim;
         let attn = hp.recurrent.iter().filter(|&&r| !r).count();
-        let mut bytes = attn * pos * width * 2 * 4;
+        let bpe = if self.kv == KvKind::F16 { 2 } else { 4 };
+        let mut bytes = attn * pos * width * 2 * bpe;
         for l in &self.w.layers {
             if let MixerW::Attn { qsa: Some(q), .. } = &l.mixer {
                 bytes += 4 * (pos * q.dim + (pos / q.ratio) * q.dim);
@@ -1724,13 +1762,14 @@ impl<'a> Qwen4Vk<'a> {
         let pos = self.pos as usize;
         let width = hp.n_head_kv * hp.head_dim;
         let mut n = 1024 + pos * 4;
+        let bpe = if self.kv == KvKind::F16 { 2 } else { 4 };
         for l in &self.w.layers {
             match &l.mixer {
                 MixerW::Delta { .. } => {
                     n += 4 * (hp.linear.window_len() + hp.linear.state_len());
                 }
                 MixerW::Attn { qsa, .. } => {
-                    n += 4 * pos * width * 2;
+                    n += bpe * pos * width * 2;
                     if let Some(q) = qsa {
                         n += 4 * (pos * q.dim + (pos / q.ratio) * q.dim);
                     }
@@ -1826,6 +1865,7 @@ impl<'a> Qwen4Vk<'a> {
         let width = hp.n_head_kv * hp.head_dim;
         let pos = self.pos as usize;
         let cells = pos * width;
+        let bpe = if self.kv == KvKind::F16 { 2usize } else { 4 };
         let mut parts: Vec<(&Buffer, u64)> = Vec::new();
         for l in &self.w.layers {
             match &l.mixer {
@@ -1834,8 +1874,8 @@ impl<'a> Qwen4Vk<'a> {
                     parts.push((state, 4 * hp.linear.state_len() as u64));
                 }
                 MixerW::Attn { kc, vc, qsa, .. } => {
-                    parts.push((kc, 4 * cells as u64));
-                    parts.push((vc, 4 * cells as u64));
+                    parts.push((kc, (cells * bpe) as u64));
+                    parts.push((vc, (cells * bpe) as u64));
                     if let Some(q) = qsa {
                         let blocks = pos / q.ratio;
                         parts.push((&q.raw, 4 * (pos * q.dim) as u64));
@@ -1869,6 +1909,13 @@ impl<'a> Qwen4Vk<'a> {
                 .map(|c| f32::from_le_bytes(*c))
                 .collect()
         };
+        let u16s = |b: Vec<u8>| -> Vec<u16> {
+            b.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect()
+        };
         let mut layers = Vec::with_capacity(self.w.layers.len());
         for l in &self.w.layers {
             layers.push(match &l.mixer {
@@ -1878,8 +1925,21 @@ impl<'a> Qwen4Vk<'a> {
                     LayerState::Linear(LinearState { conv, s })
                 }
                 MixerW::Attn { qsa, .. } => {
-                    let k = f32s(parts_out.next().unwrap_or_default());
-                    let v = f32s(parts_out.next().unwrap_or_default());
+                    let (format, k_store, v_store) = if self.kv == KvKind::F16 {
+                        (
+                            KvFormat::F16,
+                            KvStore::F16(u16s(parts_out.next().unwrap_or_default())),
+                            KvStore::F16(u16s(parts_out.next().unwrap_or_default())),
+                        )
+                    } else {
+                        let k = f32s(parts_out.next().unwrap_or_default());
+                        let v = f32s(parts_out.next().unwrap_or_default());
+                        (
+                            KvFormat::F32,
+                            KvStore::from_f32(KvFormat::F32, &k, width),
+                            KvStore::values_from_f32(KvFormat::F32, &v, width),
+                        )
+                    };
                     let index = if let Some(q) = qsa {
                         let raw_k = f32s(parts_out.next().unwrap_or_default());
                         let pooled = f32s(parts_out.next().unwrap_or_default());
@@ -1897,9 +1957,9 @@ impl<'a> Qwen4Vk<'a> {
                         IndexCache::default()
                     };
                     LayerState::Attn(KvCache {
-                        format: KvFormat::F32,
-                        k: KvStore::from_f32(KvFormat::F32, &k, width),
-                        v: KvStore::values_from_f32(KvFormat::F32, &v, width),
+                        format,
+                        k: k_store,
+                        v: v_store,
                         index,
                     })
                 }
@@ -2022,16 +2082,44 @@ impl<'a> Qwen4Vk<'a> {
                             "the KV of attention layer {il} has {cells} cells, the state {pos}"
                         )));
                     }
-                    let k = c.k.as_f32();
-                    let v = c.v.as_f32();
-                    if k.len() != cells * width || v.len() != cells * width {
+                    if c.k.len() != cells * width || c.v.len() != cells * width {
                         return Err(VkError::new(format!(
                             "the KV of attention layer {il} does not decode to {cells} cells"
                         )));
                     }
-                    if !k.is_empty() {
-                        pending.push((kc, f32s(&k)));
-                        pending.push((vc, f32s(&v)));
+                    if cells > 0 {
+                        if self.kv == KvKind::F16 {
+                            let pad4 = |mut b: Vec<u8>| -> Vec<u8> {
+                                while !b.len().is_multiple_of(4) {
+                                    b.push(0);
+                                }
+                                b
+                            };
+                            let f16_bits = |x: &KvStore| -> Vec<u8> {
+                                match x {
+                                    KvStore::F16(bits) => {
+                                        pad4(bits.iter().flat_map(|b| b.to_le_bytes()).collect())
+                                    }
+                                    _ => {
+                                        let f = x.as_f32();
+                                        pad4(
+                                            f.iter()
+                                                .flat_map(|&v| {
+                                                    strata_gguf::f32_to_f16(v).to_le_bytes()
+                                                })
+                                                .collect(),
+                                        )
+                                    }
+                                }
+                            };
+                            pending.push((kc, f16_bits(&c.k)));
+                            pending.push((vc, f16_bits(&c.v)));
+                        } else {
+                            let k = c.k.as_f32();
+                            let v = c.v.as_f32();
+                            pending.push((kc, f32s(&k)));
+                            pending.push((vc, f32s(&v)));
+                        }
                     }
                     match qsa {
                         Some(q) => {
@@ -2627,10 +2715,15 @@ impl<'a> Qwen4Vk<'a> {
                 ] {
                     push.extend_from_slice(&w.to_le_bytes());
                 }
+                let rope_k = if self.kv == KvKind::F16 {
+                    &self.pipes.rope_f16
+                } else {
+                    &self.pipes.rope
+                };
                 run(
                     &self.vk,
                     rec,
-                    &self.pipes.rope,
+                    rope_k,
                     &[Bind::all(&cs.kn), Bind::all(&cs.cs), Bind::all(kc)],
                     &push,
                     [((rows as usize * kvdim) as u32).div_ceil(64).max(1), 1, 1],
@@ -2639,10 +2732,15 @@ impl<'a> Qwen4Vk<'a> {
                 for w in [rows * kvdim as u32, kvdim as u32, base_pos] {
                     push.extend_from_slice(&w.to_le_bytes());
                 }
+                let copy_v = if self.kv == KvKind::F16 {
+                    &self.pipes.copy_rows_f16
+                } else {
+                    &self.pipes.copy_rows
+                };
                 run(
                     &self.vk,
                     rec,
-                    &self.pipes.copy_rows,
+                    copy_v,
                     &[Bind::all(&cs.vraw), Bind::all(vc)],
                     &push,
                     [(rows * kvdim as u32).div_ceil(256).max(1), 1, 1],
@@ -2677,10 +2775,15 @@ impl<'a> Qwen4Vk<'a> {
                             push.extend_from_slice(&w.to_le_bytes());
                         }
                         push.extend_from_slice(&scale.to_le_bytes());
+                        let cells_pipe = if self.kv == KvKind::F16 {
+                            &self.pipes.attention_cells_f16
+                        } else {
+                            &self.pipes.attention_cells
+                        };
                         run(
                             &self.vk,
                             rec,
-                            &self.pipes.attention_cells,
+                            cells_pipe,
                             &[
                                 q_bind,
                                 Bind::all(kc),
@@ -2701,10 +2804,15 @@ impl<'a> Qwen4Vk<'a> {
                         for w in [0u32, 0, 0, 0, pos_t, pos_t + 1, 0] {
                             push.extend_from_slice(&w.to_le_bytes());
                         }
+                        let decode_pipe = if self.kv == KvKind::F16 {
+                            &self.pipes.attention_f16
+                        } else {
+                            &self.pipes.attention
+                        };
                         run(
                             &self.vk,
                             rec,
-                            &self.pipes.attention,
+                            decode_pipe,
                             &[
                                 q_bind,
                                 Bind::all(kc),
@@ -3319,10 +3427,15 @@ impl<'a> Qwen4Vk<'a> {
                 for w in [nkv as u32, hd as u32, n_rot as u32, kvdim as u32, pos, 1u32] {
                     push.extend_from_slice(&w.to_le_bytes());
                 }
+                let rope_k = if self.kv == KvKind::F16 {
+                    &self.pipes.rope_f16
+                } else {
+                    &self.pipes.rope
+                };
                 run(
                     &self.vk,
                     rec,
-                    &self.pipes.rope,
+                    rope_k,
                     &[
                         Bind::all(&self.sc.kn),
                         Bind::all(&self.sc.cs),
@@ -3335,10 +3448,15 @@ impl<'a> Qwen4Vk<'a> {
                 for w in [kvdim as u32, kvdim as u32, pos] {
                     push.extend_from_slice(&w.to_le_bytes());
                 }
+                let copy_v = if self.kv == KvKind::F16 {
+                    &self.pipes.copy_rows_f16
+                } else {
+                    &self.pipes.copy_rows
+                };
                 run(
                     &self.vk,
                     rec,
-                    &self.pipes.copy_rows,
+                    copy_v,
                     &[Bind::all(&self.sc.vraw), Bind::all(vc)],
                     &push,
                     [(kvdim as u32).div_ceil(256).max(1), 1, 1],
@@ -3356,10 +3474,15 @@ impl<'a> Qwen4Vk<'a> {
                         push.extend_from_slice(&w.to_le_bytes());
                     }
                     push.extend_from_slice(&scale.to_le_bytes());
+                    let cells_pipe = if self.kv == KvKind::F16 {
+                        &self.pipes.attention_cells_f16
+                    } else {
+                        &self.pipes.attention_cells
+                    };
                     run(
                         &self.vk,
                         rec,
-                        &self.pipes.attention_cells,
+                        cells_pipe,
                         &[
                             Bind::all(&self.sc.qrot),
                             Bind::all(kc),
@@ -3381,10 +3504,15 @@ impl<'a> Qwen4Vk<'a> {
                     for w in [0u32, 0, 0, 0, pos, pos + 1, 0] {
                         push.extend_from_slice(&w.to_le_bytes());
                     }
+                    let decode_pipe = if self.kv == KvKind::F16 {
+                        &self.pipes.attention_f16
+                    } else {
+                        &self.pipes.attention
+                    };
                     run(
                         &self.vk,
                         rec,
-                        &self.pipes.attention,
+                        decode_pipe,
                         &[
                             Bind::all(&self.sc.qrot),
                             Bind::all(kc),

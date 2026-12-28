@@ -101,14 +101,14 @@ fn vulkan_qwen4_refuses_quantised_kv_and_ignored_option_keys() {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "qwen4exp");
     let hook: Vec<String> = Vec::new();
-    for kv in [KvFormat::F16, KvFormat::Int8, KvFormat::Q4, KvFormat::K8V4] {
+    for kv in [KvFormat::Int8, KvFormat::Q4, KvFormat::K8V4] {
         let mut spec = request(DeviceKind::Vulkan, &p, &hook);
         spec.kv = kv;
         let r = reason(choose(&spec, Probe::Absent));
         assert!(matches!(r, Refusal::Option(_)), "{kv:?}: {r:?}");
         let text = r.to_string();
         assert!(
-            text.contains("qwen4exp") && text.contains("--kv f32 only"),
+            text.contains("qwen4exp") && text.contains("--kv f32 or f16 only"),
             "{kv:?}: {text}"
         );
     }
@@ -151,6 +151,7 @@ fn vulkan_qwen4_refuses_quantised_kv_and_ignored_option_keys() {
     spec.vram_governor = Some(true);
     spec.mtp_path = Some(p.as_path());
     spec.mtp_draft_vocab = Some(profile.as_path());
+    spec.kv = KvFormat::F16;
     let r = reason(choose(&spec, Probe::Absent));
     if cfg!(feature = "vulkan") {
         assert_eq!(r, Refusal::NoAdapter);

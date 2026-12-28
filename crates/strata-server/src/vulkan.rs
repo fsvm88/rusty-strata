@@ -436,8 +436,10 @@ impl VulkanBackedEngine {
                 }
                 None => None,
             };
-            let mut eng = Qwen4Vk::open_with(self.set, self.context, budget, profile.as_ref())
-                .map_err(refusal)?;
+            let kv = self.options.kv;
+            let mut eng =
+                Qwen4Vk::open_with_kv(self.set, self.context, budget, profile.as_ref(), kv)
+                    .map_err(refusal)?;
             if self.options.vram_governor || self.options.vram_budget_mib.is_some() {
                 let current = eng.expert_cache_capacity_bytes();
                 let total = eng.expert_total_bytes();
