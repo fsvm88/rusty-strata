@@ -70,7 +70,7 @@ Each fix gets a short-buffer, bad-shape or extreme-integer regression test. No n
 
 The CPU error word is read only after the relevant join is known complete; the `want_logits = false` path can no longer return before that proof. Reset has an explicit recovery contract: wait for old work, synchronise, clear state, then allow a successful new step. If the intended contract is instead “this model must reload,” that must be explicit and tested rather than leaving a sticky accidental failure.
 
-A failed quiesce must not free memory a kernel may still write. `Buffer` gains an internal preserve-on-error flag: normal destruction is unchanged, while the failed path deliberately leaks the allocation and leaves its accounting allocated. `PinnedFetch`, bounce buffers and expert-staging slots use it on failed waits/synchronization. This is an intentional, logged error-path leak, not a normal-memory regression.
+A failed quiesce must not free **or reuse** memory a queued copy or kernel may still read or write. `Buffer` gains an internal preserve-on-error flag: normal destruction is unchanged, while the failed path deliberately leaks the allocation and leaves its accounting allocated. `PinnedFetch`, bounce buffers and expert-staging slots use it on failed waits/synchronization. Expert staging must preserve the pinned host-cache **source** chunks referenced by pending copies as well as its destination scratch and pointer tables, and poison the affected cache/stager against eviction, reuse or new work until explicit reload/recovery; preserving only the destination leaves a source use-after-free. This is an intentional, logged error-path leak, not a normal-memory regression.
 
 ### D7. Dead code and the environment registry are closed
 
