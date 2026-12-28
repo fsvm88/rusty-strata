@@ -223,3 +223,65 @@ fn qwen4exp_vulkan_mtp_drafts_keep_the_text() {
     assert_eq!(drafted, plain, "MTP drafts changed the text");
     let _ = stats;
 }
+
+#[test]
+fn qwen4exp_vulkan_repeats_reuse_the_prompt_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen4(dir.path());
+    let vk = VulkanBackedEngine::open(&path, "m", 64, VulkanOptions::default(), &[]).unwrap();
+    let run = |req: &strata_server::engine::GenRequest| {
+        let mut out = Vec::new();
+        let st = vk
+            .generate(req, &AtomicBool::new(false), &mut |t| out.push(t))
+            .expect("generate");
+        (out, st)
+    };
+    let first = request_greedy(PROMPT.to_vec(), 3);
+    let (a, s1) = run(&first);
+    assert_eq!(s1.cached_tokens, 0);
+    let second = request_greedy(PROMPT.to_vec(), 3);
+    let (b, s2) = run(&second);
+    assert_eq!(a, b, "an identical prompt gives the identical reply");
+    assert_eq!(
+        s2.cached_tokens,
+        PROMPT.len(),
+        "the end-of-prompt session is restored"
+    );
+}
+
+#[test]
+fn qwen4exp_vulkan_slots_save_restore_and_resave_identically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen4(dir.path());
+    let file = dir.path().join("slot.bin");
+    let a = VulkanBackedEngine::open(&path, "m", 64, VulkanOptions::default(), &[]).unwrap();
+    let req = request_greedy(PROMPT.to_vec(), 4);
+    let mut tokens = Vec::new();
+    a.generate(&req, &AtomicBool::new(false), &mut |t| tokens.push(t))
+        .expect("generate");
+    let saved = a.slot_save(&file).expect("slot_save");
+    let fed = PROMPT.len() + tokens.len() - 1;
+    assert_eq!(saved.tokens, fed);
+    let bytes = std::fs::read(&file).unwrap();
+    let set = strata_gguf::GgufSet::open(&path).unwrap();
+    let decoded =
+        strata_engine::slotfile::Slot::decode(&bytes, &set.model_id().to_string()).unwrap();
+    let mut want_ids = PROMPT.to_vec();
+    want_ids.extend(&tokens[..tokens.len() - 1]);
+    assert_eq!(decoded.ids, want_ids);
+    assert_eq!(decoded.logits.len(), 256);
+    // a fresh engine takes the file; the restored prefix serves the same reply, and resaves the same bytes
+    let b = VulkanBackedEngine::open(&path, "m", 64, VulkanOptions::default(), &[]).unwrap();
+    let restored = b.slot_restore(&file).expect("slot_restore");
+    assert_eq!(restored.tokens, fed);
+    assert_eq!(restored.bytes, bytes.len() as u64);
+    let again = request_greedy(PROMPT.to_vec(), 4);
+    let mut tokens2 = Vec::new();
+    let st = b
+        .generate(&again, &AtomicBool::new(false), &mut |t| tokens2.push(t))
+        .expect("generate restored");
+    assert_eq!(tokens2, tokens);
+    let _ = st;
+    b.slot_save(&file).expect("resave");
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+}

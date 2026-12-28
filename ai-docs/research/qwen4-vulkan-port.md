@@ -1,6 +1,38 @@
 # Qwen4 (`qwen4exp`) on `strata-vulkan`: concrete port inventory
 
-Status: **inventory only** (2026-12-28), written for queue item `Vulkan-Qwen4` (ADR 0061). Sources read: HIP
+Status: **inventory + implementation progress** (2026-12-28), queue item `Vulkan-Qwen4` (ADR 0061). The inventory
+below was written before the port; the current state is in this block and in `vulkan-port-queue.md`:
+
+- **Built, tested on synthetic fixtures:** `Qwen4Vk` whole-model decode and token-batched prefill (`CHUNK = 256`, exact
+  logits/state against token-by-token on base, PLE layers 0/1, QSA and quant-expert fixtures); rust-gpu kernels for
+  HC/PLE rows, delta-net, QSA key/score, gated attention, router, MoE combine and residual attention; GLSL int-dot
+  Q8_0 and Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL multi-token matvecs with device `quant_q8_0`/`quant_q8_k`; radix QSA block
+  selection (`qsa_select`, one dispatch, exact vs `strata_reference::qsa::selection` through 64k cells) and
+  `attention_cells` (cell list, bit-equal to dense decode for dense lists); 256-row prefill scratch.
+- **Expert storage:** fixed-slot device pool in segment buffers (shared slot layout, batched per-layer upload, LRU
+  eviction), one-entry-per-expert host LRU (65% `MemTotal` soft limit, `STRATA_HOST_EXPERT_CACHE=0` off, 2 GiB
+  `MemAvailable` reserve), profile preload, hit/miss/read-byte counters, dynamic grow/shrink by whole segments, and
+  server `expert_cache_mib`/`vram_budget_mib`/`vram_governor` sizing with `POST /v1/vram` and 2 s governor ticks.
+- **Server:** `VulkanBackedEngine` runs `qwen4exp` (`VulkanModel::Qwen4`) with CPU-format slot save/restore/resave,
+  prefix/session snapshots, deferred slot encoding and size estimate, device mark/rollback, verify windows, lookup
+  drafts, MTP residual streams and CPU draft head, lazy open, `Probe::Absent`, context-full mapping, KV usage with
+  indexer keys and accurate per-key option refusals (`tests/vulkan_qwen4.rs`, `tests/device_select.rs`).
+- **Real UD-Q5_K_XL measurements (RX 9070 XT, 6 GiB profile placement, f32 KV, host cache):** 2-token decode top-1
+  2/2, relative 4.8e-2 / 8.0e-2, ~87-106 ms/token (profile `q5xl-profile.bin`; ~70-80 ms with 10 GiB and
+  `q5xl-learned.bin` before the later slot/host changes); 8-token prefill cold ~0.86-0.96 s (751 expert misses,
+  1.7 GiB read) and warm 85 ms = 94 tok/s with 0 misses. The real-file gate still checks 2 teacher-forced tokens;
+  longer teacher-forced runs drift to the noise floor (top-1 can flip at 5 tokens, as CPU vs llama.cpp does).
+- **Open before item 1 can close (honest list):** speed is well below HIP (decode ~10-13 tok/s against 40-60; cold
+  prefill ~9 tok/s against ~289 at 4k warm) because cold experts are uploaded through a host staging copy, every
+  layer synchronises for the router readback, and there is no CPU expert pool or HIP-style per-expert placement/swap
+  pass; `expert_adapt_every`, `expert_profile_save*` and `expert_segment_mib` are refused on Vulkan; only f32 KV is
+  implemented (f16/int8/q4/k8v4 refused; f32 KV at 64k is ~3.1 GiB and has not been run on a real 64k prompt); no
+  paged/ring KV; QSA sparse attention is a single cell-list decode row loop in chunks (no batched cell-row kernel);
+  prefill scratch is sized for 256 rows (~180 MiB); full `scripts/ci.sh` has not been run for item 1 yet.
+
+## Inventory (original, 2026-12-28)
+
+Sources read: HIP
 `model4.rs`, `hc_path.rs`, `qsa_plan.rs`, `expert_path.rs`, `expert_place.rs`, `host_cache.rs`, `cpu_pool.rs`,
 `mat.rs`; wgpu `engine4.rs`, `layer4.rs`, `hc.rs`, `qsa.rs`, `ple.rs`, `delta.rs`, `gattn.rs`, `moe_block.rs`,
 `ops.rs`, `graph.rs` and its WGSL; CPU `strata-engine/src/model4.rs` (plus `blocks.rs`, `qsa.rs`, `moe.rs`,

@@ -83,6 +83,26 @@ fn qwen4_real_matches_cpu() {
             stats.read_bytes >> 20
         );
         assert!(got.iter().all(|v| v.is_finite()));
+        if std::env::var_os("STRATA_QWEN4_WARM").is_some() {
+            vk.reset().expect("reset");
+            let t2 = std::time::Instant::now();
+            let warm = vk.prefill(&tokens).expect("warm prefill");
+            let dt = t2.elapsed();
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+            let rel_warm = warm.iter().zip(&want).fold(0f64, |m, (a, b)| {
+                m.max(f64::from((a - b).abs()) / f64::from(scale))
+            });
+            let stats = vk.take_expert_stats();
+            eprintln!(
+                "warm prefill {} tokens: rel {rel_warm:.3e} vk {dt:?} ({:.1} tok/s); hits {} misses {} MiB {}; host cache {} MiB",
+                tokens.len(),
+                tokens.len() as f64 / dt.as_secs_f64(),
+                stats.hits,
+                stats.misses,
+                stats.read_bytes >> 20,
+                vk.host_cache_bytes() >> 20
+            );
+        }
         return;
     }
     for (t, &tok) in tokens.iter().enumerate() {

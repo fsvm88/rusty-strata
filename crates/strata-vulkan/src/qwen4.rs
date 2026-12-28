@@ -1,8 +1,12 @@
 //! `qwen4exp` on the native Vulkan layer (port of `strata-gpu`'s Qwen4 modules, spec S19-R093; ADR 0061 item 1).
 //!
-//! First cut: a whole-model decode engine for synthetic fixtures (dense attention, no PLE/QSA yet). All weights are
-//! dequantised to f32 on upload (BF16/F16 matrices round their input through `round_act` as the CPU does); quantised
-//! activation paths and the expert store come later (M1/M3 in `ai-docs/research/qwen4-vulkan-port.md`).
+//! Decode (`step`) and token-batched prefill (`prefill`, up to [`CHUNK`] rows) run the whole model on the device:
+//! F32/BF16/F16 weights dequantised to f32 (with input rounding through `round_act`), exact Q8_0 and GLSL int-dot
+//! k-quant/IQ matvecs (`quant_q8_0`/`quant_q8_k` activation quantisation on the device), the rust-gpu HC/PLE/delta/
+//! attention/router/MoE kernels, QSA indexer with radix cell selection and cell-list attention, a fixed-slot expert
+//! pool in segment buffers with an LRU, a host-memory expert LRU behind it, and optional profile preload. State round
+//! trips through the CPU `qwen4` slot kind; mark/rollback and per-token residual streams serve verify windows and the
+//! MTP draft head. Open limits are listed in `ai-docs/research/qwen4-vulkan-port.md` (f32 KV only, speed against HIP).
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -4361,7 +4365,7 @@ impl<'a> Qwen4Vk<'a> {
                 }
                 c.slot_contents[slot] = Some((il as u16, id as u16));
                 c.slot_of[base + id] = Some(slot);
-                if new {
+                if new && count_stats {
                     self.host_cache.borrow_mut().insert(il, id, host);
                 }
             }

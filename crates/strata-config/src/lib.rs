@@ -337,9 +337,9 @@ pub struct DeviceCfg {
     /// Free device memory kept free by the device engine, in MiB (default 1,024 since ADR 0056, 700 before; spec S19-R071).
     pub vram_reserve_mib: Option<u64>,
     /// Hard cap on the bytes the device engine may place on the device, in MiB (unset: only the free memory minus the
-    /// reserve limits it; spec S19-R071).
+    /// reserve limits it; spec S19-R071). On Vulkan it is honoured for the `qwen4exp` expert cache only.
     pub vram_budget_mib: Option<u64>,
-    /// The VRAM governor (ADR 0056, S19-R149/R150; HIP only): the device expert cache is sized from `vram_reserve_mib`
+    /// The VRAM governor (ADR 0056, S19-R149/R150; HIP and Vulkan `qwen4exp`): the device expert cache is sized from `vram_reserve_mib`
     /// (the card's free memory minus the reserve and the non-expert bytes) and settled to the reserve after each load,
     /// with `expert_cache_mib` as a ceiling when set. Unset (the default) is on whenever `expert_profile`
     /// or `expert_adapt_every` gives a per-expert placement, off otherwise; `true` requires one; `false` opts out.
@@ -373,7 +373,8 @@ pub struct DeviceCfg {
     pub expert_profile_save_every: Option<f64>,
     /// A learned routing profile file (`expert_profile`, ADR 0021 stage 2) that places the experts of a HIP model one by
     /// one: the planner keeps the ranking's prefix that fits `expert_cache_mib`, and the rest stay in pinned host memory.
-    /// HIP only, and it needs `expert_cache_mib`. Unset (the default) keeps the per-tensor placement.
+    /// On Vulkan `qwen4exp` it preloads that ranking's prefix into the device slot pool (the rest come from the host LRU
+    /// or the file). Unset (the default) keeps the per-tensor placement on HIP and no preload on Vulkan.
     /// For `nemochonk` (HIP and Vulkan, S27-R027) it warms the expert store, and needs one: not `expert_cache_mib = 0`.
     pub expert_profile: Option<String>,
     /// The device segment size of the per-expert placement, in MiB (`expert_segment_mib`, S08-R016, ADR 0021 D5): each
