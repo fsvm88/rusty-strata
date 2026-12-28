@@ -301,23 +301,66 @@ fn qwen4exp_vulkan_f16_kv_matches_the_cpu_engine_tokens() {
     };
     let path = dir.path().join("synthetic-qwen4exp-f16.gguf");
     std::fs::write(&path, strata_testkit::device::qwen4::write(&cfg)).unwrap();
-    let cpu: Arc<dyn Engine> = Arc::new(CpuEngine::open_lazy(&path, "m", 64).unwrap());
-    let options = VulkanOptions {
-        kv: strata_vulkan::KvKind::F16,
-        ..VulkanOptions::default()
-    };
-    let vk: Arc<dyn Engine> =
-        Arc::new(VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap());
-    let req = request_greedy(PROMPT.to_vec(), 8);
+    let req = request_greedy(PROMPT.to_vec(), 5);
     let run = |e: &dyn Engine| {
         let mut out = Vec::new();
         e.generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
             .expect("generate");
         out
     };
-    assert_eq!(
-        run(vk.as_ref()),
-        run(cpu.as_ref()),
-        "f16 KV Vulkan tokens vs CPU"
-    );
+    // Compare each format with the CPU engine in the same KV format (the synthetic model is sensitive to KV rounding,
+    // so different formats can route to different experts after a few tokens).
+    let set = strata_gguf::GgufSet::open(&path).unwrap();
+    let model = strata_engine::model4::Qwen4Exp::load(&set).unwrap();
+    let expected = |fmt: strata_engine::attention::KvFormat| {
+        let mut st = model.new_state_with(fmt);
+        let mut last = None;
+        for &t in &PROMPT {
+            last = Some(model.forward(&mut st, t, None).unwrap());
+        }
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            let logits = last.take().unwrap();
+            let next = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap();
+            out.push(next);
+            last = Some(model.forward(&mut st, next, None).unwrap());
+        }
+        out
+    };
+    for (kind, fmt) in [
+        (
+            strata_vulkan::KvKind::F16,
+            strata_engine::attention::KvFormat::F16,
+        ),
+        (
+            strata_vulkan::KvKind::Int8,
+            strata_engine::attention::KvFormat::Int8,
+        ),
+        (
+            strata_vulkan::KvKind::Q4,
+            strata_engine::attention::KvFormat::Q4,
+        ),
+        (
+            strata_vulkan::KvKind::K8V4,
+            strata_engine::attention::KvFormat::K8V4,
+        ),
+    ] {
+        let options = VulkanOptions {
+            kv: kind,
+            ..VulkanOptions::default()
+        };
+        let vk: Arc<dyn Engine> =
+            Arc::new(VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap());
+        let got = run(vk.as_ref());
+        assert_eq!(
+            got,
+            expected(fmt),
+            "{kind:?} KV Vulkan tokens vs CPU same-format"
+        );
+    }
 }

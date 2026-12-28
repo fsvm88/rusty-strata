@@ -13,6 +13,7 @@
 pub mod attention;
 pub mod attention_cells;
 pub mod attention_f16;
+pub mod attention_quant;
 pub mod hc;
 pub mod moe;
 pub mod ple;

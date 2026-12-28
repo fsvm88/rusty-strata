@@ -1,0 +1,34 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+// Quantises Qwen4 KV rows into an int8 cache: one workgroup of 256 per (token, KV head) row, generic head width
+// (hd <= 256, multiple of 8): scale = max|x| / 127 (the reference engine's `KvStore::Int8` rule), q =
+// round(x / scale) clamped to +-127, a non-finite row gets a NaN scale. src [T][n_kv][hd] f32; q
+// [cell][n_kv][hd] int8; sc [cell][n_kv] f32, the chunk's first cell at pc.pos0.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n_kv; uint hd; uint pos0; uint _pad; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufS { float src[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufQ { int8_t q[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufC { float sc[]; };
+shared float red[256];
+void main() {
+    const uint r = gl_WorkGroupID.x;          // t * n_kv + kvh
+    const uint i = gl_LocalInvocationID.x;
+    const float x = i < pc.hd ? src[r * pc.hd + i] : 0.0;
+    const bool bad = i < pc.hd && (isnan(x) || isinf(x));
+    red[i] = bad ? uintBitsToFloat(0x7f800000u) : (i < pc.hd ? abs(x) : 0.0);
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1u) {
+        if (i < k) { red[i] = max(red[i], red[i + k]); }
+        barrier();
+    }
+    const float mx = red[0];
+    const bool finite = !isinf(mx) && !isnan(mx);
+    const float scale = finite ? mx / 127.0 : uintBitsToFloat(0x7fc00000u);
+    const float inv = (finite && scale > 0.0) ? 1.0 / scale : 0.0;
+    const uint dst_row = pc.pos0 * pc.n_kv + r;
+    if (i < pc.hd) {
+        q[dst_row * pc.hd + i] = int8_t(clamp(round(x * inv), -127.0, 127.0));
+    }
+    if (i == 0u) { sc[dst_row] = scale; }
+}

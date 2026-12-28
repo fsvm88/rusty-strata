@@ -596,14 +596,8 @@ fn vulkan_attempt(
     }
     let arch = architecture(req.path)?;
     let qwen4 = arch == Arch::Qwen4Exp;
-    if qwen4 && !matches!(req.kv, KvFormat::F32 | KvFormat::F16) {
-        return Err(Refusal::Option(format!(
-            "qwen4exp on Vulkan supports --kv f32 or f16 only (got {:?})",
-            req.kv
-        )));
-    }
     let engine_scope = if qwen4 {
-        "qwen4exp on Vulkan supports --kv f32 or f16, ADR 0061"
+        "qwen4exp on Vulkan supports --kv f32, f16, int8, q4_0 or k8v4, ADR 0061"
     } else {
         "it runs the whole dense model with an f32, f16, int8, q4_0 or k8v4 KV cache; no --mtp path (the head comes from the main file), ADR 0047"
     };

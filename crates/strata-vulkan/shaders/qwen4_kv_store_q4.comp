@@ -1,0 +1,40 @@
+#version 450
+// Quantises Qwen4 KV rows into a 4-bit cache: one workgroup of 256 per (token, KV head) row, generic head width
+// (hd <= 256, multiple of 8): scale = max|x| / 7, q = round(x / scale) clamped to +-7, stored offset binary
+// (q + 8, 1..15) two per byte (element 2j in the low nibble, 2j+1 in the high one); a non-finite row gets a NaN
+// scale. src [T][n_kv][hd] f32; q [cell][n_kv][hd/8] uint; sc [cell][n_kv] f32, first cell at pc.pos0.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n_kv; uint hd; uint pos0; uint _pad; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufS { float src[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufQ { uint q[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufC { float sc[]; };
+shared float red[256];
+shared uint nib[256];
+void main() {
+    const uint r = gl_WorkGroupID.x;          // t * n_kv + kvh
+    const uint i = gl_LocalInvocationID.x;
+    const float x = i < pc.hd ? src[r * pc.hd + i] : 0.0;
+    const bool bad = i < pc.hd && (isnan(x) || isinf(x));
+    red[i] = bad ? uintBitsToFloat(0x7f800000u) : (i < pc.hd ? abs(x) : 0.0);
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1u) {
+        if (i < k) { red[i] = max(red[i], red[i + k]); }
+        barrier();
+    }
+    const float mx = red[0];
+    const bool finite = !isinf(mx) && !isnan(mx);
+    const float scale = finite ? mx / 7.0 : uintBitsToFloat(0x7fc00000u);
+    const float inv = (finite && scale > 0.0) ? 1.0 / scale : 0.0;
+    if (i < pc.hd) {
+        nib[i] = uint(int(clamp(round(x * inv), -7.0, 7.0)) + 8);
+    }
+    barrier();
+    const uint words = pc.hd / 8u;
+    const uint dst_row = pc.pos0 * pc.n_kv + r;
+    if (i < words) {
+        uint w = 0u;
+        for (uint j = 0u; j < 8u; ++j) { w |= nib[i * 8u + j] << (4u * j); }
+        q[dst_row * words + i] = w;
+    }
+    if (i == 0u) { sc[dst_row] = scale; }
+}

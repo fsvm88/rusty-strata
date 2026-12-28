@@ -15,10 +15,11 @@ below was written before the port; the current state is in this block and in `vu
   default off because the OS page cache already holds the mapped GGUF and retaining a second copy measured ~2x
   slower on cold decode), profile preload, hit/miss/read-byte counters, dynamic grow/shrink by whole segments, and
   server `expert_cache_mib`/`vram_budget_mib`/`vram_governor` sizing with `POST /v1/vram` and 2 s governor ticks.
-- **KV cache:** f32 and f16 (`--kv f32|f16`); f16 uses the existing `rope_neox_f16`/`copy_rows_f16` writers, new rust-gpu
-  `attention_f16::attention_decode_f16`/`attention_cells_f16` (u16 values bound as u32 words, exact bit conversion),
-  halved `kv_bytes`, and `KvStore::F16` in `state`/`install_state` with cross-format CPU slot loads. Tested on the
-  synthetic base/PLE/QSA/quant fixtures with exact chunk-vs-step parity and f16 CPU-state agreement.
+- **KV cache:** all five formats (`--kv f32|f16|int8|q4_0|k8v4`): f16 uses `rope_neox_f16`/`copy_rows_f16` plus
+  rust-gpu `attention_f16` kernels; int8/q4/k8v4 use the f32 rope into scratch then the generic `qwen4_kv_store_i8`/
+  `qwen4_kv_store_q4` kernels with per-(cell, KV head) scales and rust-gpu `attention_quant` decode/cell kernels
+  (u32-word cell reads); slots save/restore each `KvStore` and convert across formats. Tested on synthetic
+  PLE/QSA/base/quant fixtures against CPU same-format states with exact chunk-vs-step parity.
 - **Server:** `VulkanBackedEngine` runs `qwen4exp` (`VulkanModel::Qwen4`) with CPU-format slot save/restore/resave,
   prefix/session snapshots, deferred slot encoding and size estimate, device mark/rollback, verify windows, lookup
   drafts, MTP residual streams and CPU draft head, lazy open, `Probe::Absent`, context-full mapping, KV usage with
@@ -31,8 +32,7 @@ below was written before the port; the current state is in this block and in `vu
 - **Open before item 1 can close (honest list):** speed is well below HIP (decode ~10-13 tok/s against 40-60; cold
   prefill ~9 tok/s against ~289 at 4k warm) because cold experts are uploaded through a host staging copy, every
   layer synchronises for the router readback, and there is no CPU expert pool or HIP-style per-expert placement/swap
-  pass; `expert_adapt_every`, `expert_profile_save*` and `expert_segment_mib` are refused on Vulkan; only f32/f16 KV is
-  implemented (int8/q4/k8v4 refused; f32 KV at 64k is ~3.1 GiB and has not been run on a real 64k prompt); no
+  pass; `expert_adapt_every`, `expert_profile_save*` and `expert_segment_mib` are refused on Vulkan; f32 KV at 64k still takes ~3.1 GiB and no real 64k prompt has been run; no
   paged/ring KV; QSA sparse attention is a single cell-list decode row loop in chunks (no batched cell-row kernel);
   prefill scratch is sized for 256 rows (~180 MiB); full `scripts/ci.sh` has not been run for item 1 yet.
 

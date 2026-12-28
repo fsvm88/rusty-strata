@@ -187,3 +187,91 @@ fn qwen4_f16_kv_quant_fixture_parity() {
     assert_eq!(top(&l16), top(&c16), "quant fixture f16 top-1");
     let _ = (c32, l32);
 }
+
+#[test]
+fn qwen4_quant_kv_formats_match_cpu_and_round_trip() {
+    let cfg = cfg();
+    let set = set_of(&cfg);
+    let cpu = Qwen4Exp::load(&set).expect("cpu load");
+    let id = set.model_id().to_string();
+    let tokens = [3u32, 17, 41, 8, 90, 2, 55, 7, 12, 33];
+    for (kind, fmt) in [
+        (KvKind::Int8, KvFormat::Int8),
+        (KvKind::Q4, KvFormat::Q4),
+        (KvKind::K8V4, KvFormat::K8V4),
+    ] {
+        let mut st = cpu.new_state_with(fmt);
+        let mut cpu_last = Vec::new();
+        for &t in &tokens {
+            cpu_last = cpu.forward(&mut st, t, None).expect("cpu forward");
+        }
+        let mut vk = Qwen4Vk::open_with_kv(&set, 1024, 4096 << 20, None, kind)
+            .unwrap_or_else(|e| panic!("open {kind:?}: {e}"));
+        let mut vk_last = Vec::new();
+        for &t in &tokens {
+            vk_last = vk.step(t).expect("step");
+        }
+        let d = rel(&vk_last, &cpu_last);
+        eprintln!("{kind:?}: vk vs cpu {d:.3e}, kv bytes {}", vk.kv_bytes());
+        assert!(d < 1.5e-1, "{kind:?}: vk vs cpu {d:.3e}");
+        let hp = &cpu.hp;
+        let width = hp.n_head_kv * hp.head_dim;
+        let pos = tokens.len();
+        let attn = hp.recurrent.iter().filter(|&&r| !r).count();
+        let qsa_keys = if let Some((_, dim, _)) = hp.index {
+            let ratio = hp.ratios[3].max(1);
+            4 * (pos * dim + (pos / ratio) * dim)
+        } else {
+            0
+        };
+        let f32_bytes = attn * pos * width * 2 * 4 + qsa_keys;
+        assert!(
+            vk.kv_bytes() < f32_bytes,
+            "{kind:?}: quant cache should be smaller than f32"
+        );
+        // Slot saves the quantised store and loads back into the same format; continuation is exact.
+        let slot = vk.slot_bytes(&tokens, &vk_last).expect("slot");
+        let decoded = Slot::decode(&slot, &id).expect("decode");
+        let state = decoded.into_qwen4(&cpu).expect("into_qwen4");
+        assert!(matches!(
+            &state.layers[3],
+            LayerState::Attn(c) if c.format == fmt
+        ));
+        let mut vk2 = Qwen4Vk::open_with_kv(&set, 1024, 4096 << 20, None, kind).expect("open 2");
+        vk2.load_slot(&slot).expect("load slot");
+        let next = 71u32;
+        assert_eq!(
+            vk2.step(next).expect("step 2"),
+            vk.step(next).expect("step 1"),
+            "{kind:?}: slot round trip"
+        );
+        // Cross-format load into f32 works through dequantisation.
+        let mut vk32 = Qwen4Vk::open(&set, 1024).expect("open f32");
+        vk32.load_slot(&slot).expect("load quant into f32");
+        let next_f32 = vk32.step(next).expect("step f32");
+        let cpu_next = cpu.forward(&mut st, next, None).expect("cpu next");
+        let dx = rel(&next_f32, &cpu_next);
+        assert!(dx < 2e-1, "{kind:?}: quant slot into f32 {dx:.3e}");
+    }
+}
+
+#[test]
+fn qwen4_quant_kv_prefill_matches_token_steps() {
+    let cfg = cfg();
+    let set = set_of(&cfg);
+    let tokens = [3u32, 17, 41, 8, 90, 2, 55, 7, 12, 33];
+    for kind in [KvKind::Int8, KvKind::Q4, KvKind::K8V4] {
+        let mut by_step =
+            Qwen4Vk::open_with_kv(&set, 1024, 4096 << 20, None, kind).expect("open step");
+        let mut step_last = Vec::new();
+        for &t in &tokens {
+            step_last = by_step.step(t).expect("step");
+        }
+        let mut by_chunk =
+            Qwen4Vk::open_with_kv(&set, 1024, 4096 << 20, None, kind).expect("open chunk");
+        let chunk_last = by_chunk.prefill(&tokens).expect("prefill");
+        let d = rel(&chunk_last, &step_last);
+        eprintln!("{kind:?}: prefill vs step {d:.3e}");
+        assert!(d < 1e-4, "{kind:?}: prefill vs step {d:.3e}");
+    }
+}

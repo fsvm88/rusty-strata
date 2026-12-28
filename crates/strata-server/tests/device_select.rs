@@ -95,22 +95,27 @@ fn vulkan_refuses_other_architectures_by_name() {
     assert!(r.to_string().contains("Vulkan"), "{r}");
 }
 
-// ADR 0061: qwen4exp on Vulkan supports f32 KV only and refuses the options it would silently ignore
+// ADR 0061: qwen4exp on Vulkan supports every KV format and refuses the options it would silently ignore
 #[test]
 fn vulkan_qwen4_refuses_quantised_kv_and_ignored_option_keys() {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "qwen4exp");
     let hook: Vec<String> = Vec::new();
-    for kv in [KvFormat::Int8, KvFormat::Q4, KvFormat::K8V4] {
+    for kv in [
+        KvFormat::F32,
+        KvFormat::F16,
+        KvFormat::Int8,
+        KvFormat::Q4,
+        KvFormat::K8V4,
+    ] {
         let mut spec = request(DeviceKind::Vulkan, &p, &hook);
         spec.kv = kv;
         let r = reason(choose(&spec, Probe::Absent));
-        assert!(matches!(r, Refusal::Option(_)), "{kv:?}: {r:?}");
-        let text = r.to_string();
-        assert!(
-            text.contains("qwen4exp") && text.contains("--kv f32 or f16 only"),
-            "{kv:?}: {text}"
-        );
+        if cfg!(feature = "vulkan") {
+            assert_eq!(r, Refusal::NoAdapter, "{kv:?}: {r:?}");
+        } else {
+            assert!(matches!(r, Refusal::NotBuiltVulkan), "{kv:?}: {r:?}");
+        }
     }
     let assert_key = |spec: &DeviceRequest<'_>, key: &str| {
         let r = reason(choose(spec, Probe::Absent));
