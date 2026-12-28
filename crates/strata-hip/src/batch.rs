@@ -2716,10 +2716,13 @@ impl Hip {
         crate::int_args(&[e, h, rows])?;
         crate::shapes::check_4byte(
             "hc_norm_rows",
-            &[("residual", res), ("norm", norm), ("output", xn)],
+            &[("residual", res), ("output", xn)],
             crate::product(&[rows, h, e]),
         )?;
-        // SAFETY: the checked buffers hold `rows * h * e` values.
+        // The norm weights are shared by every token row: `k_hc_norm` indexes them by stream (`c * e + i`), not by
+        // `blockIdx.y`, so they need one `h * e` tensor rather than `rows * h * e` values.
+        crate::shapes::check_4byte("hc_norm_rows", &[("norm", norm)], crate::product(&[h, e]))?;
+        // SAFETY: the residual and output hold `rows * h * e` values; the shared norm holds `h * e` values.
         check("hc_norm_rows", unsafe {
             ffi::strata_hip_hc_norm_rows(
                 res.ptr.cast(),
