@@ -1,5 +1,11 @@
 # Session state (resume log)
 
+## HIP kernel and lockless sweep, 2026-12-28: audit complete; implementation authorized in ADR 0060
+- Full report: `ai-docs/research/hip-kernel-sweep-2026-12-28.md`; design and package contracts: `ai-docs/decisions/0060-hip-kernel-hardening-and-ownership.md` (both indexed in `ai-docs/README.md`). User authorized DeepSeek sub-agents in fresh worktrees; parent reviews every diff and integrates serially. No production code changed yet.
+- `cargo test -p strata-hip -- --test-threads=1`: 447 passed, 0 failed, 58 ignored across 77 targets; real-file/timing probes and full `scripts/ci.sh` not run. `scripts/unload.sh` freed the card; the service reloads on its next request.
+- Reproduced the process-global CPU coordinator losing 5,558 of 8,000 jobs with 8 producers (single-producer control passed). Also confirmed by inspection: per-workgroup CPU-join timeout disagreement, IQ `std::exit` error paths, GDN/public shape gaps, and sticky/unsynchronized error recovery. Highest priority is coordinator then join correctness, not lockless conversion.
+- Lockless conclusion: ownership must come first. Candidates are residency snapshots, per-slot leases, per-sequence RoPE/GEMM contexts, and a measured NemoChonk `try_lock` fallback; do not remove stream/scratch/expert-resize serialization blindly.
+
 ## Mechanical DRY implementation, 2026-12-28: conditional/optional review — T12 complete
 - User selected "Mechanical reuse first" from the third survey. The unconditional mechanical queue is complete. T11 and P17 are deferred after assessment, T13 is closed as already shared, and T12 is integrated at `abe10ef6`; numerical P1/P2/P9/P11/P18 and other hot paths remain a separate later phase requiring explicit bit-identity, allocation and performance gates; P4 is rejected.
 - Survey and ranked queue committed at `0a122493`. Full `scripts/ci.sh` passed at `15457eca` (435 s; HIP+Vulkan required), and again on the exact final T6 diff at `9ea6aa1a` (575 s; integrated as `77ff381e`): each run had default summary 2,665 passed/192 skipped and device-feature summary 1,037 passed/8 skipped, plus fmt, all Clippy/feature/doc/layout steps and spec coverage 760/780. These runs supersede the integration-time "full CI unrun" notes below; ignored real-file tests and benchmarks remain separate and unrun unless explicitly listed.
