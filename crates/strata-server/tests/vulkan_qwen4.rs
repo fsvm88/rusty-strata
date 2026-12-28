@@ -119,3 +119,43 @@ fn lazy_vulkan_qwen4_opens_unloaded_and_loads_on_demand() {
     let text = vk.describe();
     assert!(text.contains("layers on the device"), "{text}");
 }
+
+#[test]
+fn qwen4exp_vulkan_expert_cache_resizes_and_keeps_the_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen4(dir.path());
+    let cpu: Arc<dyn Engine> = Arc::new(CpuEngine::open_lazy(&path, "m", 64).unwrap());
+    let options = VulkanOptions {
+        expert_cache_mib: Some(4),
+        vram_governor: true,
+        vram_reserve_mib: 0,
+        ..VulkanOptions::default()
+    };
+    let vk = VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap();
+    assert!(vk.governs_vram());
+    let req = request_greedy(PROMPT.to_vec(), 6);
+    let run = |e: &dyn Engine| {
+        let mut out = Vec::new();
+        e.generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
+            .expect("generate");
+        out
+    };
+    let want = run(cpu.as_ref());
+    assert_eq!(run(&vk), want);
+    let before = vk.load_info().unwrap();
+    assert_eq!(before.device, "vulkan");
+    // a huge reserve shrinks the slot pool by whole segments, and generation still matches.
+    let shrunk = vk.resize_expert_cache(1_000_000).expect("shrink");
+    eprintln!("shrink: {shrunk}");
+    assert_eq!(shrunk["in_place"], true);
+    assert!(shrunk.get("freed_mib").is_some());
+    assert_eq!(run(&vk), want);
+    // a zero reserve grows it back into the ceiling/total slots.
+    let grown = vk.resize_expert_cache(0).expect("grow");
+    eprintln!("grow: {grown}");
+    assert_eq!(grown["in_place"], true);
+    assert_eq!(run(&vk), want);
+    // the governor tick runs between requests without breaking anything.
+    vk.governor_tick();
+    assert_eq!(run(&vk), want);
+}

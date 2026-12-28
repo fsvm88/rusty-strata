@@ -164,6 +164,12 @@ pub struct Buffer {
 static LIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PEAK_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The free device memory now (when the driver reports a memory budget), on a short-lived Vulkan instance.
+#[must_use]
+pub fn device_free_bytes() -> Option<u64> {
+    Vulkan::new().ok()?.free_bytes_now()
+}
+
 /// `(live, peak)` device-local bytes allocated through [`Vulkan::buffer`] in this process (driver allocation sizes, so alignment padding
 /// is included; host-visible staging buffers are not counted).
 #[must_use]

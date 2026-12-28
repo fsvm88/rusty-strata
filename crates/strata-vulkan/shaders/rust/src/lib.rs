@@ -11,11 +11,13 @@
 #![allow(clippy::missing_docs, reason = "kernel crate, documented in the module header")]
 
 pub mod attention;
+pub mod attention_cells;
 pub mod hc;
 pub mod moe;
 pub mod ple;
 pub mod q8k;
 pub mod qsa;
+pub mod qsa_select;
 pub mod round_act;
 pub mod route;
 

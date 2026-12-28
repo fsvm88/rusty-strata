@@ -621,10 +621,10 @@ fn vulkan_attempt(
     if req.mtp_path.is_some() {
         return Err(refuse("--mtp", "the MTP head comes from the main file"));
     }
-    if req.vram_governor == Some(true) {
+    if req.vram_governor == Some(true) && !qwen4 {
         return Err(refuse(
             "device.vram_governor",
-            "the governor resizes the HIP per-expert placement only (ADR 0056, S19-R149)",
+            "the governor resizes only the qwen4exp expert cache on Vulkan (ADR 0056, S19-R149)",
         ));
     }
     if !qwen4 {
@@ -677,10 +677,10 @@ fn vulkan_attempt(
             "the Vulkan engine takes no --mtp path (the head comes from the main file)",
         ));
     }
-    if req.vram_budget_mib.is_some() {
+    if req.vram_budget_mib.is_some() && !qwen4 {
         return Err(refuse(
             "device.vram_budget_mib",
-            "the Vulkan engine has no device-memory cap option",
+            "only the qwen4exp expert cache honours a device-memory cap on Vulkan",
         ));
     }
     if !matches!(arch, Arch::Qwen35 | Arch::Qwen4Exp) {
@@ -722,6 +722,9 @@ fn vulkan_attempt(
                 },
                 expert_cache_mib: req.expert_cache_mib,
                 expert_profile: req.expert_profile.map(Path::to_path_buf),
+                vram_reserve_mib: req.vram_reserve_mib,
+                vram_budget_mib: req.vram_budget_mib,
+                vram_governor: req.vram_governor.unwrap_or(false),
             },
             req.before_load,
         )?;

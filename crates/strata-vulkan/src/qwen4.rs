@@ -137,7 +137,7 @@ struct QsaW {
     raw: Buffer,
     pooled: Buffer,
     scores: Buffer,
-    rank: Buffer,
+    cells: Buffer,
     n_head: usize,
     dim: usize,
     top_k: usize,
@@ -290,6 +290,13 @@ impl HostCache {
     }
 }
 
+/// One device segment of the expert slot pool: `slots` consecutive slots starting at linear slot `base`.
+struct Segment {
+    buf: Buffer,
+    base: usize,
+    slots: usize,
+}
+
 /// The routed experts on the device: a pool of fixed-size slots in segment buffers (`max_stride` per matrix, three
 /// matrices per slot), with an LRU eviction and a host read on a miss. A miss uploads all selected experts of a layer
 /// in one submission.
@@ -300,10 +307,13 @@ struct ExpertCache {
     slot_contents: Vec<Option<(u16, u16)>>,
     /// Last use tick of each slot.
     used: Vec<u64>,
-    /// One allocation per segment; slot `s` is in segment `s / per_segment`, offset `(s % per_segment) * slot_bytes`.
-    segments: Vec<Buffer>,
+    /// Device segments, whose bases are consecutive linear slot indices.
+    segments: Vec<Segment>,
     per_segment: usize,
     capacity: usize,
+    total_experts: usize,
+    n_expert: usize,
+    min_slots: usize,
     slot_bytes: u64,
     max_stride: u64,
     budget: u64,
@@ -320,29 +330,40 @@ impl ExpertCache {
         vk: &Vulkan,
         budget: u64,
         total_experts: usize,
+        n_expert: usize,
+        min_slots: usize,
         max_stride: u64,
         slot_bytes: u64,
     ) -> Result<Self, VkError> {
         let want = (budget / slot_bytes.max(1)) as usize;
         let capacity = want.min(total_experts);
-        let per_segment = ((512u64 << 20) / slot_bytes.max(1)).max(1) as usize;
+        let seg_budget = (512u64 << 20) / slot_bytes.max(1);
+        let seg_cap = 64u64.min((total_experts / 4).max(1) as u64).max(1);
+        let per_segment = seg_budget.clamp(1, seg_cap) as usize;
         let mut segments = Vec::new();
-        let mut left = capacity;
-        while left > 0 {
-            let n = left.min(per_segment);
+        let mut base = 0;
+        while base < capacity {
+            let n = (capacity - base).min(per_segment);
             let size = (n as u64)
                 .checked_mul(slot_bytes)
                 .ok_or_else(|| VkError::new("expert segment size overflows".into()))?;
-            segments.push(vk.buffer(size)?);
-            left -= n;
+            segments.push(Segment {
+                buf: vk.buffer(size)?,
+                base,
+                slots: n,
+            });
+            base += n;
         }
         Ok(Self {
             slot_of: vec![None; total_experts],
-            slot_contents: vec![None; capacity],
-            used: vec![0; capacity],
+            slot_contents: vec![None; total_experts],
+            used: vec![0; total_experts],
             segments,
             per_segment,
             capacity,
+            total_experts,
+            n_expert,
+            min_slots: min_slots.max(1),
             slot_bytes,
             max_stride,
             budget,
@@ -355,19 +376,78 @@ impl ExpertCache {
         })
     }
 
+    /// The device buffer and byte offset of matrix `mat` of linear `slot`.
+    fn dest(&self, slot: usize, mat: usize) -> (&Buffer, u64) {
+        let seg = self
+            .segments
+            .iter()
+            .find(|s| slot >= s.base && slot < s.base + s.slots)
+            .expect("slot inside an expert segment");
+        let off = (slot - seg.base) as u64 * self.slot_bytes + mat as u64 * self.max_stride;
+        (&seg.buf, off)
+    }
+
     fn slot_ref<'a>(&'a self, geom: &MatGeom, mat: usize, slot: usize) -> MatRef<'a> {
-        let seg = slot / self.per_segment;
-        let in_seg = slot % self.per_segment;
-        let offset = in_seg as u64 * self.slot_bytes + mat as u64 * self.max_stride;
+        let (buffer, offset) = self.dest(slot, mat);
         MatRef {
             rows: geom.rows,
             cols: geom.cols,
             round: geom.round,
             offset,
             len: geom.per_expert,
-            buffer: &self.segments[seg],
+            buffer,
             kind: geom.kind,
         }
+    }
+
+    /// Resizes the slot pool to `budget` bytes by adding or dropping whole segments; resident experts in dropped
+    /// segments lose their slots. Returns `(bytes freed, bytes added)`.
+    fn resize(&mut self, vk: &Vulkan, budget: u64) -> Result<(u64, u64), VkError> {
+        let target = ((budget / self.slot_bytes.max(1)) as usize)
+            .clamp(self.min_slots.min(self.total_experts), self.total_experts);
+        let mut freed = 0u64;
+        let mut added = 0u64;
+        while self.capacity > target && !self.segments.is_empty() {
+            let last = self.segments.last().expect("non-empty segments");
+            // Keep at least the slots a single layer's routed selection needs: whole trailing segments go.
+            if self.capacity - last.slots < target {
+                break;
+            }
+            let seg = self.segments.pop().expect("non-empty segments");
+            for slot in seg.base..seg.base + seg.slots {
+                if let Some((l, e)) = self.slot_contents[slot].take() {
+                    let flat = l as usize * self.n_expert + e as usize;
+                    if self.slot_of[flat] == Some(slot) {
+                        self.slot_of[flat] = None;
+                    }
+                    self.resident = self.resident.saturating_sub(1);
+                }
+                self.used[slot] = 0;
+            }
+            freed += seg.slots as u64 * self.slot_bytes;
+            self.capacity = seg.base;
+        }
+        while self.capacity < target {
+            let n = (target - self.capacity).min(self.per_segment);
+            let size = (n as u64)
+                .checked_mul(self.slot_bytes)
+                .ok_or_else(|| VkError::new("expert segment size overflows".into()))?;
+            let base = self.capacity;
+            self.segments.push(Segment {
+                buf: vk.buffer(size)?,
+                base,
+                slots: n,
+            });
+            self.capacity += n;
+            added += size;
+        }
+        self.budget = budget;
+        self.bytes = self.resident as u64 * self.slot_bytes;
+        Ok((freed, added))
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        self.capacity as u64 * self.slot_bytes
     }
 
     fn clear_mappings(&mut self) {
@@ -573,7 +653,8 @@ struct Pipes {
     attention: Pipeline,
     qsa_key: Pipeline,
     qsa_score: Pipeline,
-    qsa_rank: Pipeline,
+    qsa_select: Pipeline,
+    attention_cells: Pipeline,
     quant_q8_0: Pipeline,
     quant_q8_k: Pipeline,
     sgate: Pipeline,
@@ -1213,7 +1294,8 @@ impl<'a> Qwen4Vk<'a> {
             attention: rust(&vk, "attention::attention_decode", 6, 48, None)?,
             qsa_key: rust(&vk, "qsa::qsa_key", 4, 32, None)?,
             qsa_score: rust(&vk, "qsa::qsa_score", 3, 16, None)?,
-            qsa_rank: rust(&vk, "qsa::qsa_rank", 2, 16, None)?,
+            qsa_select: rust(&vk, "qsa_select::qsa_select", 2, 24, None)?,
+            attention_cells: rust(&vk, "attention_cells::attention_cells", 6, 24, None)?,
             quant_q8_0: rust(&vk, "q8k::quant_q8_0", 3, 16, None)?,
             quant_q8_k: rust(&vk, "q8k::quant_q8_k", 3, 16, None)?,
             sgate: glsl(&vk, "sigmoid_gate", 2, 4, None)?,
@@ -1301,7 +1383,7 @@ impl<'a> Qwen4Vk<'a> {
                         let raw = alloc_zero(&vk, max_ctx * idim)?;
                         let pooled = alloc_zero(&vk, max_blocks * idim)?;
                         let scores = alloc_zero(&vk, max_blocks)?;
-                        let rank = alloc_zero(&vk, max_blocks)?;
+                        let cells = alloc_zero(&vk, top_k + r - 1)?;
                         Some(QsaW {
                             q_proj,
                             k_proj,
@@ -1310,7 +1392,7 @@ impl<'a> Qwen4Vk<'a> {
                             raw,
                             pooled,
                             scores,
-                            rank,
+                            cells,
                             n_head: ih,
                             dim: idim,
                             top_k,
@@ -1497,6 +1579,8 @@ impl<'a> Qwen4Vk<'a> {
             &vk,
             expert_cache_bytes,
             hp.n_layer.saturating_mul(hp.n_expert),
+            hp.n_expert,
+            hp.n_expert_used,
             max_stride,
             slot_bytes,
         )?;
@@ -1615,6 +1699,34 @@ impl<'a> Qwen4Vk<'a> {
     #[must_use]
     pub fn host_cache_bytes(&self) -> u64 {
         self.host_cache.borrow().bytes
+    }
+
+    /// The device bytes the expert slot pool currently allocates.
+    #[must_use]
+    pub fn expert_cache_capacity_bytes(&self) -> u64 {
+        self.cache.borrow().allocated_bytes()
+    }
+
+    /// The device bytes the slot pool would hold if every expert were resident (the ceiling for growth).
+    #[must_use]
+    pub fn expert_total_bytes(&self) -> u64 {
+        let c = self.cache.borrow();
+        c.total_experts as u64 * c.slot_bytes
+    }
+
+    /// Re-sizes the expert slot pool to `budget` bytes between requests (whole segments are added or dropped), returning
+    /// `(bytes freed, bytes added)`.
+    ///
+    /// # Errors
+    /// [`VkError`] when a new segment cannot be allocated.
+    pub fn resize_expert_cache_bytes(&mut self, budget: u64) -> Result<(u64, u64), VkError> {
+        self.cache.borrow_mut().resize(&self.vk, budget)
+    }
+
+    /// The card's free device memory now, when the driver reports a budget.
+    #[must_use]
+    pub fn device_free_bytes(&self) -> Option<u64> {
+        self.vk.free_bytes_now()
     }
 
     /// Routed-expert cache counters since the last call (hits, misses, missed bytes read from host memory).
@@ -2412,7 +2524,7 @@ impl<'a> Qwen4Vk<'a> {
                 let scale = 1.0f32 / (hd as f32).sqrt();
                 for t in 0..rows as usize {
                     let pos_t = base_pos + t as u32;
-                    let qsa_mask = if let Some(qw) = qsa {
+                    let sparse = if let Some(qw) = qsa {
                         let ebytes = (e * 4) as u64;
                         self.vk.copy_range(
                             rec,
@@ -2428,41 +2540,57 @@ impl<'a> Qwen4Vk<'a> {
                         let q_cs = Bind::range(&cs.qsa_q_cs, q_off, (cs_len * 4) as u64);
                         self.qsa_step_with(rec, qw, &self.sc.cur, pos_t, hp, key_cs, q_cs)?
                     } else {
-                        None
-                    };
-                    let mut push = Vec::new();
-                    for w in [nh as u32, nkv as u32, hd as u32, self.max_ctx as u32] {
-                        push.extend_from_slice(&w.to_le_bytes());
-                    }
-                    push.extend_from_slice(&scale.to_le_bytes());
-                    let (ratio, whole, rest, tail_start, n_rank) = match (qsa_mask, qsa) {
-                        (Some((w, r, ts, nb)), Some(qw)) => (qw.ratio as u32, w, r, ts, nb),
-                        _ => (0, 0, 0, 0, 0),
-                    };
-                    for w in [ratio, whole, rest, tail_start, pos_t, pos_t + 1, n_rank] {
-                        push.extend_from_slice(&w.to_le_bytes());
-                    }
-                    let rank_buf = match (qsa_mask, qsa) {
-                        (Some(_), Some(qw)) => &qw.rank,
-                        _ => &self.sc.rank_dummy,
+                        false
                     };
                     let q_bind = Bind::range(&cs.qrot, (t * qhd * 4) as u64, (qhd * 4) as u64);
                     let o_bind = Bind::range(&cs.attn, (t * qhd * 4) as u64, (qhd * 4) as u64);
-                    run(
-                        &self.vk,
-                        rec,
-                        &self.pipes.attention,
-                        &[
-                            q_bind,
-                            Bind::all(kc),
-                            Bind::all(vc),
-                            Bind::all(&self.sc.scores),
-                            o_bind,
-                            Bind::all(rank_buf),
-                        ],
-                        &push,
-                        [nh as u32, 1, 1],
-                    )?;
+                    if sparse && let Some(qw) = qsa {
+                        let n_sel = (qw.top_k + qw.ratio - 1) as u32;
+                        let mut push = Vec::new();
+                        for w in [nh as u32, nkv as u32, hd as u32, self.max_ctx as u32, n_sel] {
+                            push.extend_from_slice(&w.to_le_bytes());
+                        }
+                        push.extend_from_slice(&scale.to_le_bytes());
+                        run(
+                            &self.vk,
+                            rec,
+                            &self.pipes.attention_cells,
+                            &[
+                                q_bind,
+                                Bind::all(kc),
+                                Bind::all(vc),
+                                Bind::all(&self.sc.scores),
+                                o_bind,
+                                Bind::all(&qw.cells),
+                            ],
+                            &push,
+                            [nh as u32, 1, 1],
+                        )?;
+                    } else {
+                        let mut push = Vec::new();
+                        for w in [nh as u32, nkv as u32, hd as u32, self.max_ctx as u32] {
+                            push.extend_from_slice(&w.to_le_bytes());
+                        }
+                        push.extend_from_slice(&scale.to_le_bytes());
+                        for w in [0u32, 0, 0, 0, pos_t, pos_t + 1, 0] {
+                            push.extend_from_slice(&w.to_le_bytes());
+                        }
+                        run(
+                            &self.vk,
+                            rec,
+                            &self.pipes.attention,
+                            &[
+                                q_bind,
+                                Bind::all(kc),
+                                Bind::all(vc),
+                                Bind::all(&self.sc.scores),
+                                o_bind,
+                                Bind::all(&self.sc.rank_dummy),
+                            ],
+                            &push,
+                            [nh as u32, 1, 1],
+                        )?;
+                    }
                 }
                 let n = (rows as usize * qhd) as u32;
                 let push = n.to_le_bytes().to_vec();
@@ -2961,9 +3089,9 @@ impl<'a> Qwen4Vk<'a> {
                 vc,
                 qsa,
             } => {
-                let qsa_mask = match qsa {
+                let sparse = match qsa {
                     Some(qw) => self.qsa_step(rec, qw, &self.sc.cur, pos, hp)?,
-                    None => None,
+                    None => false,
                 };
                 self.mv(rec, q, &self.sc.cur, Bind::all(&self.sc.qfull))?;
                 self.mv(rec, k, &self.sc.cur, Bind::all(&self.sc.kraw))?;
@@ -3066,38 +3194,59 @@ impl<'a> Qwen4Vk<'a> {
                     [(kvdim as u32).div_ceil(256).max(1), 1, 1],
                 )?;
                 let scale = 1.0f32 / (hd as f32).sqrt();
-                let mut push = Vec::new();
-                push.extend_from_slice(&(nh as u32).to_le_bytes());
-                push.extend_from_slice(&(nkv as u32).to_le_bytes());
-                push.extend_from_slice(&(hd as u32).to_le_bytes());
-                push.extend_from_slice(&(self.max_ctx as u32).to_le_bytes());
-                push.extend_from_slice(&scale.to_le_bytes());
-                let (ratio, whole, rest, tail_start, n_rank) = match (qsa_mask, qsa) {
-                    (Some((w, r, ts, nb)), Some(qw)) => (qw.ratio as u32, w, r, ts, nb),
-                    _ => (0, 0, 0, 0, 0),
-                };
-                for w in [ratio, whole, rest, tail_start, pos, pos + 1, n_rank] {
-                    push.extend_from_slice(&w.to_le_bytes());
+                if sparse && let Some(qw) = qsa {
+                    let mut push = Vec::new();
+                    for w in [
+                        nh as u32,
+                        nkv as u32,
+                        hd as u32,
+                        self.max_ctx as u32,
+                        (qw.top_k + qw.ratio - 1) as u32,
+                    ] {
+                        push.extend_from_slice(&w.to_le_bytes());
+                    }
+                    push.extend_from_slice(&scale.to_le_bytes());
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.attention_cells,
+                        &[
+                            Bind::all(&self.sc.qrot),
+                            Bind::all(kc),
+                            Bind::all(vc),
+                            Bind::all(&self.sc.scores),
+                            Bind::all(&self.sc.attn),
+                            Bind::all(&qw.cells),
+                        ],
+                        &push,
+                        [nh as u32, 1, 1],
+                    )?;
+                } else {
+                    let mut push = Vec::new();
+                    push.extend_from_slice(&(nh as u32).to_le_bytes());
+                    push.extend_from_slice(&(nkv as u32).to_le_bytes());
+                    push.extend_from_slice(&(hd as u32).to_le_bytes());
+                    push.extend_from_slice(&(self.max_ctx as u32).to_le_bytes());
+                    push.extend_from_slice(&scale.to_le_bytes());
+                    for w in [0u32, 0, 0, 0, pos, pos + 1, 0] {
+                        push.extend_from_slice(&w.to_le_bytes());
+                    }
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.attention,
+                        &[
+                            Bind::all(&self.sc.qrot),
+                            Bind::all(kc),
+                            Bind::all(vc),
+                            Bind::all(&self.sc.scores),
+                            Bind::all(&self.sc.attn),
+                            Bind::all(&self.sc.rank_dummy),
+                        ],
+                        &push,
+                        [nh as u32, 1, 1],
+                    )?;
                 }
-                let rank_buf = match qsa {
-                    Some(qw) => &qw.rank,
-                    None => &self.sc.rank_dummy,
-                };
-                run(
-                    &self.vk,
-                    rec,
-                    &self.pipes.attention,
-                    &[
-                        Bind::all(&self.sc.qrot),
-                        Bind::all(kc),
-                        Bind::all(vc),
-                        Bind::all(&self.sc.scores),
-                        Bind::all(&self.sc.attn),
-                        Bind::all(rank_buf),
-                    ],
-                    &push,
-                    [nh as u32, 1, 1],
-                )?;
                 let push = qhd.to_le_bytes().to_vec();
                 run(
                     &self.vk,
@@ -3586,7 +3735,7 @@ impl<'a> Qwen4Vk<'a> {
         cur: &Buffer,
         pos: u32,
         hp: &Hp4,
-    ) -> Result<Option<(u32, u32, u32, u32)>, VkError> {
+    ) -> Result<bool, VkError> {
         let cells = pos + 1;
         let len = hp.n_rot.max(1);
         if cells.is_multiple_of(q.ratio as u32) {
@@ -3631,7 +3780,7 @@ impl<'a> Qwen4Vk<'a> {
         hp: &Hp4,
         key_cs: Bind<'_>,
         query_cs: Bind<'_>,
-    ) -> Result<Option<(u32, u32, u32, u32)>, VkError> {
+    ) -> Result<bool, VkError> {
         let cells = pos + 1;
         self.mv(rec, &q.k_proj, cur, Bind::all(&self.sc.qsa_kraw))?;
         let mut push = Vec::new();
@@ -3677,13 +3826,22 @@ impl<'a> Qwen4Vk<'a> {
         }
         let width = q.top_k + q.ratio - 1;
         if (cells as usize) <= width {
-            return Ok(None);
+            return Ok(false);
         }
         let tail_start = cells / q.ratio as u32 * q.ratio as u32;
         let n_blocks = tail_start / q.ratio as u32;
         if n_blocks == 0 || n_blocks as usize > q.max_blocks {
-            return Ok(None);
+            return Err(VkError::new(format!(
+                "QSA indexer has {n_blocks} blocks, its cache holds {}",
+                q.max_blocks
+            )));
         }
+        let rem = cells - tail_start;
+        let budget = width
+            .checked_sub(rem as usize)
+            .ok_or_else(|| VkError::new("QSA cell budget underflows".into()))?;
+        let whole = (budget / q.ratio) as u32;
+        let rest = (budget % q.ratio) as u32;
         self.mv(rec, &q.q_proj, cur, Bind::all(&self.sc.qsa_qraw))?;
         let mut push = Vec::new();
         for w in [q.dim as u32, q.n_head as u32, hp.eps.to_bits()] {
@@ -3743,24 +3901,18 @@ impl<'a> Qwen4Vk<'a> {
             groups,
         )?;
         let mut push = Vec::new();
-        for w in [n_blocks, 0, 0, 0] {
+        for w in [n_blocks, q.ratio as u32, whole, rest, rem, budget as u32] {
             push.extend_from_slice(&w.to_le_bytes());
         }
         run(
             &self.vk,
             rec,
-            &self.pipes.qsa_rank,
-            &[Bind::all(&q.scores), Bind::all(&q.rank)],
+            &self.pipes.qsa_select,
+            &[Bind::all(&q.scores), Bind::all(&q.cells)],
             &push,
-            groups,
+            [1, 1, 1],
         )?;
-        let budget = width - (cells as usize - tail_start as usize);
-        Ok(Some((
-            (budget / q.ratio) as u32,
-            (budget % q.ratio) as u32,
-            tail_start,
-            n_blocks,
-        )))
+        Ok(true)
     }
 
     #[allow(
@@ -4102,11 +4254,9 @@ impl<'a> Qwen4Vk<'a> {
             {
                 let mut parts: Vec<(&Buffer, u64, &[u8])> = Vec::with_capacity(pending.len() * 3);
                 for &(slot, _, ref host, _) in &pending {
-                    let seg = slot / c.per_segment;
-                    let in_seg = slot % c.per_segment;
                     for (j, bytes) in host.mats.iter().enumerate() {
-                        let off = in_seg as u64 * c.slot_bytes + j as u64 * c.max_stride;
-                        parts.push((&c.segments[seg], off, bytes.as_slice()));
+                        let (buf, off) = c.dest(slot, j);
+                        parts.push((buf, off, bytes.as_slice()));
                     }
                 }
                 if let Err(e) = self.vk.upload_many(&parts) {

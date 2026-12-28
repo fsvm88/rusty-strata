@@ -4,8 +4,9 @@
 //! that chooses it is `device.rs`. The MTP draft head of a file that carries one and a per-row rewind of verify windows (ADR 0047). Not built: `/v1/vram` (the engine is dense), a CPU fallback on device loss (the engine unloads and reloads instead).
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use strata_engine::arch::Arch;
 use strata_engine::attention::KvUsage;
@@ -41,6 +42,12 @@ pub struct VulkanOptions {
     pub expert_cache_mib: Option<u64>,
     /// `device.expert_profile` for `qwen4exp` on Vulkan (preloaded hottest experts).
     pub expert_profile: Option<std::path::PathBuf>,
+    /// `device.vram_reserve_mib` (ADR 0056): free card memory kept for other programs.
+    pub vram_reserve_mib: u64,
+    /// `device.vram_budget_mib`: a hard cap on device bytes.
+    pub vram_budget_mib: Option<u64>,
+    /// `device.vram_governor`: size and settle the Qwen4 expert cache from the reserve.
+    pub vram_governor: bool,
 }
 
 /// The loaded native Vulkan model.
@@ -233,6 +240,9 @@ pub struct VulkanBackedEngine {
     load_info: Mutex<Option<LoadInfo>>,
     mtp_subset: Mutex<Option<std::sync::Arc<strata_engine::mtp::MtpSubsetHead>>>,
     before_load: Vec<String>,
+    governor_reserve: AtomicU64,
+    governor: Mutex<crate::vram_governor::Governor>,
+    governor_clock: Instant,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -304,6 +314,7 @@ impl VulkanBackedEngine {
         for w in &special.warnings {
             tracing::warn!(target: "strata::load", "{w}");
         }
+        let governor_reserve = AtomicU64::new(options.vram_reserve_mib << 20);
         let engine = Self {
             live: Mutex::new(None),
             arch,
@@ -321,6 +332,9 @@ impl VulkanBackedEngine {
             load_info: Mutex::new(None),
             mtp_subset: Mutex::new(None),
             before_load: before_load.to_vec(),
+            governor_reserve,
+            governor: Mutex::new(crate::vram_governor::Governor::default()),
+            governor_clock: Instant::now(),
         };
         if lazy {
             return Ok(engine);
@@ -372,10 +386,38 @@ impl VulkanBackedEngine {
                 }
                 None => None,
             };
-            VulkanModel::Qwen4(Box::new(
-                Qwen4Vk::open_with(self.set, self.context, budget, profile.as_ref())
-                    .map_err(refusal)?,
-            ))
+            let mut eng = Qwen4Vk::open_with(self.set, self.context, budget, profile.as_ref())
+                .map_err(refusal)?;
+            if self.options.vram_governor || self.options.vram_budget_mib.is_some() {
+                let current = eng.expert_cache_capacity_bytes();
+                let total = eng.expert_total_bytes();
+                let mut target = current;
+                if self.options.vram_governor
+                    && let Some(free) = eng.device_free_bytes()
+                {
+                    let reserve = self.governor_reserve.load(Ordering::Relaxed);
+                    target = if free < reserve {
+                        current.saturating_sub(reserve - free)
+                    } else {
+                        current.saturating_add(free - reserve)
+                    };
+                }
+                let ceiling = self
+                    .options
+                    .expert_cache_mib
+                    .map_or(total, |m| (m << 20).min(total));
+                target = target.min(ceiling);
+                if let Some(budget_mib) = self.options.vram_budget_mib {
+                    let (used, _) = strata_vulkan::device_bytes();
+                    let fixed = used.saturating_sub(current);
+                    target = target.min((budget_mib << 20).saturating_sub(fixed));
+                }
+                target = target.min(total);
+                if target != current {
+                    let _ = eng.resize_expert_cache_bytes(target).map_err(refusal)?;
+                }
+            }
+            VulkanModel::Qwen4(Box::new(eng))
         } else {
             let mut eng =
                 VkBonsai::load_kv(self.set, self.context, self.options.kv).map_err(refusal)?;
@@ -435,6 +477,128 @@ impl Engine for VulkanBackedEngine {
     }
     fn load_info(&self) -> Option<LoadInfo> {
         lock(&self.load_info).clone()
+    }
+    fn governs_vram(&self) -> bool {
+        self.arch == Arch::Qwen4Exp && self.options.vram_governor
+    }
+    fn governor_tick(&self) {
+        if !self.governs_vram() {
+            return;
+        }
+        let Ok(mut guard) = self.live.try_lock() else {
+            return;
+        };
+        let Some(l) = guard.as_mut() else {
+            return;
+        };
+        let VulkanModel::Qwen4(e) = &mut l.eng else {
+            return;
+        };
+        let Some(free) = e.device_free_bytes() else {
+            return;
+        };
+        let current = e.expert_cache_capacity_bytes();
+        let total = e.expert_total_bytes();
+        let mut ceiling = self
+            .options
+            .expert_cache_mib
+            .map_or(total, |m| (m << 20).min(total));
+        if let Some(budget_mib) = self.options.vram_budget_mib {
+            let (used, _) = strata_vulkan::device_bytes();
+            let fixed = used.saturating_sub(current);
+            ceiling = ceiling.min((budget_mib << 20).saturating_sub(fixed));
+        }
+        let room_to_ceiling = ceiling.min(total).saturating_sub(current);
+        let reserve = self.governor_reserve.load(Ordering::Relaxed);
+        let now = self.governor_clock.elapsed().as_secs_f64();
+        let action = self
+            .governor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe(now, free, 0, reserve, room_to_ceiling);
+        let target = match action {
+            crate::vram_governor::Action::Hold => return,
+            crate::vram_governor::Action::Shrink(short) => current.saturating_sub(short),
+            crate::vram_governor::Action::Grow(bytes) => current.saturating_add(bytes),
+        };
+        let target = target.min(ceiling).min(total);
+        if target != current {
+            match e.resize_expert_cache_bytes(target) {
+                Ok((freed, added)) => {
+                    tracing::info!(
+                        target: "strata::device",
+                        ?action,
+                        freed_mib = freed >> 20,
+                        added_mib = added >> 20,
+                        "governor resize"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(target: "strata::device", ?action, error = %err, "governor resize failed");
+                }
+            }
+            self.governor
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .resized(self.governor_clock.elapsed().as_secs_f64());
+        }
+    }
+    fn resize_expert_cache(&self, reserve_mib: u64) -> Result<serde_json::Value, String> {
+        if self.arch != Arch::Qwen4Exp {
+            return Err(
+                "VRAM needs a qwen4exp engine on Vulkan (it resizes the expert slot pool); this engine has no \
+                 expert cache"
+                    .to_owned(),
+            );
+        }
+        let reserve = reserve_mib.saturating_mul(1 << 20);
+        self.governor_reserve.store(reserve, Ordering::Relaxed);
+        let mut guard = lock(&self.live);
+        let Some(l) = guard.as_mut() else {
+            return Ok(serde_json::json!({
+                "status": "not loaded",
+                "reserve_mib": reserve_mib,
+                "governor": self.governs_vram(),
+                "note": "the next load sizes the expert cache to this reserve"
+            }));
+        };
+        let VulkanModel::Qwen4(e) = &mut l.eng else {
+            return Err("VRAM needs a qwen4exp engine on Vulkan".to_owned());
+        };
+        let free = e
+            .device_free_bytes()
+            .ok_or_else(|| "VRAM: the Vulkan driver does not report a memory budget".to_owned())?;
+        let current = e.expert_cache_capacity_bytes();
+        let total = e.expert_total_bytes();
+        let target = match crate::vram_governor::to_reserve(free, reserve) {
+            crate::vram_governor::Settle::Grow(room) => current.saturating_add(room),
+            crate::vram_governor::Settle::Shrink(short) => current.saturating_sub(short),
+            crate::vram_governor::Settle::Hold => current,
+        };
+        let mut ceiling = self
+            .options
+            .expert_cache_mib
+            .map_or(total, |m| (m << 20).min(total));
+        if let Some(budget_mib) = self.options.vram_budget_mib {
+            let (used, _) = strata_vulkan::device_bytes();
+            let fixed = used.saturating_sub(current);
+            ceiling = ceiling.min((budget_mib << 20).saturating_sub(fixed));
+        }
+        let target = target.min(ceiling).min(total);
+        let (freed, added) = e
+            .resize_expert_cache_bytes(target)
+            .map_err(|err| format!("VRAM: {err}"))?;
+        let after = e.device_free_bytes().unwrap_or(0);
+        Ok(serde_json::json!({
+            "status": if freed == 0 && added == 0 { "held" } else { "ok" },
+            "in_place": true,
+            "reserve_mib": reserve_mib,
+            "freed_mib": freed >> 20,
+            "added_mib": added >> 20,
+            "expert_cache_mib": e.expert_cache_capacity_bytes() >> 20,
+            "vram_free_mib": after >> 20,
+            "governor": self.governs_vram(),
+        }))
     }
     fn load(&self) -> Result<(), EngineError> {
         let mut g = lock(&self.live);
