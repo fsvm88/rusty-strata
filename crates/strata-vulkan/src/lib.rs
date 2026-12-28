@@ -826,6 +826,78 @@ impl Vulkan {
         Ok(())
     }
 
+    /// Copies several byte slices into device-local buffers like [`Vulkan::upload_many`], but each part writes its
+    /// source bytes and zero-fills the rest of `dst_len` in the staging buffer (for padded quant blocks). Destination
+    /// offsets and lengths must be multiples of 4; a slice may be shorter than `dst_len`.
+    ///
+    /// # Errors
+    /// [`VkError`] when a range is out of bounds or misaligned, or an API call fails.
+    pub fn upload_many_padded(&self, parts: &[(&Buffer, u64, &[u8], u64)]) -> Result<(), VkError> {
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let mut layout = Vec::with_capacity(parts.len());
+        let mut total = 0u64;
+        for &(dst, dst_off, data, dst_len) in parts {
+            if !dst_off.is_multiple_of(4)
+                || !dst_len.is_multiple_of(4)
+                || data.len() as u64 > dst_len
+            {
+                return Err(VkError::new(
+                    "upload_many_padded ranges must be word aligned and hold the data".into(),
+                ));
+            }
+            if dst_off + dst_len > dst.size {
+                return Err(VkError::new(format!(
+                    "upload_many_padded {dst_len} bytes at {dst_off} into a buffer of {}",
+                    dst.size
+                )));
+            }
+            layout.push((total, dst_len));
+            total += dst_len;
+        }
+        {
+            let mut st = self.upload_stage.borrow_mut();
+            let need = total.max(1 << 20);
+            if st.as_ref().is_some_and(|b| b.buffer().size < need) {
+                *st = None;
+            }
+            if st.is_none() {
+                *st = Some(self.host_buffer_mapped(need.next_power_of_two())?);
+            }
+        }
+        let mut st = self.upload_stage.borrow_mut();
+        let stage = st
+            .as_mut()
+            .ok_or_else(|| VkError::new("upload staging buffer missing".into()))?;
+        let zeros = [0u8; 16];
+        for ((off, dst_len), &(_, _, data, _)) in layout.iter().zip(parts) {
+            stage.write(*off as usize, data)?;
+            let mut pad = (*dst_len - data.len() as u64) as usize;
+            let mut at = *off as usize + data.len();
+            while pad > 0 {
+                let n = pad.min(zeros.len());
+                stage.write(at, &zeros[..n])?;
+                at += n;
+                pad -= n;
+            }
+        }
+        let mut rec = self.record()?;
+        for ((off, dst_len), &(dst, dst_off, _, _)) in layout.iter().zip(parts) {
+            self.copy_range(
+                &mut rec,
+                Bind::range(stage.buffer(), *off, *dst_len),
+                Bind::range(dst, dst_off, *dst_len),
+                *dst_len,
+            );
+        }
+        self.barrier(&mut rec);
+        self.finish(&rec)?;
+        self.submit(&rec)?;
+        self.free_recorder(rec);
+        Ok(())
+    }
+
     /// Reads `size` bytes from the start of the device-local buffer `src` through a host-visible staging buffer.
     ///
     /// # Errors

@@ -9,7 +9,8 @@ below was written before the port; the current state is in this block and in `vu
   Q8_0 and Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL multi-token matvecs with device `quant_q8_0`/`quant_q8_k`; radix QSA block
   selection (`qsa_select`, one dispatch, exact vs `strata_reference::qsa::selection` through 64k cells) and
   `attention_cells` (cell list, bit-equal to dense decode for dense lists); 256-row prefill scratch.
-- **Expert storage:** fixed-slot device pool in segment buffers (shared slot layout, batched per-layer upload, LRU
+- **Expert storage:** fixed-slot device pool in segment buffers (shared slot layout, batched per-layer upload of quant bytes direct
+  from the mapped GGUF with padded staging writes, mapped host weights for the small router/MoE vectors, LRU
   eviction), opt-in host LRU (`STRATA_HOST_EXPERT_CACHE=1`; 65% `MemTotal` soft limit, 2 GiB `MemAvailable` reserve;
   default off because the OS page cache already holds the mapped GGUF and retaining a second copy measured ~2x
   slower on cold decode), profile preload, hit/miss/read-byte counters, dynamic grow/shrink by whole segments, and
@@ -19,9 +20,9 @@ below was written before the port; the current state is in this block and in `vu
   drafts, MTP residual streams and CPU draft head, lazy open, `Probe::Absent`, context-full mapping, KV usage with
   indexer keys and accurate per-key option refusals (`tests/vulkan_qwen4.rs`, `tests/device_select.rs`).
 - **Real UD-Q5_K_XL measurements (RX 9070 XT, 6 GiB profile placement, f32 KV, host cache):** 2-token decode top-1
-  2/2, relative 4.8e-2 / 8.0e-2, ~87-91 ms/token (profile `q5xl-profile.bin`; ~70-80 ms with 10 GiB and
-  `q5xl-learned.bin` before the later slot changes); 8-token prefill cold 588 ms (751 expert misses, 1.7 GiB read)
-  and warm 84 ms = 94.7 tok/s with 0 misses. The real-file gate still checks 2 teacher-forced tokens;
+  2/2, relative 4.8e-2 / 8.0e-2, 64-70 ms/token (~15 tok/s, profile `q5xl-profile.bin`; ~70-80 ms with 10 GiB and
+  `q5xl-learned.bin` before the later upload changes); 8-token prefill cold 252 ms (751 expert misses, 1.7 GiB
+  read) and warm 75 ms = 106 tok/s with 0 misses. The real-file gate still checks 2 teacher-forced tokens;
   longer teacher-forced runs drift to the noise floor (top-1 can flip at 5 tokens, as CPU vs llama.cpp does).
 - **Open before item 1 can close (honest list):** speed is well below HIP (decode ~10-13 tok/s against 40-60; cold
   prefill ~9 tok/s against ~289 at 4k warm) because cold experts are uploaded through a host staging copy, every

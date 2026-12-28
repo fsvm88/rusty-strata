@@ -20,7 +20,7 @@ use strata_engine::rope::{Sections, pair_on_extra_track};
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
-use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader};
+use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader};
 
 /// The most prompt rows one prefill chunk carries; scratch is sized for it.
 pub const CHUNK: usize = 256;
@@ -250,6 +250,10 @@ impl HostCache {
             enabled: enabled && limit > 0,
             next_pressure_check: 0,
         }
+    }
+
+    fn enabled(&self) -> bool {
+        self.enabled
     }
 
     fn get(&mut self, layer: usize, expert: usize) -> Option<Arc<HostExpert>> {
@@ -482,7 +486,7 @@ struct MoeW {
     sh_up: Mat,
     sh_down: Mat,
     sh_gate_inp: Mat,
-    wts: Buffer,
+    wts: HostBuffer,
 }
 
 struct Weights {
@@ -527,7 +531,7 @@ struct ChunkScratch {
     down_out: Buffer,
     shared_out: Buffer,
     shared_z: Buffer,
-    wts: Buffer,
+    wts: HostBuffer,
     expert_x: Buffer,
     expert_gate: Buffer,
     expert_up: Buffer,
@@ -612,7 +616,7 @@ impl ChunkScratch {
             down_out: f(t * hp.n_expert_used * e)?,
             shared_out: f(t * e)?,
             shared_z: f(t)?,
-            wts: f(t * hp.n_expert_used)?,
+            wts: vk.host_buffer_mapped((t * hp.n_expert_used * 4).max(4) as u64)?,
             expert_x: f(t * e)?,
             expert_gate: f(t * max_ff)?,
             expert_up: f(t * max_ff)?,
@@ -1059,6 +1063,47 @@ fn prep_rows(
     })
 }
 
+/// The raw GGUF bytes of one expert's matrix (used when the type is already the device layout: quant kinds). Returns
+/// the slice and its stored byte count; the slot's padded length is checked by the caller.
+fn raw_expert_slice<'a>(
+    set: &'a GgufSet,
+    name: &str,
+    cols: usize,
+    rows: usize,
+    expert: usize,
+    nexp: usize,
+) -> Result<&'a [u8], VkError> {
+    let info = set
+        .tensor_info(name)
+        .ok_or_else(|| VkError::new(format!("missing tensor {name}")))?;
+    if info.dims.first().copied() != Some(cols as u64) {
+        return Err(VkError::new(format!(
+            "{name}: dims {:?}, want first dim {cols}",
+            info.dims
+        )));
+    }
+    let rb = row_bytes(info.ty, cols)?;
+    let stride_rows = info.dims.get(1).copied().unwrap_or(0) as usize;
+    if info.dims.len() < 3 || info.dims[2] as usize != nexp || rows > stride_rows {
+        return Err(VkError::new(format!(
+            "{name}: dims {:?}, want an expert count {nexp}",
+            info.dims
+        )));
+    }
+    let start = expert * stride_rows * rb;
+    let byte_len = rows * rb;
+    let data = set
+        .tensor_data(name)
+        .map_err(|e| VkError::new(format!("{name}: {e}")))?;
+    let end = start + byte_len;
+    if end > data.len() {
+        return Err(VkError::new(format!(
+            "{name}: data ends before expert {expert}"
+        )));
+    }
+    Ok(&data[start..end])
+}
+
 fn load_rows(
     vk: &Vulkan,
     set: &GgufSet,
@@ -1437,7 +1482,7 @@ impl<'a> Qwen4Vk<'a> {
             let sh_up = load_mat(&vk, set, &t("ffn_up_shexp.weight"), hp.n_ff_shexp, e)?;
             let sh_down = load_mat(&vk, set, &t("ffn_down_shexp.weight"), e, hp.n_ff_shexp)?;
             let sh_gate_inp = load_mat(&vk, set, &t("ffn_gate_inp_shexp.weight"), 1, e)?;
-            let wts = alloc_zero(&vk, hp.n_expert_used)?;
+            let wts = vk.host_buffer_mapped(nbytes(hp.n_expert_used))?;
             let ple = match &hp.ple {
                 Some(ph) if ph.layer == il => {
                     let key = load_mat(&vk, set, &t("ple_key.weight"), he, e)?;
@@ -2277,7 +2322,10 @@ impl<'a> Qwen4Vk<'a> {
             // router logits readback, host top-k, then the expert cache and the rest of the layer
             let raw = self
                 .vk
-                .download(&self.sc.router_logits, (hp.n_expert * 4) as u64)?;
+                .download_many(&[(&self.sc.router_logits, (hp.n_expert * 4) as u64)])?
+                .into_iter()
+                .next()
+                .unwrap_or_default();
             let logits: Vec<f32> = raw
                 .as_chunks::<4>()
                 .0
@@ -2285,7 +2333,7 @@ impl<'a> Qwen4Vk<'a> {
                 .map(|c| f32::from_le_bytes(*c))
                 .collect();
             let (ids, wts) = route_host(&logits, hp.n_expert_used, true);
-            self.vk.upload(&self.w.layers[il].moe.wts, &f32s(&wts))?;
+            self.w.layers[il].moe.wts.write(0, &f32s(&wts))?;
             self.prepare_experts(il, &hp, &ids)?;
             rec = self.vk.record()?;
             self.moe_experts(&mut rec, il, &hp, &ids)?;
@@ -2324,29 +2372,36 @@ impl<'a> Qwen4Vk<'a> {
         self.vk.finish(&rec)?;
         self.vk.submit(&rec)?;
         self.vk.free_recorder(rec);
-        let logits = if want_logits {
-            let raw = self.vk.download(&self.sc.logits, (hp.n_vocab * 4) as u64)?;
-            Some(
-                raw.as_chunks::<4>()
+        let (logits, residual) = if want_logits || want_residual {
+            let mut parts: Vec<(&Buffer, u64)> = Vec::new();
+            if want_logits {
+                parts.push((&self.sc.logits, (hp.n_vocab * 4) as u64));
+            }
+            if want_residual {
+                parts.push((&self.sc.res, (he * 4) as u64));
+            }
+            let mut raw = self.vk.download_many(&parts)?.into_iter();
+            let parse = |b: Vec<u8>| -> Vec<f32> {
+                b.as_chunks::<4>()
                     .0
                     .iter()
                     .map(|c| f32::from_le_bytes(*c))
-                    .collect(),
+                    .collect()
+            };
+            (
+                if want_logits {
+                    Some(parse(raw.next().unwrap_or_default()))
+                } else {
+                    None
+                },
+                if want_residual {
+                    Some(parse(raw.next().unwrap_or_default()))
+                } else {
+                    None
+                },
             )
         } else {
-            None
-        };
-        let residual = if want_residual {
-            let raw = self.vk.download(&self.sc.res, (he * 4) as u64)?;
-            Some(
-                raw.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c))
-                    .collect(),
-            )
-        } else {
-            None
+            (None, None)
         };
         self.pos += 1;
         if let Some(ph) = &hp.ple {
@@ -2821,7 +2876,7 @@ impl<'a> Qwen4Vk<'a> {
             &[
                 Bind::all(&self.sc.zero),
                 Bind::all(&cs.down_out),
-                Bind::all(&cs.wts),
+                Bind::all(cs.wts.buffer()),
                 Bind::all(&cs.shared_out),
                 Bind::all(&cs.shared_z),
                 Bind::all(&cs.ffn),
@@ -2946,7 +3001,12 @@ impl<'a> Qwen4Vk<'a> {
             self.vk.submit(&rec)?;
             self.vk.free_recorder(rec);
             let bytes = (t * hp.n_expert * 4) as u64;
-            let raw = self.vk.download(&self.csc.router_logits, bytes)?;
+            let raw = self
+                .vk
+                .download_many(&[(&self.csc.router_logits, bytes)])?
+                .into_iter()
+                .next()
+                .unwrap_or_default();
             let vals = raw.as_chunks::<4>().0;
             let mut ids_rows = Vec::with_capacity(t);
             let mut wts_flat = Vec::with_capacity(t * hp.n_expert_used);
@@ -2965,7 +3025,7 @@ impl<'a> Qwen4Vk<'a> {
                 ids_rows.push(ids);
                 wts_flat.extend_from_slice(&wts);
             }
-            self.vk.upload(&self.csc.wts, &f32s(&wts_flat))?;
+            self.csc.wts.write(0, &f32s(&wts_flat))?;
             self.ensure_experts(il, &unique, true)?;
             rec = self.vk.record()?;
             self.moe_chunk(&mut rec, il, &hp, &ids_rows, rows)?;
@@ -4260,8 +4320,17 @@ impl<'a> Qwen4Vk<'a> {
                 }
             }
         }
-        let mut pending: Vec<(usize, usize, Arc<HostExpert>, bool)> =
-            Vec::with_capacity(missing.len());
+        enum Source<'a> {
+            Owned { host: Arc<HostExpert>, new: bool },
+            Borrowed([&'a [u8]; 3]),
+        }
+        let mut pending: Vec<(usize, usize, Source<'_>)> = Vec::with_capacity(missing.len());
+        let host_enabled = self.host_cache.borrow().enabled();
+        let all_quant = moe
+            .geom
+            .mats
+            .iter()
+            .all(|m| matches!(m.kind, WKind::Quant(_)));
         for &id in &missing {
             let slot = (0..c.capacity)
                 .find(|&s| c.slot_contents[s].is_none() && !protected.contains(&s))
@@ -4284,79 +4353,123 @@ impl<'a> Qwen4Vk<'a> {
                     ))
                 })?;
             protected.push(slot);
-            let (host, new) = if let Some(host) = self.host_cache.borrow_mut().get(il, id) {
-                (host, false)
-            } else {
-                let prep = [
-                    prep_rows(
+            if let Some(host) = self.host_cache.borrow_mut().get(il, id) {
+                pending.push((slot, id, Source::Owned { host, new: false }));
+                continue;
+            }
+            if !host_enabled && all_quant {
+                let mats = [
+                    raw_expert_slice(
                         self.set,
                         &moe.expert.gate,
                         moe.expert.e,
                         moe.expert.ff,
-                        0,
-                        Some((id, nexp)),
+                        id,
+                        nexp,
                     )?,
-                    prep_rows(
+                    raw_expert_slice(
                         self.set,
                         &moe.expert.up,
                         moe.expert.e,
                         moe.expert.ff,
-                        0,
-                        Some((id, nexp)),
+                        id,
+                        nexp,
                     )?,
-                    prep_rows(
+                    raw_expert_slice(
                         self.set,
                         &moe.expert.down,
                         moe.expert.ff,
                         moe.expert.e,
-                        0,
-                        Some((id, nexp)),
+                        id,
+                        nexp,
                     )?,
                 ];
-                for (j, pm) in prep.iter().enumerate() {
-                    if pm.bytes.len() as u64 != moe.geom.mats[j].per_expert {
+                for (j, bytes) in mats.iter().enumerate() {
+                    if bytes.len() as u64 > moe.geom.mats[j].per_expert {
                         return Err(VkError::new(format!(
-                            "expert {id} matrix {j} prepared {} bytes, the slot geometry expects {}",
-                            pm.bytes.len(),
+                            "expert {id} matrix {j} has {} stored bytes, the slot holds {}",
+                            bytes.len(),
                             moe.geom.mats[j].per_expert
                         )));
                     }
                 }
-                let mut it = prep.into_iter();
-                let a = it
-                    .next()
-                    .ok_or_else(|| VkError::new("gate prep missing".into()))?;
-                let b = it
-                    .next()
-                    .ok_or_else(|| VkError::new("up prep missing".into()))?;
-                let d = it
-                    .next()
-                    .ok_or_else(|| VkError::new("down prep missing".into()))?;
-                let host = Arc::new(HostExpert {
-                    bytes: (a.bytes.len() + b.bytes.len() + d.bytes.len()) as u64,
-                    mats: [a.bytes, b.bytes, d.bytes],
-                });
-                (host, true)
-            };
-            pending.push((slot, id, host, new));
+                pending.push((slot, id, Source::Borrowed(mats)));
+                continue;
+            }
+            let prep = [
+                prep_rows(
+                    self.set,
+                    &moe.expert.gate,
+                    moe.expert.e,
+                    moe.expert.ff,
+                    0,
+                    Some((id, nexp)),
+                )?,
+                prep_rows(
+                    self.set,
+                    &moe.expert.up,
+                    moe.expert.e,
+                    moe.expert.ff,
+                    0,
+                    Some((id, nexp)),
+                )?,
+                prep_rows(
+                    self.set,
+                    &moe.expert.down,
+                    moe.expert.ff,
+                    moe.expert.e,
+                    0,
+                    Some((id, nexp)),
+                )?,
+            ];
+            for (j, pm) in prep.iter().enumerate() {
+                if pm.bytes.len() as u64 != moe.geom.mats[j].per_expert {
+                    return Err(VkError::new(format!(
+                        "expert {id} matrix {j} prepared {} bytes, the slot geometry expects {}",
+                        pm.bytes.len(),
+                        moe.geom.mats[j].per_expert
+                    )));
+                }
+            }
+            let mut it = prep.into_iter();
+            let a = it
+                .next()
+                .ok_or_else(|| VkError::new("gate prep missing".into()))?;
+            let b = it
+                .next()
+                .ok_or_else(|| VkError::new("up prep missing".into()))?;
+            let d = it
+                .next()
+                .ok_or_else(|| VkError::new("down prep missing".into()))?;
+            let host = Arc::new(HostExpert {
+                bytes: (a.bytes.len() + b.bytes.len() + d.bytes.len()) as u64,
+                mats: [a.bytes, b.bytes, d.bytes],
+            });
+            pending.push((slot, id, Source::Owned { host, new: true }));
         }
         if !pending.is_empty() {
             {
-                let mut parts: Vec<(&Buffer, u64, &[u8])> = Vec::with_capacity(pending.len() * 3);
-                for &(slot, _, ref host, _) in &pending {
-                    for (j, bytes) in host.mats.iter().enumerate() {
-                        let (buf, off) = c.dest(slot, j);
-                        parts.push((buf, off, bytes.as_slice()));
+                let mut parts: Vec<(&Buffer, u64, &[u8], u64)> =
+                    Vec::with_capacity(pending.len() * 3);
+                for (slot, _, source) in &pending {
+                    for j in 0..3 {
+                        let (buf, off) = c.dest(*slot, j);
+                        let dst_len = moe.geom.mats[j].per_expert;
+                        let data = match source {
+                            Source::Owned { host, .. } => host.mats[j].as_slice(),
+                            Source::Borrowed(mats) => mats[j],
+                        };
+                        parts.push((buf, off, data, dst_len));
                     }
                 }
-                if let Err(e) = self.vk.upload_many(&parts) {
+                if let Err(e) = self.vk.upload_many_padded(&parts) {
                     // A partially written victim slot can no longer be trusted: drop all mappings so the next
                     // request reloads what it uses.
                     c.clear_mappings();
                     return Err(e);
                 }
             }
-            for (slot, id, host, new) in pending {
+            for (slot, id, source) in pending {
                 if let Some((ol, oe)) = c.slot_contents[slot] {
                     let old = ol as usize * nexp + oe as usize;
                     if c.slot_of[old] == Some(slot) {
@@ -4367,7 +4480,10 @@ impl<'a> Qwen4Vk<'a> {
                 }
                 c.slot_contents[slot] = Some((il as u16, id as u16));
                 c.slot_of[base + id] = Some(slot);
-                if new && count_stats {
+                if let Source::Owned { host, new } = source
+                    && new
+                    && count_stats
+                {
                     self.host_cache.borrow_mut().insert(il, id, host);
                 }
             }
@@ -4464,7 +4580,7 @@ impl<'a> Qwen4Vk<'a> {
             &[
                 Bind::all(&self.sc.zero),
                 Bind::all(&self.sc.down_out),
-                Bind::all(&m.wts),
+                Bind::all(m.wts.buffer()),
                 Bind::all(&self.sc.shared_out),
                 Bind::all(&self.sc.shared_z),
                 Bind::all(&self.sc.ffn),

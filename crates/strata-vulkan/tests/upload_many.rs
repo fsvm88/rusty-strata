@@ -30,4 +30,10 @@ fn upload_many_copies_every_slice() {
     vk.upload_many(&[(&c, 64, &b2)]).unwrap();
     let raw = vk.download(&c, 64 + b2.len() as u64).unwrap();
     assert_eq!(words(&raw[64..]), d2);
+    // Padded slices: the source length need not be word multiples; the remainder is zero-filled.
+    let d = vk.buffer(128).unwrap();
+    vk.upload_many_padded(&[(&d, 0, &[1, 2, 3, 4, 5], 16)])
+        .unwrap();
+    let raw = vk.download(&d, 16).unwrap();
+    assert_eq!(raw, [1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 }
