@@ -68,7 +68,6 @@ fn exp_ggml(x: f32) -> f32 {
     if n.abs() > 126.0 {
         return x.exp();
     }
-    // 2^n for |n| <= 126 from the exponent bits.
     let k = f32::from_bits(((n as i32 + 127) as u32) << 23);
     let u = b * b;
     let t1 = 0.008247390389442444f32.mul_add(b, 0.04189976677298546);
@@ -88,6 +87,7 @@ pub fn route(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] ids: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] wts: &mut [f32],
     #[spirv(workgroup)] red: &mut [f32; 256],
+    #[spirv(workgroup)] red64: &mut [f64; 256],
     #[spirv(workgroup)] rid: &mut [u32; 256],
     #[spirv(workgroup)] sel: &mut [u32; 16],
     #[spirv(workgroup)] selw: &mut [f32; 16],
@@ -116,30 +116,34 @@ pub fn route(
     let m = red[0];
     barrier_wg();
 
-    // exponentials and their sum; probabilities are e * (1 / sum)
-    let mut sm = 0.0f32;
+    // CPU-exact softmax exponents (`exp_ggml` f32), summed in f64 across the workgroup, then scaled by the f32
+    // reciprocal; the parallel f64 tree is accurate to the bit of the f32 scale.
+    let mut part = 0.0f64;
     let mut i = t;
     while i < pc.n {
         let e = exp_ggml(lg[i as usize] - m);
         probs[i as usize] = e;
-        sm += e;
+        part += e as f64;
         i += 256;
     }
-    red[t as usize] = sm;
+    red64[t as usize] = part;
     barrier_wg();
     let mut h = 128u32;
     while h > 0 {
         if t < h {
-            red[t as usize] += red[(t + h) as usize];
+            red64[t as usize] += red64[(t + h) as usize];
         }
         barrier_wg();
         h >>= 1;
     }
-    let inv = 1.0f32 / red[0];
+    if t == 0 {
+        red[0] = (1.0f64 / red64[0]) as f32;
+    }
     barrier_wg();
+    let scale = red[0];
     let mut i = t;
     while i < pc.n {
-        probs[i as usize] = probs[i as usize] * inv;
+        probs[i as usize] = probs[i as usize] * scale;
         i += 256;
     }
     // the probabilities above are read by other threads below: order the storage writes first
@@ -238,6 +242,7 @@ pub fn route_t(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] ids: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] wts: &mut [f32],
     #[spirv(workgroup)] red: &mut [f32; 256],
+    #[spirv(workgroup)] red64: &mut [f64; 256],
     #[spirv(workgroup)] rid: &mut [u32; 256],
     #[spirv(workgroup)] sel: &mut [u32; 16],
     #[spirv(workgroup)] selw: &mut [f32; 16],
@@ -272,30 +277,32 @@ pub fn route_t(
     let m = red[0];
     barrier_wg();
 
-    // exponentials and their sum; probabilities are e * (1 / sum)
-    let mut sm = 0.0f32;
+    let mut part = 0.0f64;
     let mut i = t;
     while i < pc.n {
         let e = exp_ggml(lg[(lbase + i) as usize] - m);
         probs[(lbase + i) as usize] = e;
-        sm += e;
+        part += e as f64;
         i += 256;
     }
-    red[t as usize] = sm;
+    red64[t as usize] = part;
     barrier_wg();
     let mut h = 128u32;
     while h > 0 {
         if t < h {
-            red[t as usize] += red[(t + h) as usize];
+            red64[t as usize] += red64[(t + h) as usize];
         }
         barrier_wg();
         h >>= 1;
     }
-    let inv = 1.0f32 / red[0];
+    if t == 0 {
+        red[0] = (1.0f64 / red64[0]) as f32;
+    }
     barrier_wg();
+    let scale = red[0];
     let mut i = t;
     while i < pc.n {
-        probs[(lbase + i) as usize] = probs[(lbase + i) as usize] * inv;
+        probs[(lbase + i) as usize] = probs[(lbase + i) as usize] * scale;
         i += 256;
     }
     // the probabilities above are read by other threads below: order the storage writes first

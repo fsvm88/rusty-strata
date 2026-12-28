@@ -143,6 +143,8 @@ pub struct Vulkan {
     float64: bool,
     /// The driver has `VK_EXT_memory_budget`.
     memory_budget: bool,
+    /// The device enables Vulkan 1.2 `bufferDeviceAddress` (needed by the slot-indexed expert kernels).
+    bda: bool,
 }
 
 /// The most host-visible memory [`Vulkan::download_many`] keeps as its staging buffer.
@@ -157,6 +159,8 @@ pub struct Buffer {
     size: u64,
     /// The driver's allocation size (what [`device_bytes`] counts).
     alloc: u64,
+    /// The device address when `bufferDeviceAddress` is enabled, else 0.
+    addr: u64,
     dev: ash::Device,
 }
 
@@ -176,6 +180,14 @@ pub fn device_free_bytes() -> Option<u64> {
 pub fn device_bytes() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (LIVE_BYTES.load(Relaxed), PEAK_BYTES.load(Relaxed))
+}
+
+impl Buffer {
+    /// The device address of the buffer (`0` without `bufferDeviceAddress`), for `buffer_reference` shaders.
+    #[must_use]
+    pub fn device_address(&self) -> u64 {
+        self.addr
+    }
 }
 
 impl Drop for Buffer {
@@ -495,6 +507,12 @@ impl Vulkan {
                 "no device with a compute queue and VK_KHR_cooperative_matrix".into(),
             ));
         };
+        // Vulkan 1.2 bufferDeviceAddress for the slot-indexed expert kernels (`GL_EXT_buffer_reference` shaders).
+        let mut probe12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut probe2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut probe12);
+        // SAFETY: `pdev` belongs to the instance and the chained struct is only borrowed by the call.
+        unsafe { instance.get_physical_device_features2(pdev, &mut probe2) };
+        let bda = probe12.buffer_device_address == vk::TRUE;
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(fam)
@@ -506,7 +524,8 @@ impl Vulkan {
             .shader_int8(true)
             .storage_buffer8_bit_access(true)
             .vulkan_memory_model(true)
-            .vulkan_memory_model_device_scope(true);
+            .vulkan_memory_model_device_scope(true)
+            .buffer_device_address(bda);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .subgroup_size_control(true)
             .compute_full_subgroups(true)
@@ -571,6 +590,7 @@ impl Vulkan {
             upload_stage: std::cell::RefCell::new(None),
             float64,
             memory_budget,
+            bda,
         })
     }
 
@@ -596,6 +616,12 @@ impl Vulkan {
     #[must_use]
     pub fn float64(&self) -> bool {
         self.float64
+    }
+
+    /// Whether the device enables `bufferDeviceAddress` (`GL_EXT_buffer_reference` slot-indexed kernels).
+    #[must_use]
+    pub fn buffer_device_address(&self) -> bool {
+        self.bda
     }
 
     /// What this process can still allocate on the card by the driver's estimate, in bytes (`VK_EXT_memory_budget`: the heap's
@@ -681,13 +707,15 @@ impl Vulkan {
 
     /// A buffer of `size` bytes with memory chosen by `policy`. A failure frees whatever the call created before returning.
     fn allocate(&self, size: u64, policy: MemoryPolicy) -> Result<Buffer, VkError> {
+        let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        if self.bda {
+            usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        }
         let bci = vk::BufferCreateInfo::default()
             .size(size.max(4))
-            .usage(
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST,
-            )
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: a live device and a valid create info.
         let raw = unsafe { self.device.create_buffer(&bci, None) }
@@ -723,13 +751,20 @@ impl Vulkan {
         } else {
             0
         };
-        self.bound(Buffer {
+        let mut b = self.bound(Buffer {
             raw,
             mem,
             size: size.max(4),
             alloc,
+            addr: 0,
             dev: self.device.clone(),
-        })
+        })?;
+        if self.bda {
+            let info = vk::BufferDeviceAddressInfo::default().buffer(b.raw);
+            // SAFETY: `b` was created with the address usage on a device with the feature enabled.
+            b.addr = unsafe { self.device.get_buffer_device_address(&info) };
+        }
+        Ok(b)
     }
 
     /// A device-local storage buffer of `size` bytes (also a transfer source and destination).

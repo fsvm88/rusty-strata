@@ -224,6 +224,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Set to `0` to put a barrier after every dispatch again. The grouped form lets the card overlap the ramp-down of one matvec with the ramp-up of the next; it is about 3% faster decode on an RX 9070 XT and the results are identical (ADR 0047, memory-bound audit).",
     },
     EnvVar {
+        name: "STRATA_VK_SLOTS",
+        default: "unset: the Qwen4 Vulkan engine runs routed experts through its slot-indexed k-quant kernels (one launch for all selected slots, device-side routing)",
+        doc: "Set to `0` to use the per-slot/per-expert-group launches instead (the reference path the slot-indexed kernels are checked against; requires `bufferDeviceAddress` for the indexed path). Same logits up to float rounding of the router softmax path and the slot order.",
+    },
+    EnvVar {
         name: "STRATA_VK_PTQ1",
         default: "unset: a Ternary Bonsai `PTQ1_0` file keeps its own 28-byte blocks on the Vulkan device (native ternary kernels)",
         doc: "Set to `repack` to convert a `PTQ1_0` matrix to the 36-byte 2-bit device form at load, as the other two Bonsai packings are, and run it through the 2-bit kernels. The native form is a fifth smaller (6.3 against 7.9 GiB of weights on the 27B model) and decodes about 12% faster, but its prompt GEMM is about 12% slower (ADR 0047, native PTQ1_0; with the 128-token GEMM tile the prompt penalty is about 5%).",

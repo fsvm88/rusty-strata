@@ -80,6 +80,7 @@ fn rust_shaders(out: &Path) -> Result<()> {
     // GLSL exception because rust-gpu 0.11's linker cannot lower OpSDot).
     for c in [
         Capability::Float16,
+        Capability::Float64,
         Capability::GroupNonUniform,
         Capability::GroupNonUniformArithmetic,
         Capability::GroupNonUniformBallot,

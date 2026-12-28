@@ -451,6 +451,29 @@ impl ExpertCache {
         })
     }
 
+    /// The device byte address of matrix `mat` of linear `slot`, for the slot-indexed kernels (`bufferDeviceAddress`).
+    fn slot_address(&self, slot: usize, mat: usize) -> Option<u64> {
+        let seg = self
+            .segments
+            .iter()
+            .find(|s| slot >= s.base && slot < s.base + s.slots)?;
+        let addr = seg.buf.device_address();
+        if addr == 0 {
+            return None;
+        }
+        let off = (slot - seg.base) as u64 * self.slot_bytes + mat as u64 * self.max_stride;
+        Some(addr + off)
+    }
+
+    /// A slot's 3 matrix addresses, if the slot exists and the device has buffer device addresses.
+    fn slot_addresses(&self, slot: usize) -> Option<[u64; 3]> {
+        Some([
+            self.slot_address(slot, 0)?,
+            self.slot_address(slot, 1)?,
+            self.slot_address(slot, 2)?,
+        ])
+    }
+
     /// Resizes the slot pool to `budget` bytes by adding or dropping whole segments; resident experts in dropped
     /// segments lose their slots. Returns `(bytes freed, bytes added)`.
     fn resize(&mut self, vk: &Vulkan, budget: u64) -> Result<(u64, u64), VkError> {
@@ -569,7 +592,9 @@ struct ChunkScratch {
     conv_out: Buffer,
     delta_out: Buffer,
     normed: Buffer,
-    router_logits: HostBuffer,
+    router_logits: Buffer,
+    route_ids: HostBuffer,
+    route_probs: Buffer,
     down_out: Buffer,
     shared_out: Buffer,
     shared_z: Buffer,
@@ -655,16 +680,18 @@ impl ChunkScratch {
             conv_out: f(t * conv_dim)?,
             delta_out: f(t * value_dim)?,
             normed: f(t * value_dim)?,
-            router_logits: vk.host_readback_mapped(nbytes(t * hp.n_expert))?,
+            router_logits: f(t * hp.n_expert)?,
+            route_ids: vk.host_readback_mapped((t * hp.n_expert_used * 4).max(4) as u64)?,
+            route_probs: f(t * hp.n_expert)?,
             down_out: f(t * hp.n_expert_used * e)?,
             shared_out: f(t * e)?,
             shared_z: f(t)?,
-            wts: vk.host_buffer_mapped((t * hp.n_expert_used * 4).max(4) as u64)?,
+            wts: vk.device_buffer_mapped((t * hp.n_expert_used * 4).max(4) as u64)?,
             expert_x: f(t * e)?,
             expert_idx: vk.host_buffer_mapped((2 * t * hp.n_expert_used * 4).max(4) as u64)?,
-            expert_gate: f(t * max_ff)?,
-            expert_up: f(t * max_ff)?,
-            expert_act: f(t * max_ff)?,
+            expert_gate: f(t * hp.n_expert_used * max_ff)?,
+            expert_up: f(t * hp.n_expert_used * max_ff)?,
+            expert_act: f(t * hp.n_expert_used * max_ff)?,
             expert_out: f(t * e)?,
             ple_emb: f(t * e)?,
             ple_key: f(t * he)?,
@@ -689,7 +716,11 @@ struct Pipes {
     matvec_q8_0_coalesced: Pipeline,
     kquant: Pipeline,
     kquant_t: Pipeline,
+    kquant_slots: Option<Pipeline>,
+    kquant_ids: Option<Pipeline>,
     gemm_q8_0: Pipeline,
+    route: Pipeline,
+    route_t: Pipeline,
     rmsnorm: Pipeline,
     round_act: Pipeline,
     hc_norm: Pipeline,
@@ -765,7 +796,9 @@ struct Scratch {
     conv_out: Buffer,
     delta_out: Buffer,
     normed: Buffer,
-    router_logits: HostBuffer,
+    router_logits: Buffer,
+    route_ids: HostBuffer,
+    route_probs: Buffer,
     logits: Buffer,
     ff_gate: Buffer,
     ff_up: Buffer,
@@ -904,6 +937,10 @@ pub struct Qwen4Vk<'a> {
     mark_prev: RefCell<Vec<i64>>,
     cache: RefCell<ExpertCache>,
     host_cache: RefCell<HostCache>,
+    /// Six small slot-info tables for the slot-indexed expert kernels (two decode phases x gate/up/down).
+    slot_tabs: RefCell<Vec<HostBuffer>>,
+    /// Per-(layer,expert) matrix device addresses (`uvec2` x 3 per expert), for the device-id indexed decode path.
+    expert_addrs: RefCell<HostBuffer>,
     /// Routed-expert use counters `(layer * n_expert + expert)`, reset by [`Self::take_route_counts`].
     route_counts: RefCell<Vec<u64>>,
     /// Routed experts per token run on the host (the CPU expert pool; 0 disables it).
@@ -1429,50 +1466,6 @@ fn rope_pairs(n_rot: usize, pos: u32, freq_base: f32, sections: Option<&Sections
     out
 }
 
-/// Host router decision, the WGSL `route.wgsl` / CPU `route_traced` order.
-fn route_host(logits: &[f32], k: usize, norm: bool) -> (Vec<usize>, Vec<f32>) {
-    let n = logits.len();
-    let m = logits.iter().copied().fold(-3.0e38f32, f32::max);
-    let mut exps = vec![0.0f32; n];
-    let mut sum = 0.0f32;
-    for i in 0..n {
-        let e = (logits[i] - m).exp();
-        exps[i] = e;
-        sum += e;
-    }
-    let inv = 1.0f32 / sum;
-    let probs: Vec<f32> = exps.iter().map(|&e| e * inv).collect();
-    let mut sel = Vec::with_capacity(k);
-    for _ in 0..k {
-        let mut bv = -1.0f32;
-        let mut bi = 0xFFFF_FFFFu32;
-        for (i, &v) in probs.iter().enumerate() {
-            if sel.contains(&i) {
-                continue;
-            }
-            if v > bv || (v == bv && (i as u32) < bi) {
-                bv = v;
-                bi = i as u32;
-            }
-        }
-        sel.push(if bi == 0xFFFF_FFFF { 0 } else { bi as usize });
-    }
-    let mut wts = Vec::with_capacity(k);
-    let mut total = 0.0f32;
-    for &id in &sel {
-        let w = if id < n { probs[id] } else { 0.0 };
-        wts.push(w);
-        total += w;
-    }
-    let d = total.max(6.103_515_6e-5);
-    for w in &mut wts {
-        if norm {
-            *w /= d;
-        }
-    }
-    (sel, wts)
-}
-
 impl<'a> Qwen4Vk<'a> {
     /// Opens a `qwen4exp` GGUF set on the Vulkan device with the default 4 GiB expert cache and no profile preload.
     pub fn open(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
@@ -1547,7 +1540,19 @@ impl<'a> Qwen4Vk<'a> {
             matvec_q8_0_coalesced: glsl(&vk, "matvec_q8_0_coalesced", 4, 8, None)?,
             kquant: glsl(&vk, "kquant_matvec", 5, 16, None)?,
             kquant_t: glsl(&vk, "kquant_matvec_t", 5, 16, None)?,
+            kquant_slots: if vk.buffer_device_address() {
+                Some(glsl(&vk, "kquant_matvec_slots", 5, 16, None)?)
+            } else {
+                None
+            },
+            kquant_ids: if vk.buffer_device_address() {
+                Some(glsl(&vk, "kquant_matvec_ids", 6, 16, None)?)
+            } else {
+                None
+            },
             gemm_q8_0: glsl(&vk, "gemm_q8_0_f32", 3, 12, None)?,
+            route: rust(&vk, "route::route", 4, 16, None)?,
+            route_t: rust(&vk, "route::route_t", 4, 16, None)?,
             rmsnorm: glsl(&vk, "rmsnorm", 3, 12, None)?,
             round_act: rust(&vk, "round_act::round_act", 2, 16, None)?,
             hc_norm: rust(&vk, "hc::hc_norm", 3, 16, None)?,
@@ -1853,11 +1858,13 @@ impl<'a> Qwen4Vk<'a> {
             conv_out: alloc_zero(&vk, conv_dim)?,
             delta_out: alloc_zero(&vk, value_dim)?,
             normed: alloc_zero(&vk, value_dim)?,
-            router_logits: vk.host_readback_mapped(nbytes(hp.n_expert))?,
+            router_logits: alloc_zero(&vk, hp.n_expert)?,
+            route_ids: vk.device_buffer_mapped((hp.n_expert_used.max(1) * 4) as u64)?,
+            route_probs: alloc_zero(&vk, hp.n_expert)?,
             logits: alloc_zero(&vk, hp.n_vocab)?,
-            ff_gate: alloc_zero(&vk, ffmax)?,
-            ff_up: alloc_zero(&vk, ffmax)?,
-            ff_act: alloc_zero(&vk, ffmax)?,
+            ff_gate: alloc_zero(&vk, ffmax * hp.n_expert_used)?,
+            ff_up: alloc_zero(&vk, ffmax * hp.n_expert_used)?,
+            ff_act: alloc_zero(&vk, ffmax * hp.n_expert_used)?,
             down_out: alloc_zero(&vk, hp.n_expert_used * e)?,
             shared_out: alloc_zero(&vk, e)?,
             shared_z: alloc_zero(&vk, 1)?,
@@ -1907,6 +1914,13 @@ impl<'a> Qwen4Vk<'a> {
         )?;
         let route_len = hp.n_layer.saturating_mul(hp.n_expert);
         let n_layer = hp.n_layer;
+        let tab_entries = (CHUNK * hp.n_expert_used).max(64);
+        let mut slot_tabs = Vec::with_capacity(6);
+        for _ in 0..6 {
+            slot_tabs.push(vk.device_buffer_mapped((tab_entries * 16) as u64)?);
+        }
+        let mut expert_addrs = vk.device_buffer_mapped((route_len * 24).max(24) as u64)?;
+        expert_addrs.write(0, &vec![0u8; (route_len * 24).max(24)])?;
         let engine = Self {
             cpu,
             set,
@@ -1926,6 +1940,8 @@ impl<'a> Qwen4Vk<'a> {
             mark_prev: RefCell::new(Vec::new()),
             cache: RefCell::new(cache),
             host_cache: RefCell::new(HostCache::new()),
+            slot_tabs: RefCell::new(slot_tabs),
+            expert_addrs: RefCell::new(expert_addrs),
             route_counts: RefCell::new(vec![0; route_len]),
             cpu_experts: 0,
             cpu_layers: (0..n_layer).map(|_| None).collect::<Vec<_>>(),
@@ -1964,6 +1980,13 @@ impl<'a> Qwen4Vk<'a> {
                 if !ids.is_empty() {
                     engine.ensure_experts(li, &ids, false)?;
                 }
+            }
+        }
+        if engine.cache.borrow().capacity >= engine.cache.borrow().total_experts {
+            let hp = &engine.cpu.hp;
+            for li in 0..hp.n_layer {
+                let ids: Vec<usize> = (0..hp.n_expert).collect();
+                engine.ensure_experts(li, &ids, false)?;
             }
         }
         engine.cache.borrow_mut().reset_stats();
@@ -3059,138 +3082,23 @@ impl<'a> Qwen4Vk<'a> {
         {
             self.ple_apply(&mut rec, p, emb, e, hc, he, eps)?;
         }
-        for il in 0..hp.n_layer {
-            self.layer_prefix(&mut rec, il, &hp, pos, ple_emb.as_deref())?;
-            self.vk.finish(&rec)?;
-            self.vk.submit(&rec)?;
-            self.vk.free_recorder(rec);
-            // router logits readback, host top-k, then the expert cache and the rest of the layer
-            let cpu_k = self.cpu_experts.min(hp.n_expert_used);
-            let pool_here = cpu_k > 0 && self.cpu_layers[il].is_some();
-            let router_raw = self.sc.router_logits.read(0, hp.n_expert * 4)?;
-            let mut cur_raw = Vec::new();
-            if pool_here {
-                let parts = [(&self.sc.cur, (e * 4) as u64)];
-                cur_raw = self
-                    .vk
-                    .download_many(&parts)?
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default();
-            }
-            let logits: Vec<f32> = router_raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
-            let (ids, mut wts) = route_host(&logits, hp.n_expert_used, true);
-            self.count_routes(il, &ids);
-            let mut cpu_slots: Vec<usize> = Vec::new();
-            if pool_here {
-                let x: Vec<f32> = cur_raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c))
-                    .collect();
-                if x.len() != e {
-                    return Err(VkError::new(format!(
-                        "router readback gave {} activations, expected {e}",
-                        x.len()
-                    )));
-                }
-                let slot0 = hp.n_expert_used - cpu_k;
-                let layer = self.cpu_layers[il]
-                    .ok_or_else(|| VkError::new("CPU expert layer missing".into()))?;
-                let t0 = std::time::Instant::now();
-                let mut y = vec![0f32; e];
-                for slot in slot0..hp.n_expert_used {
-                    let out = layer.run(ids[slot], &x, e, hp.n_ff_exp);
-                    let w = wts[slot];
-                    if slot == slot0 {
-                        for (yv, &v) in y.iter_mut().zip(&out) {
-                            *yv = v * w;
-                        }
-                    } else {
-                        for (yv, &v) in y.iter_mut().zip(&out) {
-                            *yv += v * w;
-                        }
-                    }
-                }
-                let elapsed = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                self.cpu_stats.layers.fetch_add(1, Ordering::Relaxed);
-                self.cpu_stats
-                    .routed
-                    .fetch_add(hp.n_expert_used as u64, Ordering::Relaxed);
-                self.cpu_stats
-                    .taken
-                    .fetch_add(cpu_k as u64, Ordering::Relaxed);
-                self.cpu_stats.job_ns.fetch_add(elapsed, Ordering::Relaxed);
-                // The first CPU slot's range carries the weighted sum of all CPU experts and its weight becomes 1;
-                // the other CPU slots get zero output and weight. The device computes the remaining slots.
-                let zeros = vec![0u8; e * 4];
-                let y_bytes = f32s(&y);
-                let mut uploads: Vec<(u64, &[u8])> = Vec::with_capacity(cpu_k);
-                uploads.push(((slot0 * e * 4) as u64, &y_bytes));
-                for slot in slot0 + 1..hp.n_expert_used {
-                    uploads.push(((slot * e * 4) as u64, &zeros));
-                }
-                let parts: Vec<(&Buffer, u64, &[u8])> = uploads
-                    .into_iter()
-                    .map(|(off, b)| (&self.sc.down_out, off, b))
-                    .collect();
-                self.vk.upload_many(&parts)?;
-                wts[slot0] = 1.0;
-                for w in wts.iter_mut().take(hp.n_expert_used).skip(slot0 + 1) {
-                    *w = 0.0;
-                }
-                cpu_slots = (slot0..hp.n_expert_used).collect();
-            }
-            self.w.layers[il].moe.wts.write(0, &f32s(&wts))?;
-            let device_ids: Vec<usize> = ids
-                .iter()
-                .enumerate()
-                .filter(|(slot, _)| !cpu_slots.contains(slot))
-                .map(|(_, &id)| id)
-                .collect();
-            let mut resident_mask = vec![false; hp.n_expert_used];
-            let mut miss_mask = vec![false; hp.n_expert_used];
-            let (mut resident_count, mut miss_count) = (0usize, 0usize);
-            {
+        let full_kinds: Vec<(u32, u32)> =
+            if self.vk.buffer_device_address() && self.cpu_experts == 0 && {
                 let c = self.cache.borrow();
-                let base = il * hp.n_expert;
-                for (slot, &id) in ids.iter().enumerate() {
-                    if cpu_slots.contains(&slot) {
-                        continue;
-                    }
-                    if c.slot_of[base + id].is_some() {
-                        resident_mask[slot] = true;
-                        resident_count += 1;
-                    } else {
-                        miss_mask[slot] = true;
-                        miss_count += 1;
-                    }
-                }
-            }
-            if miss_count > 0 && resident_count > 0 {
-                // Overlap the host staging of this layer's missing experts with the device computing the shared expert
-                // and the already-resident routed experts: the staging and its copy run while that submission executes.
-                let mut rec1 = self.vk.record()?;
-                self.moe_shared(&mut rec1, il, &hp)?;
-                self.moe_routed(&mut rec1, il, &hp, &ids, &cpu_slots, Some(&resident_mask))?;
-                self.vk.finish(&rec1)?;
-                let pending1 = self.vk.start(&rec1)?;
-                rec = self.vk.record()?;
-                if let Err(e) = self.ensure_experts_into(&mut rec, il, &device_ids, true) {
-                    let _ = self.vk.wait(pending1);
-                    self.vk.free_recorder(rec1);
-                    self.vk.free_recorder(rec);
-                    return Err(e);
-                }
-                self.vk.wait(pending1)?;
-                self.vk.free_recorder(rec1);
-                self.moe_routed(&mut rec, il, &hp, &ids, &cpu_slots, Some(&miss_mask))?;
+                c.capacity >= c.total_experts && c.resident >= c.total_experts
+            } {
+                (0..hp.n_layer)
+                    .map(|il| self.indexed_expert_kinds(&self.w.layers[il].moe, &hp))
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+        if !full_kinds.is_empty() {
+            for (il, &kinds) in full_kinds.iter().enumerate() {
+                self.layer_prefix(&mut rec, il, &hp, pos, ple_emb.as_deref())?;
+                self.moe_routed_indexed_device(&mut rec, il, &hp, kinds)?;
+                self.moe_shared(&mut rec, il, &hp)?;
                 self.moe_combine(&mut rec, il, &hp)?;
                 self.hc_combine(
                     &mut rec,
@@ -3201,19 +3109,220 @@ impl<'a> Qwen4Vk<'a> {
                     he,
                     1.0 / hc as f32,
                 )?;
-            } else {
-                rec = self.vk.record()?;
-                self.ensure_experts_into(&mut rec, il, &device_ids, true)?;
-                self.moe_experts(&mut rec, il, &hp, &ids, &cpu_slots)?;
-                self.hc_combine(
-                    &mut rec,
-                    &self.sc.ffn,
-                    &self.sc.inject_f,
-                    e,
-                    hc,
-                    he,
-                    1.0 / hc as f32,
-                )?;
+            }
+        } else {
+            for il in 0..hp.n_layer {
+                self.layer_prefix(&mut rec, il, &hp, pos, ple_emb.as_deref())?;
+                self.vk.finish(&rec)?;
+                self.vk.submit(&rec)?;
+                self.vk.free_recorder(rec);
+                // The router decision ran on the device (`route`) in the layer prefix; read the selected expert ids
+                // (and the weights only for the CPU pool) instead of the logit row.
+                let cpu_k = self.cpu_experts.min(hp.n_expert_used);
+                let pool_here = cpu_k > 0 && self.cpu_layers[il].is_some();
+                let route_ids_raw = self.sc.route_ids.read(0, hp.n_expert_used * 4)?;
+                let ids: Vec<usize> = route_ids_raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c) as usize)
+                    .collect();
+                let mut wts: Vec<f32> = Vec::new();
+                let mut cur_raw = Vec::new();
+                if pool_here {
+                    let wraw = self.w.layers[il].moe.wts.read(0, hp.n_expert_used * 4)?;
+                    wts = wraw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect();
+                    let parts = [(&self.sc.cur, (e * 4) as u64)];
+                    cur_raw = self
+                        .vk
+                        .download_many(&parts)?
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                }
+                self.count_routes(il, &ids);
+                let mut cpu_slots: Vec<usize> = Vec::new();
+                if pool_here {
+                    let x: Vec<f32> = cur_raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect();
+                    if x.len() != e {
+                        return Err(VkError::new(format!(
+                            "router readback gave {} activations, expected {e}",
+                            x.len()
+                        )));
+                    }
+                    let slot0 = hp.n_expert_used - cpu_k;
+                    let layer = self.cpu_layers[il]
+                        .ok_or_else(|| VkError::new("CPU expert layer missing".into()))?;
+                    let t0 = std::time::Instant::now();
+                    let mut y = vec![0f32; e];
+                    for slot in slot0..hp.n_expert_used {
+                        let out = layer.run(ids[slot], &x, e, hp.n_ff_exp);
+                        let w = wts[slot];
+                        if slot == slot0 {
+                            for (yv, &v) in y.iter_mut().zip(&out) {
+                                *yv = v * w;
+                            }
+                        } else {
+                            for (yv, &v) in y.iter_mut().zip(&out) {
+                                *yv += v * w;
+                            }
+                        }
+                    }
+                    let elapsed = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    self.cpu_stats.layers.fetch_add(1, Ordering::Relaxed);
+                    self.cpu_stats
+                        .routed
+                        .fetch_add(hp.n_expert_used as u64, Ordering::Relaxed);
+                    self.cpu_stats
+                        .taken
+                        .fetch_add(cpu_k as u64, Ordering::Relaxed);
+                    self.cpu_stats.job_ns.fetch_add(elapsed, Ordering::Relaxed);
+                    // The first CPU slot's range carries the weighted sum of all CPU experts and its weight becomes 1;
+                    // the other CPU slots get zero output and weight. The device computes the remaining slots.
+                    let zeros = vec![0u8; e * 4];
+                    let y_bytes = f32s(&y);
+                    let mut uploads: Vec<(u64, &[u8])> = Vec::with_capacity(cpu_k);
+                    uploads.push(((slot0 * e * 4) as u64, &y_bytes));
+                    for slot in slot0 + 1..hp.n_expert_used {
+                        uploads.push(((slot * e * 4) as u64, &zeros));
+                    }
+                    let parts: Vec<(&Buffer, u64, &[u8])> = uploads
+                        .into_iter()
+                        .map(|(off, b)| (&self.sc.down_out, off, b))
+                        .collect();
+                    self.vk.upload_many(&parts)?;
+                    wts[slot0] = 1.0;
+                    for w in wts.iter_mut().take(hp.n_expert_used).skip(slot0 + 1) {
+                        *w = 0.0;
+                    }
+                    cpu_slots = (slot0..hp.n_expert_used).collect();
+                }
+                if pool_here {
+                    self.w.layers[il].moe.wts.write(0, &f32s(&wts))?;
+                }
+                let indexed_kinds = if pool_here {
+                    None
+                } else {
+                    self.indexed_expert_kinds(&self.w.layers[il].moe, &hp)
+                };
+                let device_ids: Vec<usize> = ids
+                    .iter()
+                    .enumerate()
+                    .filter(|(slot, _)| !cpu_slots.contains(slot))
+                    .map(|(_, &id)| id)
+                    .collect();
+                let mut resident_mask = vec![false; hp.n_expert_used];
+                let mut miss_mask = vec![false; hp.n_expert_used];
+                let (mut resident_count, mut miss_count) = (0usize, 0usize);
+                {
+                    let c = self.cache.borrow();
+                    let base = il * hp.n_expert;
+                    for (slot, &id) in ids.iter().enumerate() {
+                        if cpu_slots.contains(&slot) {
+                            continue;
+                        }
+                        if c.slot_of[base + id].is_some() {
+                            resident_mask[slot] = true;
+                            resident_count += 1;
+                        } else {
+                            miss_mask[slot] = true;
+                            miss_count += 1;
+                        }
+                    }
+                }
+                if miss_count > 0 && resident_count > 0 {
+                    // Overlap the host staging of this layer's missing experts with the device computing the shared expert
+                    // and the already-resident routed experts: the staging and its copy run while that submission executes.
+                    let mut rec1 = self.vk.record()?;
+                    self.moe_shared(&mut rec1, il, &hp)?;
+                    if let Some(kinds) = indexed_kinds {
+                        self.moe_routed_indexed(
+                            &mut rec1,
+                            il,
+                            &hp,
+                            &ids,
+                            &cpu_slots,
+                            Some(&resident_mask),
+                            0,
+                            kinds,
+                        )?;
+                    } else {
+                        self.moe_routed(
+                            &mut rec1,
+                            il,
+                            &hp,
+                            &ids,
+                            &cpu_slots,
+                            Some(&resident_mask),
+                        )?;
+                    }
+                    self.vk.finish(&rec1)?;
+                    let pending1 = self.vk.start(&rec1)?;
+                    rec = self.vk.record()?;
+                    if let Err(e) = self.ensure_experts_into(&mut rec, il, &device_ids, true) {
+                        let _ = self.vk.wait(pending1);
+                        self.vk.free_recorder(rec1);
+                        self.vk.free_recorder(rec);
+                        return Err(e);
+                    }
+                    self.vk.wait(pending1)?;
+                    self.vk.free_recorder(rec1);
+                    if let Some(kinds) = indexed_kinds {
+                        self.moe_routed_indexed(
+                            &mut rec,
+                            il,
+                            &hp,
+                            &ids,
+                            &cpu_slots,
+                            Some(&miss_mask),
+                            1,
+                            kinds,
+                        )?;
+                    } else {
+                        self.moe_routed(&mut rec, il, &hp, &ids, &cpu_slots, Some(&miss_mask))?;
+                    }
+                    self.moe_combine(&mut rec, il, &hp)?;
+                    self.hc_combine(
+                        &mut rec,
+                        &self.sc.ffn,
+                        &self.sc.inject_f,
+                        e,
+                        hc,
+                        he,
+                        1.0 / hc as f32,
+                    )?;
+                } else {
+                    rec = self.vk.record()?;
+                    self.ensure_experts_into(&mut rec, il, &device_ids, true)?;
+                    if let Some(kinds) = indexed_kinds {
+                        self.moe_routed_indexed(
+                            &mut rec, il, &hp, &ids, &cpu_slots, None, 0, kinds,
+                        )?;
+                        self.moe_shared(&mut rec, il, &hp)?;
+                        self.moe_combine(&mut rec, il, &hp)?;
+                    } else {
+                        self.moe_experts(&mut rec, il, &hp, &ids, &cpu_slots)?;
+                    }
+                    self.hc_combine(
+                        &mut rec,
+                        &self.sc.ffn,
+                        &self.sc.inject_f,
+                        e,
+                        hc,
+                        he,
+                        1.0 / hc as f32,
+                    )?;
+                }
             }
         }
         if want_logits {
@@ -3796,10 +3905,152 @@ impl<'a> Qwen4Vk<'a> {
             rec,
             &l.moe.router.as_ref(),
             &cs.cur,
-            cs.router_logits.buffer(),
+            &cs.router_logits,
             rows,
         )?;
+        let mut rpush = Vec::new();
+        for w in [hp.n_expert as u32, hp.n_expert_used as u32, 1u32, rows] {
+            rpush.extend_from_slice(&w.to_le_bytes());
+        }
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.route_t,
+            &[
+                Bind::all(&cs.router_logits),
+                Bind::all(&cs.route_probs),
+                Bind::all(cs.route_ids.buffer()),
+                Bind::all(cs.wts.buffer()),
+            ],
+            &rpush,
+            [rows, 1, 1],
+        )?;
         Ok(())
+    }
+
+    /// The routed experts of a prompt chunk through slot-indexed launches: one gate launch, one up launch, one
+    /// fused SwiGLU + Q8_K launch and one down launch for all token-slot pairs (no host expert grouping, no
+    /// gather/scatter copies). `expert_gate`/`expert_up`/`expert_act` are pair-major `[t * used][ff]` and
+    /// `down_out` is pair-major `[t * used][e]`, which is already `moe_combine_t`'s layout.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "layer, shape, routed ids, row count and kinds are all in scope"
+    )]
+    fn moe_chunk_routed_indexed(
+        &self,
+        rec: &mut Recorder,
+        il: usize,
+        hp: &Hp4,
+        ids_rows: &[Vec<usize>],
+        rows: u32,
+        (gk, dk): (u32, u32),
+    ) -> Result<(), VkError> {
+        let (e, ff, used) = (hp.n_embd, hp.n_ff_exp, hp.n_expert_used);
+        let cs = &self.csc;
+        let base = il * hp.n_expert;
+        let np = rows as usize * used;
+        let e_blocks = (e / 256) as u32;
+        let ff_blocks = (ff / 256) as u32;
+        let (mut gate_tab, mut up_tab, mut down_tab) = (
+            Vec::with_capacity(np),
+            Vec::with_capacity(np),
+            Vec::with_capacity(np),
+        );
+        {
+            let c = self.cache.borrow();
+            for (t, ids) in ids_rows.iter().enumerate() {
+                for (s, &id) in ids.iter().enumerate() {
+                    let p = (t * used + s) as u32;
+                    let gslot = c.slot_of[base + id].ok_or_else(|| {
+                        VkError::new(format!("expert {id} of layer {il} missing from cache"))
+                    })?;
+                    let addrs = c.slot_addresses(gslot).ok_or_else(|| {
+                        VkError::new(format!(
+                            "slot {gslot} of layer {il} is outside the expert segments"
+                        ))
+                    })?;
+                    let tbase = t as u32 * e_blocks;
+                    gate_tab.push((addrs[0], p, tbase));
+                    up_tab.push((addrs[1], p, tbase));
+                    down_tab.push((addrs[2], p, p * ff_blocks));
+                }
+            }
+        }
+        self.write_slot_table(0, &gate_tab)?;
+        self.write_slot_table(1, &up_tab)?;
+        self.write_slot_table(2, &down_tab)?;
+        let pipe = self
+            .pipes
+            .kquant_slots
+            .as_ref()
+            .ok_or_else(|| VkError::new("slot-indexed k-quant pipeline is not built".into()))?;
+        self.quantize_chunk_act(rec, &cs.cur, e, WKind::Quant(gk), rows)?;
+        let push_mat = |mrows: usize, mcols: usize, kind: u32| -> Vec<u8> {
+            let mut p = Vec::new();
+            for v in [mrows as u32, mcols as u32, kind, 0u32] {
+                p.extend_from_slice(&v.to_le_bytes());
+            }
+            p
+        };
+        let tabs = self.slot_tabs.borrow();
+        run(
+            &self.vk,
+            rec,
+            pipe,
+            &[
+                Bind::all(tabs[0].buffer()),
+                Bind::all(&cs.act_q),
+                Bind::all(&cs.act_d),
+                Bind::all(&cs.expert_gate),
+                Bind::all(&self.sc.kvt),
+            ],
+            &push_mat(ff, e, gk),
+            [(ff as u32).div_ceil(8).max(1), np as u32, 1],
+        )?;
+        run(
+            &self.vk,
+            rec,
+            pipe,
+            &[
+                Bind::all(tabs[1].buffer()),
+                Bind::all(&cs.act_q),
+                Bind::all(&cs.act_d),
+                Bind::all(&cs.expert_up),
+                Bind::all(&self.sc.kvt),
+            ],
+            &push_mat(ff, e, gk),
+            [(ff as u32).div_ceil(8).max(1), np as u32, 1],
+        )?;
+        let nblocks = (np * ff / 256) as u32;
+        let push = nblocks.to_le_bytes().to_vec();
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.swiglu_quant_k,
+            &[
+                Bind::all(&cs.expert_gate),
+                Bind::all(&cs.expert_up),
+                Bind::all(&cs.expert_act),
+                Bind::all(&cs.act_q),
+                Bind::all(&cs.act_d),
+            ],
+            &push,
+            [nblocks.max(1), 1, 1],
+        )?;
+        run(
+            &self.vk,
+            rec,
+            pipe,
+            &[
+                Bind::all(tabs[2].buffer()),
+                Bind::all(&cs.act_q),
+                Bind::all(&cs.act_d),
+                Bind::all(&cs.down_out),
+                Bind::all(&self.sc.kvt),
+            ],
+            &push_mat(e, ff, dk),
+            [(e as u32).div_ceil(8).max(1), np as u32, 1],
+        )
     }
 
     fn moe_chunk(
@@ -3890,6 +4141,31 @@ impl<'a> Qwen4Vk<'a> {
             &cs.shared_z,
             rows,
         )?;
+        let indexed_kinds = self.indexed_expert_kinds(&l.moe, hp);
+        if let Some(kinds) = indexed_kinds {
+            self.moe_chunk_routed_indexed(rec, il, hp, ids_rows, rows, kinds)?;
+            let mut push = Vec::new();
+            for w in [e as u32, used as u32, 1u32, 0u32, rows, 0u32, 0u32, 0u32] {
+                push.extend_from_slice(&w.to_le_bytes());
+            }
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.moe_combine_t,
+                &[
+                    Bind::all(&self.sc.zero),
+                    Bind::all(&cs.down_out),
+                    Bind::all(cs.wts.buffer()),
+                    Bind::all(&cs.shared_out),
+                    Bind::all(&cs.shared_z),
+                    Bind::all(&cs.ffn),
+                ],
+                &push,
+                [(e as u32).div_ceil(64).max(1), rows, 1],
+            )?;
+            self.hc_combine_rows(rec, &cs.ffn, &cs.inject_f, e, hc, he, inv, rows)?;
+            return Ok(());
+        }
         let base = il * hp.n_expert;
         let mut cursor = 0usize;
         {
@@ -4140,27 +4416,23 @@ impl<'a> Qwen4Vk<'a> {
             self.vk.finish(&rec)?;
             self.vk.submit(&rec)?;
             self.vk.free_recorder(rec);
-            let bytes = t * hp.n_expert * 4;
-            let raw = self.csc.router_logits.read(0, bytes)?;
+            let bytes = t * hp.n_expert_used * 4;
+            let raw = self.csc.route_ids.read(0, bytes)?;
             let vals = raw.as_chunks::<4>().0;
             let mut ids_rows = Vec::with_capacity(t);
-            let mut wts_flat = Vec::with_capacity(t * hp.n_expert_used);
             let mut unique: Vec<usize> = Vec::new();
             for r in 0..t {
-                let logits: Vec<f32> = vals[r * hp.n_expert..(r + 1) * hp.n_expert]
+                let row: Vec<usize> = vals[r * hp.n_expert_used..(r + 1) * hp.n_expert_used]
                     .iter()
-                    .map(|c| f32::from_le_bytes(*c))
+                    .map(|c| u32::from_le_bytes(*c) as usize)
                     .collect();
-                let (ids, wts) = route_host(&logits, hp.n_expert_used, true);
-                for &id in &ids {
+                for &id in &row {
                     if !unique.contains(&id) {
                         unique.push(id);
                     }
                 }
-                ids_rows.push(ids);
-                wts_flat.extend_from_slice(&wts);
+                ids_rows.push(row);
             }
-            self.csc.wts.write(0, &f32s(&wts_flat))?;
             rec = self.vk.record()?;
             self.ensure_experts_into(&mut rec, il, &unique, true)?;
             self.moe_chunk(&mut rec, il, &hp, &ids_rows, rows)?;
@@ -4763,7 +5035,24 @@ impl<'a> Qwen4Vk<'a> {
             rec,
             &l.moe.router,
             &self.sc.cur,
-            Bind::all(self.sc.router_logits.buffer()),
+            Bind::all(&self.sc.router_logits),
+        )?;
+        let mut rpush = Vec::new();
+        for w in [hp.n_expert as u32, hp.n_expert_used as u32, 1u32, 0u32] {
+            rpush.extend_from_slice(&w.to_le_bytes());
+        }
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.route,
+            &[
+                Bind::all(&self.sc.router_logits),
+                Bind::all(&self.sc.route_probs),
+                Bind::all(self.sc.route_ids.buffer()),
+                Bind::all(l.moe.wts.buffer()),
+            ],
+            &rpush,
+            [1, 1, 1],
         )?;
         let _ = inv;
         Ok(())
@@ -6104,6 +6393,7 @@ impl<'a> Qwen4Vk<'a> {
                     return Err(e);
                 }
             }
+            let mut changed: Vec<(usize, [u64; 3])> = Vec::with_capacity(pending.len());
             for (slot, id, source) in pending {
                 if let Some((ol, oe)) = c.slot_contents[slot] {
                     let old = ol as usize * nexp + oe as usize;
@@ -6115,6 +6405,9 @@ impl<'a> Qwen4Vk<'a> {
                 }
                 c.slot_contents[slot] = Some((il as u16, id as u16));
                 c.slot_of[base + id] = Some(slot);
+                if let Some(addrs) = c.slot_addresses(slot) {
+                    changed.push((base + id, addrs));
+                }
                 if let Source::Owned { host, new } = source
                     && new
                     && count_stats
@@ -6123,6 +6416,23 @@ impl<'a> Qwen4Vk<'a> {
                 }
             }
             c.bytes = c.resident as u64 * c.slot_bytes;
+            for &slot in &protected {
+                c.tick += 1;
+                c.used[slot] = c.tick;
+            }
+            drop(c);
+            let mut addrs = self.expert_addrs.borrow_mut();
+            let mut bytes = [0u8; 24];
+            for (flat, a) in changed {
+                bytes[0..4].copy_from_slice(&(a[0] as u32).to_le_bytes());
+                bytes[4..8].copy_from_slice(&((a[0] >> 32) as u32).to_le_bytes());
+                bytes[8..12].copy_from_slice(&(a[1] as u32).to_le_bytes());
+                bytes[12..16].copy_from_slice(&((a[1] >> 32) as u32).to_le_bytes());
+                bytes[16..20].copy_from_slice(&(a[2] as u32).to_le_bytes());
+                bytes[20..24].copy_from_slice(&((a[2] >> 32) as u32).to_le_bytes());
+                addrs.write(flat * 24, &bytes)?;
+            }
+            return Ok(());
         }
         for &slot in &protected {
             c.tick += 1;
@@ -6277,6 +6587,291 @@ impl<'a> Qwen4Vk<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The kinds `(gate_kind, down_kind)` when layer `il` can run its routed experts through the slot-indexed
+    /// k-quant kernels (Q8_K activations, Q8_K-compatible down, whole 256 blocks, and a device with
+    /// `bufferDeviceAddress`). `None` keeps the per-slot exact path.
+    fn indexed_expert_kinds(&self, moe: &MoeW, hp: &Hp4) -> Option<(u32, u32)> {
+        if !self.vk.buffer_device_address()
+            || self.pipes.kquant_slots.is_none()
+            || !strata_gguf::switch::default_on("STRATA_VK_SLOTS")
+        {
+            return None;
+        }
+        if !hp.n_ff_exp.is_multiple_of(256) || !hp.n_embd.is_multiple_of(256) {
+            return None;
+        }
+        let mats = &moe.geom.mats;
+        let (WKind::Quant(gk), WKind::Quant(uk), WKind::Quant(dk)) =
+            (mats[0].kind, mats[1].kind, mats[2].kind)
+        else {
+            return None;
+        };
+        if gk == 4 || uk != gk || dk == 4 {
+            return None;
+        }
+        if mats[0].cols != hp.n_embd
+            || mats[1].cols != hp.n_embd
+            || mats[2].cols != hp.n_ff_exp
+            || mats[0].rows != hp.n_ff_exp
+            || mats[1].rows != hp.n_ff_exp
+            || mats[2].rows != hp.n_embd
+        {
+            return None;
+        }
+        Some((gk, dk))
+    }
+
+    /// Writes a slot-info table for the indexed kernels: per entry `xy` = weight matrix device address, `z` = output
+    /// row base, `w` = activation block base.
+    fn write_slot_table(&self, tab: usize, entries: &[(u64, u32, u32)]) -> Result<(), VkError> {
+        let mut data = Vec::with_capacity(entries.len() * 16);
+        for &(addr, out, abase) in entries {
+            data.extend_from_slice(&(addr as u32).to_le_bytes());
+            data.extend_from_slice(&((addr >> 32) as u32).to_le_bytes());
+            data.extend_from_slice(&out.to_le_bytes());
+            data.extend_from_slice(&abase.to_le_bytes());
+        }
+        self.slot_tabs.borrow_mut()[tab].write(0, &data)
+    }
+
+    /// The selected routed experts' FFN of layer `il` through slot-indexed launches: gate and up over the selected
+    /// slots (one launch each, input quantised once), fused SwiGLU + Q8_K activation, then down (one launch). The
+    /// slots in `cpu_slots` and masked out of `mask` are skipped; each phase uses its own three slot tables
+    /// ([`Self::write_slot_table`]).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "layer, shape, ids, masks, phase and kinds are all in scope"
+    )]
+    fn moe_routed_indexed(
+        &self,
+        rec: &mut Recorder,
+        il: usize,
+        hp: &Hp4,
+        ids: &[usize],
+        cpu_slots: &[usize],
+        mask: Option<&[bool]>,
+        phase: usize,
+        (gk, dk): (u32, u32),
+    ) -> Result<(), VkError> {
+        let (e, ff) = (hp.n_embd, hp.n_ff_exp);
+        let base = il * hp.n_expert;
+        let mut active: Vec<(usize, usize)> = Vec::new();
+        {
+            let c = self.cache.borrow();
+            for (slot, &id) in ids.iter().enumerate() {
+                if cpu_slots.contains(&slot) || mask.is_some_and(|m| m.get(slot) == Some(&false)) {
+                    continue;
+                }
+                let gslot = c.slot_of[base + id].ok_or_else(|| {
+                    VkError::new(format!("expert {id} of layer {il} missing from cache"))
+                })?;
+                active.push((slot, gslot));
+            }
+        }
+        if active.is_empty() {
+            return Ok(());
+        }
+        let (mut gate_tab, mut up_tab, mut down_tab) = (
+            Vec::with_capacity(active.len()),
+            Vec::with_capacity(active.len()),
+            Vec::with_capacity(active.len()),
+        );
+        {
+            let c = self.cache.borrow();
+            let down_blocks = (ff / 256) as u32;
+            for (g, &(slot, gslot)) in active.iter().enumerate() {
+                let addrs = c.slot_addresses(gslot).ok_or_else(|| {
+                    VkError::new(format!(
+                        "slot {gslot} of layer {il} is outside the expert segments"
+                    ))
+                })?;
+                gate_tab.push((addrs[0], g as u32, 0u32));
+                up_tab.push((addrs[1], g as u32, 0u32));
+                down_tab.push((addrs[2], slot as u32, g as u32 * down_blocks));
+            }
+        }
+        self.write_slot_table(phase * 3, &gate_tab)?;
+        self.write_slot_table(phase * 3 + 1, &up_tab)?;
+        self.write_slot_table(phase * 3 + 2, &down_tab)?;
+        let pipe = self
+            .pipes
+            .kquant_slots
+            .as_ref()
+            .ok_or_else(|| VkError::new("slot-indexed k-quant pipeline is not built".into()))?;
+        let n_active = active.len() as u32;
+        self.quantize_act(
+            rec,
+            &self.sc.cur,
+            e,
+            WKind::Quant(gk),
+            &self.sc.act_q2,
+            &self.sc.act_d2,
+        )?;
+        let push_mat = |rows: usize, cols: usize, kind: u32| -> Vec<u8> {
+            let mut p = Vec::new();
+            for v in [rows as u32, cols as u32, kind, 0u32] {
+                p.extend_from_slice(&v.to_le_bytes());
+            }
+            p
+        };
+        let tabs = self.slot_tabs.borrow();
+        run(
+            &self.vk,
+            rec,
+            pipe,
+            &[
+                Bind::all(tabs[phase * 3].buffer()),
+                Bind::all(&self.sc.act_q2),
+                Bind::all(&self.sc.act_d2),
+                Bind::all(&self.sc.ff_gate),
+                Bind::all(&self.sc.kvt),
+            ],
+            &push_mat(ff, e, gk),
+            [(ff as u32).div_ceil(8).max(1), n_active, 1],
+        )?;
+        run(
+            &self.vk,
+            rec,
+            pipe,
+            &[
+                Bind::all(tabs[phase * 3 + 1].buffer()),
+                Bind::all(&self.sc.act_q2),
+                Bind::all(&self.sc.act_d2),
+                Bind::all(&self.sc.ff_up),
+                Bind::all(&self.sc.kvt),
+            ],
+            &push_mat(ff, e, gk),
+            [(ff as u32).div_ceil(8).max(1), n_active, 1],
+        )?;
+        let nblocks = (n_active as usize * (ff / 256)) as u32;
+        let push = nblocks.to_le_bytes().to_vec();
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.swiglu_quant_k,
+            &[
+                Bind::all(&self.sc.ff_gate),
+                Bind::all(&self.sc.ff_up),
+                Bind::all(&self.sc.ff_act),
+                Bind::all(&self.sc.act_q),
+                Bind::all(&self.sc.act_d),
+            ],
+            &push,
+            [nblocks.max(1), 1, 1],
+        )?;
+        run(
+            &self.vk,
+            rec,
+            pipe,
+            &[
+                Bind::all(tabs[phase * 3 + 2].buffer()),
+                Bind::all(&self.sc.act_q),
+                Bind::all(&self.sc.act_d),
+                Bind::all(&self.sc.down_out),
+                Bind::all(&self.sc.kvt),
+            ],
+            &push_mat(e, ff, dk),
+            [(e as u32).div_ceil(8).max(1), n_active, 1],
+        )
+    }
+
+    /// The routed experts of a fully-resident decode layer on the device alone: the `route` kernel's ids feed the
+    /// device-id indexed k-quant kernels and the per-(layer,expert) address table, so the host does not read the router
+    /// back between layers. One gate, one up, one fused SwiGLU+Q8_K and one down launch for all selected slots.
+    fn moe_routed_indexed_device(
+        &self,
+        rec: &mut Recorder,
+        il: usize,
+        hp: &Hp4,
+        (gk, dk): (u32, u32),
+    ) -> Result<(), VkError> {
+        let (e, ff, used) = (hp.n_embd, hp.n_ff_exp, hp.n_expert_used);
+        let base = il * hp.n_expert;
+        let pipe = self
+            .pipes
+            .kquant_ids
+            .as_ref()
+            .ok_or_else(|| VkError::new("device-id k-quant pipeline is not built".into()))?;
+        self.quantize_act(
+            rec,
+            &self.sc.cur,
+            e,
+            WKind::Quant(gk),
+            &self.sc.act_q2,
+            &self.sc.act_d2,
+        )?;
+        let push_mat = |rows: usize, cols: usize, kind: u32, extra: u32| -> Vec<u8> {
+            let mut p = Vec::new();
+            for v in [rows as u32, cols as u32, kind, extra] {
+                p.extend_from_slice(&v.to_le_bytes());
+            }
+            p
+        };
+        let addrs = self.expert_addrs.borrow();
+        let ids = self.sc.route_ids.buffer();
+        run(
+            &self.vk,
+            rec,
+            pipe,
+            &[
+                Bind::all(ids),
+                Bind::all(addrs.buffer()),
+                Bind::all(&self.sc.act_q2),
+                Bind::all(&self.sc.act_d2),
+                Bind::all(&self.sc.ff_gate),
+                Bind::all(&self.sc.kvt),
+            ],
+            &push_mat(ff, e, gk, (base * 3) as u32),
+            [(ff as u32).div_ceil(8).max(1), used as u32, 1],
+        )?;
+        run(
+            &self.vk,
+            rec,
+            pipe,
+            &[
+                Bind::all(ids),
+                Bind::all(addrs.buffer()),
+                Bind::all(&self.sc.act_q2),
+                Bind::all(&self.sc.act_d2),
+                Bind::all(&self.sc.ff_up),
+                Bind::all(&self.sc.kvt),
+            ],
+            &push_mat(ff, e, gk, (base * 3 + 1) as u32),
+            [(ff as u32).div_ceil(8).max(1), used as u32, 1],
+        )?;
+        let nblocks = (used * (ff / 256)) as u32;
+        let push = nblocks.to_le_bytes().to_vec();
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.swiglu_quant_k,
+            &[
+                Bind::all(&self.sc.ff_gate),
+                Bind::all(&self.sc.ff_up),
+                Bind::all(&self.sc.ff_act),
+                Bind::all(&self.sc.act_q),
+                Bind::all(&self.sc.act_d),
+            ],
+            &push,
+            [nblocks.max(1), 1, 1],
+        )?;
+        run(
+            &self.vk,
+            rec,
+            pipe,
+            &[
+                Bind::all(ids),
+                Bind::all(addrs.buffer()),
+                Bind::all(&self.sc.act_q),
+                Bind::all(&self.sc.act_d),
+                Bind::all(&self.sc.down_out),
+                Bind::all(&self.sc.kvt),
+            ],
+            &push_mat(e, ff, dk | 0x100, (base * 3 + 2) as u32),
+            [(e as u32).div_ceil(8).max(1), used as u32, 1],
+        )
     }
 
     /// The shared expert of layer `il` into `shared_out`/`shared_z`.
