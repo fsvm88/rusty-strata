@@ -74,7 +74,7 @@ pub enum Bias {
 pub trait Arch {
     /// The arch's loaded model.
     type Model<'a>: Engine;
-    /// The label the printed lines start with (`mixtral`, `qwen2moe`, `qwen3moe`).
+    /// The label used in the arch's test diagnostics.
     const LABEL: &'static str;
     /// Loads the model from `set`.
     fn load<'a>(set: &'a GgufSet) -> Result<Self::Model<'a>, ModelError>;
@@ -176,11 +176,16 @@ macro_rules! impl_engine {
     };
 }
 
+use strata_engine::deepseek2::Deepseek2;
+use strata_engine::gptoss::GptOss;
 use strata_engine::mixtral::Mixtral;
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
 
 // The trait lives in this crate, so the impls must too (the orphan rule): one per arch alias the tests drive.
+// These forward to the inherent methods, retaining each model's own chunked run_batch path.
+impl_engine!(Deepseek2);
+impl_engine!(GptOss);
 impl_engine!(Mixtral);
 impl_engine!(Qwen2Moe);
 impl_engine!(Qwen3Moe);

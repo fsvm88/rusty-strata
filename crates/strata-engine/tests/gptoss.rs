@@ -3,15 +3,25 @@
 #![allow(missing_docs)]
 use strata_testkit as common;
 
+use common::moe_engine::{self, bits};
+use common::moe_trio;
 use common::{GptOssOpts, N_VOCAB};
-use strata_engine::attention::KvFormat;
 use strata_engine::gptoss::{GptOss, swiglu_oai};
 use strata_engine::model::{ModelError, SeqState};
 use strata_gguf::{GgufSet, Value};
 
 const PROMPT: [u32; 11] = [5, 17, 3, 90, 41, 41, 8, 63, 2, 30, 7];
 
-use strata_testkit::moe_engine::bits;
+/// The arch adapter for the shared engine checks.
+struct GptOssArch;
+
+impl moe_trio::Arch for GptOssArch {
+    type Model<'a> = GptOss<'a>;
+    const LABEL: &'static str = "gptoss";
+    fn load<'a>(set: &'a GgufSet) -> Result<GptOss<'a>, ModelError> {
+        GptOss::load(set)
+    }
+}
 
 /// Writes `bytes` to a temp file, opens it and runs `f` on it; the file is removed afterwards.
 fn with_bytes<R>(tag: &str, bytes: &[u8], f: impl FnOnce(&GgufSet) -> R) -> R {
@@ -305,119 +315,39 @@ fn the_sink_joins_the_softmax_denominator_and_keeps_no_weight() {
 // covers S17e-R008
 #[test]
 fn any_partition_into_chunks_is_bit_identical_to_token_by_token() {
-    let bytes = common::tiny_gptoss_opts(21, &GptOssOpts::default());
-    with_model(&bytes, |m| {
-        let mut st = m.new_state();
-        let rows = token_by_token(m, &mut st, &PROMPT);
-        for parts in [
-            vec![1usize; PROMPT.len()],
-            vec![2, 5, 4],
-            vec![11],
-            vec![3, 8],
-        ] {
-            let mut st = m.new_state();
-            let all = m.forward_batch_all(&mut st, &PROMPT).unwrap();
-            let want: Vec<u32> = rows.iter().flat_map(|r| bits(r)).collect();
-            assert_eq!(bits(&all), want, "forward_batch_all over the whole prompt");
-            let mut st = m.new_state();
-            let mut at = 0;
-            for n in &parts {
-                let last = m.forward_batch(&mut st, &PROMPT[at..at + n]).unwrap();
-                assert_eq!(bits(&last), bits(&rows[at + n - 1]), "chunks {parts:?}");
-                at += n;
-            }
-            assert_eq!(st.pos as usize, PROMPT.len());
-        }
-    });
+    moe_engine::any_chunking_is_bit_identical::<GptOssArch>(&common::tiny_gptoss_opts(
+        21,
+        &GptOssOpts::default(),
+    ));
 }
 
 // covers S17e-R009
 #[test]
 fn checkpoint_restore_replays_bit_identically_and_a_rejected_token_changes_nothing() {
-    let bytes = common::tiny_gptoss_opts(33, &GptOssOpts::default());
-    with_model(&bytes, |m| {
-        let mut st = m.new_state();
-        token_by_token(m, &mut st, &PROMPT[..5]);
-        let ck = st.checkpoint();
-        let first = token_by_token(m, &mut st, &PROMPT[5..]);
-        st.restore(&ck);
-        assert_eq!(st.pos, 5);
-        let again = token_by_token(m, &mut st, &PROMPT[5..]);
-        assert_eq!(
-            first.iter().map(|r| bits(r)).collect::<Vec<_>>(),
-            again.iter().map(|r| bits(r)).collect::<Vec<_>>()
-        );
-        let before = st.pos;
-        assert!(matches!(
-            m.forward(&mut st, N_VOCAB as u32),
-            Err(ModelError::BadToken(_))
-        ));
-        assert!(matches!(
-            m.forward_batch(&mut st, &[1, N_VOCAB as u32]),
-            Err(ModelError::BadToken(_))
-        ));
-        assert!(matches!(
-            m.forward_batch(&mut st, &[]),
-            Err(ModelError::EmptyBatch)
-        ));
-        assert_eq!(st.pos, before);
-    });
+    moe_engine::checkpoint_restore_is_bit_identical::<GptOssArch>(&common::tiny_gptoss_opts(
+        33,
+        &GptOssOpts::default(),
+    ));
 }
 
 // covers S17e-R009
 #[test]
 fn every_kv_format_runs_finite_deterministic_and_chunk_invariant() {
-    let bytes = common::tiny_gptoss_opts(8, &GptOssOpts::default());
-    with_model(&bytes, |m| {
-        for kv in [
-            KvFormat::F32,
-            KvFormat::F16,
-            KvFormat::Int8,
-            KvFormat::Q4,
-            KvFormat::K8V4,
-        ] {
-            let run = |chunks: &[usize]| {
-                let mut st = m.new_state_with(kv);
-                let mut at = 0;
-                let mut last = Vec::new();
-                for n in chunks {
-                    last = m.forward_batch(&mut st, &PROMPT[at..at + n]).unwrap();
-                    at += n;
-                }
-                bits(&last)
-            };
-            let a = run(&[11]);
-            assert_eq!(a, run(&[11]), "{kv:?} deterministic");
-            assert_eq!(a, run(&[4, 7]), "{kv:?} chunk invariant");
-            assert!(
-                f32::from_bits(a[0]).is_finite()
-                    && a.iter().all(|b| f32::from_bits(*b).is_finite())
-            );
-        }
-    });
+    moe_engine::every_kv_format_is_finite_deterministic_and_chunk_invariant::<GptOssArch>(
+        &common::tiny_gptoss_opts(8, &GptOssOpts::default()),
+    );
 }
 
 // covers S17e-R006
 #[test]
 fn mxfp4_experts_load_run_and_stay_chunk_invariant() {
-    let bytes = common::tiny_gptoss_opts(
+    moe_engine::quantised_weights_stay_chunk_invariant::<GptOssArch>(&common::tiny_gptoss_opts(
         55,
         &GptOssOpts {
             mxfp4: true,
             ..GptOssOpts::default()
         },
-    );
-    with_model(&bytes, |m| {
-        let mut st = m.new_state();
-        let rows = token_by_token(m, &mut st, &PROMPT);
-        assert!(rows.iter().all(|r| r.iter().all(|v| v.is_finite())));
-        let mut st = m.new_state();
-        let all = m.forward_batch_all(&mut st, &PROMPT).unwrap();
-        assert_eq!(
-            bits(&all),
-            rows.iter().flat_map(|r| bits(r)).collect::<Vec<_>>()
-        );
-    });
+    ));
 }
 
 // covers S17e-R006

@@ -1,5 +1,5 @@
-//! The engine-side checks of the three CPU MoE archs (`mixtral`, `qwen2moe`, `qwen3moe`), run on each arch's synthetic
-//! model: chunk invariance, checkpoint and restore, the K/V formats, quantised weights, the batch phase timings, the
+//! The engine-side checks shared by the CPU MoE archs, run on each arch's synthetic model: chunk invariance, checkpoint
+//! and restore, the K/V formats, quantised weights, the batch phase timings, the
 //! optional QKV biases, and the helpers that load a model or a refused file. Each arch's test file builds its fixture
 //! and names its own tests; the bodies are here once. The adapter of an arch is its [`Arch`] impl (see `moe_trio`).
 
@@ -163,6 +163,25 @@ pub fn every_kv_format_is_finite_deterministic_and_chunk_invariant<A: Arch>(byte
             let mut st = m.new_state_with(kv);
             let chunked = m.forward_batch(&mut st, &PROMPT).unwrap();
             assert_eq!(bits(&chunked), bits(last), "{kv:?} chunk invariant");
+            // Retain the arch-local repeated whole-batch and split-schedule checks too.
+            let run_chunks = |chunks: &[usize]| {
+                let mut st = m.new_state_with(kv);
+                let mut at = 0;
+                let mut last = Vec::new();
+                for n in chunks {
+                    last = m.forward_batch(&mut st, &PROMPT[at..at + n]).unwrap();
+                    at += n;
+                }
+                bits(&last)
+            };
+            let whole = bits(&chunked);
+            assert_eq!(whole, run_chunks(&[11]), "{kv:?} repeated whole batch");
+            assert_eq!(whole, run_chunks(&[4, 7]), "{kv:?} split chunk invariant");
+            assert!(
+                f32::from_bits(whole[0]).is_finite()
+                    && whole.iter().all(|b| f32::from_bits(*b).is_finite()),
+                "{kv:?} finite whole batch"
+            );
         }
     });
 }
