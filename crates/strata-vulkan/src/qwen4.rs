@@ -996,6 +996,8 @@ pub struct Qwen4Vk<'a> {
     expert_addrs: RefCell<HostBuffer>,
     /// Routed-expert use counters `(layer * n_expert + expert)`, reset by [`Self::take_route_counts`].
     route_counts: RefCell<Vec<u64>>,
+    /// Profile-hot experts protected from eviction while unpinned slots churn (empty without a profile).
+    pinned: Vec<bool>,
     /// Routed experts per token run on the host (the CPU expert pool; 0 disables it).
     cpu_experts: usize,
     cpu_layers: Vec<Option<CpuLayer<'a>>>,
@@ -1980,6 +1982,16 @@ impl<'a> Qwen4Vk<'a> {
             segment_bytes,
         )?;
         let route_len = hp.n_layer.saturating_mul(hp.n_expert);
+        let mut pinned = vec![false; route_len];
+        if let Some(prof) = profile {
+            let pin_slots = (cache.capacity * 19 / 20).min(cache.capacity);
+            for &(l, e) in prof.ranked.iter().take(pin_slots) {
+                let flat = l as usize * hp.n_expert + e as usize;
+                if flat < pinned.len() {
+                    pinned[flat] = true;
+                }
+            }
+        }
         let n_layer = hp.n_layer;
         let tab_entries = (CHUNK * hp.n_expert_used).max(64);
         let mut slot_tabs = Vec::with_capacity(6);
@@ -2010,6 +2022,7 @@ impl<'a> Qwen4Vk<'a> {
             slot_tabs: RefCell::new(slot_tabs),
             expert_addrs: RefCell::new(expert_addrs),
             route_counts: RefCell::new(vec![0; route_len]),
+            pinned,
             cpu_experts: 0,
             cpu_layers: (0..n_layer).map(|_| None).collect::<Vec<_>>(),
             cpu_stats: CpuPoolStats::new(),
@@ -6917,15 +6930,27 @@ impl<'a> Qwen4Vk<'a> {
                 .find(|&s| c.slot_contents[s].is_none() && !protected.contains(&s))
                 .or_else(|| {
                     let mut best: Option<(usize, u64)> = None;
+                    let mut best_pinned: Option<(usize, u64)> = None;
                     for s in 0..c.capacity {
-                        if c.slot_contents[s].is_some() && !protected.contains(&s) {
+                        if let Some((ol, oe)) = c.slot_contents[s]
+                            && !protected.contains(&s)
+                        {
                             let used = c.used[s];
-                            if best.is_none_or(|(_, best_used)| used < best_used) {
+                            let is_pinned = self
+                                .pinned
+                                .get(ol as usize * nexp + oe as usize)
+                                .copied()
+                                .unwrap_or(false);
+                            if is_pinned {
+                                if best_pinned.is_none_or(|(_, best_used)| used < best_used) {
+                                    best_pinned = Some((s, used));
+                                }
+                            } else if best.is_none_or(|(_, best_used)| used < best_used) {
                                 best = Some((s, used));
                             }
                         }
                     }
-                    best.map(|(s, _)| s)
+                    best.or(best_pinned).map(|(s, _)| s)
                 })
                 .ok_or_else(|| {
                     VkError::new(format!(

@@ -151,6 +151,16 @@ below was written before the port; the current state is in this block and in `vu
     prefill warm **38.3 ms (208.9 tok/s)** (from 42.1 ms / 189.9), cold 128.9 ms (62.0 tok/s); 2,060-token prefill
     **12.89 s (159.8 tok/s)** (from 16.29 s / 126.5), final logits rel 7.737e-2 top-1 CPU; and the full 65,536-token
     prefill **498.2 s (131.5 tok/s)** (from 902.5 s / 72.6).
+  - **Profile-pinned expert eviction (same day):** profile preload filled the slot pool with the hottest ranked experts,
+    but sequential layer order with a working set larger than the cache evicted them; the 2,060/64k prefill hit rates
+    were near zero (547 hits / 20,377 misses; 100 hits / 705,860 misses). `Qwen4Vk` now pins the top 95% of profile-
+    ranked experts that fit the pool (`pinned` flat vector): eviction takes the LRU unpinned slot first, falling back
+    to pinned only when every candidate is pinned; the remaining 5% stream slots serve cold selected experts. On the
+    2,060-token prefill hits rose 547 -> **6,732**, misses 20,377 -> **14,192**, read 45.7 -> **32.0 GiB**, and time
+    **12.89 -> 12.02 s (171.3 tok/s)**. On the full 65,536-token prefill hits rose 100 -> **215,528**, misses
+    705,860 -> **490,432** (read 1.59 TB -> **1.11 TB**) and time 498.2 -> **472.6 s (138.7 tok/s)**, device
+    12,920,795,968 under the 13.5 GB cap, finite logits. Short-context decode (8 GiB 26.1 ms/token, 6 GiB 28.3 ms/token)
+    and 5-token parity are unchanged.
   - **Split-KV decode attention (same day):** new rust-gpu `attention_decode_part` + `attention_merge` and
     `attention_cells_part` (+ the same merge) for f32 KV: at `n_cells` / `n_sel` >= 1024, decode attention splits
     the cells into `clamp(n/512, 2, 32)` KV splits (score scratch indexed by the original cell/index so splits stay
@@ -164,7 +174,8 @@ below was written before the port; the current state is in this block and in `vu
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
     prefill): **498.2 s = 131.5 tok/s** (from 902.5 s / 72.6 with chunk 512; 1,116.9 s / 58.7 before the speed
     passes), 705,860 expert misses (1.59 TB read), 634,850 QSA cell selections, KV 2,960 MiB, peak device bytes
-    12,920,267,584 (12.92 GB, under the 13.5 GB cap), finite logits.
+    12,920,267,584 (12.92 GB, under the 13.5 GB cap), finite logits. With profile-pinned eviction (below) the same run
+    is **472.6 s = 138.7 tok/s**, 215,528 hits / 490,432 misses (1.11 TB read), device 12,920,795,968 bytes.
   - Tried and removed: `VK_EXT_external_memory_host` for zero-copy reads of non-resident experts. RADV imports
     anonymous memory but refuses file-backed mmaps (`ERROR_INVALID_EXTERNAL_HANDLE`, both read-only and copy/shared
     maps). A host-RAM expert tier in 2 GiB of imported anonymous memory (CPU copies an expert once, decode reads it
@@ -201,8 +212,7 @@ below was written before the port; the current state is in this block and in `vu
   2,960 MiB, peak device bytes 12,637,865,792 (12.64 GB, under the 13.5 GB cap), finite logits.
 - **Open before item 1 can close (honest list):** speed is still below HIP (decode ~38 tok/s at 8 GiB on 10 tokens
   against 83-86 in the parity harness; cold prefill 62.0 tok/s on 8 tokens / warm 208.9 tok/s, 2,060 tokens 159.8
-  tok/s and the full 64k run 131.5 tok/s against ~2,000; the 64k run reads 1.59 TB of experts in 498 s, now partly
-  compute/dispatch bound). The HIP diff above lists the open mechanisms: partial-cache per-layer id readback and
+  tok/s and the full 64k run 138.7 tok/s against ~2,000; the 64k run reads 1.11 TB of experts in 473 s). The HIP diff above lists the open mechanisms: partial-cache per-layer id readback and
   staging overlap (the fully-resident device-id route exists), K-quant/cooperative prompt GEMM (only Q8_0 has the f32
   tiled GEMM), grouped/bucketed expert tile kernels (the chunk path is slot-indexed but each pair still reads its
   weight instead of a 4/8-pair tile), Q8_1 mmvq/Q6_K wave/row16, fused HC/shared epilogues and pair/triple launches,
@@ -214,7 +224,8 @@ below was written before the port; the current state is in this block and in `vu
   Q8_0 f32 GEMM and the governor transpose on 2026-12-28 (522 s: 2,792 default + 1,051 device tests, 760 of 780
   requirements covered), then after device routing and slot-indexed kernels (577 s: 2,793 default + 1,051 device tests,
   760/780 requirements), then after batched prompt attention/QSA rows and split-KV f32 decode attention (505 s: 2,798
-  default + 1,051 device tests, 760/780 requirements). The speed gap against HIP is the remaining item-1 gate.
+  default + 1,051 device tests, 760/780 requirements), then after profile-pinned eviction (522 s: 2,798 default +
+  1,051 device tests, 760/780 requirements). The speed gap against HIP is the remaining item-1 gate.
 
 ## HIP vs Vulkan kernel diff (2026-12-28)
 
