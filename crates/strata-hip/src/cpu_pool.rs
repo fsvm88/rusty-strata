@@ -363,6 +363,54 @@ struct Carry<T>(*const T);
 // SAFETY: the pointee is read-only for the job's duration and outlives it ([`Inflight`] waits in its drop).
 unsafe impl<T> Send for Carry<T> {}
 
+/// Completion publication guard for one CPU-pool job. While armed, dropping it (an unwind before normal publication)
+/// zeroes the result, stores error `2` and the generation with release order, and marks the job `done`, so neither the
+/// device join nor [`Inflight::drop`] can be stranded. Disarmed after normal publication.
+struct Completion {
+    cell: *mut f32,
+    e: usize,
+    want: u32,
+    done: Arc<AtomicBool>,
+    armed: bool,
+}
+
+// SAFETY: `cell` follows `spawn`'s contract: pinned memory that outlives the job because `Inflight::drop` waits for
+// `done`, which this guard or the normal body sets only after publication.
+unsafe impl Send for Completion {}
+
+impl Completion {
+    fn new(cell: *mut f32, e: usize, want: u32, done: Arc<AtomicBool>) -> Self {
+        Self {
+            cell,
+            e,
+            want,
+            done,
+            armed: true,
+        }
+    }
+
+    /// Normal completion publication: mark the handle done and disarm the unwind guard.
+    fn finish(&mut self) {
+        self.done.store(true, Ordering::Release);
+        self.armed = false;
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // SAFETY: `cell` holds `e + 2` words (see `spawn`); the guard is armed only until normal publication.
+        unsafe {
+            std::ptr::write_bytes(self.cell, 0, self.e);
+            (*(self.cell.add(self.e + 1).cast::<AtomicU32>())).store(2, Ordering::Relaxed);
+            (*(self.cell.add(self.e).cast::<AtomicU32>())).store(self.want, Ordering::Release);
+        }
+        self.done.store(true, Ordering::Release);
+    }
+}
+
 /// Starts the CPU experts of one layer on a pool thread and returns at once. The worker writes the weighted sum into
 /// `cell` (`e` values, then the flag word, then the error word: the layout of `Hip::cpu_join`), then stores `want` into
 /// the flag with release order, which is what the queued device kernel waits for. A failure or panic leaves zeros in the
@@ -387,10 +435,9 @@ pub(crate) unsafe fn spawn(
         Carry(mats[1] as *const Mat),
         Carry(mats[2] as *const Mat),
     );
-    let cell = Carry(cell.cast_const());
-    let flag_done = Arc::clone(&done);
+    let mut completion = Completion::new(cell, e, want, Arc::clone(&done));
     let body = move || {
-        let (g, u, d, cell) = (g, u, d, cell);
+        let (g, u, d) = (g, u, d);
         let (ids, w, x) = job;
         let t0 = std::time::Instant::now();
         // SAFETY: see `spawn`'s contract.
@@ -401,8 +448,15 @@ pub(crate) unsafe fn spawn(
                 experts(&*g.0, &*u.0, &*d.0, &ids, &w, &x)
             }
         }));
-        let cell = cell.0 as *mut f32;
-        // SAFETY: `cell` holds `e + 2` words (see `spawn`); the device reads them only after the flag below.
+        stats.job_ns.fetch_add(
+            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        stats.jobs.fetch_add(1, Ordering::Relaxed);
+        let cell = completion.cell;
+        // SAFETY: `cell` holds `e + 2` words (see `spawn`); the device reads them only after the flag below. If this
+        // code unwinds before `completion.finish()`, the armed guard publishes zeros, error `2`, the generation and
+        // `done` instead.
         unsafe {
             let ok = match result {
                 Ok(Ok(y)) if y.len() == e => {
@@ -419,12 +473,7 @@ pub(crate) unsafe fn spawn(
             }
             (*(cell.add(e).cast::<AtomicU32>())).store(want, Ordering::Release);
         }
-        stats.job_ns.fetch_add(
-            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-        stats.jobs.fetch_add(1, Ordering::Relaxed);
-        flag_done.store(true, Ordering::Release);
+        completion.finish();
     };
     if use_spin {
         coordinator().submit(Box::new(body));
@@ -446,7 +495,9 @@ pub(crate) unsafe fn error_word(cell: *const f32, e: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{PoolStats, auto_experts, pick};
+    use super::{Completion, PoolStats, auto_experts, pick};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     #[test]
     fn the_counters_split_host_routed_into_taken_and_left() {
@@ -475,5 +526,55 @@ mod tests {
         assert_eq!(pick(&ids, 0, host), Vec::<usize>::new());
         assert_eq!(pick(&ids, 10, host), vec![0, 1, 3, 4]);
         assert_eq!(pick(&ids, 3, |_| false), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn completion_guard_publishes_failure_when_unwinding_before_publication() {
+        let e = 4usize;
+        let mut cell = vec![9.0f32; e + 2];
+        let ptr = cell.as_mut_ptr();
+        let done = Arc::new(AtomicBool::new(false));
+        let guard = Completion::new(ptr, e, 7, Arc::clone(&done));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("intentional unwind before publication");
+        }));
+        assert!(panicked.is_err());
+        assert!(cell[..e].iter().all(|&v| v == 0.0));
+        // SAFETY: `cell` has `e + 2` words and the guard completed publication before unwinding.
+        let (flag, err) = unsafe {
+            (
+                (*(ptr.add(e).cast::<AtomicU32>())).load(Ordering::Acquire),
+                super::error_word(ptr, e),
+            )
+        };
+        assert_eq!((flag, err), (7, 2));
+        assert!(done.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn completion_guard_disarmed_leaves_normal_publication() {
+        let e = 4usize;
+        let mut cell = vec![0.0f32; e + 2];
+        let ptr = cell.as_mut_ptr();
+        let done = Arc::new(AtomicBool::new(false));
+        let mut guard = Completion::new(ptr, e, 9, Arc::clone(&done));
+        // SAFETY: `cell` has `e + 2` words; this mirrors the normal body's publication.
+        unsafe {
+            std::ptr::copy_nonoverlapping([1.0f32, 2.0].as_ptr(), ptr, 2);
+            (*(ptr.add(e).cast::<AtomicU32>())).store(9, Ordering::Release);
+        }
+        guard.finish();
+        drop(guard);
+        assert_eq!(&cell[..e], &[1.0, 2.0, 0.0, 0.0]);
+        // SAFETY: `cell` has `e + 2` words; nothing writes it after `finish`.
+        let (flag, err) = unsafe {
+            (
+                (*(ptr.add(e).cast::<AtomicU32>())).load(Ordering::Acquire),
+                super::error_word(ptr, e),
+            )
+        };
+        assert_eq!((flag, err), (9, 0));
+        assert!(done.load(Ordering::Acquire));
     }
 }

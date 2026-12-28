@@ -6,7 +6,10 @@
 //! (so an idle server burns nothing: a park that brings no work parks again at once, S19-R164). It is written for one caller at a time: [`SpinPool::par_for`] is a synchronous
 //! parallel loop, the calling thread works too, and when it returns no worker touches the closure any more.
 
-use std::cell::UnsafeCell;
+#![allow(unsafe_code)] // the region protocol erases a closure lifetime; every unsafe item carries a SAFETY comment
+
+use crossbeam_queue::ArrayQueue;
+use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle, Thread};
@@ -22,6 +25,9 @@ const SPIN_BEFORE_PARK: Duration = Duration::from_millis(4);
 /// The closure of the running region, lifetime erased (the region ends before `par_for` returns).
 type Task = dyn Fn(usize) + Sync;
 
+/// A panic payload stored until the caller re-raises it after region cleanup.
+type PanicPayload = Box<dyn std::any::Any + Send + 'static>;
+
 struct Shared {
     /// Bumped once per region; workers spin on it.
     epoch: AtomicU64,
@@ -31,6 +37,12 @@ struct Shared {
     /// Tasks finished in the region.
     done: AtomicUsize,
     func: UnsafeCell<Option<*const Task>>,
+    /// First panic caught in a task of the current region; taken and re-raised on the caller after cleanup.
+    panic: Mutex<Option<PanicPayload>>,
+    /// Test-only: make the next `par_for` publish a claimable region with no closure, to exercise `drain`'s defensive
+    /// missing-closure branch.
+    #[cfg(test)]
+    inject_missing_closure: AtomicBool,
     stop: AtomicBool,
     /// Workers that are parked (or about to park); `par_for` unparks all when it is non-zero.
     sleepers: AtomicUsize,
@@ -41,9 +53,10 @@ struct Shared {
 }
 
 // SAFETY: `func` is written only by the one `par_for` caller, before the epoch is bumped with release order, and read by
-// workers only after a successful claim (which acquires that write); the pointee outlives every claim (see `par_for`).
+// workers only after a successful claim (which acquires that write); `par_for` clears it only after every claimed index
+// has incremented `done`, so the pointee outlives every claim (see `par_for`).
 unsafe impl Sync for Shared {}
-// SAFETY: the raw pointer in `func` is only ever dereferenced under the protocol above.
+// SAFETY: the raw pointer in `func` is only ever dereferenced under the protocol above; the panic slot is a Mutex.
 unsafe impl Send for Shared {}
 
 /// The pool: `workers` spinning threads plus the calling thread.
@@ -62,6 +75,9 @@ impl SpinPool {
             claim: AtomicU64::new(0),
             done: AtomicUsize::new(0),
             func: UnsafeCell::new(None),
+            panic: Mutex::new(None),
+            #[cfg(test)]
+            inject_missing_closure: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             sleepers: AtomicUsize::new(0),
             threads: Mutex::new(Vec::new()),
@@ -91,7 +107,9 @@ impl SpinPool {
     }
 
     /// Runs `f(0..n)` across the workers and the calling thread and returns when every index has finished. Each index runs
-    /// exactly once. `f` must not call `par_for` again on the same pool.
+    /// exactly once. A task panic is contained; the region keeps claiming and finishing the remaining indices, the first
+    /// panic is re-raised on the calling thread after the claim is closed and `func` is cleared. `f` must not call
+    /// `par_for` again on the same pool.
     pub(crate) fn par_for(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
         assert!(n < (1 << 24), "a region of {n} tasks");
         if n == 0 {
@@ -103,12 +121,21 @@ impl SpinPool {
             f(0);
             return;
         }
+        // Defensive: a region normally takes its panic slot after cleanup, so this is unexpectedly `Some` only if a
+        // previous caller vanished; clear it before publishing the new closure.
+        *sh.panic.lock().unwrap_or_else(PoisonError::into_inner) = None;
         // SAFETY: the erased lifetime is never used past this function: every claim happens while `done < n`, and this
         // function does not return before `done == n`; a late worker's claim fails (`next >= n`) without touching the pointer.
         let erased: *const Task =
             unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync), *const Task>(f) };
         // SAFETY: no worker reads `func` until it wins a claim below, and none can while `next` holds the closed value.
         unsafe { *sh.func.get() = Some(erased) };
+        #[cfg(test)]
+        if sh.inject_missing_closure.swap(false, Ordering::AcqRel) {
+            // SAFETY: the region is not claimable yet (`claim` still holds the closed value and the epoch is not bumped),
+            // so no worker can read `func` before it is cleared for the test's missing-closure state.
+            unsafe { *sh.func.get() = None };
+        }
         sh.done.store(0, Ordering::Relaxed);
         sh.claim.store((n as u64) << CLAIM_SHIFT, Ordering::Release);
         sh.epoch.fetch_add(1, Ordering::Release);
@@ -126,10 +153,20 @@ impl SpinPool {
         while sh.done.load(Ordering::Acquire) < n {
             std::hint::spin_loop();
         }
-        // close the region: later claims fail, and the pointer is dropped
+        // Close the region: later claims fail, and the pointer is dropped. `done == n` means every valid claim has
+        // finished its task and incremented `done`; a late claim obtains `next >= n` and returns without reading `func`.
         sh.claim.store(0, Ordering::Release);
-        // SAFETY: every task has finished and no new claim can succeed.
+        // SAFETY: every task has finished and no worker can hold a valid claim that still reads `func`.
         unsafe { *sh.func.get() = None };
+        let first_panic = sh
+            .panic
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(_one);
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -156,7 +193,27 @@ impl Drop for SpinPool {
     }
 }
 
-/// Claims and runs indices until the region has none left.
+/// Drops a panic payload with its destructor contained; if destroying the payload panics, that secondary payload is
+/// forgotten so the caller/worker cannot unwind.
+fn drop_panic_payload(payload: PanicPayload) {
+    if let Err(second) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(second);
+    }
+}
+
+/// Records the first panic payload in a region; later payloads are dropped with their destructor contained so a worker
+/// cannot unwind out of `drain`.
+fn record_panic(sh: &Shared, payload: PanicPayload) {
+    let mut first = sh.panic.lock().unwrap_or_else(PoisonError::into_inner);
+    if first.is_none() {
+        *first = Some(payload);
+    } else {
+        drop_panic_payload(payload);
+    }
+}
+
+/// Claims and runs indices until the region has none left. Task panics are caught here so neither the caller nor a
+/// worker unwinds out of `drain`; every claimed index increments `done` even when its task panics.
 fn drain(sh: &Shared) {
     loop {
         let c = sh.claim.fetch_add(1, Ordering::AcqRel);
@@ -166,10 +223,22 @@ fn drain(sh: &Shared) {
         }
         // SAFETY: the claim succeeded, so the region is open and `func` was published before `next` was reset.
         let Some(f) = (unsafe { *sh.func.get() }) else {
-            return;
+            // Unreachable under the protocol, but never silent: record an error while still counting the claimed index
+            // complete so the caller cannot wait forever, and keep claiming the rest of the region.
+            record_panic(
+                sh,
+                Box::new(format!(
+                    "SpinPool::par_for: claimed task {i} with no closure"
+                )),
+            );
+            sh.done.fetch_add(1, Ordering::AcqRel);
+            continue;
         };
         // SAFETY: the closure outlives the region (see `par_for`).
-        unsafe { (*f)(i) };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*f)(i) }));
+        if let Err(payload) = outcome {
+            record_panic(sh, payload);
+        }
         sh.done.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -214,28 +283,84 @@ fn worker(sh: &Shared) {
 /// A job for the coordinator thread.
 type Job = Box<dyn FnOnce() + Send>;
 
+/// Capacity of the coordinator's bounded MPMC queue. It is allocated once (power of two); concurrent engines can
+/// have at most this many pending jobs, and a full queue backpressures producers instead of losing a job (ADR 0060 D2).
+pub(crate) const QUEUE_CAPACITY: usize = 256;
+
 struct Mailbox {
-    slot: Mutex<Option<Job>>,
-    ready: AtomicBool,
-    parked: AtomicBool,
+    /// One process-global bounded MPMC queue; any number of producers may submit concurrently.
+    queue: ArrayQueue<Job>,
+    /// Set when shutdown starts: later submissions are rejected and run on the caller.
     stop: AtomicBool,
+    /// Submissions that observed `stop == false` and have not finished enqueueing. Shutdown waits for zero so an
+    /// accepted job can never be enqueued after the worker's final drain.
+    submits: AtomicUsize,
+    /// Set once shutdown has fenced every accepted submission: the worker exits when the queue is empty.
+    finish: AtomicBool,
+    parked: AtomicBool,
     /// As `Shared::idle_respins`, for the coordinator.
     idle_respins: AtomicUsize,
 }
 
 /// One thread that runs submitted jobs in order, spinning for a while after each so the next job starts without a wake-up.
+/// Jobs submitted concurrently from several producers are executed in queue order (each producer's order is preserved
+/// when no other producer interleaves). A job submitted by the coordinator worker itself runs inline (depth-first),
+/// bypassing the queue, so a recursive submit cannot fill and block on the queue only that worker drains.
 pub(crate) struct Coordinator {
     mb: Arc<Mailbox>,
     thread: Option<JoinHandle<()>>,
 }
 
+thread_local! {
+    /// True while the current thread is executing a coordinator job (including nested inline submissions from it).
+    static IN_COORDINATOR_JOB: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Restores the previous worker-origin flag even if a job unwinds.
+struct InJobGuard {
+    prev: bool,
+}
+
+impl InJobGuard {
+    fn enter() -> Self {
+        Self {
+            prev: IN_COORDINATOR_JOB.with(|flag| flag.replace(true)),
+        }
+    }
+}
+
+impl Drop for InJobGuard {
+    fn drop(&mut self) {
+        IN_COORDINATOR_JOB.with(|flag| flag.set(self.prev));
+    }
+}
+
+fn in_coordinator_job() -> bool {
+    IN_COORDINATOR_JOB.with(Cell::get)
+}
+
+/// Common job execution for every coordinator path (worker, recursive inline, no-thread inline and after-shutdown
+/// inline). It keeps the inline-recursion flag active for the job and through destruction of its panic payload
+/// (including the contained secondary-destructor path), so a payload destructor that submits work from the coordinator
+/// worker runs inline too and cannot deadlock on the queue. Job and payload-destructor unwinds are contained, so they
+/// cannot kill the consumer or escape to a caller. The coordinator does not itself publish a panicking job's cell or
+/// `Inflight` completion; that job's own cleanup (for CPU-pool jobs, `cpu_pool::spawn`'s unwind guard) must do so before
+/// unwinding, or an `Inflight` for that particular job could wait forever.
+fn run_job(job: Job) {
+    let _in_job = InJobGuard::enter();
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+        drop_panic_payload(payload);
+    }
+}
+
 impl Coordinator {
     pub(crate) fn new() -> Self {
         let mb = Arc::new(Mailbox {
-            slot: Mutex::new(None),
-            ready: AtomicBool::new(false),
-            parked: AtomicBool::new(false),
+            queue: ArrayQueue::new(QUEUE_CAPACITY),
             stop: AtomicBool::new(false),
+            submits: AtomicUsize::new(0),
+            finish: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
             idle_respins: AtomicUsize::new(0),
         });
         let m = Arc::clone(&mb);
@@ -245,60 +370,126 @@ impl Coordinator {
                 let mut idle_since = Instant::now();
                 let mut parked_without_work = false;
                 loop {
-                    if m.stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if m.ready.load(Ordering::Acquire) {
-                        let job = m.slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-                        m.ready.store(false, Ordering::Release);
-                        if let Some(job) = job {
-                            job();
-                        }
+                    if let Some(job) = m.queue.pop() {
+                        run_job(job);
                         idle_since = Instant::now();
                         parked_without_work = false;
-                    } else if idle_since.elapsed() < SPIN_BEFORE_PARK {
+                        continue;
+                    }
+                    if m.finish.load(Ordering::Acquire) {
+                        // Every accepted job was enqueued before `finish` was set. The pop above may have run
+                        // before that became visible, so drain once more after observing it, then exit.
+                        while let Some(job) = m.queue.pop() {
+                            run_job(job);
+                        }
+                        return;
+                    }
+                    if idle_since.elapsed() < SPIN_BEFORE_PARK {
                         if parked_without_work {
                             m.idle_respins.fetch_add(1, Ordering::Relaxed);
                             parked_without_work = false;
                         }
                         std::hint::spin_loop();
-                    } else {
-                        m.parked.store(true, Ordering::SeqCst);
-                        if !m.ready.load(Ordering::SeqCst) && !m.stop.load(Ordering::SeqCst) {
-                            thread::park_timeout(Duration::from_millis(50));
-                        }
-                        m.parked.store(false, Ordering::SeqCst);
-                        // S19-R164: no reset of `idle_since` (see `worker`): a job resets it when it runs
-                        parked_without_work = !m.ready.load(Ordering::Acquire);
+                        continue;
                     }
+                    m.parked.store(true, Ordering::SeqCst);
+                    // re-check after announcing parked, so a push between the empty check and the park is not missed
+                    if m.queue.is_empty() && !m.finish.load(Ordering::SeqCst) {
+                        thread::park_timeout(Duration::from_millis(50));
+                    }
+                    m.parked.store(false, Ordering::SeqCst);
+                    // S19-R164: no reset of `idle_since` (see `worker`): a job resets it when it runs
+                    parked_without_work = m.queue.is_empty();
                 }
             })
             .ok();
         Self { mb, thread }
     }
 
-    /// Hands `job` to the coordinator (jobs run one after another; the caller waits for the previous one first).
-    /// Without a thread (the system refused one) the caller runs it: whoever waits for the job would wait forever.
+    /// Hands `job` to the coordinator queue, waiting while the bounded queue is full. Every execution path (worker,
+    /// recursive inline, no-thread inline and after-shutdown inline) uses `run_job`: job panics and panicking
+    /// panic-payload destructors are contained, so `submit` returns normally rather than propagating them to the caller
+    /// (this settles the no-thread/after-shutdown path's earlier direct-call panic propagation). Inline jobs run
+    /// depth-first, ahead of queued jobs, and nested submissions from them are inline too.
     pub(crate) fn submit(&self, job: Job) {
-        let Some(thread) = &self.thread else {
-            return job();
-        };
-        while self.mb.ready.load(Ordering::Acquire) {
-            std::hint::spin_loop();
+        if in_coordinator_job() {
+            return run_job(job);
         }
-        *self.mb.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(job);
-        self.mb.ready.store(true, Ordering::SeqCst);
+        let Some(thread) = &self.thread else {
+            return run_job(job);
+        };
+        // Register before checking `stop`; shutdown sets `stop` and then waits for `submits == 0` before setting
+        // `finish`, so an accepted submission's push is always visible to the worker's final drain.
+        self.mb.submits.fetch_add(1, Ordering::SeqCst);
+        if self.mb.stop.load(Ordering::SeqCst) {
+            self.mb.submits.fetch_sub(1, Ordering::SeqCst);
+            return run_job(job);
+        }
+        let mut job = job;
+        let mut spins = 0u32;
+        loop {
+            match self.mb.queue.push(job) {
+                Ok(()) => break,
+                Err(back) => {
+                    job = back;
+                    if spins < 64 {
+                        spins += 1;
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
         if self.mb.parked.load(Ordering::SeqCst) {
             thread.thread().unpark();
         }
+        self.mb.submits.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Stops accepting submissions, waits for every accepted submission to finish enqueueing, and lets the worker
+    /// drain the accepted jobs and exit. Idempotent; `Drop` calls it and joins the worker.
+    pub(crate) fn shutdown(&self) {
+        self.mb.stop.store(true, Ordering::SeqCst);
+        while self.mb.submits.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+        self.mb.finish.store(true, Ordering::SeqCst);
+        if let Some(t) = &self.thread {
+            t.thread().unpark();
+        }
+    }
+
+    /// Pending jobs in the bounded queue (test/diagnostic helper).
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.mb.queue.len()
+    }
+}
+
+#[cfg(test)]
+impl SpinPool {
+    /// Test-only: true when no region is open (`claim`'s task count is zero; late closed claims may still bump its low
+    /// next-index bits) and the erased closure pointer has been cleared.
+    pub(crate) fn region_cleaned(&self) -> bool {
+        // SAFETY: test diagnostic after `par_for` returned (or unwound); no writer runs concurrently, and the option is
+        // only read here.
+        self.shared.claim.load(Ordering::Acquire) >> CLAIM_SHIFT == 0
+            && unsafe { (*self.shared.func.get()).is_none() }
+    }
+
+    /// Test-only: make the next `par_for` publish a claimable region without its closure.
+    pub(crate) fn arm_missing_closure_for_test(&self) {
+        self.shared
+            .inject_missing_closure
+            .store(true, Ordering::Release);
     }
 }
 
 impl Drop for Coordinator {
     fn drop(&mut self) {
-        self.mb.stop.store(true, Ordering::SeqCst);
+        self.shutdown();
         if let Some(t) = self.thread.take() {
-            t.thread().unpark();
             let _ = t.join();
         }
     }
@@ -323,6 +514,7 @@ mod tests {
                 "round {round}"
             );
         }
+        assert!(pool.region_cleaned());
     }
 
     #[test]
@@ -333,6 +525,23 @@ mod tests {
             sum.fetch_add(i, Ordering::Relaxed);
         });
         assert_eq!(sum.load(Ordering::Relaxed), 45);
+    }
+
+    #[test]
+    fn a_missing_closure_is_reported_and_the_pool_recovers() {
+        let pool = SpinPool::new(2);
+        pool.arm_missing_closure_for_test();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.par_for(16, &|_| {});
+        }));
+        assert!(panicked.is_err());
+        assert!(pool.region_cleaned());
+        let sum = AtomicUsize::new(0);
+        pool.par_for(8, &|i| {
+            sum.fetch_add(i, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 28);
+        assert!(pool.region_cleaned());
     }
 
     // covers S19-R164
@@ -367,9 +576,8 @@ mod tests {
     #[test]
     fn a_coordinator_without_a_thread_runs_the_job_itself() {
         let mut c = Coordinator::new();
-        c.mb.stop.store(true, Ordering::SeqCst);
+        c.shutdown();
         let t = c.thread.take().unwrap();
-        t.thread().unpark();
         t.join().unwrap();
         for want in [1, 2] {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -392,6 +600,7 @@ mod tests {
     #[test]
     fn the_coordinator_runs_jobs_in_order_and_wakes_after_parking() {
         let c = Coordinator::new();
+        assert_eq!(c.queued(), 0);
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         for round in 0..2 {
             for i in 0..50 {
