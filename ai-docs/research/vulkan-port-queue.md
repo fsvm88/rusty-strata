@@ -1,0 +1,163 @@
+# Vulkan port queue: every architecture on `strata-vulkan`, retiring HIP and wgpu
+
+Status: **queued, not started** (2026-12-28). This is the work-item queue for the port the user asked for:
+Qwen4 and every other architecture on the native Vulkan engine, then retire `strata-hip` and the other device
+paths. One architecture per work item, in the order below, one at a time, each closed with its own gate and
+docs before the next starts. Statuses stay in this file; the resumable pointer is `.claude/session-state.md`.
+
+## Open decisions (W0, before code)
+
+1. **Kernel source language.** The Vulkan crate is **not** "full Rust" today: the host runtime
+   (`crates/strata-vulkan/src/*.rs`, ~6.7k lines, `ash 0.38`, allowlisted `unsafe`) is Rust, but the kernels are
+   92 GLSL files (`crates/strata-vulkan/shaders/*.comp|*.glsl`, ~2.9k lines) compiled to SPIR-V by `glslc` in
+   `build.rs`. Decision needed:
+   - **A. Keep GLSL/glslc** (recommended for the port): the existing tuned kernels and the measured parity with
+     HIP are reused; every architecture item below is engine + kernels in the existing stack.
+   - **B. Port shaders to rust-gpu** (Rust to SPIR-V): kernel source becomes Rust, toolchain becomes the pinned
+     rust-gpu nightly + `spirv-builder`/`cargo-gpu` (no nightly today; repo pins stable 1.98.1), and rust-gpu's
+     codegen speed on these kernels is unmeasured. Needs its own spike (one matvec + one cooperative-matrix GEMM
+     against the GLSL kernels) before the architecture port starts.
+   - `krnl` (rust-gpu 0.9, 2023 nightly, no cooperative matrix/int-dot API) is not suitable as-is.
+2. **What "other paths" means.** Assumed: retire `strata-hip` (`--device hip`, feature `hip`, `xtask hip-layout`)
+   and `strata-gpu`/wgpu (`--device gpu`, feature `gpu`, WGSL) once Vulkan covers every item; keep the CPU engine
+   and `strata-reference` (the oracle) and the Vulkan matvec/expert offload of `nemochonk`. Confirm whether wgpu
+   is also retired or kept as a portable fallback.
+3. **ADR.** Write the ADR for "native Vulkan is the single GPU backend; HIP and wgpu are removed after
+   per-architecture parity" (next number, 0061) when 1 and 2 are settled. ADR 0002's purity note and ADR
+   0019/0021/0026/0047 need amending then, not before.
+
+## Current device-path matrix (at `b05ee991`, 2026-12-28)
+
+| Architecture (GGUF name) | CPU | HIP | wgpu | Vulkan today |
+|---|---|---|---|---|
+| `qwen4exp` (Qwen4-35B-A3B, Swift) | yes | yes (`model4.rs`) | yes | no |
+| `nemochonk` (Mistral 5 Nano) | yes | yes (offload) | no | matvec offload + MXFP4 expert store (`VkOffload`) |
+| `qwen35moe` | yes | yes (`model35.rs`) | yes | no |
+| `qwen3moe` | yes | yes (`moe.rs`) | yes | no |
+| `qwen2moe` | yes | yes (`moe.rs`) | yes | no |
+| `mixtral` (`llama` + experts) | yes | yes (`moe.rs`) | yes | no |
+| `qwen3` (dense) | yes | yes (`moe.rs`) | yes | no |
+| `qwen35` (dense, folded Bonsai) | yes | yes (`model35.rs`) | yes | yes (`VkBonsai`); non-folded dense not |
+| `gpt-oss` | yes | yes (`gptoss.rs`) | no | no |
+| `deepseek2` | yes | yes (`deepseek2.rs`) | no | no |
+| `deepseek32` | yes | yes (`deepseek2.rs`) | no | no |
+| `deepseek4` | yes | no | no | no |
+| `deepseek41` | yes | no | no | no |
+| `gemma4` | yes | yes (`gemma4.rs`) | no | no |
+| `nemotron_h_moe` | yes | yes (`nemotron.rs`, `mamba2.rs`) | no | no |
+| `lfm2moe` | yes | yes (`lfm2.rs`) | no | no |
+| `granitehybrid` | yes | yes (`granite.rs`) | no | no |
+| `bailingmoe3` | yes | yes (`bailing.rs`) | no | no |
+
+Model files present on this machine (`/var/lib/strata/Strata-data/models/`): `bonsai25/`, `nemochonk-nano-q4/`,
+`qwen4-35b-a3b/` (UD-Q4_K_M, UD-Q5_K_XL, UD-Q6_K). Real-file gates are possible for those three architectures
+only; every other item is synthetic-fixture + CPU-reference evidence (as the HIP evidence for most of them
+already is). The files of the older real models (Qwen3-30B, Swift, gpt-oss-20b, DeepSeek-Coder-V2-Lite, etc.) are
+gone and a download needs the user's go-ahead.
+
+## Shared foundation (built during item 1, reused by the rest)
+
+`strata-vulkan` already has the reusable device layer (`Vulkan`, buffers, pipelines, recorded `Recorder` command
+buffers, `HostBuffer`, timestamps, cooperative-matrix probe, push descriptors) and the two engine shapes: the
+Bonsai dense engine (`src/engine.rs`, `src/engine/mtp.rs`) and the NemoChonk offload/store (`src/offload.rs`,
+`src/experts.rs`, `src/plan.rs`). What the port still needs, built with the first item that needs it and then
+shared, not copied per family:
+
+- a per-architecture engine (or a common `VkSeq` engine) beside `VkBonsai`; the server side already shares the
+  request path (`device_seq.rs`, `DeviceSeq`), so `VulkanBackedEngine` in `strata-server/src/vulkan.rs` has to
+  become multi-architecture (today it refuses anything but folded dense `qwen35`);
+- upload/load paths for the GGUF kinds each family uses, with the existing tests and parity rules;
+- MoE router/expert kernels (dense matvec for decode, grouped/tiled for prompt chunks) and, where the model
+  does not fit, the expert store/placement/governor/host-LRU/CPU-pool machinery that today is HIP-only
+  (`expert_place.rs`, `host_cache.rs`, `cpu_pool.rs`, `vram_governor.rs`, ADR 0021/0056/0058);
+- KV formats and attention variants (`strata-vulkan` has f32/f16/int8/q4_0/k8v4, split-KV decode, coop-matrix
+  prompt attention, gated attention, sinks/window are still to add where a family needs them);
+- slots, prefix/snapshot reuse, verify windows/MTP, `/v1/vram`, device-loss handling (unload/reload, no CPU
+  fallback), and the CLI/server `--device vulkan` acceptance per architecture;
+- the shared tests: synthetic parity against the CPU engine (bit-exact where the CPU path is exact, tolerance
+  where the format itself is not), slot round trips, server request tests, speed measurement against the
+  current HIP numbers where a real file exists.
+
+Every item's gate: new tests written first, `cargo test -p strata-vulkan` plus the server device tests (one GPU
+job at a time), real-file checks where a file exists, docs updated, and `scripts/ci.sh` green before the item
+is closed. Speed is measured and recorded; a port that is correct but much slower than HIP stays open with the
+gap named.
+
+## Work items (one architecture each, in order)
+
+Status legend: `queued` — not started; `in progress` — current; `done` — gate passed.
+
+| # | Item | Architecture | Reference on HIP / wgpu | Evidence on this machine | Status |
+|---|---|---|---|---|---|
+| 1 | `Vulkan-Qwen4` | `qwen4exp` (Qwen4-35B-A3B, Swift, Qwen3.8) | HIP `model4.rs` (5.1k lines), `expert_path`/`host_cache`/`cpu_pool`; wgpu `engine4.rs`/`layer4.rs`/`hc.rs`/`qsa.rs`/`ple.rs`/`delta.rs`/`gattn.rs` | real files UD-Q4_K_M, UD-Q5_K_XL, UD-Q6_K; CPU parity and HIP speed numbers exist | queued |
+| 2 | `Vulkan-Nemochonk` | `nemochonk` | Vulkan `VkOffload` + `experts.rs`; HIP path to retire | real UD-Q4_K_XL file; freshbench HIP/Vulkan results exist | queued |
+| 3 | `Vulkan-Qwen35Moe` | `qwen35moe` | HIP `model35.rs`; wgpu `engine35.rs`/`layer35.rs`/`delta.rs`/`gattn.rs` | synthetic; real file gone | queued |
+| 4 | `Vulkan-Qwen3Moe` | `qwen3moe` | HIP `moe.rs`; wgpu `engine.rs`/`layer.rs`/`moe_layer.rs` | synthetic; real file gone | queued |
+| 5 | `Vulkan-Qwen2Moe` | `qwen2moe` | HIP `moe.rs`, wgpu `engine.rs` (QKV biases, shared expert) | synthetic; real file gone | queued |
+| 6 | `Vulkan-Mixtral` | `mixtral` | HIP `moe.rs`, wgpu `engine.rs` (NORM rope, biased/renormalised experts) | synthetic; real file gone | queued |
+| 7 | `Vulkan-Qwen3Dense` | `qwen3` (dense) | HIP `moe.rs` one-expert path; wgpu dense `engine.rs` | synthetic; real file gone | queued |
+| 8 | `Vulkan-Qwen35Dense` | `qwen35` (non-folded dense) | HIP `model35.rs`; generalise `VkBonsai` (Hadamard on/off, all kinds) | synthetic; Bonsai real files stay the gate | queued |
+| 9 | `Vulkan-GptOss` | `gpt-oss` | HIP `gptoss.rs` (sink attention, window, biased router/experts, swiglu_oai, MXFP4) | synthetic; real file gone | queued |
+| 10 | `Vulkan-Deepseek2` | `deepseek2` | HIP `deepseek2.rs`, `mla.rs` (MLA, grouped routing, shared expert, YaRN) | synthetic; real file gone | queued |
+| 11 | `Vulkan-Deepseek32` | `deepseek32` | HIP `deepseek2.rs` + `qsa_plan.rs` (lightning indexer) | synthetic; real file gone | queued |
+| 12 | `Vulkan-Gemma4` | `gemma4` | HIP `gemma4.rs` (sliding/full attention, GELU MLP, parallel routed branch) | synthetic; real file gone | queued |
+| 13 | `Vulkan-NemotronH` | `nemotron_h_moe` | HIP `nemotron.rs`, `mamba2.rs` | synthetic; real file gone | queued |
+| 14 | `Vulkan-Lfm2` | `lfm2moe` | HIP `lfm2.rs` | synthetic; real file gone | queued |
+| 15 | `Vulkan-Granite` | `granitehybrid` | HIP `granite.rs`, `mamba2.rs` | synthetic; real file gone | queued |
+| 16 | `Vulkan-Bailing` | `bailingmoe3` | HIP `bailing.rs` (KDA + MLA + MoE) | synthetic; real file gone | queued |
+| 17 | `Vulkan-Deepseek4` | `deepseek4` | CPU engine only today (`deepseek4.rs`); no device reference | synthetic; real file gone | queued |
+| 18 | `Vulkan-Deepseek41` | `deepseek41` | CPU engine only today (`deepseek41.rs`); no device reference | synthetic; real file gone | queued |
+| 19 | `Retire-HIP-and-wgpu` | all | delete after 1-18 pass; final cleanup item | full CI + real-file regression | queued |
+
+### Item notes
+
+**1. `Vulkan-Qwen4` (`qwen4exp`).** The biggest and the one that matters daily. Port the graph (hyper-connections
+with Sinkhorn, QSA indexer with radix/CPU-order selection, PLE streaming, gated attention and GDN, 512-expert
+MoE with shared expert, `fuse3`/Q8_0/K-quant expert kinds, in-file MTP block ignored as ADR 0049) and the
+storage machinery (expert placement, in-place `/v1/vram` resize, VRAM governor, host LRU cold-expert tier, CPU
+expert pool overlap) onto `strata-vulkan`. The real Qwen4 file is 40 GB+ against a 16 GB card, so the expert
+store/LRU is not optional. Gate: synthetic whole-model parity, real UD-Q5_K_XL parity (top-1 and error vs the
+pack's noise floor as the HIP evidence uses), slot save/restore, prefix reuse, server `--device vulkan` at 64k
+context under the 13.5 GB cap, and a speed record against HIP's ~83-86 tok/s decode and ~2,000 tok/s prefill
+(7 GB expert cache).
+
+**2. `Vulkan-Nemochonk`.** Already runs on Vulkan through `VkOffload` + the MXFP4 expert store under the CPU
+engine (`S27-R019/R020`, freshbench HIP vs Vulkan parity). Close the HIP version out of the server path, check
+`--device auto` / `--device vulkan` behaviour and slots/profile/save, fold any shared expert-store code into
+item 1's store instead of copying it, and record the Vulkan-only speed/reply parity.
+
+**3. `Vulkan-Qwen35Moe`.** Gated delta-net + attention + shared-expert MoE. The `VkBonsai` delta-net/attention
+kernels cover the mixer side; add the non-folded weights, router (softmax/top-k/normalisation) and shared-expert
+MoE, chunked prefill, slots (recurrent state) and MTP if the file carries one. wgpu `engine35.rs` is the
+structural reference; HIP gives the bit-exact orders.
+
+**4-8. The original five and dense families.** `strata-ip-gpu` (wgpu) already has device graphs for `qwen3moe`,
+`qwen2moe`, `mixtral`, `qwen35moe` and `qwen4exp`; use those layer layouts and tests as the behaviour reference
+and the HIP kernels/tests for exact arithmetic. `qwen3` is the dense one-expert form of `qwen3moe`; `qwen35`
+generalises `VkBonsai` from Hadamard-folded Bonsai to plain dense (non-folded) weights and the quant kinds it
+lacks.
+
+**9-18. HIP-only and CPU-only families.** For `gpt-oss`, `deepseek2/32`, `gemma4`, `nemotron_h_moe`, `lfm2moe`,
+`granitehybrid`, `bailingmoe3` the HIP fast-mode engines and their synthetic tests are the reference (S24,
+S27); port the kernels and engines, keep the same synthetic fixtures. `deepseek4` and `deepseek41` never had a
+device path (their HIP matvec offload was slower than the CPU engine and removed); they are Vulkan ports from
+the CPU engine's structure and give them a first device path where memory allows (both real packs are
+155/233 GB and absent here, so synthetic-only evidence, with the speed/memory question explicitly open). Add
+each family to `Arch` dispatch and to the Vulkan server engine as it lands; do not remove the HIP/wgpu
+implementations yet — they stay as the working fallbacks until item 19.
+
+**19. `Retire-HIP-and-wgpu`.** Only after items 1-18 have passed: delete `crates/strata-hip` (and its `hip`
+feature from `strata-server`/`strata-cli`, `scripts/ci.sh`/CI steps, `xtask hip-layout`, kernel tests and
+layout checks), delete `crates/strata-gpu` if decision 2 confirms (or keep it explicitly as a fallback), remove
+`--device hip|gpu` and their options, make `--device auto` try Vulkan then CPU (and the Vulkan offload for
+`nemochonk`), update config docs, `README.md`, `AGENTS.md`, `architecture.md`, ADRs 0002/0019/0021/0026/0047
+(amended or superseded), `ai-docs/README.md` indexes, and run full `scripts/ci.sh` plus real-file checks for
+Bonsai, Qwen4 and NemoChonk. Until then both old backends remain buildable and tested.
+
+## Not in this queue (unless the user adds them)
+
+- Replacing the Vulkan shader language (that is W0 decision 1 / a separate ADR and spike if rust-gpu is chosen).
+- New model downloads for the architectures whose files are gone.
+- Changing the CPU engine, the server API, or the `strata-reference` oracle.
+- Reviving the unbuilt proposals (HIP graphs, software PDL, Qwen4 expert split, etc.) — they belong to the old
+  backend and are not ported unless separately requested.
