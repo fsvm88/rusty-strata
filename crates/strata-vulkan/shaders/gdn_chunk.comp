@@ -1,0 +1,71 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// Chunk gated delta-net recurrence with pre-normalised q/k (`gdn_norm_rows.comp`): one warp per 8 state rows x 4
+// columns-per-lane (32 state values per lane), grid [n_v * 16, 1, 1]. The 128 state rows of a head are independent
+// once q/k are normalised, so the warps spread over the whole card and need no workgroup barriers; the column dot
+// products reduce over the four lanes of a row with subgroup shuffles. Push { n_k, n_v, T, eps, snap }.
+
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Pc { uint n_k; uint n_v; uint T; float eps; uint snap; } pc;
+layout(set = 0, binding = 0, std430) buffer BufS { float st[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufC { float conv[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufG { float gb[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufO { float outv[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufQk { float qk[]; };
+
+void main() {
+    const uint warp = gl_WorkGroupID.x;
+    const uint h = warp >> 4u;
+    const uint chunk = warp & 15u;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint row_local = lane >> 2u;
+    const uint sub = lane & 3u;
+    const uint row = chunk * 8u + row_local;
+    const uint col = sub * 32u;
+    const uint kd = pc.n_k * 128u;
+    const uint cstride = 2u * kd + pc.n_v * 128u;
+    const uint kh = h % pc.n_k;
+    const uint sb = h * 128u * 128u + row * 128u + col;
+    float s[32];
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+        s[i] = st[sb + i];
+    }
+    for (uint tok = 0u; tok < pc.T; ++tok) {
+        const uint cb = tok * cstride;
+        float decay = 0.0;
+        float beta = 0.0;
+        if (lane == 0u) {
+            decay = exp(gb[tok * 2u * pc.n_v + h]);
+            beta = gb[tok * 2u * pc.n_v + pc.n_v + h];
+        }
+        decay = subgroupShuffle(decay, 0u);
+        beta = subgroupShuffle(beta, 0u);
+        const uint qb = tok * 2u * kd + kh * 128u + col;
+        const uint kb = qb + kd;
+        const float vj = conv[cb + 2u * kd + h * 128u + row];
+        float skj = 0.0;
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+            s[i] *= decay;
+            skj += s[i] * qk[kb + i];
+        }
+        skj += subgroupShuffleXor(skj, 1u);
+        skj += subgroupShuffleXor(skj, 2u);
+        const float d = (vj - skj) * beta;
+        float o = 0.0;
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+            s[i] += qk[kb + i] * d;
+            o += s[i] * qk[qb + i];
+        }
+        o += subgroupShuffleXor(o, 1u);
+        o += subgroupShuffleXor(o, 2u);
+        if (sub == 0u) {
+            outv[(tok * pc.n_v + h) * 128u + row] = o;
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+        st[sb + i] = s[i];
+    }
+}

@@ -1,0 +1,38 @@
+#version 450
+
+// Token-parallel q/k L2 normalisation of the gated delta-net input for a prompt chunk: one 128-thread workgroup per
+// (k-head, token). conv [T][q (n_k*128) | k (n_k*128) | v (n_v*128)]; qk is [T][2][n_k*128], with the normalised q
+// and k vectors stored one after the other. The arithmetic matches `gdn.glsl`'s in-loop normalisation.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Pc { uint n_k; uint n_v; uint T; float eps; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufC { float conv[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufQk { float qk[]; };
+shared float red_q[128];
+shared float red_k[128];
+
+void main() {
+    const uint kh = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;
+    const uint j = gl_LocalInvocationID.x;
+    const uint kd = pc.n_k * 128u;
+    const uint cstride = 2u * kd + pc.n_v * 128u;
+    const uint cb = tok * cstride;
+    const float q_in = conv[cb + kh * 128u + j];
+    const float k_in = conv[cb + kd + kh * 128u + j];
+    red_q[j] = q_in * q_in;
+    red_k[j] = k_in * k_in;
+    barrier();
+    for (uint r = 64u; r > 0u; r >>= 1u) {
+        if (j < r) {
+            red_q[j] = red_q[j] + red_q[j + r];
+            red_k[j] = red_k[j] + red_k[j + r];
+        }
+        barrier();
+    }
+    const float tt = 0.08838834764831845;
+    const float sq = 1.0 / sqrt(red_q[0] / 128.0 + pc.eps / 128.0);
+    const float sk = 1.0 / sqrt(red_k[0] / 128.0 + pc.eps / 128.0);
+    const uint base = tok * 2u * kd;
+    qk[base + kh * 128u + j] = ((q_in * sq) * tt) * (1.0 / sqrt(128.0));
+    qk[base + kd + kh * 128u + j] = (k_in * sk) * tt;
+}

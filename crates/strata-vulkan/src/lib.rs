@@ -875,6 +875,109 @@ impl Vulkan {
         Ok(())
     }
 
+    /// Ensures the shared upload staging buffer holds at least `bytes` bytes. Must be called while no recorded
+    /// upload using the staging buffer is pending (it may reallocate it).
+    ///
+    /// # Errors
+    /// [`VkError`] when the mapped staging buffer cannot be allocated.
+    pub(crate) fn reserve_upload_staging(&self, bytes: u64) -> Result<(), VkError> {
+        let mut st = self.upload_stage.borrow_mut();
+        if st.as_ref().is_none_or(|b| b.buffer().size < bytes) {
+            let size = if bytes > (16 << 20) {
+                bytes.next_multiple_of(16 << 20)
+            } else {
+                bytes.max(1 << 20).next_power_of_two()
+            };
+            *st = None;
+            *st = Some(self.device_buffer_mapped(size)?);
+        }
+        Ok(())
+    }
+
+    /// As [`Vulkan::record_upload_many_padded`], but writes at a caller-chosen `offset` in the shared staging buffer
+    /// (after [`Vulkan::reserve_upload_staging`]) and returns the end offset. Batches at disjoint offsets can be
+    /// written by the host and submitted one after another without waiting for the earlier copies.
+    ///
+    /// # Errors
+    /// [`VkError`] when a range is out of bounds or misaligned, the staging buffer is too small, or an API call fails.
+    pub(crate) fn record_upload_many_padded_at(
+        &self,
+        rec: &mut Recorder,
+        offset: u64,
+        parts: &[(&Buffer, u64, &[u8], u64)],
+    ) -> Result<u64, VkError> {
+        if parts.is_empty() {
+            return Ok(offset);
+        }
+        let mut layout = Vec::with_capacity(parts.len());
+        let mut at = offset;
+        for &(dst, dst_off, data, dst_len) in parts {
+            if !dst_off.is_multiple_of(4)
+                || !dst_len.is_multiple_of(4)
+                || !offset.is_multiple_of(4)
+                || data.len() as u64 > dst_len
+            {
+                return Err(VkError::new(
+                    "upload_many_padded ranges must be word aligned and hold the data".into(),
+                ));
+            }
+            if dst_off + dst_len > dst.size {
+                return Err(VkError::new(format!(
+                    "upload_many_padded {dst_len} bytes at {dst_off} into a buffer of {}",
+                    dst.size
+                )));
+            }
+            layout.push((at, dst_len));
+            at = at
+                .checked_add(dst_len)
+                .ok_or_else(|| VkError::new("upload staging layout overflows".into()))?;
+        }
+        let mut st = self.upload_stage.borrow_mut();
+        let stage = st
+            .as_mut()
+            .ok_or_else(|| VkError::new("upload staging buffer missing".into()))?;
+        if at > stage.buf.size {
+            return Err(VkError::new(
+                "upload staging buffer is smaller than the requested offset".into(),
+            ));
+        }
+        let base = stage.ptr as usize;
+        let stage_size = stage.buf.size as usize;
+        use rayon::prelude::*;
+        layout.par_iter().zip(parts.par_iter()).try_for_each(
+            |((off, dst_len), &(_, _, data, _))| -> Result<(), VkError> {
+                let start = *off as usize;
+                let end = start
+                    .checked_add(*dst_len as usize)
+                    .filter(|&e| e <= stage_size)
+                    .ok_or_else(|| VkError::new("upload part leaves the staging buffer".into()))?;
+                let n = data.len();
+                if n as u64 > *dst_len {
+                    return Err(VkError::new("upload data larger than its part".into()));
+                }
+                // SAFETY: the layout ranges are disjoint (each starts at the sum of the previous lengths) and within the
+                // mapped staging buffer (`end <= stage_size`); only this job writes `dst`, and the jobs finish before the
+                // function returns.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((base + start) as *mut u8, end - start)
+                };
+                dst[..n].copy_from_slice(data);
+                dst[n..].fill(0);
+                Ok(())
+            },
+        )?;
+        for ((off, dst_len), &(dst, dst_off, _, _)) in layout.iter().zip(parts) {
+            self.copy_range(
+                rec,
+                Bind::range(stage.buffer(), *off, *dst_len),
+                Bind::range(dst, dst_off, *dst_len),
+                *dst_len,
+            );
+        }
+        self.barrier(rec);
+        Ok(at)
+    }
+
     /// As [`Vulkan::upload_many_padded`], but writes the staging data and records only the copies and the barrier into
     /// `rec`; the caller submits and waits for it before using the destination buffers. The shared upload staging must
     /// not be written by another upload until `rec` has been submitted and waited for.
