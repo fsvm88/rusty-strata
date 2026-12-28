@@ -881,6 +881,8 @@ pub struct Qwen4Vk<'a> {
     cpu_experts: usize,
     cpu_layers: Vec<Option<CpuLayer<'a>>>,
     cpu_stats: CpuPoolStats,
+    /// QSA cell selections dispatched so far (decode and chunk rows past the indexer's dense width).
+    qsa_selections: AtomicU64,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
     vk: Vulkan,
 }
@@ -1892,6 +1894,7 @@ impl<'a> Qwen4Vk<'a> {
             cpu_experts: 0,
             cpu_layers: (0..n_layer).map(|_| None).collect::<Vec<_>>(),
             cpu_stats: CpuPoolStats::new(),
+            qsa_selections: AtomicU64::new(0),
             vk,
         };
         if let Some(prof) = profile {
@@ -1972,6 +1975,12 @@ impl<'a> Qwen4Vk<'a> {
     #[must_use]
     pub fn cpu_pool_counts(&self) -> CpuPoolCounts {
         self.cpu_stats.snapshot()
+    }
+
+    /// QSA cell selections dispatched so far (per token per sparse attention layer past the dense width).
+    #[must_use]
+    pub fn qsa_selections(&self) -> u64 {
+        self.qsa_selections.load(Ordering::Relaxed)
     }
 
     /// Current position in the sequence.
@@ -5018,6 +5027,7 @@ impl<'a> Qwen4Vk<'a> {
             &push,
             [1, 1, 1],
         )?;
+        self.qsa_selections.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
 

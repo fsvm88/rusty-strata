@@ -37,16 +37,23 @@ below was written before the port; the current state is in this block and in `vu
   drafts, MTP residual streams and CPU draft head, lazy open, `Probe::Absent`, context-full mapping, KV usage with
   indexer keys and accurate per-key option refusals (`tests/vulkan_qwen4.rs`, `tests/device_select.rs`).
 - **Real UD-Q5_K_XL measurements (RX 9070 XT, 6 GiB profile placement, f32 KV, host cache):** 2-token decode top-1
-  2/2, relative 4.8e-2 / 8.0e-2, 64-70 ms/token (~15 tok/s, profile `q5xl-profile.bin`; ~70-80 ms with 10 GiB and
-  `q5xl-learned.bin` before the later upload changes); 8-token prefill cold 252 ms (751 expert misses, 1.7 GiB
-  read) and warm 75 ms = 106 tok/s with 0 misses. The real-file gate still checks 2 teacher-forced tokens;
-  longer teacher-forced runs drift to the noise floor (top-1 can flip at 5 tokens, as CPU vs llama.cpp does).
+  2/2, relative 4.8e-2 / 8.0e-2, 64-70 ms/token (~14-15 tok/s, profile `q5xl-profile.bin`; ~70-80 ms with 10 GiB
+  and `q5xl-learned.bin` before the later upload changes); 8-token prefill cold 281 ms (782 misses, 1.7 GiB read)
+  and warm 80 ms = 99.5 tok/s with 0 misses. The real-file gate still checks 2 teacher-forced tokens; longer
+  teacher-forced runs drift to the noise floor (top-1 can flip at 5 tokens, as CPU vs llama.cpp does).
+  Five teacher-forced tokens `[760, 6511, 314, 9338, 369]` (the HIP parity prompt): relative 2.3e-2, 5.0e-2, 3.4e-2,
+  5.6e-2, 6.5e-2, top-1 4/5 (one near-tie) and all under the 1e-1 check. A 2,060-token prompt past the 2,051-cell
+  dense width (`qwen4_real_long_prefill`, cold, 6 GiB profile): 27.9 s (73.8 tok/s), 33,322 misses / 74.8 GiB read,
+  90 QSA selections (9 tokens x 10 sparse layers), final logits relative 7.5e-2 and top-1 equal to CPU (CPU batch
+  145.7 s). Opening the same file with context 65,536 and a 6 GiB cache holds 12,637,865,792 device bytes
+  (12.64 GB, under the 13.5 GB cap); a 2,060-token prompt at that context with q4 KV and an 8 GiB cache held
+  12,447,139,648 device bytes and prefill 70.2 tok/s. The full 65,536-token prompt is a separate long run.
 - **Open before item 1 can close (honest list):** speed is well below HIP (decode ~14 tok/s against 40-60; cold
-  prefill ~9 tok/s against ~289 at 4k warm): every layer synchronises for the router readback, experts are uploaded
-  through a host staging copy on demand, and the CPU pool is not overlapped and measured slightly slower; f32 KV at
-  64k still takes ~3.1 GiB and no real 64k prompt has been run; no paged/ring KV; QSA sparse attention is a single
-  cell-list decode row loop in chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows
-  (~180 MiB); full `scripts/ci.sh` has not been run for item 1 yet.
+  prefill ~28 tok/s on 8 tokens against ~289 at 4k warm; 73.8 tok/s on 2,060 tokens): every layer synchronises for
+  the router readback, experts are uploaded through a host staging copy on demand, and the CPU pool is not
+  overlapped and measured slightly slower; no paged/ring KV; QSA sparse attention is a single cell-list decode loop
+  per row in chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows (~180 MiB); full
+  `scripts/ci.sh` has not been run for item 1 yet.
 
 ## Inventory (original, 2026-12-28)
 
