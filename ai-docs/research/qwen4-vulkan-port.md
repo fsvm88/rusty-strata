@@ -23,10 +23,30 @@ below was written before the port; the current state is in this block and in `vu
   the rest and the shared expert; the CPU weighted sum is uploaded into the first CPU slot with weight 1 and the
   other CPU slots are zeroed, so the result is deterministic and the CPU experts are still counted as routed uses.
   Layer/routed/taken/time counters (`CpuPoolCounts`) are exposed on the engine and server. Prompt chunks stay on the
-  device. Measured on UD-Q5_K_XL (6 GiB profile, f32 KV): ~70 ms/token without the pool vs ~73-76 ms with k = 1-2
-  and 74/97 ms with k = 3 (one run each), i.e. the pool is slightly slower here: Vulkan reads experts from the
-  mapped GGUF through a CPU staging copy, not PCIe DMA, and the CPU work is not overlapped with the device; kept as
-  an option (server default parity with HIP) with the slowdown recorded.
+  device. Measured before the decode speed pass: ~70 ms/token without the pool vs ~73-76 ms with k = 1-2; after the
+  pass (8 GiB cache, f32 KV) k = 2 measured 55.7 ms/token against 35.9 ms pool-off, i.e. the pool is slower here:
+  the host `strata-engine` matvecs cost more than the parallel device upload they replace, and the pool is still
+  synchronous; kept as an option (server default parity with HIP) with the slowdown recorded.
+- **Decode/prefill speed pass (2026-12-28):**
+  - Expert uploads are written in parallel across the staging buffer (the single-threaded mapping copy was the
+    decode bottleneck), the staging buffer prefers card-local host-visible memory (`device_buffer_mapped`), and the
+    decode upload copies are recorded into the layer's own recorder instead of a separate submit/wait; the chunk
+    path does the same.
+  - Decode splits MoE into a first submission (shared + already-resident routed experts) that runs while the host
+    stages this layer's missing experts, then the missing-expert compute + combine; the overlap hides part of the
+    staging.
+  - Decode router logits write into a mapped readback buffer (no per-layer copy submission), the RoPE table, PLE
+    embedding and QSA query table are uploaded once per token (previously per layer), and profile preload batches
+    its ranked experts per layer (`open` ~1.7-2.3 s).
+  - Measured on UD-Q5_K_XL (profile `q5xl-profile.bin`, f32 KV, 5 teacher-forced decode tokens): 6 GiB cache
+    71.9 ms/token (13.9 tok/s) before -> **38.2 ms/token (26.2 tok/s)**; 8 GiB cache **35.9 ms/token
+    (27.8 tok/s)**. 8-token prefill cold 280.6 ms (28.5 tok/s) -> **170.6 ms (46.9 tok/s)**, warm 80.4 -> 76.8 ms
+    (104.1 tok/s). 2,060-token long prefill 27.9 s (73.8 tok/s) -> **23.66 s (87.1 tok/s)**, final logits relative
+    7.509e-2, top-1 equal to CPU; the full 65,536-token run was not repeated after this pass (earlier run:
+    1,116.9 s, 58.7 tok/s).
+  - Tried and removed: `VK_EXT_external_memory_host` for zero-copy reads of non-resident experts straight from the
+    GGUF mapping. RADV imports anonymous memory but refuses file-backed mmaps (`ERROR_INVALID_EXTERNAL_HANDLE`,
+    both read-only and copy/shared maps), so the zero-copy path falls back to copies; not kept.
 - **KV cache:** all five formats (`--kv f32|f16|int8|q4_0|k8v4`): f16 uses `rope_neox_f16`/`copy_rows_f16` plus
   rust-gpu `attention_f16` kernels; int8/q4/k8v4 use the f32 rope into scratch then the generic `qwen4_kv_store_i8`/
   `qwen4_kv_store_q4` kernels with per-(cell, KV head) scales and rust-gpu `attention_quant` decode/cell kernels
@@ -51,13 +71,14 @@ below was written before the port; the current state is in this block and in `vu
   f32 KV, context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`): 1,116.9 s = 58.7 tok/s, 1,228,001 expert misses
   (2.77 TB read), 634,850 QSA cell selections (10 sparse layers x tokens past the 2,051-cell dense width), KV
   2,960 MiB, peak device bytes 12,637,865,792 (12.64 GB, under the 13.5 GB cap), finite logits.
-- **Open before item 1 can close (honest list):** speed is well below HIP (decode ~14 tok/s against 40-60; cold
-  prefill ~28 tok/s on 8 tokens against ~289 at 4k warm; 73.8 tok/s on 2,060 tokens; 58.7 tok/s on the 64k prompt):
-  every layer synchronises for the router readback, experts are uploaded through a host staging copy on demand, and
-  the CPU pool is not overlapped and measured slightly slower; no paged/ring KV; QSA sparse attention is a single
-  cell-list decode loop per row in chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows
-  (~180 MiB). Full `scripts/ci.sh` passed on 2026-12-28 (566 s: 2,787 default + 1,051 device tests, 760 of 780
-  requirements covered). The speed gap against HIP is the remaining item-1 gate.
+- **Open before item 1 can close (honest list):** speed is still below HIP (decode ~26-28 tok/s against 83-86 in
+  the parity harness; cold prefill 46.9 tok/s on 8 tokens / 87.1 tok/s on 2,060 tokens against ~2,000). The
+  remaining decode time is ~18-20 ms of per-layer device compute (one router readback wait and submit per layer)
+  plus ~10-19 ms of parallel host staging, partly overlapped with resident/shared expert compute; the CPU pool is
+  slower and not overlapped; no paged/ring KV; QSA sparse attention is a single cell-list decode loop per row in
+  chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows (~180 MiB). Full `scripts/ci.sh` passed
+  after the speed pass on 2026-12-28 (506 s: 2,788 default + 1,051 device tests, 760 of 780 requirements covered).
+  The speed gap against HIP is the remaining item-1 gate.
 
 ## Inventory (original, 2026-12-28)
 

@@ -800,7 +800,7 @@ impl Vulkan {
                 *st = None;
             }
             if st.is_none() {
-                *st = Some(self.host_buffer_mapped(need.next_power_of_two())?);
+                *st = Some(self.device_buffer_mapped(need.next_power_of_two())?);
             }
         }
         let mut st = self.upload_stage.borrow_mut();
@@ -826,13 +826,17 @@ impl Vulkan {
         Ok(())
     }
 
-    /// Copies several byte slices into device-local buffers like [`Vulkan::upload_many`], but each part writes its
-    /// source bytes and zero-fills the rest of `dst_len` in the staging buffer (for padded quant blocks). Destination
-    /// offsets and lengths must be multiples of 4; a slice may be shorter than `dst_len`.
+    /// As [`Vulkan::upload_many_padded`], but writes the staging data and records only the copies and the barrier into
+    /// `rec`; the caller submits and waits for it before using the destination buffers. The shared upload staging must
+    /// not be written by another upload until `rec` has been submitted and waited for.
     ///
     /// # Errors
     /// [`VkError`] when a range is out of bounds or misaligned, or an API call fails.
-    pub fn upload_many_padded(&self, parts: &[(&Buffer, u64, &[u8], u64)]) -> Result<(), VkError> {
+    pub(crate) fn record_upload_many_padded(
+        &self,
+        rec: &mut Recorder,
+        parts: &[(&Buffer, u64, &[u8], u64)],
+    ) -> Result<(), VkError> {
         if parts.is_empty() {
             return Ok(());
         }
@@ -863,39 +867,67 @@ impl Vulkan {
                 *st = None;
             }
             if st.is_none() {
-                *st = Some(self.host_buffer_mapped(need.next_power_of_two())?);
+                *st = Some(self.device_buffer_mapped(need.next_power_of_two())?);
             }
         }
         let mut st = self.upload_stage.borrow_mut();
         let stage = st
             .as_mut()
             .ok_or_else(|| VkError::new("upload staging buffer missing".into()))?;
-        let zeros = [0u8; 16];
-        for ((off, dst_len), &(_, _, data, _)) in layout.iter().zip(parts) {
-            stage.write(*off as usize, data)?;
-            let mut pad = (*dst_len - data.len() as u64) as usize;
-            let mut at = *off as usize + data.len();
-            while pad > 0 {
-                let n = pad.min(zeros.len());
-                stage.write(at, &zeros[..n])?;
-                at += n;
-                pad -= n;
-            }
-        }
-        let mut rec = self.record()?;
+        // The parts are disjoint ranges of the staging mapping: write them in parallel (the expert uploads are
+        // hundreds of MiB per token, and a single-threaded copy is a measured decode bottleneck).
+        let base = stage.ptr as usize;
+        let stage_size = stage.buf.size as usize;
+        use rayon::prelude::*;
+        layout.par_iter().zip(parts.par_iter()).try_for_each(
+            |((off, dst_len), &(_, _, data, _))| -> Result<(), VkError> {
+                let start = *off as usize;
+                let end = start
+                    .checked_add(*dst_len as usize)
+                    .filter(|&e| e <= stage_size)
+                    .ok_or_else(|| VkError::new("upload part leaves the staging buffer".into()))?;
+                let n = data.len();
+                if n as u64 > *dst_len {
+                    return Err(VkError::new("upload data larger than its part".into()));
+                }
+                // SAFETY: the layout ranges are disjoint (each starts at the sum of the previous lengths) and within the
+                // mapped staging buffer (`end <= stage_size`); only this job writes `dst`, and the jobs finish before the
+                // function returns.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((base + start) as *mut u8, end - start)
+                };
+                dst[..n].copy_from_slice(data);
+                dst[n..].fill(0);
+                Ok(())
+            },
+        )?;
         for ((off, dst_len), &(dst, dst_off, _, _)) in layout.iter().zip(parts) {
             self.copy_range(
-                &mut rec,
+                rec,
                 Bind::range(stage.buffer(), *off, *dst_len),
                 Bind::range(dst, dst_off, *dst_len),
                 *dst_len,
             );
         }
-        self.barrier(&mut rec);
-        self.finish(&rec)?;
-        self.submit(&rec)?;
-        self.free_recorder(rec);
+        self.barrier(rec);
         Ok(())
+    }
+
+    /// Copies several byte slices into device-local buffers like [`Vulkan::upload_many`], but each part writes its
+    /// source bytes and zero-fills the rest of `dst_len` in the staging buffer (for padded quant blocks). Destination
+    /// offsets and lengths must be multiples of 4; a slice may be shorter than `dst_len`.
+    ///
+    /// # Errors
+    /// [`VkError`] when a range is out of bounds or misaligned, or an API call fails.
+    pub fn upload_many_padded(&self, parts: &[(&Buffer, u64, &[u8], u64)]) -> Result<(), VkError> {
+        let mut rec = self.record()?;
+        if let Err(e) = self.record_upload_many_padded(&mut rec, parts) {
+            self.free_recorder(rec);
+            return Err(e);
+        }
+        let done = self.finish(&rec).and_then(|()| self.submit(&rec));
+        self.free_recorder(rec);
+        done
     }
 
     /// Reads `size` bytes from the start of the device-local buffer `src` through a host-visible staging buffer.

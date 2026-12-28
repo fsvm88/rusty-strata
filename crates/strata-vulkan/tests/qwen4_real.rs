@@ -122,13 +122,32 @@ fn qwen4_real_matches_cpu() {
         }
         return;
     }
+    let speed_only = std::env::var_os("STRATA_QWEN4_SPEED_ONLY").is_some();
+    let mut total_vk = std::time::Duration::ZERO;
     for (t, &tok) in tokens.iter().enumerate() {
+        if speed_only {
+            let t1 = std::time::Instant::now();
+            let got = vk.step(tok).expect("vulkan step");
+            let t_vk = t1.elapsed();
+            total_vk += t_vk;
+            let stats = vk.take_expert_stats();
+            eprintln!(
+                "token {t} ({tok}): vk {t_vk:?} ({:.1} tok/s); hits {} misses {} MiB {}",
+                (t + 1) as f64 / total_vk.as_secs_f64(),
+                stats.hits,
+                stats.misses,
+                stats.read_bytes >> 20
+            );
+            assert!(got.iter().all(|v| v.is_finite()));
+            continue;
+        }
         let t0 = std::time::Instant::now();
         let want = cpu.forward(&mut st, tok, None).expect("cpu forward");
         let t_cpu = t0.elapsed();
         let t1 = std::time::Instant::now();
         let got = vk.step(tok).expect("vulkan step");
         let t_vk = t1.elapsed();
+        total_vk += t_vk;
         let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
         let rel = got.iter().zip(&want).fold(0f64, |m, (a, b)| {
             m.max(f64::from((a - b).abs()) / f64::from(scale))
@@ -154,6 +173,14 @@ fn qwen4_real_matches_cpu() {
         );
         assert!(got.iter().all(|v| v.is_finite()));
         assert!(rel < 1e-1, "token {t}: relative error {rel:.3e}");
+    }
+    if speed_only && !tokens.is_empty() {
+        eprintln!(
+            "decode speed: {} tokens in {total_vk:?} = {:.2} tok/s ({:.1} ms/token)",
+            tokens.len(),
+            tokens.len() as f64 / total_vk.as_secs_f64(),
+            total_vk.as_secs_f64() * 1e3 / tokens.len() as f64
+        );
     }
 }
 
