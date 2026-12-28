@@ -206,6 +206,7 @@ pub struct DeviceRequest<'a> {
     /// `device.kv_resident`: the KV residency window in cells (S07-R005), else `None` for the full cache.
     pub kv_resident: Option<usize>,
     /// `device.expert_adapt_every`: device tokens between two adaptive expert-tier passes (S08-R013), else `None`.
+    /// Implemented for HIP and, as a slot-pool pass, for `qwen4exp` on Vulkan.
     pub expert_adapt_every: Option<u64>,
     /// `device.expert_adapt_max_swaps`: swaps per layer and pass (S08-R013), else the engine's default.
     pub expert_adapt_max_swaps: Option<u64>,
@@ -635,28 +636,28 @@ fn vulkan_attempt(
             ));
         }
     }
-    if req.expert_profile_save.is_some() {
+    if !qwen4 && req.expert_profile_save.is_some() {
         return Err(refuse(
             "device.expert_profile_save",
-            "saving a learned routing profile needs the HIP engine (S08-R013)",
+            "only qwen4exp keeps a learned routing profile on Vulkan (S08-R013)",
         ));
     }
-    if req.expert_profile_save_every.is_some() {
+    if !qwen4 && req.expert_profile_save_every.is_some() {
         return Err(refuse(
             "device.expert_profile_save_every",
-            "periodic profile saves need the HIP engine (S08-R013)",
+            "only qwen4exp saves a learned routing profile on Vulkan (S08-R013)",
         ));
     }
-    if req.expert_adapt_every.is_some() {
+    if !qwen4 && req.expert_adapt_every.is_some() {
         return Err(refuse(
             "device.expert_adapt_every",
-            "the adaptive expert tier needs the HIP engine (S08-R013)",
+            "only qwen4exp has the adaptive expert tier on Vulkan (S08-R013)",
         ));
     }
-    if req.expert_adapt_max_swaps.is_some() {
+    if !qwen4 && req.expert_adapt_max_swaps.is_some() {
         return Err(refuse(
             "device.expert_adapt_max_swaps",
-            "the adaptive expert tier needs the HIP engine (S08-R013)",
+            "only qwen4exp has the adaptive expert tier on Vulkan (S08-R013)",
         ));
     }
     if req.expert_segment_mib.is_some() {
@@ -698,6 +699,14 @@ fn vulkan_attempt(
         } else {
             crate::vulkan::VulkanBackedEngine::open
         };
+        let profile_save_every = if qwen4 {
+            profile_save_interval(
+                req.expert_profile_save_every,
+                req.expert_profile_save.is_some(),
+            )?
+        } else {
+            None
+        };
         let engine = open(
             req.path,
             req.name,
@@ -721,6 +730,10 @@ fn vulkan_attempt(
                 vram_governor: req.vram_governor.unwrap_or(false),
                 mtp_path: req.mtp_path.map(Path::to_path_buf),
                 mtp_draft_vocab: req.mtp_draft_vocab.map(Path::to_path_buf),
+                expert_adapt_every: req.expert_adapt_every,
+                expert_adapt_max_swaps: req.expert_adapt_max_swaps.unwrap_or(32) as usize,
+                expert_profile_save: req.expert_profile_save.map(Path::to_path_buf),
+                expert_profile_save_every: profile_save_every,
             },
             req.before_load,
         )?;

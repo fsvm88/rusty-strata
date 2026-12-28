@@ -364,3 +364,68 @@ fn qwen4exp_vulkan_f16_kv_matches_the_cpu_engine_tokens() {
         );
     }
 }
+
+#[test]
+fn qwen4exp_vulkan_route_counts_adaptive_pass_and_profile_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen4(dir.path());
+    let profile_path = dir.path().join("learned.strp");
+    let options = VulkanOptions {
+        expert_cache_mib: Some(2),
+        expert_adapt_every: Some(1),
+        expert_adapt_max_swaps: 8,
+        expert_profile_save: Some(profile_path.clone()),
+        ..VulkanOptions::default()
+    };
+    let vk = VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap();
+    let req = request_greedy(PROMPT.to_vec(), 4);
+    let run = || {
+        let mut out = Vec::new();
+        let st = vk
+            .generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
+            .expect("generate");
+        (out, st)
+    };
+    let (a, _s1) = run();
+    let counts = vk.expert_counts();
+    assert_eq!(counts.len(), 4);
+    assert_eq!(counts[0].len(), 8);
+    let total: u64 = counts.iter().flatten().sum();
+    assert!(total > 0, "no routed expert uses were counted");
+    // The next request starts with an adaptive pass (the counts are already due) and keeps the same text.
+    let (b, _s2) = run();
+    assert_eq!(a, b, "adaptive pass changed the reply");
+    let folded_total: u64 = vk.expert_counts().iter().flatten().sum();
+    eprintln!(
+        "expert counts total {total} -> {folded_total}, adaptive swaps {}",
+        vk.expert_swaps_total()
+    );
+    // Unload folds the counters and writes the learned profile and lifetime counts.
+    assert!(vk.unload());
+    let bytes = std::fs::read(&profile_path).expect("profile written on unload");
+    let profile = strata_engine::expert_plan::Profile::from_bytes(&bytes).expect("valid profile");
+    assert_eq!((profile.n_layers, profile.n_expert), (4, 8));
+    assert!(!profile.ranked.is_empty());
+    let mut counts_file = profile_path.as_os_str().to_owned();
+    counts_file.push(".counts");
+    let cbytes = std::fs::read(&counts_file).expect("counts written on unload");
+    let (l, e, lifetime) =
+        strata_engine::expert_plan::counts_from_bytes(&cbytes).expect("valid counts");
+    assert_eq!((l, e), (4, 8));
+    assert!(
+        lifetime.iter().sum::<u64>() > total,
+        "lifetime counts include both requests: {} > {total} (decayed current {folded_total})",
+        lifetime.iter().sum::<u64>()
+    );
+    // A fresh engine seeds its lifetime totals from the counts file.
+    let options = VulkanOptions {
+        expert_cache_mib: Some(2),
+        expert_profile_save: Some(profile_path),
+        ..VulkanOptions::default()
+    };
+    let vk2 = VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap();
+    let mut out2 = Vec::new();
+    vk2.generate(&req, &AtomicBool::new(false), &mut |t| out2.push(t))
+        .expect("generate");
+    assert_eq!(out2, a);
+}

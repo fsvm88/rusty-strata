@@ -357,12 +357,14 @@ pub struct DeviceCfg {
     /// cells in host-visible memory. Unset (the default) is the full cache.
     pub kv_resident: Option<usize>,
     /// The adaptive expert tier (S08-R013): tokens the device steps between two passes that swap hot non-resident
-    /// experts for cold resident ones. Unset (the default) is off; needs `expert_cache_mib`. Checked between requests.
+    /// experts for cold resident ones. Unset (the default) is off. On Vulkan `qwen4exp` the pass loads the hottest
+    /// non-resident experts into the slot pool from the decayed route counts. Checked between requests.
     pub expert_adapt_every: Option<u64>,
     /// Swaps per device layer and pass (S08-R013). Unset is 32 on HIP. Used only with `expert_adapt_every`.
     pub expert_adapt_max_swaps: Option<u64>,
     /// File the learned routing profile is saved to (`expert_profile_save`, S08-R013) when the model unloads or the
-    /// engine is dropped; read back as an `expert_plan::Profile`. Needs `expert_cache_mib`. Unset: nothing is saved.
+    /// engine is dropped; read back as an `expert_plan::Profile`. On Vulkan `qwen4exp` it also writes `.counts` lifetime
+    /// totals that a later load seeds from. Unset: nothing is saved.
     /// On HIP it also writes `<path>.counts`, the never-decayed route totals, which the next start seeds its placement
     /// from (blended over `expert_profile`). Keep `expert_profile` on the pack's file and save to another path: the
     /// saved profile ranks the adaptive pass's decayed counts, which placed worse than the pack in replay.

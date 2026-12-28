@@ -53,6 +53,14 @@ pub struct VulkanOptions {
     pub mtp_path: Option<std::path::PathBuf>,
     /// `--mtp-draft-vocab`: the draft head's token subset.
     pub mtp_draft_vocab: Option<std::path::PathBuf>,
+    /// `device.expert_adapt_every`: device tokens between adaptive expert passes.
+    pub expert_adapt_every: Option<u64>,
+    /// Swaps per adaptive pass (0 uses the default 32).
+    pub expert_adapt_max_swaps: usize,
+    /// `device.expert_profile_save`: where the learned routing profile is written.
+    pub expert_profile_save: Option<std::path::PathBuf>,
+    /// Time between periodic profile saves.
+    pub expert_profile_save_every: Option<std::time::Duration>,
 }
 
 /// The loaded native Vulkan model.
@@ -228,6 +236,30 @@ impl VulkanModel {
             Self::Qwen4(e) => Some(e.take_expert_stats()),
         }
     }
+    fn n_expert(&self) -> usize {
+        match self {
+            Self::Bonsai(_) => 0,
+            Self::Qwen4(e) => e.n_expert(),
+        }
+    }
+    fn expert_slots(&self) -> usize {
+        match self {
+            Self::Bonsai(_) => 0,
+            Self::Qwen4(e) => e.expert_slots(),
+        }
+    }
+    fn take_route_counts(&self) -> Option<Vec<u64>> {
+        match self {
+            Self::Bonsai(_) => None,
+            Self::Qwen4(e) => Some(e.take_route_counts()),
+        }
+    }
+    fn adapt_from_counts(&self, counts: &[u64], max_swaps: usize) -> Result<usize, VkError> {
+        match self {
+            Self::Bonsai(_) => Ok(0),
+            Self::Qwen4(e) => e.adapt_from_counts(counts, max_swaps),
+        }
+    }
 }
 
 /// The live sequence: the engine and the token history it holds (the engine keeps only positions).
@@ -237,6 +269,33 @@ struct Live {
     failed: bool,
     /// The history length at the last device rollback point ([`DeviceSeq::device_mark`]).
     mark_len: std::cell::Cell<usize>,
+}
+
+/// Learned route totals per `(layer, expert)`, layer-major (`RouteTotals` of the HIP tier, S08-R013).
+#[derive(Debug, Clone, Default)]
+struct RouteTotals {
+    n_layers: usize,
+    n_expert: usize,
+    slots: u64,
+    /// Decayed at each adaptive pass; the adaptive pass and the profile rank these.
+    counts: Vec<u64>,
+    /// Never-decayed totals written beside the profile for a later run.
+    lifetime: Vec<u64>,
+}
+
+const DEFAULT_ADAPT_SWAPS: usize = 32;
+const ADAPT_DECAY_NUM: u64 = 7;
+const ADAPT_DECAY_DEN: u64 = 8;
+
+fn decayed(count: u64) -> u64 {
+    let (whole, rest) = (count / ADAPT_DECAY_DEN, count % ADAPT_DECAY_DEN);
+    whole * ADAPT_DECAY_NUM + rest * ADAPT_DECAY_NUM / ADAPT_DECAY_DEN
+}
+
+fn counts_path(profile_save: &Path) -> std::path::PathBuf {
+    let mut p = profile_save.as_os_str().to_owned();
+    p.push(".counts");
+    std::path::PathBuf::from(p)
 }
 
 /// A model on the Vulkan device behind the server's `Engine` trait.
@@ -267,6 +326,10 @@ pub struct VulkanBackedEngine {
     mtp: Option<&'static GgufSet>,
     mtp_draft_ids: Option<Vec<u32>>,
     mtp_model: Mutex<Option<Arc<Qwen4Exp<'static>>>>,
+    routes: Mutex<RouteTotals>,
+    adapt_tokens: AtomicU64,
+    last_profile_save: Mutex<Instant>,
+    expert_swaps: AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -385,6 +448,10 @@ impl VulkanBackedEngine {
             mtp,
             mtp_draft_ids,
             mtp_model: Mutex::new(None),
+            routes: Mutex::new(RouteTotals::default()),
+            adapt_tokens: AtomicU64::new(0),
+            last_profile_save: Mutex::new(Instant::now()),
+            expert_swaps: AtomicU64::new(0),
         };
         if lazy {
             return Ok(engine);
@@ -477,6 +544,47 @@ impl VulkanBackedEngine {
                 strata_engine::mtp::MtpDrafter::load(source, &model)
                     .map_err(|e| Refusal::Unsupported(e.to_string()))?;
             }
+            let n_layers = eng.n_layer();
+            let n_expert = eng.n_expert();
+            let slots = eng.expert_slots() as u64;
+            {
+                let mut r = lock(&self.routes);
+                if r.n_layers == 0 {
+                    r.n_layers = n_layers;
+                    r.n_expert = n_expert;
+                    if let Some(save) = &self.options.expert_profile_save {
+                        let path = counts_path(save);
+                        match std::fs::read(&path) {
+                            Ok(bytes) => {
+                                match strata_engine::expert_plan::counts_from_bytes(&bytes) {
+                                    Ok((l, e, counts))
+                                        if l as usize == n_layers && e as usize == n_expert =>
+                                    {
+                                        tracing::info!(target: "strata::engine", path = %path.display(),
+                                        routed = counts.iter().sum::<u64>(), "learned route counts loaded");
+                                        r.lifetime = counts;
+                                    }
+                                    Ok((l, e, _)) => tracing::warn!(target: "strata::engine",
+                                    path = %path.display(), "learned route counts are for {l} x {e} experts, ignored"),
+                                    Err(e) => tracing::warn!(target: "strata::engine",
+                                    path = %path.display(), "learned route counts ignored: {e}"),
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => tracing::warn!(target: "strata::engine",
+                                path = %path.display(), "learned route counts not read: {e}"),
+                        }
+                    }
+                }
+                r.slots = slots;
+                let cells = n_layers.saturating_mul(n_expert);
+                if r.counts.len() != cells {
+                    r.counts = vec![0; cells];
+                }
+                if r.lifetime.len() != cells {
+                    r.lifetime = vec![0; cells];
+                }
+            }
             VulkanModel::Qwen4(Box::new(eng))
         } else {
             let mut eng =
@@ -516,6 +624,158 @@ impl VulkanBackedEngine {
 }
 
 impl VulkanBackedEngine {
+    fn tier_counts(&self) -> bool {
+        self.arch == Arch::Qwen4Exp
+            && (self.options.expert_adapt_every.is_some()
+                || self.options.expert_profile_save.is_some())
+    }
+
+    fn fold_counts(&self, counts: &[u64], slots: u64) {
+        let mut r = lock(&self.routes);
+        if r.n_layers == 0 || r.counts.len() != counts.len() {
+            return;
+        }
+        for (total, add) in r.counts.iter_mut().zip(counts) {
+            *total = total.saturating_add(*add);
+        }
+        for (total, add) in r.lifetime.iter_mut().zip(counts) {
+            *total = total.saturating_add(*add);
+        }
+        r.slots = slots;
+    }
+
+    fn fold_routes(&self, model: &VulkanModel) {
+        if let Some(counts) = model.take_route_counts() {
+            self.fold_counts(&counts, model.expert_slots() as u64);
+        }
+    }
+
+    fn save_profile(&self, why: &str) {
+        let Some(path) = &self.options.expert_profile_save else {
+            return;
+        };
+        let r = lock(&self.routes);
+        if r.n_layers == 0 || r.counts.is_empty() || r.counts.iter().all(|&c| c == 0) {
+            return;
+        }
+        let profile = strata_engine::expert_plan::Profile::from_counts(
+            r.n_layers as u32,
+            r.n_expert as u32,
+            r.slots as u32,
+            &r.counts,
+        );
+        let counts = strata_engine::expert_plan::counts_to_bytes(
+            r.n_layers as u32,
+            r.n_expert as u32,
+            &r.lifetime,
+        );
+        drop(r);
+        if let Err(e) = strata_engine::expert_plan::write_atomic(&counts_path(path), &counts) {
+            tracing::warn!(target: "strata::engine", path = %path.display(), why,
+                "expert route counts not saved: {e}");
+        }
+        match strata_engine::expert_plan::write_atomic(path, &profile.to_bytes()) {
+            Ok(()) => tracing::info!(target: "strata::engine", path = %path.display(), why,
+                "expert profile saved"),
+            Err(e) => tracing::warn!(target: "strata::engine", path = %path.display(), why,
+                "expert profile not saved: {e}"),
+        }
+    }
+
+    fn save_profile_if_due(&self) {
+        let Some(every) = self
+            .options
+            .expert_profile_save_every
+            .filter(|d| !d.is_zero())
+        else {
+            return;
+        };
+        if self.options.expert_profile_save.is_none() {
+            return;
+        }
+        let mut last = lock(&self.last_profile_save);
+        if last.elapsed() < every {
+            return;
+        }
+        *last = Instant::now();
+        drop(last);
+        self.save_profile("periodic");
+    }
+
+    fn adapt_expert_tier_if_due(&self, live: &mut Live) {
+        let Some(every) = self.options.expert_adapt_every else {
+            return;
+        };
+        if self.adapt_tokens.load(Ordering::Relaxed) < every {
+            return;
+        }
+        self.adapt_tokens.store(0, Ordering::Relaxed);
+        let counts = {
+            let mut r = lock(&self.routes);
+            for c in &mut r.counts {
+                *c = decayed(*c);
+            }
+            r.counts.clone()
+        };
+        if counts.is_empty() {
+            return;
+        }
+        let max = if self.options.expert_adapt_max_swaps == 0 {
+            DEFAULT_ADAPT_SWAPS
+        } else {
+            self.options.expert_adapt_max_swaps
+        };
+        match live.eng.adapt_from_counts(&counts, max) {
+            Ok(swaps) => {
+                if swaps > 0 {
+                    self.expert_swaps.fetch_add(swaps as u64, Ordering::Relaxed);
+                    tracing::info!(target: "strata::engine", swaps, "expert tier adapted");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(target: "strata::engine", error = %e, "expert tier pass failed");
+            }
+        }
+    }
+
+    fn end_request(&self, live: &mut Live, device_steps: u64) {
+        if let Some(counts) = live.eng.take_route_counts() {
+            let slots = live.eng.expert_slots() as u64;
+            let n_layers = live.eng.layer_count();
+            let n_expert = live.eng.n_expert();
+            let mut r = lock(&self.routes);
+            if r.n_layers == 0 {
+                r.n_layers = n_layers;
+                r.n_expert = n_expert;
+                r.counts = vec![0; n_layers.saturating_mul(n_expert)];
+                r.lifetime = vec![0; n_layers.saturating_mul(n_expert)];
+            }
+            r.slots = slots;
+            drop(r);
+            self.fold_counts(&counts, slots);
+        }
+        if self.options.expert_adapt_every.is_some() {
+            self.adapt_tokens.fetch_add(device_steps, Ordering::Relaxed);
+        }
+        self.save_profile_if_due();
+    }
+
+    /// Learned cumulative routed-expert counts per layer (`n_layers` rows of `n_expert`), empty when none folded.
+    #[must_use]
+    pub fn expert_counts(&self) -> Vec<Vec<u64>> {
+        let r = lock(&self.routes);
+        if r.n_expert == 0 {
+            return Vec::new();
+        }
+        r.counts.chunks(r.n_expert).map(<[u64]>::to_vec).collect()
+    }
+
+    /// Adaptive expert swaps performed since the engine opened.
+    #[must_use]
+    pub fn expert_swaps_total(&self) -> u64 {
+        self.expert_swaps.load(Ordering::Relaxed)
+    }
+
     fn qwen4_model(&self) -> Result<Arc<Qwen4Exp<'static>>, VkError> {
         let mut g = lock(&self.mtp_model);
         if let Some(m) = g.as_ref() {
@@ -689,7 +949,15 @@ impl Engine for VulkanBackedEngine {
         Ok(())
     }
     fn unload(&self) -> bool {
-        let freed = lock(&self.live).take().is_some();
+        let taken = lock(&self.live).take();
+        let freed = taken.is_some();
+        if let Some(live) = &taken
+            && self.tier_counts()
+        {
+            self.fold_routes(&live.eng);
+            self.save_profile("unload");
+        }
+        drop(taken);
         if freed {
             *lock(&self.session) = None;
             lock(&self.snapshots).clear();
@@ -789,6 +1057,8 @@ impl Engine for VulkanBackedEngine {
         } else {
             None
         };
+        self.adapt_expert_tier_if_due(live);
+        self.save_profile_if_due();
         let ctx = RequestCtx {
             stop: &self.stop,
             gumbel: self.options.gumbel,
@@ -808,7 +1078,13 @@ impl Engine for VulkanBackedEngine {
         };
         let mut device_steps = 0;
         let out = run_request(&ctx, &mut seq, req, cancel, on_token, &mut device_steps);
-        *lock(&self.session) = Some(seq.last);
+        let VkSeq { last, .. } = seq;
+        *lock(&self.session) = Some(last);
+        if self.tier_counts() {
+            self.end_request(live, device_steps);
+        } else {
+            let _ = live.eng.take_route_counts();
+        }
         if let Err(EngineError::Failed(msg)) = &out
             && is_device_lost(msg)
         {
@@ -1109,6 +1385,12 @@ impl DeviceSeq for VkSeq<'_> {
 
     fn kv_usage(&self) -> KvUsage {
         self.live.eng.kv_usage()
+    }
+}
+
+impl Drop for VulkanBackedEngine {
+    fn drop(&mut self) {
+        let _ = self.unload();
     }
 }
 

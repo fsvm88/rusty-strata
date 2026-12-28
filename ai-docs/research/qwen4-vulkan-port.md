@@ -9,7 +9,7 @@ below was written before the port; the current state is in this block and in `vu
   Q8_0 and Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL multi-token matvecs with device `quant_q8_0`/`quant_q8_k`; radix QSA block
   selection (`qsa_select`, one dispatch, exact vs `strata_reference::qsa::selection` through 64k cells) and
   `attention_cells` (cell list, bit-equal to dense decode for dense lists); 256-row prefill scratch.
-- **Expert storage:** fixed-slot device pool in segment buffers (shared slot layout, batched per-layer upload of quant bytes direct
+- **Expert storage / adaptation:** routed-expert use counters per layer/expert, `adapt_from_counts` loads the hottest non-resident experts into free/LRU slots (decayed 7/8 at each due pass, server `device.expert_adapt_every`/`max_swaps`), `device.expert_profile_save` writes the learned profile and `.counts` lifetime totals atomically (re-read on load, saved on unload/drop/periodically); fixed-slot device pool in segment buffers (shared slot layout, batched per-layer upload of quant bytes direct
   from the mapped GGUF with padded staging writes, mapped host weights for the small router/MoE vectors, LRU
   eviction), opt-in host LRU (`STRATA_HOST_EXPERT_CACHE=1`; 65% `MemTotal` soft limit, 2 GiB `MemAvailable` reserve;
   default off because the OS page cache already holds the mapped GGUF and retaining a second copy measured ~2x
@@ -29,7 +29,7 @@ below was written before the port; the current state is in this block and in `vu
   `q5xl-learned.bin` before the later upload changes); 8-token prefill cold 252 ms (751 expert misses, 1.7 GiB
   read) and warm 75 ms = 106 tok/s with 0 misses. The real-file gate still checks 2 teacher-forced tokens;
   longer teacher-forced runs drift to the noise floor (top-1 can flip at 5 tokens, as CPU vs llama.cpp does).
-- **Open before item 1 can close (honest list):** speed is well below HIP (decode ~10-13 tok/s against 40-60; cold
+- **Open before item 1 can close (honest list):** no CPU expert pool (and no HIP-style per-expert segment placement / `expert_segment_mib`); speed is well below HIP (decode ~10-13 tok/s against 40-60; cold
   prefill ~9 tok/s against ~289 at 4k warm) because cold experts are uploaded through a host staging copy, every
   layer synchronises for the router readback, and there is no CPU expert pool or HIP-style per-expert placement/swap
   pass; `expert_adapt_every`, `expert_profile_save*` and `expert_segment_mib` are refused on Vulkan; f32 KV at 64k still takes ~3.1 GiB and no real 64k prompt has been run; no

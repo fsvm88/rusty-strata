@@ -766,6 +766,8 @@ pub struct Qwen4Vk<'a> {
     mark_prev: RefCell<Vec<i64>>,
     cache: RefCell<ExpertCache>,
     host_cache: RefCell<HostCache>,
+    /// Routed-expert use counters `(layer * n_expert + expert)`, reset by [`Self::take_route_counts`].
+    route_counts: RefCell<Vec<u64>>,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
     vk: Vulkan,
 }
@@ -1726,6 +1728,7 @@ impl<'a> Qwen4Vk<'a> {
             max_stride,
             slot_bytes,
         )?;
+        let route_len = hp.n_layer.saturating_mul(hp.n_expert);
         let engine = Self {
             cpu,
             set,
@@ -1745,6 +1748,7 @@ impl<'a> Qwen4Vk<'a> {
             mark_prev: RefCell::new(Vec::new()),
             cache: RefCell::new(cache),
             host_cache: RefCell::new(HostCache::new()),
+            route_counts: RefCell::new(vec![0; route_len]),
             vk,
         };
         if let Some(prof) = profile {
@@ -1759,7 +1763,7 @@ impl<'a> Qwen4Vk<'a> {
                 if engine.cache.borrow().resident >= engine.cache.borrow().capacity {
                     break;
                 }
-                engine.ensure_experts(l as usize, &[e as usize], false)?;
+                engine.ensure_experts(l as usize, &[e as usize], false, false)?;
             }
         }
         engine.cache.borrow_mut().reset_stats();
@@ -1782,6 +1786,85 @@ impl<'a> Qwen4Vk<'a> {
     #[must_use]
     pub fn vocab(&self) -> usize {
         self.cpu.hp.n_vocab
+    }
+
+    /// Experts per layer.
+    #[must_use]
+    pub fn n_expert(&self) -> usize {
+        self.cpu.hp.n_expert
+    }
+
+    /// Slots of the device expert cache.
+    #[must_use]
+    pub fn expert_slots(&self) -> usize {
+        self.cache.borrow().capacity
+    }
+
+    /// Routed-expert uses since the last call (layer-major `n_layer * n_expert`), zeroed for the next interval.
+    pub fn take_route_counts(&self) -> Vec<u64> {
+        let mut rc = self.route_counts.borrow_mut();
+        let out = rc.clone();
+        rc.fill(0);
+        out
+    }
+
+    /// Loads the hottest non-resident experts (by `counts`, layer-major `n_layer * n_expert`) into the device slot
+    /// pool, evicting the LRU slot, up to `max_swaps` experts. Returns the number loaded.
+    ///
+    /// # Errors
+    /// [`VkError`] on a device/upload failure or a `counts` length mismatch.
+    pub fn adapt_from_counts(&self, counts: &[u64], max_swaps: usize) -> Result<usize, VkError> {
+        let hp = &self.cpu.hp;
+        let nexp = hp.n_expert;
+        let total = hp.n_layer * nexp;
+        if counts.len() != total {
+            return Err(VkError::new(format!(
+                "route counts hold {} cells, the model {total}",
+                counts.len()
+            )));
+        }
+        if max_swaps == 0 {
+            return Ok(0);
+        }
+        let mut candidates: Vec<(u64, usize, usize)> = Vec::new();
+        {
+            let c = self.cache.borrow();
+            for (flat, &count) in counts.iter().enumerate() {
+                if count > 0 && c.slot_of[flat].is_none() {
+                    let il = flat / nexp;
+                    let id = flat % nexp;
+                    candidates.push((count, il, id));
+                }
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let mut swaps = 0usize;
+        for (count, il, id) in candidates {
+            if swaps >= max_swaps {
+                break;
+            }
+            let (free, min_resident) = {
+                let c = self.cache.borrow();
+                let free = c.resident < c.capacity;
+                let mut min_count = u64::MAX;
+                for slot in 0..c.capacity {
+                    if let Some((l, e)) = c.slot_contents[slot] {
+                        let flat = l as usize * nexp + e as usize;
+                        min_count = min_count.min(counts.get(flat).copied().unwrap_or(0));
+                    }
+                }
+                (free, min_count)
+            };
+            if !free && count <= min_resident {
+                break;
+            }
+            if self.cache.borrow().slot_of[il * nexp + id].is_some() {
+                continue;
+            }
+            self.ensure_experts(il, &[id], false, false)?;
+            swaps += 1;
+        }
+        Ok(swaps)
     }
 
     /// KV bytes the sequence holds at its current position: attention KV cells and the QSA indexer keys, f32.
@@ -3462,7 +3545,7 @@ impl<'a> Qwen4Vk<'a> {
                 wts_flat.extend_from_slice(&wts);
             }
             self.csc.wts.write(0, &f32s(&wts_flat))?;
-            self.ensure_experts(il, &unique, true)?;
+            self.ensure_experts(il, &unique, true, false)?;
             rec = self.vk.record()?;
             self.moe_chunk(&mut rec, il, &hp, &ids_rows, rows)?;
         }
@@ -4864,15 +4947,30 @@ impl<'a> Qwen4Vk<'a> {
 
     fn prepare_experts(&self, il: usize, hp: &Hp4, ids: &[usize]) -> Result<(), VkError> {
         let _ = hp;
-        self.ensure_experts(il, ids, true)
+        self.ensure_experts(il, ids, true, true)
     }
 
     /// Makes every selected expert of layer `il` resident in the slot store (a miss evicts the least recently used
     /// slot not selected now; all misses of the layer are uploaded in one submission) and updates the LRU ticks and
     /// request counters.
-    fn ensure_experts(&self, il: usize, ids: &[usize], count_stats: bool) -> Result<(), VkError> {
+    fn ensure_experts(
+        &self,
+        il: usize,
+        ids: &[usize],
+        count_stats: bool,
+        count_routes: bool,
+    ) -> Result<(), VkError> {
         let moe = &self.w.layers[il].moe;
         let nexp = moe.expert.nexp;
+        if count_routes {
+            let mut rc = self.route_counts.borrow_mut();
+            let base = il * nexp;
+            for &id in ids {
+                if id < nexp && base + id < rc.len() {
+                    rc[base + id] += 1;
+                }
+            }
+        }
         let mut uniq = Vec::with_capacity(ids.len());
         for &id in ids {
             if id >= nexp {

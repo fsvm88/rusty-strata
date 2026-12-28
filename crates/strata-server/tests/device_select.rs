@@ -129,18 +129,6 @@ fn vulkan_qwen4_refuses_quantised_kv_and_ignored_option_keys() {
     };
     let profile = d.path().join("missing.strp");
     let mut spec = request(DeviceKind::Vulkan, &p, &hook);
-    spec.expert_profile_save = Some(d.path());
-    assert_key(&spec, "device.expert_profile_save");
-    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
-    spec.expert_profile_save_every = Some(5.0);
-    assert_key(&spec, "device.expert_profile_save_every");
-    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
-    spec.expert_adapt_every = Some(8);
-    assert_key(&spec, "device.expert_adapt_every");
-    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
-    spec.expert_adapt_max_swaps = Some(4);
-    assert_key(&spec, "device.expert_adapt_max_swaps");
-    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.expert_segment_mib = Some(512);
     assert_key(&spec, "device.expert_segment_mib");
     // the existing refusals are kept
@@ -157,6 +145,10 @@ fn vulkan_qwen4_refuses_quantised_kv_and_ignored_option_keys() {
     spec.mtp_path = Some(p.as_path());
     spec.mtp_draft_vocab = Some(profile.as_path());
     spec.kv = KvFormat::F16;
+    spec.expert_profile_save = Some(profile.as_path());
+    spec.expert_profile_save_every = Some(5.0);
+    spec.expert_adapt_every = Some(8);
+    spec.expert_adapt_max_swaps = Some(4);
     let r = reason(choose(&spec, Probe::Absent));
     if cfg!(feature = "vulkan") {
         assert_eq!(r, Refusal::NoAdapter);
