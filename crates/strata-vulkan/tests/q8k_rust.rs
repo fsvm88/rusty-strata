@@ -10,7 +10,35 @@
 )]
 mod common;
 use common::{Rng, buf, device, floats};
-use strata_vulkan::{Bind, Buffer, Vulkan, rust_shader};
+use strata_vulkan::{Bind, Buffer, Vulkan, rust_shader, shader};
+
+fn dispatch_named(
+    vk: &Vulkan,
+    name: &str,
+    entry: &str,
+    spv: &[u8],
+    sg: Option<u32>,
+    bufs: &[&Buffer],
+    push: &[u8],
+    groups: [u32; 3],
+) -> Vec<Vec<u8>> {
+    let pipe = vk
+        .pipeline_named(entry, spv, bufs.len() as u32, push.len() as u32, sg)
+        .expect("pipeline");
+    let binds: Vec<_> = bufs.iter().map(|b| Bind::all(b)).collect();
+    let mut rec = vk.record().unwrap();
+    vk.dispatch(&mut rec, &pipe, &binds, push, groups).unwrap();
+    vk.finish(&rec).unwrap();
+    vk.submit(&rec).unwrap();
+    let out = bufs
+        .iter()
+        .map(|b| vk.download(b, b.size()).unwrap())
+        .collect();
+    vk.free_recorder(rec);
+    vk.free_pipeline(pipe);
+    let _ = name;
+    out
+}
 
 fn dispatch(
     vk: &Vulkan,
@@ -178,6 +206,55 @@ fn swiglu_quant_k_matches_cpu_silu_and_quant_q8_k() {
     assert_eq!(out[3], out2[1], "qa");
     assert_eq!(out[4], out2[2], "da");
     for b in [bg, bu, bact, bq1, bd1, ba, bq2, bd2] {
+        vk.free_buffer(b);
+    }
+}
+
+#[test]
+fn quant_q8_0_fast_is_bit_identical() {
+    let Some(vk) = device() else { return };
+    let Some(spv) = shader("quant_q8_0_fast") else {
+        eprintln!("SKIP: quant_q8_0_fast shader not built");
+        return;
+    };
+    let mut rng = Rng(1939);
+    let mut x: Vec<f32> = (0..32 * 9).map(|_| rng.unit() * 6.0).collect();
+    x[32..64].fill(0.0);
+    x[64..96].fill(-0.0);
+    let edge = [1e-30, -1e-30, 1e30, -1e30, 0.0, 1.0, -1.0, 0.5];
+    for i in 0..32 {
+        x[96 + i] = edge[i % 8];
+    }
+    let nb = x.len() / 32;
+    let bx = buf(&vk, &x);
+    let bq1 = vk.buffer((nb * 8 * 4) as u64).unwrap();
+    let bd1 = vk.buffer((nb * 4) as u64).unwrap();
+    let bq2 = vk.buffer((nb * 8 * 4) as u64).unwrap();
+    let bd2 = vk.buffer((nb * 4) as u64).unwrap();
+    let mut push = Vec::new();
+    push.extend_from_slice(&(nb as u32).to_le_bytes());
+    push.extend_from_slice(&[0u8; 12]);
+    let a = dispatch(
+        &vk,
+        "q8k::quant_q8_0",
+        &[&bx, &bq1, &bd1],
+        &push,
+        [nb as u32, 1, 1],
+    );
+    let b = dispatch_named(
+        &vk,
+        "quant_q8_0_fast",
+        "main",
+        spv,
+        Some(32),
+        &[&bx, &bq2, &bd2],
+        &push,
+        [nb as u32, 1, 1],
+    );
+    assert_eq!(a[1], b[1], "packed words");
+    assert_eq!(a[2], b[2], "scales");
+    vk.free_buffer(bx);
+    for b in [bq1, bd1, bq2, bd2] {
         vk.free_buffer(b);
     }
 }

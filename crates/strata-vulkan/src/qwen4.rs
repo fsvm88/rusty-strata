@@ -876,6 +876,7 @@ struct Pipes {
     attention_cells_f16: Pipeline,
     attention_quant_cells: Pipeline,
     quant_q8_0: Pipeline,
+    quant_q8_0_fast: Pipeline,
     quant_q8_k: Pipeline,
     sgate: Pipeline,
     silu_mul: Pipeline,
@@ -1754,6 +1755,7 @@ impl<'a> Qwen4Vk<'a> {
                 None,
             )?,
             quant_q8_0: rust(&vk, "q8k::quant_q8_0", 3, 16, None)?,
+            quant_q8_0_fast: glsl(&vk, "quant_q8_0_fast", 3, 16, Some(32))?,
             quant_q8_k: rust(&vk, "q8k::quant_q8_k", 3, 16, None)?,
             sgate: glsl(&vk, "sigmoid_gate", 2, 4, None)?,
             silu_mul: rust(&vk, "silu_mul", 3, 4, None)?,
@@ -6000,6 +6002,7 @@ impl<'a> Qwen4Vk<'a> {
             ActFmt::Q8K => cols / 256,
         };
         let pipe = match fmt {
+            ActFmt::Q8_0 if self.cpu.hp.n_embd >= 1024 => &self.pipes.quant_q8_0_fast,
             ActFmt::Q8_0 => &self.pipes.quant_q8_0,
             ActFmt::Q8K => &self.pipes.quant_q8_k,
         };
@@ -6249,6 +6252,7 @@ impl<'a> Qwen4Vk<'a> {
         };
         let nblocks = rows as usize * nb;
         let pipe = match fmt {
+            ActFmt::Q8_0 if self.cpu.hp.n_embd >= 1024 => &self.pipes.quant_q8_0_fast,
             ActFmt::Q8_0 => &self.pipes.quant_q8_0,
             ActFmt::Q8K => &self.pipes.quant_q8_k,
         };
@@ -7077,6 +7081,7 @@ impl<'a> Qwen4Vk<'a> {
         };
         let nblocks = rows as usize * nb;
         let pipe = match fmt {
+            ActFmt::Q8_0 if self.cpu.hp.n_embd >= 1024 => &self.pipes.quant_q8_0_fast,
             ActFmt::Q8_0 => &self.pipes.quant_q8_0,
             ActFmt::Q8K => &self.pipes.quant_q8_k,
         };
