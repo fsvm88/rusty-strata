@@ -45,7 +45,13 @@ fn qwen4_real_matches_cpu() {
         strata_vulkan::device_bytes()
     );
     let mut st = cpu.new_state();
-    let tokens = [10u32, 20];
+    let tokens: Vec<u32> = match std::env::var("STRATA_QWEN4_TOKENS") {
+        Ok(v) => v
+            .split(',')
+            .map(|t| t.trim().parse().expect("token id"))
+            .collect(),
+        Err(_) => vec![10, 20],
+    };
     for (t, &tok) in tokens.iter().enumerate() {
         let t0 = std::time::Instant::now();
         let want = cpu.forward(&mut st, tok, None).expect("cpu forward");

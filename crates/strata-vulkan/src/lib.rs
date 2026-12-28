@@ -613,6 +613,12 @@ impl Vulkan {
         Some(b.heap_budget[heap].saturating_sub(b.heap_usage[heap]))
     }
 
+    /// The alignment a storage-buffer binding offset must have (`min_storage_buffer_offset_alignment`).
+    #[must_use]
+    pub fn storage_offset_alignment(&self) -> u64 {
+        self.props.limits.min_storage_buffer_offset_alignment.max(1)
+    }
+
     /// The (min, max) subgroup sizes a compute pipeline can require.
     #[must_use]
     pub fn subgroup_range(&self) -> (u32, u32) {

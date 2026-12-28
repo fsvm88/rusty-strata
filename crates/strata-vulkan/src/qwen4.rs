@@ -5,7 +5,6 @@
 //! activation paths and the expert store come later (M1/M3 in `ai-docs/research/qwen4-vulkan-port.md`).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::deltanet::LinearState;
@@ -39,11 +38,20 @@ struct Mat {
 }
 
 impl Mat {
-    fn bytes(&self) -> u64 {
-        match &self.data {
-            MatData::F32(b) => b.size(),
-            MatData::Q8_0(b) => b.size(),
-            MatData::Quant(b, _) => b.size(),
+    fn as_ref(&self) -> MatRef<'_> {
+        let (buffer, kind) = match &self.data {
+            MatData::F32(b) => (b, WKind::F32),
+            MatData::Q8_0(b) => (b, WKind::Q8_0),
+            MatData::Quant(b, k) => (b, WKind::Quant(*k)),
+        };
+        MatRef {
+            rows: self.rows,
+            cols: self.cols,
+            round: self.round,
+            offset: 0,
+            len: buffer.size(),
+            buffer,
+            kind,
         }
     }
 }
@@ -139,20 +147,63 @@ struct ExpertSpec {
     nexp: usize,
 }
 
-/// One cached expert: its three matrices and the device bytes they hold.
-struct ExpertEntry {
-    gate: Mat,
-    up: Mat,
-    down: Mat,
-    bytes: u64,
-    used: u64,
+/// How one matrix's device bytes are read by `mv`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WKind {
+    F32,
+    Q8_0,
+    Quant(u32),
 }
 
-/// A budgeted LRU cache of routed experts on the device (first cut: no placement/profile, one upload per miss).
+/// The device layout of one routed expert matrix: its shape, read mode and bytes per expert.
+#[derive(Clone, Copy)]
+struct MatGeom {
+    rows: usize,
+    cols: usize,
+    round: Option<u32>,
+    kind: WKind,
+    /// Device bytes of one expert's matrix (the stored bytes for quant kinds plus the word pad).
+    per_expert: u64,
+}
+
+/// The geometry of one layer's three routed-expert matrices.
+#[derive(Clone, Copy)]
+struct ExpertGeom {
+    mats: [MatGeom; 3],
+    /// Stored GGUF bytes of the three matrices of one expert (the read counter's unit, as the HIP account).
+    stored_total: u64,
+}
+
+/// A borrowed view of one weight matrix: a whole buffer or one slot of the expert store.
+struct MatRef<'a> {
+    rows: usize,
+    cols: usize,
+    round: Option<u32>,
+    offset: u64,
+    len: u64,
+    buffer: &'a Buffer,
+    kind: WKind,
+}
+
+/// The routed experts on the device: a pool of fixed-size slots in segment buffers (`max_stride` per matrix, three
+/// matrices per slot), with an LRU eviction and a host read on a miss. A miss uploads all selected experts of a layer
+/// in one submission.
 struct ExpertCache {
-    entries: HashMap<(usize, usize), ExpertEntry>,
-    bytes: u64,
+    /// `(layer * n_expert + expert) -> slot`, or `None` when the expert is not resident.
+    slot_of: Vec<Option<usize>>,
+    /// Which expert occupies each slot.
+    slot_contents: Vec<Option<(u16, u16)>>,
+    /// Last use tick of each slot.
+    used: Vec<u64>,
+    /// One allocation per segment; slot `s` is in segment `s / per_segment`, offset `(s % per_segment) * slot_bytes`.
+    segments: Vec<Buffer>,
+    per_segment: usize,
+    capacity: usize,
+    slot_bytes: u64,
+    max_stride: u64,
     budget: u64,
+    resident: usize,
+    bytes: u64,
     tick: u64,
     hits: u64,
     misses: u64,
@@ -160,111 +211,79 @@ struct ExpertCache {
 }
 
 impl ExpertCache {
-    fn storage_bytes(ty: GgmlType, rows: usize, cols: usize) -> u64 {
-        match ty {
-            GgmlType::Q8_0 => (rows * (cols / 32) * 9 * 4) as u64,
-            GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 => (rows * cols * 4) as u64,
-            _ => {
-                let rb = cols
-                    .checked_div(ty.block_elems())
-                    .map(|n| n * ty.block_bytes())
-                    .unwrap_or(0);
-                (rows * rb + 8) as u64
-            }
-        }
-    }
-
-    fn need(&self, set: &GgufSet, spec: &ExpertSpec) -> u64 {
-        let size = |name: &str, rows: usize, cols: usize| -> u64 {
-            set.tensor_info(name)
-                .map_or(0, |info| Self::storage_bytes(info.ty, rows, cols))
-        };
-        size(&spec.gate, spec.ff, spec.e)
-            + size(&spec.up, spec.ff, spec.e)
-            + size(&spec.down, spec.e, spec.ff)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn ensure(
-        &mut self,
+    fn new(
         vk: &Vulkan,
-        set: &GgufSet,
-        spec: &ExpertSpec,
-        layer: usize,
-        expert: usize,
-        tick: u64,
-    ) -> Result<(), VkError> {
-        let key = (layer, expert);
-        if let Some(e) = self.entries.get_mut(&key) {
-            e.used = tick;
-            self.hits += 1;
-            return Ok(());
+        budget: u64,
+        total_experts: usize,
+        max_stride: u64,
+        slot_bytes: u64,
+    ) -> Result<Self, VkError> {
+        let want = (budget / slot_bytes.max(1)) as usize;
+        let capacity = want.min(total_experts);
+        let per_segment = ((512u64 << 20) / slot_bytes.max(1)).max(1) as usize;
+        let mut segments = Vec::new();
+        let mut left = capacity;
+        while left > 0 {
+            let n = left.min(per_segment);
+            let size = (n as u64)
+                .checked_mul(slot_bytes)
+                .ok_or_else(|| VkError::new("expert segment size overflows".into()))?;
+            segments.push(vk.buffer(size)?);
+            left -= n;
         }
-        let need = self.need(set, spec);
-        self.misses += 1;
-        self.read_bytes += need;
-        while self.bytes + need > self.budget && !self.entries.is_empty() {
-            let victim = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.used)
-                .map(|(k, _)| *k);
-            if let Some(k) = victim {
-                if let Some(e) = self.entries.remove(&k) {
-                    self.bytes -= e.bytes;
-                }
-            } else {
-                break;
-            }
+        Ok(Self {
+            slot_of: vec![None; total_experts],
+            slot_contents: vec![None; capacity],
+            used: vec![0; capacity],
+            segments,
+            per_segment,
+            capacity,
+            slot_bytes,
+            max_stride,
+            budget,
+            resident: 0,
+            bytes: 0,
+            tick: 0,
+            hits: 0,
+            misses: 0,
+            read_bytes: 0,
+        })
+    }
+
+    fn slot_ref<'a>(&'a self, geom: &MatGeom, mat: usize, slot: usize) -> MatRef<'a> {
+        let seg = slot / self.per_segment;
+        let in_seg = slot % self.per_segment;
+        let offset = in_seg as u64 * self.slot_bytes + mat as u64 * self.max_stride;
+        MatRef {
+            rows: geom.rows,
+            cols: geom.cols,
+            round: geom.round,
+            offset,
+            len: geom.per_expert,
+            buffer: &self.segments[seg],
+            kind: geom.kind,
         }
-        let prep = vec![
-            prep_rows(
-                set,
-                &spec.gate,
-                spec.e,
-                spec.ff,
-                0,
-                Some((expert, spec.nexp)),
-            )?,
-            prep_rows(set, &spec.up, spec.e, spec.ff, 0, Some((expert, spec.nexp)))?,
-            prep_rows(
-                set,
-                &spec.down,
-                spec.ff,
-                spec.e,
-                0,
-                Some((expert, spec.nexp)),
-            )?,
-        ];
-        let mut uploaded = upload_prepared_many(vk, prep)?.into_iter();
-        let gate = uploaded
-            .next()
-            .ok_or_else(|| VkError::new("expert gate upload missing".into()))?;
-        let up = uploaded
-            .next()
-            .ok_or_else(|| VkError::new("expert up upload missing".into()))?;
-        let down = uploaded
-            .next()
-            .ok_or_else(|| VkError::new("expert down upload missing".into()))?;
-        let bytes = gate.bytes() + up.bytes() + down.bytes();
-        self.entries.insert(
-            key,
-            ExpertEntry {
-                gate,
-                up,
-                down,
-                bytes,
-                used: tick,
-            },
-        );
-        self.bytes += bytes;
-        Ok(())
+    }
+
+    fn clear_mappings(&mut self) {
+        self.slot_of.fill(None);
+        self.slot_contents.fill(None);
+        self.used.fill(0);
+        self.resident = 0;
+        self.bytes = 0;
+    }
+
+    fn reset_stats(&mut self) {
+        self.hits = 0;
+        self.misses = 0;
+        self.read_bytes = 0;
     }
 }
 
 struct MoeW {
     router: Mat,
     expert: ExpertSpec,
+    geom: ExpertGeom,
     sh_gate: Mat,
     sh_up: Mat,
     sh_down: Mat,
@@ -441,6 +460,82 @@ fn row_bytes(ty: GgmlType, cols: usize) -> Result<usize, VkError> {
     Ok(cols / be * ty.block_bytes())
 }
 
+fn quant_kind_of(ty: GgmlType) -> Option<u32> {
+    match ty {
+        GgmlType::Q4K => Some(0),
+        GgmlType::Q5K => Some(1),
+        GgmlType::Q6K => Some(2),
+        GgmlType::Iq4Xs => Some(3),
+        GgmlType::Iq4Nl => Some(4),
+        _ => None,
+    }
+}
+
+/// The device geometry of one matrix tensor (rows x cols) from the GGUF type, without reading its data.
+fn mat_geom(set: &GgufSet, name: &str, cols: usize, rows: usize) -> Result<MatGeom, VkError> {
+    let info = set
+        .tensor_info(name)
+        .ok_or_else(|| VkError::new(format!("missing tensor {name}")))?;
+    if info.dims.first().copied() != Some(cols as u64) {
+        return Err(VkError::new(format!(
+            "{name}: dims {:?}, want first dim {cols}",
+            info.dims
+        )));
+    }
+    let ty = info.ty;
+    let rb = row_bytes(ty, cols)?;
+    if ty == GgmlType::Q8_0 {
+        let per_expert = (rows * (cols / 32) * 9 * 4) as u64;
+        Ok(MatGeom {
+            rows,
+            cols,
+            round: None,
+            kind: WKind::Q8_0,
+            per_expert,
+        })
+    } else if let Some(kind) = quant_kind_of(ty) {
+        let byte_len = rows * rb;
+        let per_expert = (byte_len.next_multiple_of(4) + 8) as u64;
+        Ok(MatGeom {
+            rows,
+            cols,
+            round: None,
+            kind: WKind::Quant(kind),
+            per_expert,
+        })
+    } else {
+        Ok(MatGeom {
+            rows,
+            cols,
+            round: round_mode(ty),
+            kind: WKind::F32,
+            per_expert: (rows * cols * 4) as u64,
+        })
+    }
+}
+
+fn expert_geom(set: &GgufSet, spec: &ExpertSpec) -> Result<ExpertGeom, VkError> {
+    let mats = [
+        mat_geom(set, &spec.gate, spec.e, spec.ff)?,
+        mat_geom(set, &spec.up, spec.e, spec.ff)?,
+        mat_geom(set, &spec.down, spec.ff, spec.e)?,
+    ];
+    let stored_total = [&spec.gate, &spec.up, &spec.down]
+        .into_iter()
+        .map(|name| -> Result<u64, VkError> {
+            let info = set
+                .tensor_info(name)
+                .ok_or_else(|| VkError::new(format!("missing tensor {name}")))?;
+            let cols = if name == &spec.down { spec.ff } else { spec.e };
+            let rows = if name == &spec.down { spec.e } else { spec.ff };
+            Ok((rows * row_bytes(info.ty, cols)?) as u64)
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .sum();
+    Ok(ExpertGeom { mats, stored_total })
+}
+
 /// A matrix's device bytes prepared on the host before allocation/upload.
 enum PreparedKind {
     F32,
@@ -477,25 +572,6 @@ impl PreparedMat {
         vk.upload(&buf, &self.bytes)?;
         Ok(self.into_mat(buf))
     }
-}
-
-/// Allocates every matrix and copies all of them in one submission through one staging buffer.
-fn upload_prepared_many(vk: &Vulkan, mats: Vec<PreparedMat>) -> Result<Vec<Mat>, VkError> {
-    let mut bufs = Vec::with_capacity(mats.len());
-    for m in &mats {
-        bufs.push(vk.buffer(m.bytes.len().max(4) as u64)?);
-    }
-    let parts: Vec<(&Buffer, u64, &[u8])> = bufs
-        .iter()
-        .zip(&mats)
-        .map(|(b, m)| (b, 0u64, m.bytes.as_slice()))
-        .collect();
-    vk.upload_many(&parts)?;
-    Ok(mats
-        .into_iter()
-        .zip(bufs)
-        .map(|(m, b)| m.into_mat(b))
-        .collect())
 }
 
 /// Reads rows `[base_row .. base_row + rows]` of a 2-D tensor (or of expert `expert` in a 3-D `[cols, rows, nexp]`
@@ -995,6 +1071,7 @@ impl<'a> Qwen4Vk<'a> {
                 ff: hp.n_ff_exp,
                 nexp: hp.n_expert,
             };
+            let geom = expert_geom(set, &expert)?;
             let sh_gate = load_mat(&vk, set, &t("ffn_gate_shexp.weight"), hp.n_ff_shexp, e)?;
             let sh_up = load_mat(&vk, set, &t("ffn_up_shexp.weight"), hp.n_ff_shexp, e)?;
             let sh_down = load_mat(&vk, set, &t("ffn_down_shexp.weight"), e, hp.n_ff_shexp)?;
@@ -1031,6 +1108,7 @@ impl<'a> Qwen4Vk<'a> {
                 moe: MoeW {
                     router,
                     expert,
+                    geom,
                     sh_gate,
                     sh_up,
                     sh_down,
@@ -1130,6 +1208,24 @@ impl<'a> Qwen4Vk<'a> {
             act_d,
             kvt,
         });
+        let max_per = layers
+            .iter()
+            .flat_map(|l| l.moe.geom.mats.iter())
+            .map(|m| m.per_expert)
+            .max()
+            .unwrap_or(4);
+        let align = vk.storage_offset_alignment().max(256);
+        let max_stride = max_per.max(4).next_multiple_of(align);
+        let slot_bytes = max_stride
+            .checked_mul(3)
+            .ok_or_else(|| VkError::new("expert slot size overflows".into()))?;
+        let cache = ExpertCache::new(
+            &vk,
+            expert_cache_bytes,
+            hp.n_layer.saturating_mul(hp.n_expert),
+            max_stride,
+            slot_bytes,
+        )?;
         let engine = Self {
             cpu,
             set,
@@ -1143,34 +1239,25 @@ impl<'a> Qwen4Vk<'a> {
             sc,
             pos: 0,
             prev: Vec::new(),
-            cache: RefCell::new(ExpertCache {
-                entries: HashMap::new(),
-                bytes: 0,
-                budget: expert_cache_bytes.max(16 << 20),
-                tick: 0,
-                hits: 0,
-                misses: 0,
-                read_bytes: 0,
-            }),
+            cache: RefCell::new(cache),
             vk,
         };
         if let Some(prof) = profile {
             let hp = &engine.cpu.hp;
-            if prof.n_layers as usize == hp.n_layer && prof.n_expert as usize == hp.n_expert {
-                for &(l, e) in &prof.ranked {
-                    let (il, id) = (l as usize, e as usize);
-                    let m = &engine.w.layers[il].moe;
-                    let mut c = engine.cache.borrow_mut();
-                    let need = c.need(engine.set, &m.expert);
-                    if c.bytes + need > c.budget {
-                        break;
-                    }
-                    c.tick += 1;
-                    let tick = c.tick;
-                    c.ensure(&engine.vk, engine.set, &m.expert, il, id, tick)?;
+            if prof.n_layers as usize != hp.n_layer || prof.n_expert as usize != hp.n_expert {
+                return Err(VkError::new(format!(
+                    "expert profile is for {} layers x {} experts, the model has {} x {}",
+                    prof.n_layers, prof.n_expert, hp.n_layer, hp.n_expert
+                )));
+            }
+            for &(l, e) in &prof.ranked {
+                if engine.cache.borrow().resident >= engine.cache.borrow().capacity {
+                    break;
                 }
+                engine.ensure_experts(l as usize, &[e as usize], false)?;
             }
         }
+        engine.cache.borrow_mut().reset_stats();
         Ok(engine)
     }
 
@@ -1220,26 +1307,15 @@ impl<'a> Qwen4Vk<'a> {
         s
     }
 
-    /// Resets the sequence state (position, KV caches, conv histories and recurrent states).
+    /// Resets the sequence state: position, conv histories, recurrent states and the PLE history. Attention KV and
+    /// indexer cells are addressed only up to the new position, so their old contents stay dead and are not zeroed.
     pub fn reset(&mut self) -> Result<(), VkError> {
         self.pos = 0;
         self.prev.clear();
-        self.vk.fill_zero(&self.sc.res)?;
         for l in &self.w.layers {
-            match &l.mixer {
-                MixerW::Delta { hist, state, .. } => {
-                    self.vk.fill_zero(hist)?;
-                    self.vk.fill_zero(state)?;
-                }
-                MixerW::Attn { kc, vc, qsa, .. } => {
-                    self.vk.fill_zero(kc)?;
-                    self.vk.fill_zero(vc)?;
-                    if let Some(q) = qsa {
-                        self.vk.fill_zero(&q.raw)?;
-                        self.vk.fill_zero(&q.pooled)?;
-                        self.vk.fill_zero(&q.rank)?;
-                    }
-                }
+            if let MixerW::Delta { hist, state, .. } = &l.mixer {
+                self.vk.fill_zero(hist)?;
+                self.vk.fill_zero(state)?;
             }
             if let Some(p) = &l.ple {
                 self.vk.fill_zero(&p.hist)?;
@@ -1952,8 +2028,19 @@ impl<'a> Qwen4Vk<'a> {
     }
 
     fn mv(&self, rec: &mut Recorder, m: &Mat, x: &Buffer, y: Bind<'_>) -> Result<(), VkError> {
-        match &m.data {
-            MatData::F32(w) => {
+        let m = m.as_ref();
+        self.mv_ref(rec, &m, x, y)
+    }
+
+    fn mv_ref(
+        &self,
+        rec: &mut Recorder,
+        m: &MatRef<'_>,
+        x: &Buffer,
+        y: Bind<'_>,
+    ) -> Result<(), VkError> {
+        match m.kind {
+            WKind::F32 => {
                 let input = if let Some(mode) = m.round {
                     let mut push = Vec::new();
                     push.extend_from_slice(&(m.cols as u32).to_le_bytes());
@@ -1976,16 +2063,17 @@ impl<'a> Qwen4Vk<'a> {
                 push.extend_from_slice(&(m.rows as u32).to_le_bytes());
                 push.extend_from_slice(&(m.cols as u32).to_le_bytes());
                 push.extend_from_slice(&1u32.to_le_bytes());
+                let w = Bind::range(m.buffer, m.offset, m.len);
                 run(
                     &self.vk,
                     rec,
                     &self.pipes.matvec,
-                    &[Bind::all(w), Bind::all(input), y],
+                    &[w, Bind::all(input), y],
                     &push,
                     [m.rows as u32, 1, 1],
                 )
             }
-            MatData::Q8_0(w) => {
+            WKind::Q8_0 => {
                 let nb = m.cols / 32;
                 let mut push = Vec::new();
                 for w in [nb as u32, 0, 0, 0] {
@@ -2006,31 +2094,23 @@ impl<'a> Qwen4Vk<'a> {
                 let mut push = Vec::new();
                 push.extend_from_slice(&(m.rows as u32).to_le_bytes());
                 push.extend_from_slice(&(nb as u32).to_le_bytes());
+                let w = Bind::range(m.buffer, m.offset, m.len);
                 run(
                     &self.vk,
                     rec,
                     &self.pipes.matvec_q8_0,
-                    &[
-                        Bind::all(w),
-                        Bind::all(&self.sc.act_q),
-                        Bind::all(&self.sc.act_d),
-                        y,
-                    ],
+                    &[w, Bind::all(&self.sc.act_q), Bind::all(&self.sc.act_d), y],
                     &push,
                     [(m.rows as u32).div_ceil(64).max(1), 1, 1],
                 )
             }
-            MatData::Quant(w, kind) => {
-                let nb = if *kind == 4 {
-                    m.cols / 32
-                } else {
-                    m.cols / 256
-                };
+            WKind::Quant(kind) => {
+                let nb = if kind == 4 { m.cols / 32 } else { m.cols / 256 };
                 let mut push = Vec::new();
                 for w in [nb as u32, 0, 0, 0] {
                     push.extend_from_slice(&w.to_le_bytes());
                 }
-                let quant_pipe = if *kind == 4 {
+                let quant_pipe = if kind == 4 {
                     &self.pipes.quant_q8_0
                 } else {
                     &self.pipes.quant_q8_k
@@ -2052,12 +2132,13 @@ impl<'a> Qwen4Vk<'a> {
                 push.extend_from_slice(&(m.cols as u32).to_le_bytes());
                 push.extend_from_slice(&kind.to_le_bytes());
                 push.extend_from_slice(&0u32.to_le_bytes());
+                let w = Bind::range(m.buffer, m.offset, m.len);
                 run(
                     &self.vk,
                     rec,
                     &self.pipes.kquant,
                     &[
-                        Bind::all(w),
+                        w,
                         Bind::all(&self.sc.act_q),
                         Bind::all(&self.sc.act_d),
                         y,
@@ -2428,23 +2509,144 @@ impl<'a> Qwen4Vk<'a> {
     }
 
     fn prepare_experts(&self, il: usize, hp: &Hp4, ids: &[usize]) -> Result<(), VkError> {
-        let m = &self.w.layers[il].moe;
+        let _ = hp;
+        self.ensure_experts(il, ids, true)
+    }
+
+    /// Makes every selected expert of layer `il` resident in the slot store (a miss evicts the least recently used
+    /// slot not selected now; all misses of the layer are uploaded in one submission) and updates the LRU ticks and
+    /// request counters.
+    fn ensure_experts(&self, il: usize, ids: &[usize], count_stats: bool) -> Result<(), VkError> {
+        let moe = &self.w.layers[il].moe;
+        let nexp = moe.expert.nexp;
+        let mut uniq = Vec::with_capacity(ids.len());
         for &id in ids {
-            let mut c = self.cache.borrow_mut();
-            c.tick += 1;
-            let tick = c.tick;
-            c.ensure(&self.vk, self.set, &m.expert, il, id, tick)?;
-        }
-        let c = self.cache.borrow();
-        for &id in ids {
-            if !c.entries.contains_key(&(il, id)) {
+            if id >= nexp {
                 return Err(VkError::new(format!(
-                    "expert cache budget {} cannot hold layer {il}'s selected experts",
-                    c.budget
+                    "expert {id} outside layer {il}'s {nexp} experts"
                 )));
             }
+            if !uniq.contains(&id) {
+                uniq.push(id);
+            }
         }
-        let _ = hp;
+        let base = il * nexp;
+        let mut c = self.cache.borrow_mut();
+        let mut protected: Vec<usize> = Vec::new();
+        let mut missing = Vec::new();
+        for &id in &uniq {
+            match c.slot_of[base + id] {
+                Some(slot) => {
+                    if count_stats {
+                        c.hits += 1;
+                    }
+                    protected.push(slot);
+                }
+                None => {
+                    if count_stats {
+                        c.misses += 1;
+                        c.read_bytes += moe.geom.stored_total;
+                    }
+                    missing.push(id);
+                }
+            }
+        }
+        let mut pending: Vec<(usize, usize, [PreparedMat; 3])> = Vec::with_capacity(missing.len());
+        for &id in &missing {
+            let slot = (0..c.capacity)
+                .find(|&s| c.slot_contents[s].is_none() && !protected.contains(&s))
+                .or_else(|| {
+                    let mut best: Option<(usize, u64)> = None;
+                    for s in 0..c.capacity {
+                        if c.slot_contents[s].is_some() && !protected.contains(&s) {
+                            let used = c.used[s];
+                            if best.is_none_or(|(_, best_used)| used < best_used) {
+                                best = Some((s, used));
+                            }
+                        }
+                    }
+                    best.map(|(s, _)| s)
+                })
+                .ok_or_else(|| {
+                    VkError::new(format!(
+                        "expert cache budget {} ({} slots of {} bytes) cannot hold layer {il}'s selected experts",
+                        c.budget, c.capacity, c.slot_bytes
+                    ))
+                })?;
+            protected.push(slot);
+            let prep = [
+                prep_rows(
+                    self.set,
+                    &moe.expert.gate,
+                    moe.expert.e,
+                    moe.expert.ff,
+                    0,
+                    Some((id, nexp)),
+                )?,
+                prep_rows(
+                    self.set,
+                    &moe.expert.up,
+                    moe.expert.e,
+                    moe.expert.ff,
+                    0,
+                    Some((id, nexp)),
+                )?,
+                prep_rows(
+                    self.set,
+                    &moe.expert.down,
+                    moe.expert.ff,
+                    moe.expert.e,
+                    0,
+                    Some((id, nexp)),
+                )?,
+            ];
+            for (j, pm) in prep.iter().enumerate() {
+                if pm.bytes.len() as u64 != moe.geom.mats[j].per_expert {
+                    return Err(VkError::new(format!(
+                        "expert {id} matrix {j} prepared {} bytes, the slot geometry expects {}",
+                        pm.bytes.len(),
+                        moe.geom.mats[j].per_expert
+                    )));
+                }
+            }
+            pending.push((slot, id, prep));
+        }
+        if !pending.is_empty() {
+            {
+                let mut parts: Vec<(&Buffer, u64, &[u8])> = Vec::with_capacity(pending.len() * 3);
+                for &(slot, _, ref prep) in &pending {
+                    let seg = slot / c.per_segment;
+                    let in_seg = slot % c.per_segment;
+                    for (j, pm) in prep.iter().enumerate() {
+                        let off = in_seg as u64 * c.slot_bytes + j as u64 * c.max_stride;
+                        parts.push((&c.segments[seg], off, pm.bytes.as_slice()));
+                    }
+                }
+                if let Err(e) = self.vk.upload_many(&parts) {
+                    // A partially written victim slot can no longer be trusted: drop all mappings so the next
+                    // request reloads what it uses.
+                    c.clear_mappings();
+                    return Err(e);
+                }
+            }
+            for (slot, id, _) in pending {
+                if let Some((ol, oe)) = c.slot_contents[slot] {
+                    let old = ol as usize * nexp + oe as usize;
+                    if c.slot_of[old] == Some(slot) {
+                        c.slot_of[old] = None;
+                    }
+                } else {
+                    c.resident += 1;
+                }
+                c.slot_contents[slot] = Some((il as u16, id as u16));
+                c.slot_of[base + id] = Some(slot);
+            }
+            c.bytes = c.resident as u64 * c.slot_bytes;
+        }
+        for &slot in &protected {
+            c.tick += 1;
+            c.used[slot] = c.tick;
+        }
         Ok(())
     }
 
@@ -2459,12 +2661,16 @@ impl<'a> Qwen4Vk<'a> {
         let m = &self.w.layers[il].moe;
         {
             let c = self.cache.borrow();
+            let base = il * hp.n_expert;
             for (slot, &id) in ids.iter().enumerate() {
-                let entry = c.entries.get(&(il, id)).ok_or_else(|| {
+                let slot_idx = c.slot_of[base + id].ok_or_else(|| {
                     VkError::new(format!("expert {id} of layer {il} missing from cache"))
                 })?;
-                self.mv(rec, &entry.gate, &self.sc.cur, Bind::all(&self.sc.ff_gate))?;
-                self.mv(rec, &entry.up, &self.sc.cur, Bind::all(&self.sc.ff_up))?;
+                let gate = c.slot_ref(&m.geom.mats[0], 0, slot_idx);
+                let up = c.slot_ref(&m.geom.mats[1], 1, slot_idx);
+                let down = c.slot_ref(&m.geom.mats[2], 2, slot_idx);
+                self.mv_ref(rec, &gate, &self.sc.cur, Bind::all(&self.sc.ff_gate))?;
+                self.mv_ref(rec, &up, &self.sc.cur, Bind::all(&self.sc.ff_up))?;
                 let push = (hp.n_ff_exp as u32).to_le_bytes().to_vec();
                 run(
                     &self.vk,
@@ -2479,9 +2685,9 @@ impl<'a> Qwen4Vk<'a> {
                     [(hp.n_ff_exp as u32).div_ceil(64).max(1), 1, 1],
                 )?;
                 let off = (slot * e * 4) as u64;
-                self.mv(
+                self.mv_ref(
                     rec,
-                    &entry.down,
+                    &down,
                     &self.sc.ff_act,
                     Bind::range(&self.sc.down_out, off, (e * 4) as u64),
                 )?;
