@@ -2163,7 +2163,8 @@ impl HipEngine {
     /// The stored bytes of every routed expert of the model file (the `_exps.` tensors), read from the mapped file.
     fn routed_expert_bytes(&self) -> u64 {
         *self.experts_total.get_or_init(|| {
-            GgufSet::open(&self.file).map_or(u64::MAX, |set| expert_split_bytes(&set).1)
+            GgufSet::open(&self.file)
+                .map_or(u64::MAX, |set| vram_governor::expert_split_bytes(&set).1)
         })
     }
 
@@ -2539,7 +2540,7 @@ impl Engine for HipEngine {
         let free = hip.info().free_bytes as u64;
         drop(hip);
         let set = GgufSet::open(&self.file).map_err(|e| format!("VRAM: {e}"))?;
-        let (_, expert) = expert_split_bytes(&set);
+        let (_, expert) = vram_governor::expert_split_bytes(&set);
         let reserve = reserve_mib.saturating_mul(1 << 20);
         let budget = reload_expert_budget(&set, free, reserve, self.context, self.kv_format);
         *self
@@ -3035,86 +3036,6 @@ fn ranking_scores(profile: &strata_engine::expert_plan::Profile) -> Vec<u64> {
     scores
 }
 
-/// The stored bytes of a model file's tensors, split as `(non-expert, routed experts)` (the `_exps.` tensors).
-fn expert_split_bytes(set: &GgufSet) -> (u64, u64) {
-    let (mut non_expert, mut expert) = (0u64, 0u64);
-    for name in set.tensor_names() {
-        let bytes = set.tensor_data(name).map_or(0, |d| d.len() as u64);
-        if name.contains("_exps.") {
-            expert += bytes;
-        } else {
-            non_expert += bytes;
-        }
-    }
-    (non_expert, expert)
-}
-
-/// The non-expert bytes a load puts on the device, estimated from the file: every non-expert tensor but the ones the
-/// engines read from host memory, the per-layer embeddings (`per_layer_token_embd.*`, streamed, 14.6 GB of the Qwen4
-/// 35B pack) and the token embedding when the file has a separate `output.weight` (a host gather then). It errs high for
-/// an engine that keeps other tensors on the host (ADR 0056 G1).
-fn device_non_expert_bytes(set: &GgufSet) -> u64 {
-    let separate_output = set.tensor_info("output.weight").is_some();
-    set.tensor_names()
-        .filter(|n| {
-            !n.contains("_exps.")
-                && !n.starts_with("per_layer_token_embd")
-                && !(separate_output && *n == "token_embd.weight")
-        })
-        .map(|n| set.tensor_data(n).map_or(0, |d| d.len() as u64))
-        .sum()
-}
-
-/// The allowance a governed load adds to the non-expert weights for the rest of its fixed device bytes: the KV cache, the
-/// chunk buffers and the scratch (ADR 0056 G1, S19-R149). It errs high on purpose: the settle after the load grows the
-/// cache back into whatever it over-reserved, while a low estimate would eat into other programs' memory during the load.
-pub(crate) const GOVERNED_LOAD_ALLOWANCE: u64 = 2560 << 20;
-
-/// The KV cache a governed load adds for `context` tokens (S19-R160), from the file's attention metadata: the layers that
-/// keep a cache (all, or the non-recurrent ones of `attention.recurrent_layers`), the KV heads (the largest of a per-layer
-/// array), the key and value lengths (default the embedding width over the heads) and the indexer's key length. Zero
-/// when the file has no `attention.head_count_kv`: the fixed allowance then stands alone, as before.
-fn governed_kv_estimate(set: &GgufSet, context: usize, kv_format: KvFormat) -> u64 {
-    let Some(arch) = set.get_str("general.architecture") else {
-        return 0;
-    };
-    let key = |k: &str| set.get(&format!("{arch}.{k}"));
-    let num = |k: &str| key(k).and_then(strata_gguf::Value::as_u64);
-    let kv_heads = match key("attention.head_count_kv") {
-        Some(strata_gguf::Value::Array(v)) => v.iter().filter_map(strata_gguf::Value::as_u64).max(),
-        Some(v) => v.as_u64(),
-        None => None,
-    };
-    let Some(kv_heads) = kv_heads.filter(|&h| h > 0) else {
-        return 0;
-    };
-    let blocks = num("block_count").unwrap_or(0);
-    let attn_layers = match key("attention.recurrent_layers") {
-        Some(strata_gguf::Value::Array(v)) => v
-            .iter()
-            .filter(|x| matches!(x, strata_gguf::Value::Bool(false)))
-            .count() as u64,
-        _ => blocks,
-    };
-    let heads = num("attention.head_count").filter(|&h| h > 0).unwrap_or(1);
-    let head_dim = num("embedding_length").unwrap_or(0) / heads;
-    let shape = crate::vram_governor::KvShape {
-        attn_layers,
-        kv_heads,
-        key_len: num("attention.key_length").unwrap_or(head_dim),
-        value_len: num("attention.value_length").unwrap_or(head_dim),
-        index_key_len: num("attention.indexer.key_length").unwrap_or(0),
-    };
-    let (k, v) = match kv_format {
-        KvFormat::F32 => (4000, 4000),
-        KvFormat::F16 => (2000, 2000),
-        KvFormat::Int8 => (1125, 1125),
-        KvFormat::Q4 => (625, 625),
-        KvFormat::K8V4 => (1125, 625),
-    };
-    crate::vram_governor::kv_bytes_estimate(shape, context as u64, k, v)
-}
-
 /// What a reload without the governor allows for scratch buffers.
 const RELOAD_SCRATCH: u64 = 128 << 20;
 
@@ -3127,15 +3048,15 @@ fn reload_expert_budget(
     context: usize,
     kv_format: KvFormat,
 ) -> u64 {
-    let fixed = device_non_expert_bytes(set)
-        .saturating_add(governed_kv_estimate(set, context, kv_format))
+    let fixed = vram_governor::device_non_expert_bytes(set)
+        .saturating_add(vram_governor::governed_kv_estimate(set, context, kv_format))
         .saturating_add(RELOAD_SCRATCH);
-    let (_, expert) = expert_split_bytes(set);
+    let (_, expert) = vram_governor::expert_split_bytes(set);
     crate::vram_governor::initial_expert_budget(free, reserve, fixed, None, expert)
 }
 
 /// The expert budget of a governed load (ADR 0056, S19-R149): the card's free memory now, minus the reserve, the
-/// non-expert weights and [`GOVERNED_LOAD_ALLOWANCE`], capped by the ceiling and by the routed experts' bytes.
+/// non-expert weights and [`vram_governor::GOVERNED_LOAD_ALLOWANCE`], capped by the ceiling and by the routed experts' bytes.
 fn governed_expert_budget(
     set: &GgufSet,
     reserve: u64,
@@ -3149,14 +3070,14 @@ fn governed_expert_budget(
     })?;
     let free = hip.info().free_bytes as u64;
     drop(hip);
-    let (_, expert) = expert_split_bytes(set);
-    let non_expert = device_non_expert_bytes(set);
-    let kv = governed_kv_estimate(set, context, kv_format);
+    let (_, expert) = vram_governor::expert_split_bytes(set);
+    let non_expert = vram_governor::device_non_expert_bytes(set);
+    let kv = vram_governor::governed_kv_estimate(set, context, kv_format);
     let budget = crate::vram_governor::initial_expert_budget(
         free,
         reserve,
         non_expert
-            .saturating_add(GOVERNED_LOAD_ALLOWANCE)
+            .saturating_add(vram_governor::GOVERNED_LOAD_ALLOWANCE)
             .saturating_add(kv),
         ceiling,
         expert,
@@ -3305,7 +3226,7 @@ mod tests {
             32,
         );
         let set = GgufSet::from_bytes(bytes).unwrap();
-        let kv = governed_kv_estimate(&set, 16, KvFormat::F32);
+        let kv = vram_governor::governed_kv_estimate(&set, 16, KvFormat::F32);
         assert!(kv > 0);
         let fixed = 12 * KIB + kv + RELOAD_SCRATCH;
         let budget = |free| reload_expert_budget(&set, free, 1000, 16, KvFormat::F32);

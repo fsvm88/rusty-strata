@@ -603,6 +603,14 @@ impl Vulkan {
     /// that; on RADV it is the card's free memory, also when another process takes some (`tests/vram_accounting.rs`).
     #[must_use]
     pub fn free_bytes_now(&self) -> Option<u64> {
+        self.memory_budget_now().map(|(free, _)| free)
+    }
+
+    /// `(free, budget)` bytes of the heap this process allocates from, from `VK_EXT_memory_budget`; `None` without the
+    /// extension. On RADV the budget is the heap's total and the usage includes other processes, so
+    /// `budget - free - our_live_bytes` is what other programs hold (the governor's `held_by_others`).
+    #[must_use]
+    pub fn memory_budget_now(&self) -> Option<(u64, u64)> {
         if !self.memory_budget {
             return None;
         }
@@ -616,7 +624,8 @@ impl Vulkan {
             self.instance
                 .get_physical_device_memory_properties2(self.pdev, &mut p2);
         }
-        Some(b.heap_budget[heap].saturating_sub(b.heap_usage[heap]))
+        let budget = b.heap_budget[heap];
+        Some((budget.saturating_sub(b.heap_usage[heap]), budget))
     }
 
     /// The alignment a storage-buffer binding offset must have (`min_storage_buffer_offset_alignment`).
@@ -800,7 +809,12 @@ impl Vulkan {
                 *st = None;
             }
             if st.is_none() {
-                *st = Some(self.device_buffer_mapped(need.next_power_of_two())?);
+                let size = if need > (16 << 20) {
+                    need.next_multiple_of(16 << 20)
+                } else {
+                    need.next_power_of_two()
+                };
+                *st = Some(self.device_buffer_mapped(size)?);
             }
         }
         let mut st = self.upload_stage.borrow_mut();
@@ -867,7 +881,12 @@ impl Vulkan {
                 *st = None;
             }
             if st.is_none() {
-                *st = Some(self.device_buffer_mapped(need.next_power_of_two())?);
+                let size = if need > (16 << 20) {
+                    need.next_multiple_of(16 << 20)
+                } else {
+                    need.next_power_of_two()
+                };
+                *st = Some(self.device_buffer_mapped(size)?);
             }
         }
         let mut st = self.upload_stage.borrow_mut();

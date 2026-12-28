@@ -1,8 +1,13 @@
 //! The VRAM governor's arithmetic (ADR 0056, S19-R149/R150): the device expert cache is sized and resized around a reserve
 //! of free card memory kept for other programs, instead of a fixed size. Pure functions, so the policy is tested without a
-//! device; the HIP engine (`hip.rs`) measures the card and applies the decisions with the in-place resize (ADR 0021 D10).
+//! device; the HIP engine (`hip.rs`) and the Vulkan Qwen4 engine (`vulkan.rs`) measure the card and apply the decisions
+//! with their in-place expert-cache resize (ADR 0021 D10, ADR 0061).
 
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+use strata_engine::attention::KvFormat;
 use strata_engine::offload::StoreState;
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+use strata_gguf::GgufSet;
 
 /// The smallest grow worth a resize pass after a load (S19-R150): below it the settle holds.
 pub const MIN_GROW_BYTES: u64 = 64 << 20;
@@ -51,6 +56,101 @@ pub fn kv_bytes_estimate(shape: KvShape, context: u64, k_milli: u64, v_milli: u6
         ) + shape.index_key_len.saturating_mul(4000),
     );
     per_token_milli.saturating_mul(context) / 1000
+}
+
+/// The bytes a model file's tensors hold, split as `(non-expert, routed experts)` (the `_exps.` tensors).
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+pub(crate) fn expert_split_bytes(set: &GgufSet) -> (u64, u64) {
+    let (mut non_expert, mut expert) = (0u64, 0u64);
+    for name in set.tensor_names() {
+        let bytes = set.tensor_data(name).map_or(0, |d| d.len() as u64);
+        if name.contains("_exps.") {
+            expert += bytes;
+        } else {
+            non_expert += bytes;
+        }
+    }
+    (non_expert, expert)
+}
+
+/// The non-expert bytes a load puts on the device, estimated from the file: every non-expert tensor but the ones the
+/// engines read from host memory, the per-layer embeddings (`per_layer_token_embd.*`, streamed, 14.6 GB of the Qwen4
+/// 35B pack) and the token embedding when the file has a separate `output.weight` (a host gather then). It errs high for
+/// an engine that keeps other tensors on the host (ADR 0056 G1).
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+pub(crate) fn device_non_expert_bytes(set: &GgufSet) -> u64 {
+    let separate_output = set.tensor_info("output.weight").is_some();
+    set.tensor_names()
+        .filter(|n| {
+            !n.contains("_exps.")
+                && !n.starts_with("per_layer_token_embd")
+                && !(separate_output && *n == "token_embd.weight")
+        })
+        .map(|n| set.tensor_data(n).map_or(0, |d| d.len() as u64))
+        .sum()
+}
+
+/// The allowance a governed load adds to the non-expert weights for the rest of its fixed device bytes: the KV cache, the
+/// chunk buffers and the scratch (ADR 0056 G1, S19-R149). It errs high on purpose: the settle after the load grows the
+/// cache back into whatever it over-reserved, while a low estimate would eat into other programs' memory during the load.
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+pub(crate) const GOVERNED_LOAD_ALLOWANCE: u64 = 2560 << 20;
+
+/// The KV cache a governed load adds for `context` tokens (S19-R160), in thousandths of a byte per element: the layers
+/// that keep a cache (all, or the non-recurrent ones of `attention.recurrent_layers`), the KV heads (the largest of a
+/// per-layer array), the key and value lengths (default the embedding width over the heads) and the indexer's key length.
+/// Zero when the file has no `attention.head_count_kv`: the fixed allowance then stands alone, as before.
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+pub(crate) fn governed_kv_estimate_millis(
+    set: &GgufSet,
+    context: usize,
+    k_milli: u64,
+    v_milli: u64,
+) -> u64 {
+    let Some(arch) = set.get_str("general.architecture") else {
+        return 0;
+    };
+    let key = |k: &str| set.get(&format!("{arch}.{k}"));
+    let num = |k: &str| key(k).and_then(strata_gguf::Value::as_u64);
+    let kv_heads = match key("attention.head_count_kv") {
+        Some(strata_gguf::Value::Array(v)) => v.iter().filter_map(strata_gguf::Value::as_u64).max(),
+        Some(v) => v.as_u64(),
+        None => None,
+    };
+    let Some(kv_heads) = kv_heads.filter(|&h| h > 0) else {
+        return 0;
+    };
+    let blocks = num("block_count").unwrap_or(0);
+    let attn_layers = match key("attention.recurrent_layers") {
+        Some(strata_gguf::Value::Array(v)) => v
+            .iter()
+            .filter(|x| matches!(x, strata_gguf::Value::Bool(false)))
+            .count() as u64,
+        _ => blocks,
+    };
+    let heads = num("attention.head_count").filter(|&h| h > 0).unwrap_or(1);
+    let head_dim = num("embedding_length").unwrap_or(0) / heads;
+    let shape = KvShape {
+        attn_layers,
+        kv_heads,
+        key_len: num("attention.key_length").unwrap_or(head_dim),
+        value_len: num("attention.value_length").unwrap_or(head_dim),
+        index_key_len: num("attention.indexer.key_length").unwrap_or(0),
+    };
+    kv_bytes_estimate(shape, context as u64, k_milli, v_milli)
+}
+
+/// [`governed_kv_estimate_millis`] for the server's KV formats.
+#[cfg(any(feature = "hip", feature = "vulkan"))]
+pub(crate) fn governed_kv_estimate(set: &GgufSet, context: usize, kv_format: KvFormat) -> u64 {
+    let (k, v) = match kv_format {
+        KvFormat::F32 => (4000, 4000),
+        KvFormat::F16 => (2000, 2000),
+        KvFormat::Int8 => (1125, 1125),
+        KvFormat::Q4 => (625, 625),
+        KvFormat::K8V4 => (1125, 625),
+    };
+    governed_kv_estimate_millis(set, context, k, v)
 }
 
 /// What the settle after a load does (S19-R150).

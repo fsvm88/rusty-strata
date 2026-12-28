@@ -3,12 +3,12 @@
 Status: **inventory + implementation progress** (2026-12-28), queue item `Vulkan-Qwen4` (ADR 0061). The inventory
 below was written before the port; the current state is in this block and in `vulkan-port-queue.md`:
 
-- **Built, tested on synthetic fixtures:** `Qwen4Vk` whole-model decode and token-batched prefill (`CHUNK = 256`, exact
+- **Built, tested on synthetic fixtures:** `Qwen4Vk` whole-model decode and token-batched prefill (`CHUNK = 512`, exact
   logits/state against token-by-token on base, PLE layers 0/1, QSA and quant-expert fixtures); rust-gpu kernels for
   HC/PLE rows, delta-net, QSA key/score, gated attention, router, MoE combine and residual attention; GLSL int-dot
   Q8_0 and Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL multi-token matvecs with device `quant_q8_0`/`quant_q8_k`; radix QSA block
   selection (`qsa_select`, one dispatch, exact vs `strata_reference::qsa::selection` through 64k cells) and
-  `attention_cells` (cell list, bit-equal to dense decode for dense lists); 256-row prefill scratch.
+  `attention_cells` (cell list, bit-equal to dense decode for dense lists); 512-row prefill scratch (~360 MiB).
 - **Expert storage / adaptation:** routed-expert use counters per layer/expert, `adapt_from_counts` loads the hottest non-resident experts into free/LRU slots (decayed 7/8 at each due pass, server `device.expert_adapt_every`/`max_swaps`), `device.expert_profile_save` writes the learned profile and `.counts` lifetime totals atomically (re-read on load, saved on unload/drop/periodically); fixed-slot device pool in segment buffers (shared slot layout, batched per-layer upload of quant bytes direct
   from the mapped GGUF with padded staging writes, mapped host weights for the small router/MoE vectors, LRU
   eviction), optional per-expert segment sizing (`device.expert_segment_mib`, S08-R016: each segment buffer holds
@@ -52,7 +52,7 @@ below was written before the port; the current state is in this block and in `vu
     kernel (bit-identical outputs per token). Decode (10 tokens): 6 GiB **29.4 ms/token (34.0 tok/s)** (from 31.5 ms /
     31.8) and 8 GiB **27.2 ms/token (36.7 tok/s)** (from 27.3 ms / 36.6); 5-token parity stays rel 1.7e-2..8.3e-2,
     top-1 5/5. 8-token prefill cold 181.0 ms (44.2 tok/s), warm 76.9 ms (104.0 tok/s); the current chunk path is
-    unchanged from the 64k run below (1,003.8 s / 65.3 tok/s).
+    unchanged from the 64k run below (1,003.8 s / 65.3 tok/s before chunk 512; 902.5 s / 72.6 tok/s with it).
   - **Small-row Q8_0 split-K matvec (same day):** Q8_0 dense matrices with few rows and long columns (rows <= 512,
     cols >= 2048: HC down/inject, beta/alpha, shared gate/up, attention k/v) ran one thread per row with too few
     threads to fill the card (a 256x8192 matvec measured 154 us at idle clocks vs 26 us for 8192x2048). A new GLSL
@@ -62,7 +62,16 @@ below was written before the port; the current state is in this block and in `vu
     tokens: 30.1 ms/token (33.2 tok/s) -> **27.3 ms/token (36.6 tok/s)**; 6 GiB: 31.5 -> **31.5 ms/token
     (31.8 tok/s)**; 5-token 8 GiB: 30.5 ms/token (32.8 tok/s), parity rel 1.7e-2..8.3e-2 top-1 5/5 (improved from
     4/5). New `tests/matvec_q8_splitk.rs` checks it against the exact kernel within f32 rounding. The 64k prefill
-    re-run with it (and gather/scatter) is in the full-prompt bullet below: 1,003.8 s / 65.3 tok/s.
+    re-run with it (and gather/scatter) is in the full-prompt bullet below: 1,003.8 s / 65.3 tok/s (902.5 s / 72.6
+    tok/s after chunk 512).
+  - **Chunk size 512 (same day):** the prompt chunk was raised from 256 to 512 rows (scratch +~176 MiB, still
+    fitting the 64k context at 12.82 GB device bytes under the 13.5 GB cap), and the upload staging buffer now grows in
+    16 MiB steps above 16 MiB instead of doubling (saves up to ~150 MiB of host-visible BAR memory). The 2,060-token
+    prefill dropped from 23.79 s (86.6 tok/s, 33,791 misses / 75.9 GiB read) to **16.82 s (122.5 tok/s, 20,385
+    misses / 45.7 GiB read)**; 8-token prefill is unchanged (one chunk): cold 181.0 ms, warm 76.9 ms. The full 64k
+    run with chunk 512 dropped from 1,003.8 s (65.3 tok/s, 1,222,617 misses / 2.76 TB) to **902.5 s = 72.6 tok/s**
+    (698,447 misses / 1.58 TB), 634,850 QSA selections, KV 2,960 MiB, device 12,822,436,672 bytes under the 13.5 GB
+    cap, finite logits.
   - **Chunk MoE gather/scatter (same day):** the chunked prefill path gathered each expert group's token rows and
     scattered its outputs with one copy per token use (~1.3M copy commands for 2,060 tokens); a new rust-gpu
     `rows::gather_scatter` kernel replaces them with one gather and one scatter dispatch per expert group (the
@@ -77,10 +86,42 @@ below was written before the port; the current state is in this block and in `vu
     prompt keeps relative 2.3e-2..6.5e-2 and top-1 4/5. Tried and removed: chunk weight-reuse kernels (4-token
     `kquant_matvec_t4` and `matvec_q8_0_exact4` in the chunk path) were bit-identical but did not speed up the
     2,060-token prefill and slowed the 8-token warm prefill, so the chunk path stays on the existing kernels.
-  - **Full 65,536-token real prefill re-run after all the speed passes** (same file, 6 GiB cache, f32 KV,
-    context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`): **1,003.8 s = 65.3 tok/s** (from 1,116.9 s = 58.7 tok/s;
-    1,013.2 s before gather/scatter and split-K), 1,222,617 expert misses (2.76 TB read), 634,950 QSA cell
-    selections, KV 2,960 MiB, peak device bytes 12,637,611,840 (12.64 GB, under the 13.5 GB cap), finite logits.
+  - **Chunk activation reuse and routed-down fusion (same day):** the chunk path now caches the activation quantisation
+    per shared input exactly as decode does (`quantize_chunk_act`/`mv_chunk_preq`: delta qkv/gate/beta/alpha, attention
+    q/k/v, HC down+inject (inject moved right after down, same output), shared gate/up, routed gate/up per expert group),
+    and fuses the routed down projection's SwiGLU + Q8_K quantisation with `swiglu_quant_k_exp` for Q6_K/Q5_K/Q4_K down
+    matrices when the row width is whole 256-blocks (real packs: 512), removing `silu_mul` and a quant dispatch per
+    expert group. The synthetic fixtures stay bit-identical to token steps.
+  - **Tiled f32 Q8_0 prompt GEMM (same day):** new GLSL `gemm_q8_0_f32` ports the weight-reuse idea of HIP's prompt GEMM
+    without a BLAS: a 128-thread workgroup computes a 64-token x 64-row output tile from shared-memory 64x32 tiles, one
+    dequantised Q8_0 weight block serving 64 tokens; f32 throughout. Used by `mv_chunk` for Q8_0 matrices with
+    `rows >= 32 && cols >= 2048` (production-width dense/shared matrices; narrower matrices and the synthetic fixtures
+    stay on the exact matvec path because the GEMM's f32 reassociation is not bit-identical to decode). New
+    `tests/q8_gemm.rs` checks partial tiles (70x69x96, 33x260x128, 5x64x64) against a scalar Q8_0 dot: relative
+    `1.0e-7..2.2e-7`. Real UD-Q5_K_XL, 6 GiB profile: 8-token warm prefill 76.9 -> **68.8 ms (116.4 tok/s)**, cold
+    181.0 -> **170.3 ms (47.0 tok/s)**; 2,060-token cold prefill 16.85 s = 122.3 tok/s (misses/storage read dominate,
+    unchanged from 16.82 s); 8-token parity unchanged rel 3.400e-2 top-1 match; the 2,060-token teacher-forced final
+    logits relative 1.103e-1 with top-1 equal to the CPU batch (CPU 150.1 s; test limit 7.24e-1; previously 7.509e-2
+    before the f32 GEMM/preq changes, still inside the long-prompt drift floor). Full `scripts/ci.sh` run after these
+    changes is recorded below.
+  - **VRAM governor transposed from HIP (same day, ADR 0056):** the shared GGUF budget helpers (`expert_split_bytes`,
+    `device_non_expert_bytes`, `GOVERNED_LOAD_ALLOWANCE`, `governed_kv_estimate` for all five KV formats) now live in
+    `vram_governor.rs` and serve both engines. Vulkan `build` sizes a governed load *before* opening from the card's
+    free memory minus the reserve, non-expert weights, KV estimate and 2.5 GiB allowance (capped by `expert_cache_mib`,
+    `vram_budget_mib` and the expert bytes), then settles to the measured free memory after open and corrects grow
+    overshoot with `up_to_reserve`; `governor_tick` now computes other programs' usage with
+    `held_by_others(free,total,ours)` (new `Vulkan::memory_budget_now` exposes the heap budget; EWMA/variance term is no
+    longer sampled as 0), applies `up_to_reserve`/`grow_above_reserve`, logs `others_mib`, counts resizes
+    (`governor_resizes`), and `POST /v1/vram` settles through `settle` plus overshoot correction. A grow's newly added
+    slots are filled from the hottest ranking (`Qwen4Vk::preload_hottest`, batched per layer: recent counts, else the
+    profile's ranking, else saved lifetime counts), instead of staying empty until an adaptive pass; the server keeps
+    the parsed profile for that. Server `tests/vulkan_qwen4.rs` (11 tests) passes with the transposed governor; its
+    real-device benefit is unmeasured (the real-file speed runs use fixed cache budgets).
+  - **Full 65,536-token real prefill after chunk 512** (before the chunk activation reuse, Q8_0 GEMM and governor
+    transpose below; same file, 6 GiB cache, f32 KV,
+    context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`): **902.5 s = 72.6 tok/s** with chunk 512 (from 1,116.9 s =
+    58.7 tok/s; 1,003.8 s before chunk 512), 698,447 expert misses (1.58 TB read), 634,850 QSA cell selections, KV
+    2,960 MiB, peak device bytes 12,822,436,672 (12.82 GB, under the 13.5 GB cap), finite logits.
   - Tried and removed: `VK_EXT_external_memory_host` for zero-copy reads of non-resident experts. RADV imports
     anonymous memory but refuses file-backed mmaps (`ERROR_INVALID_EXTERNAL_HANDLE`, both read-only and copy/shared
     maps). A host-RAM expert tier in 2 GiB of imported anonymous memory (CPU copies an expert once, decode reads it
@@ -115,13 +156,60 @@ below was written before the port; the current state is in this block and in `vu
   f32 KV, context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`): 1,116.9 s = 58.7 tok/s, 1,228,001 expert misses
   (2.77 TB read), 634,850 QSA cell selections (10 sparse layers x tokens past the 2,051-cell dense width), KV
   2,960 MiB, peak device bytes 12,637,865,792 (12.64 GB, under the 13.5 GB cap), finite logits.
-- **Open before item 1 can close (honest list):** speed is still below HIP (decode ~28-30 tok/s against 83-86 in
-  the parity harness; cold prefill 43.1 tok/s on 8 tokens / 90.0 tok/s on 2,060 tokens against ~2,000). The
-  remaining decode time is ~13-15 ms of device compute (one router readback wait and submit per layer) plus
-  ~10-19 ms of parallel host staging, partly overlapped with resident/shared expert compute; the CPU pool is
-  slower and not overlapped; no paged/ring KV; QSA sparse attention is a single cell-list decode loop per row in
-  chunks (no batched cell-row kernel); prefill scratch is sized for 256 rows (~180 MiB). Full `scripts/ci.sh` passed after the split-K, gather/scatter and dispatch passes on 2026-12-28 (508 s: 2,791
-  default + 1,051 device tests, 760 of 780 requirements covered). The speed gap against HIP is the remaining item-1 gate.
+- **Open before item 1 can close (honest list):** speed is still below HIP (decode ~34-37 tok/s at 6/8 GiB on
+  10 tokens against 83-86 in the parity harness; cold prefill 47.0 tok/s on 8 tokens / warm 116.4 tok/s, 2,060 tokens
+  122.3 tok/s, and the full 64k run 72.6 tok/s against ~2,000; the 64k run reads 1.58 TB of experts at ~1.75 GB/s).
+  The HIP diff above lists the open mechanisms: device routing/ids and indexed expert launches, K-quant/cooperative
+  prompt GEMM (only Q8_0 has the f32 tiled GEMM), grouped/bucketed expert tile kernels, batched prompt attention and
+  QSA rows (the chunk path still loops tokens per attention/QSA dispatch), prompt expert-staging overlap, Q8_1
+  mmvq/Q6_K wave/row16, fused HC/shared epilogues and pair/triple launches, split-KV decode attention, and the
+  unoverlapped CPU pool (slower than off). Wide Q8_0 matrices (rows >= 32, cols >= 2048) now use the f32 tiled GEMM,
+  so chunk-vs-step is exact on the synthetic fixtures but not bit-identical on those production-width matrices; the
+  real long-prompt check stays top-1 equal within its drift floor. Full `scripts/ci.sh` passed after the chunk 512,
+  chunk activation reuse, Q8_0 f32 GEMM and governor transpose on 2026-12-28 (522 s: 2,792 default + 1,051 device
+  tests, 760 of 780 requirements covered; the previous split-K/gather/scatter/dispatch gate was 508 s, 2,791 + 1,051).
+  The speed gap against HIP is the remaining item-1 gate.
+
+## HIP vs Vulkan kernel diff (2026-12-28)
+
+A code-level diff of the Qwen4 paths (Vulkan `qwen4.rs` and shaders against HIP `model4.rs`, `mat.rs`, `gemm.rs`,
+`chunk.rs`, `batch.rs`, `expert_path.rs`, `expert_stage.rs`, `hip/kernels.hip`) found these mechanisms still absent or
+different on Vulkan, highest priority first:
+
+1. **Device routing and expert ids/tables.** HIP keeps router ids, weights and route counts on the device (`k_router_fast`,
+   fused `k_route_pub`/`k_pub_words3`, `k_count_routes`) and feeds them to indexed expert kernels (`native_mmvq_ids_kernel`,
+   `Mat::matvec_slots`). Vulkan submits and reads router logits to the host every layer, routes on the CPU, writes `wts`
+   back, stages experts, then launches one slot-bound matvec per expert. The rust-gpu `route.rs` kernel exists but is not
+   wired into `Pipes`; no matvec takes a slot-id table. Highest decode cost per layer (sync + ~24 expert launches).
+2. **Dense prompt GEMM.** HIP uses `Hip::gemm_f16` (dequant to fp16 + `rocBLAS`, `MIN_ROWS = 32`, shared input fp16
+   scratch, int8 matrix cores for ternary Q2_0/PQ2_0). Vulkan had no prompt GEMM; a tiled f32 Q8_0 GEMM was added on
+   2026-12-28 (below); K-quants, cooperative-matrix f16 tiles and fp16 activation scratch are still open.
+3. **Grouped/bucketed expert chunk kernels.** HIP groups pairs on the device (`iq_group_build`/`k_bucket_build`) and runs
+   grouped tile kernels (`mmvq_grouped`, `k_bucket_q8k_tiled4`, `k_bucket_q6k_lanes4`, up to 4 token rows per weight
+   decode) with shared Q8_1/Q8_K activation rows. Vulkan groups on the host, gathers rows with `rows::gather_scatter`,
+   and calls three `mv_chunk`s per expert group; gate/up now share activation quantisation and routed Q6_K down is fused
+   with SwiGLU+Q8_K (below), but the grouped tile kernels are not ported.
+4. **Batched prompt attention and QSA rows.** HIP runs batched/tiled/WMMA attention (`k_attn_split_part`,
+   `k_attn_tile_part`, `k_attn_wmma_part`, `k_attn_wmma2_part`, `k_attn_dec_part`, merge) and batched indexer rows
+   (`indexer_scores_rows`, `qsa_select_rows`, `indexer_pool_chunk`). Vulkan's chunk path loops tokens: per token a
+   `copy_range` + barrier, per-token `qsa_step_with` kernels, then a per-token decode attention dispatch (`grid [nh,1,1]`)
+   and gate. Highest long-context prefill and QSA-layer cost after expert staging.
+5. **Expert staging overlap (prompt).** HIP stages the next layer's host-cached experts into double-buffered device
+   scratch on a side stream (`ExpertStager`: events/pointer tables/`STRATA_PREFILL_STAGE_MIB`). Vulkan decode has one
+   resident/shared-vs-missing overlap, but chunk `ensure_experts_into` uploads all misses inline in the layer recorder with
+   no next-layer prefetch; the 64k run is storage-read bound (~1.6-2.8 TB read).
+6. **Q8_1 native mmvq and Q6_K specialisations.** HIP quantises to Q8_1 (fp16 scale + fp16 sum) and runs per-kind native
+   kernels, plus `k_matvec_q6k_wave<2>/<0>`, `k_matvec_q6k_row16`, `k_matvec_q6k_wave_pair`, `k_matvec_q8k_kfast_pair`,
+   `k_matvec_q8_0_exact8` (eight activations per read). Vulkan uses GLSL Q8_0/Q8_K int-dot kernels (`kquant_matvec*`,
+   `matvec_q8_0_exact/splitk/coalesced`), with no Q6_K wave/row16 or `exact8` form.
+7. **Fused quant producers / epilogues and pair/triple launches.** HIP fuses `k_silu_mul_quantize_q8_1`,
+   `k_silu_mul_quantize_q8_k`, `k_quant3`, HC sum/combine + norm + Q8_1, GDN delta/norm gate + Q8_1, and launches gate/up
+   or q/k/v pairs (`matvec_pre_pair`/`triple`, Q8_0 `matvec_pre_q81_pair`, Q6_K pair). Vulkan caches activation quantisation
+   per input and fuses routed down SwiGLU+Q8_K, but dense/HC/shared epilogues and pair launches remain separate dispatches.
+8. **Decode attention split/vector loads.** HIP `k_attention`/`k_attn_dec_part` use float4 KV loads, DPP reductions and
+   split-KV partials with `k_attn_split_merge2`; Vulkan rust-gpu decode attention loops scalar dimensions and bytes.
+9. **Asynchronous CPU expert pool.** HIP spawns host jobs before device launches and joins with a device kernel
+   (`cpu_join`, `combine_join_gate`); Vulkan computes host experts synchronously (measured slower than pool off).
 
 ## Inventory (original, 2026-12-28)
 
