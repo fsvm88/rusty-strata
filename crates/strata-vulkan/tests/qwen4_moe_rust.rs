@@ -1,0 +1,356 @@
+//! Qwen4 router and MoE combine kernels ported to rust-gpu (`route`, `route_t`, `moe_combine`, `moe_combine_t`)
+//! against CPU references on the same inputs.
+#![allow(missing_docs)]
+mod common;
+use common::{Rng, buf, device, floats, pc};
+use strata_vulkan::{Bind, Buffer, Vulkan};
+
+fn run(vk: &Vulkan, name: &str, bufs: &[&Buffer], push: &[u8], groups: [u32; 3]) -> Vec<Vec<f32>> {
+    let spv = strata_vulkan::rust_shader(name).unwrap_or_else(|| panic!("rust shader {name}"));
+    let pipe = vk
+        .pipeline_named(name, spv, bufs.len() as u32, push.len() as u32, None)
+        .expect("pipeline");
+    let binds: Vec<_> = bufs.iter().map(|b| Bind::all(b)).collect();
+    let mut rec = vk.record().unwrap();
+    vk.dispatch(&mut rec, &pipe, &binds, push, groups).unwrap();
+    vk.finish(&rec).unwrap();
+    vk.submit(&rec).unwrap();
+    let out = bufs
+        .iter()
+        .map(|b| {
+            let n = (b.size() / 4) as usize;
+            floats(&vk.download(b, b.size()).unwrap()[..n * 4]).to_vec()
+        })
+        .collect();
+    vk.free_recorder(rec);
+    vk.free_pipeline(pipe);
+    out
+}
+
+fn assert_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
+    assert_eq!(got.len(), want.len(), "{what} length");
+    let mut worst = 0.0f32;
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        let d = (g - w).abs() / w.abs().max(1e-2);
+        worst = worst.max(d);
+        assert!(
+            d <= tol,
+            "{what}[{i}]: got {g}, want {w} (diff {d} > {tol})"
+        );
+    }
+    eprintln!("{what}: worst relative {worst:.2e}");
+}
+
+fn id_bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// CPU reference router decision for one token: softmax with f32 `exp`, then k rounds of argmax over (probability,
+/// lower index on ties), renormalised with the 6.1035156e-5 floor when `norm`.
+fn route_cpu(lg: &[f32], n: usize, k: usize, norm: bool) -> (Vec<f32>, Vec<u32>, Vec<f32>) {
+    let mut mx = -3.0e38f32;
+    for &v in lg {
+        mx = mx.max(v);
+    }
+    let mut probs = vec![0.0f32; n];
+    let mut sm = 0.0f32;
+    for i in 0..n {
+        let e = (lg[i] - mx).exp();
+        probs[i] = e;
+        sm += e;
+    }
+    let inv = 1.0f32 / sm;
+    for p in &mut probs {
+        *p *= inv;
+    }
+    let mut sel = vec![0u32; k];
+    let mut selw = vec![0.0f32; k];
+    for s in 0..k {
+        let mut bv = -1.0f32;
+        let mut bi = 0xFFFF_FFFFu32;
+        for i in 0..n as u32 {
+            if sel[..s].contains(&i) {
+                continue;
+            }
+            let v = probs[i as usize];
+            if v > bv || (v == bv && i < bi) {
+                bv = v;
+                bi = i;
+            }
+        }
+        if bi == 0xFFFF_FFFFu32 {
+            sel[s] = 0;
+            selw[s] = 0.0;
+        } else {
+            sel[s] = bi;
+            selw[s] = bv;
+        }
+    }
+    let sum: f32 = selw.iter().sum();
+    let d = sum.max(6.1035156e-5);
+    let wts: Vec<f32> = selw.iter().map(|&w| if norm { w / d } else { w }).collect();
+    (probs, sel, wts)
+}
+
+/// Logits with several duplicated high scores so top-k tie-breaking (lower index first) is exercised.
+fn tied_logits(rng: &mut Rng, n: usize) -> Vec<f32> {
+    let mut lg = rng.vec(n, 2.0);
+    lg[0] = 5.0;
+    lg[3] = 5.0;
+    lg[5] = 4.0;
+    lg[n - 1] = 4.0;
+    lg
+}
+
+#[test]
+fn route_matches_cpu() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(301);
+    // (n, k, norm, ties)
+    let cases = [
+        (8usize, 4usize, true, true),
+        (8, 8, false, true),
+        (17, 1, false, false),
+        (64, 8, true, false),
+        (100, 3, false, true),
+        (255, 4, true, false),
+        (257, 8, false, false),
+        (300, 2, true, true),
+    ];
+    for &(n, k, norm, ties) in &cases {
+        let lg = if ties {
+            tied_logits(&mut rng, n)
+        } else {
+            rng.vec(n, 2.0)
+        };
+        let blg = buf(&vk, &lg);
+        let bprobs = vk.buffer((n * 4) as u64).unwrap();
+        let bids = vk.buffer((k * 4) as u64).unwrap();
+        let bwts = vk.buffer((k * 4) as u64).unwrap();
+        let push = pc(&[n as u32, k as u32, u32::from(norm), 0]);
+        let out = run(
+            &vk,
+            "route::route",
+            &[&blg, &bprobs, &bids, &bwts],
+            &push,
+            [1, 1, 1],
+        );
+        let (probs, ids, wts) = route_cpu(&lg, n, k, norm);
+        let label = format!("route n={n} k={k} norm={norm} ties={ties}");
+        assert_eq!(
+            id_bits(&out[2][..k]),
+            ids,
+            "{label} ids: got {:?}, want {:?}",
+            id_bits(&out[2][..k]),
+            ids
+        );
+        assert_close(&out[1][..n], &probs, 1e-5, &format!("{label} probs"));
+        assert_close(&out[3][..k], &wts, 1e-5, &format!("{label} wts"));
+        for b in [blg, bprobs, bids, bwts] {
+            vk.free_buffer(b);
+        }
+    }
+
+    // Non-finite logit row: no candidate is selected, so ids are 0 and weights 0 (never 0xFFFFFFFF).
+    let n = 8usize;
+    let k = 4usize;
+    let lg = vec![f32::NAN; n];
+    let blg = buf(&vk, &lg);
+    let bprobs = vk.buffer((n * 4) as u64).unwrap();
+    let bids = vk.buffer((k * 4) as u64).unwrap();
+    let bwts = vk.buffer((k * 4) as u64).unwrap();
+    let push = pc(&[n as u32, k as u32, 1, 0]);
+    let out = run(
+        &vk,
+        "route::route",
+        &[&blg, &bprobs, &bids, &bwts],
+        &push,
+        [1, 1, 1],
+    );
+    assert_eq!(id_bits(&out[2][..k]), vec![0u32; k], "non-finite ids");
+    assert_eq!(&out[3][..k], &vec![0.0f32; k], "non-finite wts");
+    for b in [blg, bprobs, bids, bwts] {
+        vk.free_buffer(b);
+    }
+}
+
+#[test]
+fn route_t_matches_cpu() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(401);
+    let t = 3usize;
+    // (n, k, norm)
+    for &(n, k, norm) in &[(100usize, 4usize, true), (300, 8, false)] {
+        let mut lg = vec![0.0f32; t * n];
+        for tok in 0..t {
+            let row = tied_logits(&mut rng, n);
+            lg[tok * n..(tok + 1) * n].copy_from_slice(&row);
+        }
+        let blg = buf(&vk, &lg);
+        let bprobs = vk.buffer((t * n * 4) as u64).unwrap();
+        let bids = vk.buffer((t * k * 4) as u64).unwrap();
+        let bwts = vk.buffer((t * k * 4) as u64).unwrap();
+        let push = pc(&[n as u32, k as u32, u32::from(norm), t as u32]);
+        let out = run(
+            &vk,
+            "route::route_t",
+            &[&blg, &bprobs, &bids, &bwts],
+            &push,
+            [t as u32, 1, 1],
+        );
+        for tok in 0..t {
+            let row = &lg[tok * n..(tok + 1) * n];
+            let (probs, ids, wts) = route_cpu(row, n, k, norm);
+            let label = format!("route_t tok={tok} n={n} k={k} norm={norm}");
+            assert_eq!(id_bits(&out[2][tok * k..(tok + 1) * k]), ids, "{label} ids");
+            assert_close(
+                &out[1][tok * n..(tok + 1) * n],
+                &probs,
+                1e-5,
+                &format!("{label} probs"),
+            );
+            assert_close(
+                &out[3][tok * k..(tok + 1) * k],
+                &wts,
+                1e-5,
+                &format!("{label} wts"),
+            );
+        }
+        for b in [blg, bprobs, bids, bwts] {
+            vk.free_buffer(b);
+        }
+    }
+}
+
+fn combine_cpu(
+    n: usize,
+    k: usize,
+    has_sh: bool,
+    residual: bool,
+    x1: &[f32],
+    down: &[f32],
+    wts: &[f32],
+    sh: &[f32],
+    sg: f32,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; n];
+    for i in 0..n {
+        let mut acc = 0.0f64;
+        for s in 0..k {
+            let v = down[s * n + i] as f64 * wts[s] as f64;
+            if s == 0 {
+                acc = v;
+            } else {
+                acc += v;
+            }
+        }
+        if has_sh {
+            let sig = 1.0 / (1.0 + (-f64::from(sg)).exp());
+            acc += sh[i] as f64 * sig;
+        }
+        out[i] = if residual {
+            (x1[i] as f64 + acc) as f32
+        } else {
+            acc as f32
+        };
+    }
+    out
+}
+
+#[test]
+fn moe_combine_matches_cpu() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(501);
+    let n = 130usize;
+    for has_sh in [false, true] {
+        for residual in [false, true] {
+            for k in [1usize, 2, 4] {
+                let x1 = rng.vec(n, 2.0);
+                let down = rng.vec(k * n, 1.0);
+                let wts = rng.vec(k, 1.0);
+                let sh = rng.vec(n, 2.0);
+                let sg = [rng.unit()];
+                let bx1 = buf(&vk, &x1);
+                let bdown = buf(&vk, &down);
+                let bwts = buf(&vk, &wts);
+                let bsh = buf(&vk, &sh);
+                let bsg = buf(&vk, &sg);
+                let bout = vk.buffer((n * 4) as u64).unwrap();
+                let push = pc(&[n as u32, k as u32, u32::from(has_sh), u32::from(residual)]);
+                let out = run(
+                    &vk,
+                    "moe::moe_combine",
+                    &[&bx1, &bdown, &bwts, &bsh, &bsg, &bout],
+                    &push,
+                    [(n as u32).div_ceil(64), 1, 1],
+                );
+                let want = combine_cpu(n, k, has_sh, residual, &x1, &down, &wts, &sh, sg[0]);
+                let label = format!("moe_combine has_sh={has_sh} residual={residual} k={k}");
+                assert_close(&out[5], &want, 1e-5, &label);
+                for b in [bx1, bdown, bwts, bsh, bsg, bout] {
+                    vk.free_buffer(b);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn moe_combine_t_matches_cpu() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(601);
+    let (n, t) = (130usize, 2usize);
+    for has_sh in [false, true] {
+        for residual in [false, true] {
+            let k = 1 + usize::from(has_sh) * 2 + usize::from(residual); // 1..4
+            let x1 = rng.vec(t * n, 2.0);
+            let down = rng.vec(t * k * n, 1.0);
+            let wts = rng.vec(t * k, 1.0);
+            let sh = rng.vec(t * n, 2.0);
+            let sg: Vec<f32> = (0..t).map(|_| rng.unit()).collect();
+            let bx1 = buf(&vk, &x1);
+            let bdown = buf(&vk, &down);
+            let bwts = buf(&vk, &wts);
+            let bsh = buf(&vk, &sh);
+            let bsg = buf(&vk, &sg);
+            let bout = vk.buffer((t * n * 4) as u64).unwrap();
+            let push = pc(&[
+                n as u32,
+                k as u32,
+                u32::from(has_sh),
+                u32::from(residual),
+                t as u32,
+                0,
+                0,
+                0,
+            ]);
+            let out = run(
+                &vk,
+                "moe::moe_combine_t",
+                &[&bx1, &bdown, &bwts, &bsh, &bsg, &bout],
+                &push,
+                [(n as u32).div_ceil(64), t as u32, 1],
+            );
+            let mut want = vec![0.0f32; t * n];
+            for tok in 0..t {
+                let row = combine_cpu(
+                    n,
+                    k,
+                    has_sh,
+                    residual,
+                    &x1[tok * n..(tok + 1) * n],
+                    &down[tok * k * n..(tok + 1) * k * n],
+                    &wts[tok * k..(tok + 1) * k],
+                    &sh[tok * n..(tok + 1) * n],
+                    sg[tok],
+                );
+                want[tok * n..(tok + 1) * n].copy_from_slice(&row);
+            }
+            let label = format!("moe_combine_t has_sh={has_sh} residual={residual} k={k}");
+            assert_close(&out[5], &want, 1e-5, &label);
+            for b in [bx1, bdown, bwts, bsh, bsg, bout] {
+                vk.free_buffer(b);
+            }
+        }
+    }
+}

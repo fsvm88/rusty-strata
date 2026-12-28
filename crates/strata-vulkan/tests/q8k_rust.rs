@@ -1,0 +1,175 @@
+//! Q8_K activation quantisation rust-gpu kernels against a CPU reference and against each other.
+#![allow(missing_docs)]
+mod common;
+use common::{Rng, buf, device, floats};
+use strata_vulkan::{Bind, Buffer, Vulkan, rust_shader};
+
+fn dispatch(
+    vk: &Vulkan,
+    name: &str,
+    bufs: &[&Buffer],
+    push: &[u8],
+    groups: [u32; 3],
+) -> Vec<Vec<u8>> {
+    let spv = rust_shader(name).unwrap_or_else(|| panic!("rust shader {name}"));
+    let pipe = vk
+        .pipeline_named(name, spv, bufs.len() as u32, push.len() as u32, None)
+        .expect("pipeline");
+    let binds: Vec<_> = bufs.iter().map(|b| Bind::all(b)).collect();
+    let mut rec = vk.record().unwrap();
+    vk.dispatch(&mut rec, &pipe, &binds, push, groups).unwrap();
+    vk.finish(&rec).unwrap();
+    vk.submit(&rec).unwrap();
+    let out = bufs
+        .iter()
+        .map(|b| vk.download(b, b.size()).unwrap())
+        .collect();
+    vk.free_recorder(rec);
+    vk.free_pipeline(pipe);
+    out
+}
+
+fn round_even(x: f32) -> f32 {
+    let f = x.floor();
+    let d = x - f;
+    if d > 0.5 {
+        f + 1.0
+    } else if d < 0.5 {
+        f
+    } else if (f as i32) & 1 == 0 {
+        f
+    } else {
+        f + 1.0
+    }
+}
+
+fn cpu_q8k(x: &[f32]) -> (Vec<u32>, Vec<f32>) {
+    let nb = x.len() / 256;
+    let mut qa = vec![0u32; nb * 64];
+    let mut da = vec![0f32; nb];
+    for b in 0..nb {
+        let block = &x[b * 256..(b + 1) * 256];
+        let mut best = 0usize;
+        for i in 1..256 {
+            if block[i].abs() > block[best].abs() {
+                best = i;
+            }
+        }
+        let amax = block[best].abs();
+        let (isc, d) = if amax > 0.0 {
+            let isc = -127.0f32 / block[best];
+            (isc, 1.0 / isc)
+        } else {
+            (0.0, 0.0)
+        };
+        da[b] = d;
+        for lane in 0..64 {
+            let mut word = 0u32;
+            for k in 0..4 {
+                let q = if isc != 0.0 {
+                    round_even(isc * block[lane * 4 + k]).clamp(-127.0, 127.0)
+                } else {
+                    0.0
+                };
+                word |= ((q as i32 as u32) & 0xFF) << (8 * k);
+            }
+            qa[b * 64 + lane] = word;
+        }
+    }
+    (qa, da)
+}
+
+#[test]
+fn quant_q8_k_matches_cpu() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(909);
+    for (nb, zero_block) in [(1usize, false), (3, false), (2, true)] {
+        let mut x: Vec<f32> = (0..nb * 256).map(|_| rng.unit() * 3.0).collect();
+        if zero_block {
+            x[256..512].fill(0.0);
+        }
+        let bx = buf(&vk, &x);
+        let bq = vk.buffer((nb * 64 * 4) as u64).unwrap();
+        let bd = vk.buffer((nb * 4) as u64).unwrap();
+        let mut push = Vec::new();
+        push.extend_from_slice(&(nb as u32).to_le_bytes());
+        push.extend_from_slice(&[0u8; 12]);
+        let out = dispatch(
+            &vk,
+            "q8k::quant_q8_k",
+            &[&bx, &bq, &bd],
+            &push,
+            [nb as u32, 1, 1],
+        );
+        let qa: Vec<u32> = out[1]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let da = floats(&out[2]);
+        let (wqa, wda) = cpu_q8k(&x);
+        assert_eq!(qa, wqa, "qa nb={nb} zero={zero_block}");
+        for i in 0..nb {
+            let d = (da[i] - wda[i]).abs() / wda[i].abs().max(1e-6);
+            assert!(
+                d < 1e-5,
+                "da[{i}] nb={nb}: got {} want {} (rel {d})",
+                da[i],
+                wda[i]
+            );
+        }
+        vk.free_buffer(bx);
+        vk.free_buffer(bq);
+        vk.free_buffer(bd);
+    }
+}
+
+#[test]
+fn swiglu_quant_k_matches_cpu_silu_and_quant_q8_k() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(919);
+    let nb = 2usize;
+    let n = nb * 256;
+    let g: Vec<f32> = (0..n).map(|_| rng.unit() * 2.5).collect();
+    let u: Vec<f32> = (0..n).map(|_| rng.unit() * 2.0).collect();
+    let bg = buf(&vk, &g);
+    let bu = buf(&vk, &u);
+    let bact = vk.buffer((n * 4) as u64).unwrap();
+    let bq1 = vk.buffer((nb * 64 * 4) as u64).unwrap();
+    let bd1 = vk.buffer((nb * 4) as u64).unwrap();
+    let mut push = Vec::new();
+    push.extend_from_slice(&(nb as u32).to_le_bytes());
+    push.extend_from_slice(&[0u8; 12]);
+    let out = dispatch(
+        &vk,
+        "q8k::swiglu_quant_k",
+        &[&bg, &bu, &bact, &bq1, &bd1],
+        &push,
+        [nb as u32, 1, 1],
+    );
+    let act = floats(&out[2]);
+    // Act matches silu(g) * u (device exp vs libm: a few ulp).
+    for i in 0..n {
+        let want = (g[i] / (1.0 + (-g[i]).exp())) * u[i];
+        assert!(
+            (act[i] - want).abs() / want.abs().max(1e-2) < 1e-4,
+            "act[{i}] {} vs {want}",
+            act[i]
+        );
+    }
+    // Its quant output equals quant_q8_k of the same act values.
+    let ba = buf(&vk, &act);
+    let bq2 = vk.buffer((nb * 64 * 4) as u64).unwrap();
+    let bd2 = vk.buffer((nb * 4) as u64).unwrap();
+    let out2 = dispatch(
+        &vk,
+        "q8k::quant_q8_k",
+        &[&ba, &bq2, &bd2],
+        &push,
+        [nb as u32, 1, 1],
+    );
+    assert_eq!(out[3], out2[1], "qa");
+    assert_eq!(out[4], out2[2], "da");
+    for b in [bg, bu, bact, bq1, bd1, ba, bq2, bd2] {
+        vk.free_buffer(b);
+    }
+}

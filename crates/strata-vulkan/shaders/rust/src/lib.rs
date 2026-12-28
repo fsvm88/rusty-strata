@@ -11,7 +11,12 @@
 #![allow(clippy::missing_docs, reason = "kernel crate, documented in the module header")]
 
 pub mod hc;
+pub mod moe;
 pub mod ple;
+pub mod q8k;
+pub mod qsa;
+pub mod round_act;
+pub mod route;
 
 use spirv_std::glam::UVec3;
 use spirv_std::num_traits::Float;

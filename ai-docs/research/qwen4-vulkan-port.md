@@ -1,0 +1,253 @@
+# Qwen4 (`qwen4exp`) on `strata-vulkan`: concrete port inventory
+
+Status: **inventory only** (2026-12-28), written for queue item `Vulkan-Qwen4` (ADR 0061). Sources read: HIP
+`model4.rs`, `hc_path.rs`, `qsa_plan.rs`, `expert_path.rs`, `expert_place.rs`, `host_cache.rs`, `cpu_pool.rs`,
+`mat.rs`; wgpu `engine4.rs`, `layer4.rs`, `hc.rs`, `qsa.rs`, `ple.rs`, `delta.rs`, `gattn.rs`, `moe_block.rs`,
+`ops.rs`, `graph.rs` and its WGSL; CPU `strata-engine/src/model4.rs` (plus `blocks.rs`, `qsa.rs`, `moe.rs`,
+`attention.rs`, `deltanet.rs`, `ngram.rs`); current `strata-vulkan` host/shaders and its uncommitted W0 rust-gpu
+kernel crate (`shaders/rust`); ADR 0049, 0061 and `vulkan-port-queue.md`. Real GGUF metadata was read without
+loading tensors into GPU. No code was changed.
+
+## 1. Forward graph (per token, per layer)
+
+Hyperparameters of the real files (`qwen4exp`, Qwen4-35B-A3B): `block_count=41`, `nextn_predict_layers=1`, so
+**40 main layers** (0..39) and one in-file MTP block (blk.40, ignored by the main graph, ADR 0049). `E=2048`,
+`HC=4`, `hc_rank=256`, `DH=HC*E=8192`; `n_head=16`, `n_head_kv=2`, `head_dim=256`, `n_rot=64`,
+`rope_base=1e7`, `eps=1e-6`, IMRoPE `rope.dimension_sections=[11,11,10,0]`; `n_expert=256`, `n_expert_used=8`,
+`n_ff_exp=512`, `n_ff_shexp=512`; `vocab=248320`; `full_attention_interval=4` and
+`attention.recurrent_layers` → layers `3,7,11,...,39` are gated attention (10), the other 30 are delta-net;
+`attention.compress_ratios=4` on those 10 attention layers (0 elsewhere); QSA indexer `4` heads × `128` dim,
+`top_k=2048` (dense-equivalent width `top_k + ratio - 1 = 2051` cells); delta net `head_dim=128`,
+`n_k_heads=16` (`group_count`), `n_v_heads=32` (`time_step_rank`), `conv_kernel=4`; PLE block on **layer 1**
+(`ple.ngram_size=3`, `heads_per_ngram=8` → 16 hash heads, `row_dim=128`, `conv_kernel=4`, `eos=248044`).
+
+Per token `t` at `pos`:
+
+1. **Embedding / stream init.** Host dequantises `token_embd.weight[token]` (E f32) and repeats it `HC` times
+   into `res`, the `HC*E=8192` residual streams. Layer 0 has no PLE block here (the file's PLE layer is 1).
+2. For each main layer `il = 0..39`:
+   - **PLE hook (only `il==1`).** Host computes the hashed n-gram embedding `emb[E]` from the last
+     `ngram-1=2` tokens + current token (`ngram::context/rows`, EOS cuts older tokens; 16 heads of row_dim 128)
+     by reading 16 rows of `per_layer_token_embd.weight` (host/SSD table, not on GPU). Device block:
+     `key = ple_key(BF16) * emb` (DH), `value = ple_value(BF16) * emb` (E); per-stream RMS norm of `key` with
+     `norm_key` and of `res` with `norm_query`; per stream `c`, `s = dot(key_c, query_c)/sqrt(E)`,
+     `gate_c = sigmoid(sign(s)*sqrt(max(|s|,1e-6)))`, `gated_c = value * gate_c`; per-stream RMS norm of `gated`
+     with `norm_conv`; dilated depthwise causal conv (`conv_kernel=4`, dilation `ngram=3`, 9 history columns),
+     then SiLU; `res += gated + conv`; history shifts by one column (`normalized` appended).
+   - **Hyper-connection read (`hc_attn`).** Per-stream weighted RMS norm of `res` (`norm`, H slices of E), down
+     projection `[HC*E→256]`, `silu(v / HC)`, up projection `[256→HC*E]`; `mixed = sum_c xn_c * sigmoid(gate_c) / HC`;
+     `inject = inject_proj(xn)` `[HC]` (merged `hc_*_down_inject` stores down rows first, then 4 inject rows).
+     Returns `cur=mixed [E]`, `inject [HC]`.
+   - **Mixer**, on `cur`:
+     - *Delta-net layer (`recurrent[il]`):* `qkv` projection (`conv_dim = 2*16*128 + 32*128 = 8192`: q,k,v),
+       `gate` projection `z` (`n_v*head_dim=4096`; these two are merged as `attn_qkv_gate`, qkv rows then gate
+       rows), `beta`/`alpha` projections `[32]` each (merged `ssm_beta_alpha`, beta rows then alpha rows). Gates
+       `beta=sigmoid(beta_raw)`, `g=softplus(alpha_raw + dt_bias) * ssm_a`; causal depthwise conv kernel 4 over
+       qkv with SiLU; q/k per key-head L2 normalisation (q also scaled by `1/sqrt(128)` as in `deltanet`);
+       per value head recurrence `S *= exp(g); d=(v - S·k)*beta; S += k⊗d; o=S·q` (state `32×128×128`);
+       gated per-head RMS norm of `o` with `ssm_norm`, multiplied channel-wise by **sigmoid(z)** (qwen4 uses
+       sigmoid, not SiLU); `ssm_out` projection `[4096→2048]` -> `mixed_out`.
+     - *Gated attention layer:* QSA indexer on `cur`: `k_proj` (BF16 `[2048→128]`) appended raw at `pos`; if
+       `pos+1` completes a ratio-4 block, pool the 4 raw keys by ordered mean, apply RMS norm with `k_norm` and
+       partial NEOX RoPE (`n_rot=64`) at the block's first position (no IMRoPE sections on keys); `q_proj`
+       (BF16 `[2048→512]`) only when `pos+1 > 2051`, per-head RMS norm `q_norm` + RoPE at `pos` with the
+       model's IMRoPE sections; score each complete block `sum_h max(dot(q_h, pooled_b), 0)`; select cells by
+       score descending (ties lower block index; NaN last), fill budget 2051 cells: always-visible tail cells
+       plus best whole blocks plus first `rest` cells of the boundary block, returned ascending. Inside 2051
+       cells the selection is all cells (plain dense attention). Main attention: `q_proj [2048→2*16*256=8192]`
+       (per head query then gate), `k_proj [2048→512]`, `v_proj [2048→512]`; split each head's query/gate;
+       per-head RMS norm q/k with `q_norm`/`k_norm` + partial NEOX RoPE (`n_rot=64`, IMRoPE sections) at `pos`;
+       append K,V to KV at `pos`; causal GQA softmax attention (16 query heads over 2 KV heads, group 8,
+       `1/sqrt(256)` scale) over selected cells (or all cells in dense range); multiply each head output by
+       `sigmoid(gate)` after the value sum; `attn_output` projection `[4096→2048]` -> `mixed_out`.
+   - **HC write (`hc_attn`):** `res[c*E+i] += mixed_out[i] * 2*sigmoid(inject[c]/HC)`.
+   - **Hyper-connection read (`hc_ffn`)** on the updated `res` -> `cur_ffn [E]`, `inject_ffn [HC]`.
+   - **MoE block:** router `ffn_gate_inp` F32 `[2048→256]`, softmax over 256 logits, top-8, weights normalised
+     by `max(sum, 6.1035e-5)`; each selected expert `gate`/`up` `[2048→512]` -> `silu(gate)*up` -> `down`
+     `[512→2048]`, weighted sum in router order; shared expert `ffn_gate_shexp`/`up`/`down` `[2048↔512]` with
+     scalar `gate = shared_expert_gate(dot(ffn_gate_inp_shexp, cur_ffn))` (`silu(z)/z`, `0.5` at `z==0`) added to
+     the routed sum -> `moe_out [E]`.
+   - **HC write (`hc_ffn`):** `res += moe_out * 2*sigmoid(inject_ffn/HC)`.
+3. **Head.** `hc_mix` with `output_hc` (norm, down, up, no inject) -> `fin [E]`; `output.weight` matvec
+   `[2048→248320]` -> logits; finite check.
+4. **Advance.** `pos += 1`; remember token in the PLE 2-token ring (`prev`).
+
+**MTP block.** `blk.40` (`nextn.*` plus its own attention/MoE weights) is not part of the main forward (ADR 0049).
+If a draft head is added later: `eh_proj([enorm(embed(tok)), hnorm(h_c)])` per stream -> one full Qwen4
+attention+MoE hyper-connected layer with its own KV cache -> `nextn.hc_head_*` mixer -> main output matrix
+(see `strata_engine/src/mtp.rs::bind_nextn`; `VkBonsai::arm_mtp` is the shape to follow).
+
+**State held.** Per recurrent layer: conv history `[3][8192]` f32 (24,576 f32) and recurrent state
+`[32][128][128]` f32 (524,288 f32; ~2.09 MiB/layer, ~62.9 MiB over 30 layers). Per attention layer: KV cache
+`max_ctx × 2 heads × 256` f32 for K and V (4096 B/cell f32), plus QSA raw keys `[max_ctx][128]`, pooled keys
+`[max_ctx/4][128]`, and block-score/selection scratch (`max_ctx/4` f32/u32). At 64k f32: 2.5 GiB KV + ~400 MiB
+indexer state over 10 layers. Sequence-level: PLE convolution history `[9][8192]` f32 (288 KiB), `prev` ring of
+2 token ids (host), `pos`; per-token `res` is not persisted. Batch/prefill: projections and MoE may be run over
+all rows at once, but the delta recurrence, PLE history/conv and QSA selection must stay in token order (CPU
+`forward_batch` is bit-identical to token-by-token).
+
+## 2. Kernel / operation inventory
+
+Existing `strata-vulkan` kernels are GLSL under `shaders/`; at read time `shaders/rust` had the W0 rust-gpu
+ports (`rmsnorm`, `add`, `silu_mul`, `sigmoid_gate`, `argmax_f32`; host `rust_shader`/`pipeline_named`), with
+concurrent item-1 work starting `hc_*`/`ple_*` Rust kernels (re-check the tree before implementing).
+**Classification:** rust-gpu by default; GLSL only for integer-dot-product (int-dot) matvec kernels (W0:
+no `OpSDot` in rust-gpu 0.11) — marked `GLSL-intdot`. Existing GLSL kernels stay until their architecture
+item ports them.
+
+| Op / proposed kernel | Computes | Reference sources | Bindings / push constants | Quants | Existing Vulkan | Class |
+|---|---|---|---|---|---|---|
+| Token embedding gather | row of `token_embd` -> f32 E, repeated HC | HIP `embed_rows`; CPU `tok_embd.row_into` | host (no kernel needed initially) | Q5_K/Q6_K (real) | Bonsai does host embedding | host |
+| Stream RMS norm (HC/PLE shared) | y[c,i]=(x[c,i]*s_c)*g[c,i], one WG/row | HIP `k_hc_norm`; wgpu `hc_norm` | [x,g,y], pc {e,h,eps}; 1 WG per stream | f32 | `rmsnorm.comp` is per-row with one shared gain; can launch per stream with bind ranges or add fused kernel | reused `rmsnorm` or new rust-gpu |
+| HC down/up/inject GEMM/GEMV | `lo=down(xn)`, `gate=up(lo)`, `inject=inj(xn)` | HIP `Mat::matvec`/`hc_mix`; wgpu `matvec_dense16` | weight, x, y; pc {rows,cols,T} | Q8_0/Q6_K/Q5_K (real); or BF16/F16/F32 dequantised | generic quant matvec missing; `matvec_f32_t` (3 binds, pc {n,k,T}) only f32 | new matvec, see kinds below |
+| HC silu scale / sum / combine | `silu(lo/H)`; `mixed=sum_c xn_c*sigmoid(gate_c)/H`; `res += block*2*sigmoid(inj/H)` | HIP `k_silu_scale`,`k_hc_sum`,`k_hc_combine`,`k_hc_sum_inject`; wgpu `hc_silu`,`hc_gate`,`hc_combine` | [xn,gate,out], [res,block,inj], pc {e,h,inv} | f32 | none | new rust-gpu (can fuse sum+inject) |
+| Dense16 input round / BF16-F16 matvec | round activation to BF16/F16, matvec on exact dequantised values | HIP `k_matvec_bf16/f16_exact`; wgpu `Ops::round_act`+`matvec_dense16` | w,x,y; pc {rows,cols,T,bf16} | BF16/F16 weights, f32 act | none (needs `round_act` + f32 matvec or native kernel) | new rust-gpu |
+| PLE n-gram table gather | hash 16 heads, dequant 16 rows of 128 | CPU `ngram::rows`, `PleTable::row_read` | host + optional pread/row cache | table: IQ4_NL / Q5_1 / Q8_0 | none | host (port PLE stream/row cache) |
+| PLE key/value projection | key `[DH][E]`, value `[E][E]` | HIP `k_ple` projections; wgpu `ple.rs` | w,x,y | BF16 (real) | reuse dense16 path (new kernel above) | rust-gpu |
+| PLE gate/gated | per-stream `s=dot/sqrt(E)`, sqrt-sign gate, gated value | HIP `k_ple_gates`,`k_ple_gated`; wgpu `ple_gate` | [key,query,gates], [value,gates,gated], pc {e,h,scale} | f32 | none | new rust-gpu |
+| PLE conv + SiLU + add | dilated depthwise conv over history, shift, `res += gated+conv` | HIP `k_ple_conv`,`k_ple_add`; wgpu `ple_conv` | [hist,norm,w,out], pc {dh,kern,dil}, history `[(kern-1)*dil][dh]` | f32 | none (`delta_conv` has kernel-1, no dilation) | new rust-gpu |
+| Delta projections | qkv, gate z, beta/alpha, out | HIP/wgpu generic matvec | weight,x,y | Q8_0 (all real packs); generic Q4_K/Q5_K/Q6_K | `matvec_q8_0_exact/exact4` (repacked 9-word blocks, CPU order) usable for Q8_0; no fast/other kinds | Q8_0 reuse or new; k-quants GLSL-intdot |
+| Delta conv | causal depthwise kernel + SiLU, shifting history | HIP `k_gdn_conv`; wgpu `delta_conv.wgsl`; Vulkan `delta_conv.comp` | [hist,qkv,w,out,snap], pc {conv_dim,kernel,T,snap} | f32 | **reuse** `delta_conv.comp` (and `delta_conv_par`+`delta_conv_hist` for chunks) | reused GLSL (port later) |
+| Delta gates | beta=sigmoid, g=softplus* a | HIP host / `delta_gates`; Vulkan `delta_gates.comp` | [beta,alpha,dt,a,gb], pc {n,T} | f32 | **reuse** `delta_gates.comp` | reused GLSL |
+| Delta recurrence (GDN) | L2 norms, decay, delta rule, state update | HIP `k_gdn_delta`; wgpu `gdn_step128`; Vulkan `gdn.comp` | [st,conv,gb,out,snap], pc {n_k,n_v,T,eps,snap} | f32 | **reuse** `gdn.comp` (hd=128 = qwen4 state); chunk `gdn_norm`+`gdn_pre` (float-rounding variant) | reused GLSL |
+| Gated head norm | per value head RMS norm × sigmoid(z) | HIP `k_gdn_norm_gate`; wgpu `delta_head_gate.wgsl`; Vulkan `delta_head_gate.comp` | [o,z,norm,out], pc {silu=0,eps} | f32 | **reuse** `delta_head_gate.comp` with `silu=0` | reused GLSL |
+| QSA k/q projection | BF16 `[E→128]`, `[E→512]` | `qsa::IndexCache::append/select_with`; wgpu `QsaMatrix::Dense16` | dense16 matvec | BF16 | reuse dense16 path | rust-gpu |
+| Indexer append/pool | raw[pos]=k; mean over ratio; RMSnorm(k_norm)+RoPE at block start | HIP `k_indexer_append`,`k_indexer_pool` | [raw,k], [raw,out], pc {pos/ratio,first,dim} | f32 | none | new rust-gpu |
+| QSA query norm/rope + score | per-head RMSnorm+IMRoPE query; `sum_h relu(dot(q_h,pool_b))` | HIP `k_qk_norm_rope`,`k_indexer_scores`; wgpu `qsa_key`,`qsa_score` | [qnorm,q,cs], [qn,pooled,scores], pc {n_blocks,n_head,dim} | f32 | `rmsnorm`+`rope_neox` reusable for prep; score new | new rust-gpu |
+| QSA cell selection | rank/radix select blocks (score desc, index tie, NaN last), budget 2051, ascending cell list | HIP `k_qsa_select`/`k_qsa_select_rows`; CPU `qsa::selection` | [scores,cells], pc {n_blocks,ratio,whole,rest,rem,budget}; row form per token | f32/u32 | none | new rust-gpu |
+| Gated/sparse attention | causal GQA softmax + sigmoid output gate over selected/all cells; decode and prompt variants | HIP `k_attention`, `k_attn_*`; wgpu `attention_decode/flash`; Vulkan `attention_prompt/split/coop/merge` | q,kc,vc,out(+scales for quant); pc includes n_head,n_kv,hd,pos0,scale,T,cells/mask | f32,f16,int8,q4,k8v4 | formats exist but `attention_split/coop` hardcode `G=6,HD=256`, dense prefix and no cell list; generalize G + gate + cells (or new variants) | reused quant layouts + new/generalized |
+| Attention split/gate/unpack | split qfull into q+gate; apply sigmoid gate | Vulkan `attn_split.comp`, `sigmoid_gate.comp`, `attn_unpack.comp` | see shaders | f32 | **reuse** `attn_split.comp`, `sigmoid_gate.comp`; `attn_unpack` for coop | reused GLSL |
+| Router matvec + top-k | F32 `[256][2048]` logits, softmax, top-8, renorm, ids+wts (+counts) | HIP `k_route_pub`,`k_router_fast`; wgpu `route.wgsl` | [w,x,logits,probs,ids,wts], pc {n,k,norm}; optional route-count output | F32 router | `matvec_f32_t` can do logits; top-k/softmax none | new rust-gpu |
+| MoE shared gate + expert gate/up/down | shared scalar `silu(z)/z`; routed/shared SwiGLU FFN | HIP `shared_expert`, `k_matvec_q8k_exact`; wgpu `moe_block.rs`,`moe_combine.wgsl` | weight(s)/x/y; expert stack selected by id/slot table | routed: Q5_K/Q6_K/Q4_K/IQ4_XS (real), Q8_0 (MTP); shared Q8_0/Q5_K/Q6_K | no MoE kernels in Vulkan; only `matvec_q8_0_exact` and `expert_mxfp4` | k-quant/IQ matvec GLSL-intdot; glue rust-gpu |
+| MoE activation quant | `silu(gate)*up` to Q8_K (k-quants) / Q8_0 | HIP `k_quantize_q8_k`,`k_swiglu_quant_k`,`k_quantize_q8_0`; wgpu `swiglu_quant_k` | [gate,up,q,meta], pc {n} | Q8_K / Q8_0 blocks | `silu_mul.comp` + `quant_q8.comp` exist for Q8_1-like; no Q8_K | new rust-gpu |
+| MoE combine | weighted sum of 8 down results in router order + shared*gate; optional CPU experts | HIP `k_combine_pairs`,`k_axpy_weight`,`k_moe_combine`; wgpu `moe_combine.wgsl` | [down_i,ids,wts,out], [out,shared,scalar] | f32 | none | new rust-gpu |
+| Quantised matvecs (dense/expert) | decode GEMV for GGUF kinds | HIP `k_matvec_q8k_exact/pair/kfast`, `k_bucket_q8k_tiled4`, `k_matvec_q80act_exact`; wgpu `kq_q4_k/q5_k/q6_k/iq4_xs/iq4_nl/q8_0` | weight(block-packed), xq/meta, y; pc {rows,cols,T,expert/slot}; existing `matvec_q8_0_exact` 4 binds/8B (4 rows) | Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL (also Q2_0/IQ2_S/IQ3_S/IQ2_XXS for synthetic fixtures) | only 2-bit/PQ2X/PTQ1, Q4_0 and exact Q8_0 | **GLSL-intdot** (or plain-mul rust-gpu if measured acceptable, ADR 0061) |
+| Prompt GEMM / grouped expert GEMM | multi-row projection and expert chunk, weights read once | HIP `k_bucket_q8k_tiled4`, `k_matvec_q8k_tiled4`; wgpu `kquant_main_t`, `expert_matvec_kind_t`, coop matrix `gemm_pq2x_f16` (Bonsai) | weight blocks, xq/meta, y; grouped [expert,token] lists | same kinds; dequant-to-f16 cooperative matrix or int-dot grouped GEMM | coop-matrix GLSL only for 2-bit Bonsai; no quant-kind GEMM | rust-gpu cooperative-matrix dequant GEMM, or GLSL-intdot exception |
+| Output head | `output.weight` matvec `[2048→248320]` | Bonsai host/device matvec `matvec_q4_q8`; CPU `output.matvec` | weight,x,y | Q8_0 (all real packs) | `matvec_q8_0_exact` usable; host logits possible initially | reuse/new |
+| KV store / state copy | append K/V, quantise cells, save/restore state | Vulkan `rope_neox[_f16]`, `copy_rows[_f16]`, `kv_store_i8/q4`, `copy_range` | see shaders | f32,f16,int8,q4,k8v4 | **reuse** existing KV/quant/copy kernels (shape check for 16 heads/2 KV heads) | reused GLSL |
+
+Also reusable pure/device pieces: `Vulkan` buffers/pipelines/recorded `Recorder`/push descriptors/timestamps,
+`VkOffload` and `experts::Store` patterns (see §4), `plan.rs` (`coop_rows`, `readbacks`, `rewind_to`), host
+sampling/argmax (`argmax_f32.comp`), `rmsnorm.comp`/`rope_neox.comp`/`silu_mul.comp`/`add.comp`.
+
+## 3. Real files: dimensions, formats, kinds
+
+`/var/lib/strata/Strata-data/models/qwen4-35b-a3b/` has three 2-shard packs (all `qwen4exp`, 41 blocks ×
+5 tensors layers, 911 tensors in shard 1 + `per_layer_token_embd.weight` in shard 2, 912 total):
+
+| Pack | Size (2 shards) | Token embd | Output/attn/ssm/hc/shared | Routed gate+up | Routed down | PLE table | PLE key/value | Indexer q/k |
+|---|---|---|---|---|---|---|---|---|
+| UD-Q4_K_M | 35.2 GB | Q5_K | Q8_0 (MTP blk.40 Q5_K) | 24 Q4_K + 8 IQ4_XS + 9 Q5_K | 33 Q5_K + 8 Q6_K | IQ4_NL | BF16, conv F16 | BF16 |
+| UD-Q5_K_XL | 43.2 GB | Q6_K | Q8_0 (MTP Q6_K) | 32 Q5_K + 9 Q6_K | 41 Q6_K | Q5_1 | BF16, conv F16 | BF16 |
+| UD-Q6_K | 50.9 GB | Q6_K | Q8_0 (MTP Q8_0 for some) | 16 Q5_K + 24 Q6_K (+1 Q8_0 MTP) | 40 Q6_K (+1 Q8_0 MTP) | Q8_0 | BF16, conv F16 | BF16 |
+
+Common tensor shapes (GGUF `[cols, rows, …]`): `token_embd.weight [2048,248320]`, `output.weight [2048,248320]`;
+per layer `ffn_gate_exps.weight [2048,512,256]`, `ffn_up_exps [2048,512,256]`, `ffn_down_exps [512,2048,256]`,
+`ffn_gate/up/down_shexp` `[2048,512]`/`[512,2048]`, router `ffn_gate_inp [2048,256]` F32, shared gate
+`ffn_gate_inp_shexp [2048]` F32; `hc_*_norm [8192]` F32, `hc_*_down_inject [8192,260]`,
+`hc_*_up [256,8192]`, `output_hc_down [8192,256]`, `output_hc_up [256,8192]`, `output_hc_norm [8192]` F32;
+delta layers `attn_qkv_gate [2048,12288]`, `ssm_beta_alpha [2048,64]`, `ssm_out [4096,2048]`, `ssm_conv1d [4,8192]`
+F32, `ssm_a [32]`, `ssm_dt.bias [32]`, `ssm_norm [128]` F32; attention layers `attn_q [2048,8192]`,
+`attn_k/v [2048,512]`, `attn_output [4096,2048]`, `attn_q/k_norm [256]` F32, `indexer.q_proj [2048,512]` BF16,
+`indexer.k_proj [2048,128]` BF16, `indexer.q/k_norm [128]` F32; PLE layer 1 `ple_key [2048,8192]` BF16,
+`ple_value [2048,2048]` BF16, `ple_conv1d [4,8192]` F16, three `ple_norm_* [8192]` F32; PLE table
+`per_layer_token_embd [128,160003584]` (shared shard 2, 11–22 GB, never uploaded; read host side);
+in-file MTP block `blk.40.nextn.{eh_proj [4096,2048], enorm [2048], hnorm [8192], hc_head_norm [8192],
+hc_head_down [8192,256], hc_head_up [256,8192]}` (skipped by main loader).
+
+**Kinds the kernels must support:** decode GEMV and prefill GEMM for `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`,
+`IQ4_NL` (real packs); dense `BF16`/`F16`/`F32` paths for PLE key/value/conv, indexer projections, norms, router;
+host row dequant for `Q5_1`, `IQ4_NL`, `Q8_0` (PLE table) and `Q5_K`/`Q6_K` (token embedding). Synthetic
+fixtures use the extra kinds `Q2_0`, `IQ2_S`, `IQ2_XXS`, `IQ3_S` (keep the loader generic if cheap). Delta/attn
+projections in the real packs are Q8_0, so a Q8_0 fast path is mandatory; hc/shared/routed span Q4_K/Q5_K/Q6_K/IQ4_XS.
+
+## 4. Expert storage / placement and milestones
+
+**HIP machinery to port** (`model4.rs`, `expert_place.rs`, `host_cache.rs`, `cpu_pool.rs`, `expert_stage.rs`,
+server `vram_governor.rs`, engine `expert_plan.rs`, ADR 0021/0056/0058/0060):
+- `expert_place`: profile-ranked per-expert placement (`expert_plan::plan`) into device **segments** (default
+  512 MiB, slot stride padded to 256 B, one segment per matrix gate/up/down, all three matrices share a layer's
+  slot order); every non-resident expert has a pinned **home** row; device **expert table** (8 B per expert) is
+  read by routed kernels to find a slot or home; route-count accounting (`Account`, hits/misses, profile fold),
+  swap pass, preload, in-place grow/shrink resize (ADR 0021 stage 5), replan on allocation failure.
+- `host_cache`: process-wide policy, on by default (`STRATA_HOST_EXPERT_CACHE`): soft 65% of `MemTotal`, hard 85%
+  only below 80% host hit rate, 2048 MiB reserve of `MemAvailable`; per-matrix chunked pinned slots
+  (`CHUNK_SLOTS=8`), LRU eviction, chunked staging from GGUF/device, reserve/shrink checks, poisoning on
+  failed staging.
+- `cpu_pool`: `STRATA_CPU_EXPERTS` / auto 3 per layer (8+ threads, no draft), picks highest host-resident
+  routed slots, computes their SwiGLU FFN on CPU (rayon or spin pool) into a pinned join cell while the device
+  computes the rest; combine in router order (deterministic; different sum order from device-only).
+- `expert_stage`: prompt-chunk staging of host-cached experts to a device scratch on a side stream
+  (`STRATA_PREFILL_STAGE_MIB`, default 0), plus shadow split check.
+- Server: `vram_governor` settles the cache to `vram_reserve_mib` at load and ticks every 2 s, `POST /v1/vram`
+  resizes in place, `device.vram_governor`/`expert_profile`/`expert_adapt_every`; no CPU fallback on device loss.
+
+**What `strata-vulkan` already has:** `VkOffload` (CPU-engine Q8_0 matvec/FFN offload, `matvec_q8_0_exact`,
+optional `Store`), `experts::Store` (device slot store using `strata_engine::residency::ExpertStore`,
+`preload`/`release`/`run`, MXFP4 only, two matrices `up`/`down`, `STAGED=4` chunked copies, profile upload,
+guard sizing via server `StoreGuard`), `plan.rs` pure geometry, `Vulkan` memory queries/`HostBuffer` mapped
+buffers/recorder; server `VulkanBackedEngine` is dense folded `qwen35` only, no `/v1/vram`, no expert stats,
+no CPU pool, no Qwen4 slots.
+
+**Needed for Qwen4 Vulkan:** (a) quantised expert stacks for gate/up/down in the real kinds with per-expert
+slot/table indirection (Vulkan shaders cannot dereference host pointers, so either copy host-cached experts into
+device slots via chunked copies, or bind host-visible memory as a storage buffer; a layer's three matrices need
+consistent slot mapping); (b) profile-driven placement + segments + route counts + resize; (c) host LRU with
+chunked staging and reserve/shrink; (d) prompt staging and batched/grouped expert launches; (e) optional CPU
+pool with a Vulkan fence/flag join (replace HIP system-scope atomics/side stream); (f) server governor,
+`POST /v1/vram`, expert stats, slot save/restore and prefix snapshots; (g) multi-architecture dispatch in
+`VulkanBackedEngine` and `--device vulkan` config.
+
+**Staged milestones (each independently testable):**
+- **M0 — synthetic whole-model decode (dense range).** Loader (`qwen4exp`, merged-row splits, skip `nextn`, PLE
+  table host), HC/PLE/delta/attention-dense/QSA-dense/MoE kernels, f32 KV, all weights on device, synthetic
+  fixtures (`strata_testkit::device::qwen4::Cfg4` kinds a/b, PLE, QSA, packed, packed parts; `tiny_qwen4_*`).
+  Gate: token-by-token logits vs CPU `Qwen4Exp::forward`/`forward_batch` within tolerance (stage kernels with
+  tolerance like wgpu `hc/ple/delta/gattn/layer4` tests; exact where the format is exact).
+- **M1 — prefill/chunk.** Multi-row projections (`matvec_*_t` / cooperative-matrix dequant GEMM), chunk delta
+  (`delta_conv_par`/hist, `gdn_norm`+`gdn_pre` or sequential), batched PLE conv, gated prompt attention,
+  batched/grouped MoE; synthetic chunk equals token-by-token; real-file short-prompt parity.
+- **M2 — QSA long context.** Sparse selection (decode radix/rank + row forms, exact tie/NaN order), cell-list
+  decode and prompt attention, indexer state save/restore, chunks crossing the 2051-cell width. Gate: selected
+  cells equal `strata_reference::qsa::selection` and attention logits match dense reference on masked cells.
+- **M3 — expert store/placement/cache/governor.** Add expert-table kernels, slot store, profile placement,
+  host LRU/staging, resize, CPU pool, route counts/stats, `/v1/vram`; real `UD-Q5_K_XL` on the 16 GB card with
+  a 7 GB expert cache, top-1 and error vs the pack's noise floor (HIP `qwen4-35b-a3b.md` method), load/memory
+  accounting; `UD-Q4_K_M`/`UD-Q6_K` spot checks.
+- **M4 — server/slots/speed.** `VulkanBackedEngine` multi-arch, slots, prefix/snapshot reuse, verify windows and
+  rewind (conv/state/PLE/KV/indexer), optional MTP later; server `--device vulkan`, 64k context under the
+  13.5 GB cap, device loss unload/reload; speed vs HIP (~83–86 tok/s decode, ~2,000 tok/s prefill at 7 GB cache).
+
+## 5. Risks / unknowns and test gates
+
+- **rust-gpu gaps:** integer dot is a hard GLSL exception (all k-quant/IQ matvec and grouped prompt GEMM unless
+  plain-multiply rust-gpu is measured acceptable). Subgroup/atomics/cooperative-matrix compile in W0 but no
+  Qwen4 kernel has been timed in rust-gpu yet; measure per kernel against the GLSL/HIP reference (ADR 0061).
+- **Existing attention kernels are not Qwen4-shaped:** `attention_split/coop` hardcode group `G=6`, head 256,
+  dense causal prefix and no cell list; Qwen4 has `G=8`, head 256, gating and arbitrary ascending QSA cells (and
+  row-varying selection in chunks). Generalise or add variants; keep all five KV formats working.
+- **Memory at 64k:** f32 KV (2.5 GiB) + indexer state (~400 MiB) + recurrent state (~63 MiB) + PLE history is
+  large under the 13.5 GB cap with an expert cache; quantised KV (f16/int8/q4/k8v4) and indexer/key storage
+  choices matter, as does the QSA pooled-key layout (blocks vs cells).
+- **Host LRU over Vulkan:** no shader dereference of pinned host pointers; device slot copy bandwidth and
+  synchronization on slot-table updates, slow prompt chunks with `STAGED=4`, and memory accounting between
+  `VkOffload`/`Store` and the Qwen4 engine must be designed (reuse one store rather than copying `experts.rs`).
+- **Numerics:** CPU RMS norms use f64 sum vs device f32 tree (wgpu documents a few-ulp/rounding gap); Qwen4
+  dense threshold is 2051 cells (CPU engine refuses past it, so QSA logits beyond 2051 need selection oracle +
+  masked-reference or HIP/wgpu comparison); QSA selection ties/NaN/order, `shared_expert_gate` at `z==0`,
+  sigmoid vs SiLU in delta/head gates, and `silu(v/H)` scaling must match exactly. Synthetic fixtures and stage
+  readbacks (wgpu `tests/{hyper_conn,ple_block,delta_mixer,gated_attention,qsa,qsa_layer,moe_block,layer4}.rs`,
+  HIP `tests/{qwen4_synth_qsa,qwen4_packed,qsa_*,hc_*,gdn*,moe_*,expert_place_hip,cpu_pool_hip}.rs`) are the
+  reference gates.
+- **Loader/format:** `UD-Q4_K_M` needs IQ4_XS/IQ4_NL and Q4_K paths; PLE table lives in shard 2 with `Q5_1`
+  (Q5_K_XL); `blk.40` tensors must never be treated as layer 40; merged tensors split by rows; `hc_*` packs are
+  Q8_0/Q6_K/Q5_K (decide quantised matvec vs dequantised f32; wgpu dequantises and rounds to 16-bit, HIP keeps
+  quantised, which changes bits).
+- **Vulkan/server plumbing:** shared device ordering between engine and expert store, host-visible buffers and
+  fences, multiple sequences/slots sharing one store, device-loss unload/reload, server `vram_governor` currently
+  refuses non-HIP, `VulkanBackedEngine` rejects `qwen4exp`; all need explicit tests.
+- **Suggested test gates:** synthetic parity (token decode, batch, PLE, QSA selection, packed fixtures), kernel
+  tests in `strata-vulkan/tests/` in the style of `kernels_mixer.rs`/`kernels.rs`/`rust_shaders.rs`, slot
+  round-trip (`SeqState4` fields incl. PLE hist/prev/indexer raw+pooled/conv/state/KV) and rewind, server
+  device tests (`device_select.rs`, `gpu_backed.rs`, `prefix_hints.rs`, `speculation_accept.rs`), real-file
+  `qwen4_real` parity/speed, `scripts/ci.sh` green (one GPU job at a time; no GPU tests run for this inventory).
