@@ -4841,24 +4841,11 @@ impl<'a> Qwen4Vk<'a> {
         {
             self.ple_apply_rows(&mut rec, p, e, hc, he, eps, rows)?;
         }
-        let prof = std::env::var_os("STRATA_QWEN4_PROF").is_some();
-        let (mut tp, mut tw, mut ta, mut tb, mut tc, mut td) = (
-            std::time::Duration::ZERO,
-            std::time::Duration::ZERO,
-            std::time::Duration::ZERO,
-            std::time::Duration::ZERO,
-            std::time::Duration::ZERO,
-            std::time::Duration::ZERO,
-        );
         for il in 0..hp.n_layer {
-            let a = std::time::Instant::now();
             self.layer_chunk_prefix(&mut rec, il, &hp, base_pos, rows)?;
-            let b = std::time::Instant::now();
-            tp += b - a;
             self.vk.finish(&rec)?;
             self.vk.submit(&rec)?;
             self.vk.free_recorder(rec);
-            tw += b.elapsed();
             let bytes = t * hp.n_expert_used * 4;
             let raw = self.csc.route_ids.read(0, bytes)?;
             let vals = raw.as_chunks::<4>().0;
@@ -4911,7 +4898,6 @@ impl<'a> Qwen4Vk<'a> {
             if let Some(kinds) = split {
                 // Phase 0: shared expert and the already-resident routed pairs run while the host stages this
                 // layer's missing experts (and records their copy commands) into the next recorder.
-                let a0 = std::time::Instant::now();
                 let mut rec0 = self.vk.record()?;
                 self.moe_chunk_shared(&mut rec0, il, &hp, rows)?;
                 self.moe_chunk_routed_subset(&mut rec0, &hp, &mut hit_pairs, rows, kinds, 0)?;
@@ -4923,8 +4909,6 @@ impl<'a> Qwen4Vk<'a> {
                         return Err(e);
                     }
                 };
-                let a1 = std::time::Instant::now();
-                ta += a1 - a0;
                 let mut rec1 = match self.vk.record() {
                     Ok(r) => r,
                     Err(e) => {
@@ -4939,15 +4923,11 @@ impl<'a> Qwen4Vk<'a> {
                     self.vk.free_recorder(rec1);
                     return Err(e);
                 }
-                let a2 = std::time::Instant::now();
-                tb += a2 - a1;
                 if let Err(e) = self.vk.wait(pending0) {
                     self.vk.free_recorder(rec0);
                     self.vk.free_recorder(rec1);
                     return Err(e);
                 }
-                let a3 = std::time::Instant::now();
-                tc += a3 - a2;
                 self.vk.free_recorder(rec0);
                 let built: Result<Vec<ChunkPair>, VkError> = (|| {
                     let mut miss_pairs = Vec::with_capacity(miss_meta.len());
@@ -4990,17 +4970,11 @@ impl<'a> Qwen4Vk<'a> {
                 }
                 self.vk.free_recorder(rec1);
                 rec = self.vk.record()?;
-                td += a0.elapsed();
             } else {
                 rec = self.vk.record()?;
                 self.ensure_experts_into(&mut rec, il, &unique, true)?;
                 self.moe_chunk(&mut rec, il, &hp, &ids_rows, rows)?;
             }
-        }
-        if prof {
-            eprintln!(
-                "chunk prof3: prefix_rec {tp:?} prefix_wait {tw:?} p0_rec {ta:?} stage {tb:?} wait0 {tc:?} split_total {td:?}"
-            );
         }
         if want_logits {
             let off = ((t - 1) * he * 4) as u64;
