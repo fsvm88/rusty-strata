@@ -5,9 +5,9 @@ Status: **design review complete; measurements in progress**. This note evaluate
 ## Evidence status
 
 - Correctness integration, serial HIP tests, full CI, and two read-only boundary/formula audits are complete; see `hip-kernel-sweep-2026-12-28.md` and ADR 0060.
-- Real-file parity passed on the hardened tree for Bonsai Q2_0 (64/64 layers, 5/5 top-1, worst relative 7.706881500780582e-3 under 13,824 MiB) and Qwen4 UD-Q5_K_XL (21/40 layers, all five rows bit-identical, 0/5 top-1 mismatches under 13,824 MiB).
+- Real-file parity passed on the hardened tree for Bonsai Q2_0 (64/64 layers, 5/5 top-1, worst relative 7.706881500780582e-3 under 13,824 MiB), Qwen4 UD-Q5_K_XL (21/40 layers, all five rows bit-identical, 0/5 top-1 mismatches under 13,824 MiB), and NemoChonk HIP replies/slots. NemoChonk known replies and automatic store passed; slot save/restore/rewind/cold replies and all slot hashes matched, with zero failed device calls and device products confirmed in every arm.
 - Three isolated read-only design reviews covered residency/leases, RoPE/GEMM ownership, and NemoChonk `try_lock`. Their concerns and proposed gates are recorded below. Reviewers ran no device tests or benchmarks.
-- NemoChonk real-file replies/slots, join-launch A/B, candidate-specific contention counters, candidate parity, and candidate A/B timings are **not yet results** until their logs are linked here.
+- Join-launch A/B, candidate-specific contention counters, candidate parity, and candidate A/B timings are **not yet results** until their logs are linked here. Real-file parity logs are under `/tmp/opencode/hip60-real/`.
 
 ## Candidate 1: residency snapshots and slot leases
 
