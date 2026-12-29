@@ -2,11 +2,13 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 // y[t][r] = W[r] . x[t] for Q8_0 weights on small-row, long-column matrices: one 256-thread workgroup per output row
 // spreads the row's blocks over threads instead of walking them on one thread, then reduces the eight per-block
-// accumulators in a workgroup tree. Grid [rows, n, 1]. W uses the aligned per-row Q8_0 layout (nb f32 scales, then
-// nb * 8 int8 words); the block summation order differs (split-K), so this is used only where the Qwen4 path does not
-// need the CPU's exact order. Push { rows, nb }.
+// accumulators in the original tree order: shared stages for h = 128, 64, 32 and warp-0 butterfly shuffles for
+// h = 16..1 (two barriers instead of the old eight-barrier tree, bit-identical results). Grid [rows, n, 1]. W uses
+// the aligned per-row Q8_0 layout (nb f32 scales, then nb * 8 int8 words). Push { rows, nb }.
 layout(local_size_x = 256) in;
 layout(push_constant) uniform Pc { uint rows; uint nb; } pc;
 layout(set = 0, binding = 0, std430) readonly buffer BufW { int w[]; };
@@ -40,22 +42,40 @@ void main() {
         red[l * 256u + t] = a[l];
     }
     barrier();
-    for (uint h = 128u; h > 0u; h >>= 1u) {
-        if (t < h) {
+    if (t < 128u) {
+        [[unroll]] for (uint l = 0u; l < 8u; ++l) {
+            red[l * 256u + t] = red[l * 256u + t] + red[l * 256u + t + 128u];
+        }
+    }
+    barrier();
+    if (t < 64u) {
+        [[unroll]] for (uint l = 0u; l < 8u; ++l) {
+            red[l * 256u + t] = red[l * 256u + t] + red[l * 256u + t + 64u];
+        }
+    }
+    barrier();
+    if (t < 32u) {
+        precise float v[8];
+        [[unroll]] for (uint l = 0u; l < 8u; ++l) {
+            v[l] = red[l * 256u + t] + red[l * 256u + t + 32u];
+        }
+        [[unroll]] for (uint h = 16u; h > 0u; h >>= 1u) {
             [[unroll]] for (uint l = 0u; l < 8u; ++l) {
-                red[l * 256u + t] = red[l * 256u + t] + red[l * 256u + t + h];
+                const float other = subgroupShuffleXor(v[l], h);
+                if (t < h) {
+                    v[l] = v[l] + other;
+                }
             }
         }
-        barrier();
-    }
-    if (t == 0u) {
-        precise float s04 = red[0u * 256u] + red[4u * 256u];
-        precise float s26 = red[2u * 256u] + red[6u * 256u];
-        precise float s15 = red[1u * 256u] + red[5u * 256u];
-        precise float s37 = red[3u * 256u] + red[7u * 256u];
-        precise float even = s04 + s26;
-        precise float odd = s15 + s37;
-        precise float sum = even + odd;
-        y[tok * pc.rows + r] = sum;
+        if (t == 0u) {
+            precise float s04 = v[0] + v[4];
+            precise float s26 = v[2] + v[6];
+            precise float s15 = v[1] + v[5];
+            precise float s37 = v[3] + v[7];
+            precise float even = s04 + s26;
+            precise float odd = s15 + s37;
+            precise float sum = even + odd;
+            y[tok * pc.rows + r] = sum;
+        }
     }
 }

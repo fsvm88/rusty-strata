@@ -1687,7 +1687,7 @@ impl<'a> Qwen4Vk<'a> {
         let pipes = Box::new(Pipes {
             matvec: glsl(&vk, "matvec_f32_t", 3, 12, None)?,
             matvec_q8_0: glsl(&vk, "matvec_q8_0_exact", 4, 8, None)?,
-            matvec_q8_0_split: glsl(&vk, "matvec_q8_0_splitk", 4, 8, None)?,
+            matvec_q8_0_split: glsl(&vk, "matvec_q8_0_splitk", 4, 8, Some(32))?,
             matvec_q8_0_coalesced: glsl(&vk, "matvec_q8_0_coalesced", 4, 8, None)?,
             kquant: glsl(&vk, "kquant_matvec", 5, 16, None)?,
             kquant_t: glsl(&vk, "kquant_matvec_t", 5, 16, None)?,
