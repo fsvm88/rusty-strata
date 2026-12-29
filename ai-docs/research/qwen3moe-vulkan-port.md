@@ -45,6 +45,7 @@ preparation in `weights.rs`.
 
 ## Open
 
-- Dense `qwen3` (item 7) and real-file `qwen3moe` parity/speed (file absent; no ~10 s 3x benchmark possible here).
+- Real-file `qwen3moe` parity/speed (file absent when item 4 was tested; a real file is now being fetched). Dense
+  `qwen3` was added on synthetic files in queue item 7 (`research/qwen3-dense-vulkan-port.md`).
 - Resident experts, no placement/cache or device mark/rewind; f32 KV only; cooperative prompt GEMMs are inherited from
   the shared helper and not separately benchmarked on a real `qwen3moe` file.

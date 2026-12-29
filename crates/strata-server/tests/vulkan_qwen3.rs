@@ -1,5 +1,5 @@
-//! The native Vulkan `Qwen3Vk` engine behind the server (`VulkanBackedEngine`) on a synthetic `qwen3moe` file
-//! (queue item 4).
+//! The native Vulkan `Qwen3Vk` engine behind the server (`VulkanBackedEngine`) on synthetic `qwen3moe` (queue item 4)
+//! and dense `qwen3` (queue item 7) files.
 #![cfg(feature = "vulkan")]
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -27,6 +27,43 @@ fn synthetic_qwen3moe(dir: &Path) -> PathBuf {
     let path = dir.join("synthetic-qwen3moe.gguf");
     std::fs::write(&path, bytes).unwrap();
     path
+}
+
+fn synthetic_qwen3_dense(dir: &Path) -> PathBuf {
+    let bytes = testkit::tiny_qwen3_dense_opts(
+        11,
+        &testkit::Qwen3Opts {
+            meta: tokenizer_meta(),
+            quantised: true,
+            ..testkit::Qwen3Opts::default()
+        },
+    );
+    let path = dir.join("synthetic-qwen3-dense.gguf");
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn qwen3_dense_vulkan_engine_matches_the_cpu_engine_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen3_dense(dir.path());
+    let cpu: Arc<dyn Engine> = Arc::new(CpuEngine::open_lazy(&path, "m", 64).unwrap());
+    let vk: Arc<dyn Engine> =
+        Arc::new(VulkanBackedEngine::open(&path, "m", 64, VulkanOptions::default(), &[]).unwrap());
+    assert_eq!(vk.load_info().unwrap().arch, "qwen3");
+    assert_eq!(vk.load_info().unwrap().device, "vulkan");
+    let req = request_greedy(PROMPT.to_vec(), 8);
+    let run = |e: &dyn Engine| {
+        let mut out = Vec::new();
+        let st = e
+            .generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
+            .expect("generate");
+        (out, st)
+    };
+    let (want, _) = run(cpu.as_ref());
+    let (got, gst) = run(vk.as_ref());
+    assert_eq!(got, want, "Vulkan dense qwen3 greedy ids vs CPU");
+    assert_eq!(gst.steps.layers_on_device, Some(3));
 }
 
 #[test]

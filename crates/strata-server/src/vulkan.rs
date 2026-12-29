@@ -1,6 +1,6 @@
 //! The native Vulkan engine as a server engine (ADR 0047, queue item 3): the dense Hadamard-folded `qwen35` family (Ternary
-//! Bonsai) on `strata_vulkan::VkBonsai`, `qwen4exp` on `Qwen4Vk`, `qwen35moe`/dense `qwen35` on `Qwen35Vk`, `qwen3moe` on
-//! `Qwen3Vk`, `qwen2moe` on `Qwen2Vk` and `mixtral` on `MixtralVk`, built only
+//! Bonsai) on `strata_vulkan::VkBonsai`, `qwen4exp` on `Qwen4Vk`, `qwen35moe`/dense `qwen35` on `Qwen35Vk`, `qwen3moe`
+//! and dense `qwen3` on `Qwen3Vk`, `qwen2moe` on `Qwen2Vk` and `mixtral` on `MixtralVk`, built only
 //! with the `vulkan` feature. Plain generation and prompt-lookup drafts through the shared request path (`device_seq.rs`);
 //! sessions are the CPU engine's own `qwen35` slot kind, so slots move between engines. The policy that chooses it is
 //! `device.rs`. The MTP draft head of a Bonsai file and a per-row rewind of verify windows (ADR 0047). Not built: `/v1/vram`
@@ -223,7 +223,9 @@ impl VulkanModel {
             Self::Qwen35(_) => Err(VkError::new(
                 "qwen35moe has no device rollback point".into(),
             )),
-            Self::Qwen3(_) => Err(VkError::new("qwen3moe has no device rollback point".into())),
+            Self::Qwen3(_) => Err(VkError::new(
+                "qwen3/qwen3moe has no device rollback point".into(),
+            )),
             Self::Qwen2(_) => Err(VkError::new("qwen2moe has no device rollback point".into())),
             Self::Mixtral(_) => Err(VkError::new("mixtral has no device rollback point".into())),
         }
@@ -568,8 +570,8 @@ impl VulkanBackedEngine {
     ///
     /// # Errors
     /// The [`Refusal`] that keeps the Vulkan engine from starting: a file outside the Vulkan architectures (dense folded
-    /// `qwen35`, `qwen35moe`/dense `qwen35`, `qwen3moe`, `qwen2moe`, `mixtral`, `qwen4exp`), an unsupported option, no device, or a
-    /// failed load.
+    /// `qwen35`, `qwen35moe`/dense `qwen35`, `qwen3moe`/dense `qwen3`, `qwen2moe`, `mixtral`, `qwen4exp`), an unsupported
+    /// option, no device, or a failed load.
     pub fn open(
         path: &Path,
         name: &str,
@@ -615,7 +617,7 @@ impl VulkanBackedEngine {
         let arch = Arch::from_gguf(&set).map_err(|e| Refusal::Architecture(e.to_string()))?;
         let folded = strata_engine::hadamard::is_folded(&set);
         let qwen35vk = arch == Arch::Qwen35Moe || (arch == Arch::Qwen35 && !folded);
-        let qwen3vk = arch == Arch::Qwen3Moe;
+        let qwen3vk = arch == Arch::Qwen3Moe || arch == Arch::Qwen3;
         let qwen2vk = arch == Arch::Qwen2Moe;
         let mixtralvk = arch == Arch::Mixtral;
         let ok = arch == Arch::Qwen4Exp
@@ -626,7 +628,7 @@ impl VulkanBackedEngine {
             || mixtralvk;
         if !ok {
             return Err(Refusal::Architecture(format!(
-                "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe, qwen2moe, mixtral and qwen4exp (ADR 0047, ADR 0061)",
+                "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral and qwen4exp (ADR 0047, ADR 0061)",
                 arch.name()
             )));
         }
@@ -634,7 +636,7 @@ impl VulkanBackedEngine {
             && !matches!(options.kv, strata_vulkan::KvKind::F32)
         {
             return Err(Refusal::Option(
-                "--kv on the Vulkan engine (qwen35moe/dense qwen35, qwen3moe, qwen2moe and mixtral currently support an f32 KV cache only)"
+                "--kv on the Vulkan engine (qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe and mixtral currently support an f32 KV cache only)"
                     .into(),
             ));
         }
@@ -1015,7 +1017,7 @@ impl VulkanBackedEngine {
         } else if qwen35vk {
             let eng = Qwen35Vk::open(self.set, self.context).map_err(refusal)?;
             VulkanModel::Qwen35(Box::new(eng))
-        } else if self.arch == Arch::Qwen3Moe {
+        } else if self.arch == Arch::Qwen3Moe || self.arch == Arch::Qwen3 {
             let eng = Qwen3Vk::open(self.set, self.context).map_err(refusal)?;
             VulkanModel::Qwen3(Box::new(eng))
         } else if self.arch == Arch::Qwen2Moe {

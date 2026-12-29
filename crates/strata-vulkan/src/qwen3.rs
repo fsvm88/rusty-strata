@@ -1,8 +1,9 @@
-//! `qwen3moe` on the native Vulkan layer (queue item 4): ungated GQA attention with QK-norm and NEOX RoPE, then a
-//! softmax-routed MoE feed-forward with no shared expert. One shared device and pipeline set for the whole model; batched
-//! 64-token chunks for prefill and single-token decode both run through the same layer path. The matrices are F32/F16/BF16
-//! or Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (router F32); cooperative prompt GEMMs run on production widths. Slots use the CPU
-//! engine's `qwen3` kind (`Slot::encode_qwen3`), so sessions move between the CPU and Vulkan engines.
+//! `qwen3moe` (queue item 4) and dense `qwen3` (queue item 7) on the native Vulkan layer: ungated GQA attention with
+//! QK-norm and NEOX RoPE, then either a softmax-routed MoE feed-forward with no shared expert or a dense SwiGLU FFN. One
+//! shared device and pipeline set for the whole model; batched 64-token chunks for prefill and single-token decode both
+//! run through the same layer path. The matrices are F32/F16/BF16 or Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (router F32);
+//! cooperative prompt GEMMs run on production widths. Slots use the CPU engine's `qwen3` kind (`Slot::encode_qwen3`), so
+//! sessions move between the CPU and Vulkan engines.
 
 use std::marker::PhantomData;
 
@@ -211,8 +212,9 @@ struct Qwen3Layer<'a> {
     o: Mat,
     q_norm: Buffer,
     k_norm: Buffer,
-    router: Mat,
+    router: Option<Mat>,
     experts: Vec<ExpertW>,
+    dense: Option<ExpertW>,
     scratch: ActScratch,
     cs: Chunk3Scratch,
     e: usize,
@@ -240,7 +242,8 @@ impl<'a> Qwen3Layer<'a> {
         let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
         let qdim = nh * hd;
         let kvdim = nkv * hd;
-        let ff = hp.n_ff_exp;
+        let dense = hp.n_expert == 0;
+        let ff = if dense { hp.n_ff } else { hp.n_ff_exp };
         let ne = hp.n_expert;
         let t = |s: &str| format!("blk.{il}.{s}");
         let attn_norm = vec_f32(vk, set, &t("attn_norm.weight"), e)?;
@@ -251,42 +254,62 @@ impl<'a> Qwen3Layer<'a> {
         let o = load_mat(vk, set, &t("attn_output.weight"), qdim, e, Q3Role::Matrix)?;
         let q_norm = vec_f32(vk, set, &t("attn_q_norm.weight"), hd)?;
         let k_norm = vec_f32(vk, set, &t("attn_k_norm.weight"), hd)?;
-        let router = load_mat(vk, set, &t("ffn_gate_inp.weight"), e, ne, Q3Role::Router)?;
-        let mut experts = Vec::with_capacity(ne);
-        for ex in 0..ne {
-            experts.push(ExpertW {
-                gate: load_mat_ex(
-                    vk,
-                    set,
-                    &t("ffn_gate_exps.weight"),
-                    e,
-                    ff,
-                    Some((ex, ne)),
-                    Q3Role::Matrix,
-                )?,
-                up: load_mat_ex(
-                    vk,
-                    set,
-                    &t("ffn_up_exps.weight"),
-                    e,
-                    ff,
-                    Some((ex, ne)),
-                    Q3Role::Matrix,
-                )?,
-                down: load_mat_ex(
-                    vk,
-                    set,
-                    &t("ffn_down_exps.weight"),
-                    ff,
-                    e,
-                    Some((ex, ne)),
-                    Q3Role::Matrix,
-                )?,
-            });
-        }
+        let (router, experts, dense_w) = if dense {
+            let d = ExpertW {
+                gate: load_mat(vk, set, &t("ffn_gate.weight"), e, ff, Q3Role::Matrix)?,
+                up: load_mat(vk, set, &t("ffn_up.weight"), e, ff, Q3Role::Matrix)?,
+                down: load_mat(vk, set, &t("ffn_down.weight"), ff, e, Q3Role::Matrix)?,
+            };
+            (None, Vec::new(), Some(d))
+        } else {
+            let router = load_mat(vk, set, &t("ffn_gate_inp.weight"), e, ne, Q3Role::Router)?;
+            let mut experts = Vec::with_capacity(ne);
+            for ex in 0..ne {
+                experts.push(ExpertW {
+                    gate: load_mat_ex(
+                        vk,
+                        set,
+                        &t("ffn_gate_exps.weight"),
+                        e,
+                        ff,
+                        Some((ex, ne)),
+                        Q3Role::Matrix,
+                    )?,
+                    up: load_mat_ex(
+                        vk,
+                        set,
+                        &t("ffn_up_exps.weight"),
+                        e,
+                        ff,
+                        Some((ex, ne)),
+                        Q3Role::Matrix,
+                    )?,
+                    down: load_mat_ex(
+                        vk,
+                        set,
+                        &t("ffn_down_exps.weight"),
+                        ff,
+                        e,
+                        Some((ex, ne)),
+                        Q3Role::Matrix,
+                    )?,
+                });
+            }
+            (Some(router), experts, None)
+        };
         let max_cols = e.max(qdim).max(kvdim).max(ff);
         let scratch = ActScratch::new(vk, max_cols, PAD_ROWS)?;
-        let cs = Chunk3Scratch::new(vk, max_ctx, e, qdim, kvdim, ff, ne, hp.n_expert_used, hd)?;
+        let cs = Chunk3Scratch::new(
+            vk,
+            max_ctx,
+            e,
+            qdim,
+            kvdim,
+            ff,
+            ne.max(1),
+            hp.n_expert_used.max(1),
+            hd,
+        )?;
         Ok(Self {
             attn_norm,
             ffn_norm,
@@ -298,6 +321,7 @@ impl<'a> Qwen3Layer<'a> {
             k_norm,
             router,
             experts,
+            dense: dense_w,
             scratch,
             cs,
             e,
@@ -474,8 +498,32 @@ impl<'a> Qwen3Layer<'a> {
 
     fn record_moe_prep(&self, dev: &Dev, rec: &mut Recorder, t: usize) -> Result<(), VkError> {
         let cs = &self.cs;
+        if let Some(dense) = &self.dense {
+            let ff = dense.gate.rows;
+            self.mv(dev, rec, &dense.gate, &cs.norm2, &cs.g, t)?;
+            self.mv(dev, rec, &dense.up, &cs.norm2, &cs.u, t)?;
+            silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, t * ff)?;
+            self.mv(dev, rec, &dense.down, &cs.act, &cs.expert_out, t)?;
+            let n = t * self.e;
+            return d(
+                dev.vk,
+                rec,
+                &dev.pipes.add,
+                &[
+                    Bind::all(&cs.residual),
+                    Bind::all(&cs.expert_out),
+                    Bind::all(&cs.final_out),
+                ],
+                &pc(&[n as u32]),
+                [(n as u32).div_ceil(64).max(1), 1, 1],
+            );
+        }
+        let router = self
+            .router
+            .as_ref()
+            .ok_or_else(|| err("routed qwen3 layer has no router"))?;
         let tu = t as u32;
-        self.mv(dev, rec, &self.router, &cs.norm2, &cs.router_logits, t)?;
+        self.mv(dev, rec, router, &cs.norm2, &cs.router_logits, t)?;
         let push = pc(&[
             self.n_expert as u32,
             self.n_expert_used as u32,
@@ -675,22 +723,24 @@ impl<'a> Qwen3Layer<'a> {
             .and_then(|()| dev.vk.submit(&rec));
         dev.vk.free_recorder(rec);
         res?;
-        let k = self.n_expert_used;
-        let raw = dev.vk.download(&self.cs.route_ids, (4 * t * k) as u64)?;
-        let vals: Vec<usize> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c) as usize)
-            .collect();
-        let ids_rows: Vec<Vec<usize>> = vals.chunks(k).map(<[usize]>::to_vec).collect();
-        let mut rec = dev.vk.record()?;
-        let res = self
-            .record_moe_routed(dev, &mut rec, &ids_rows)
-            .and_then(|()| dev.vk.finish(&rec))
-            .and_then(|()| dev.vk.submit(&rec));
-        dev.vk.free_recorder(rec);
-        res?;
+        if self.dense.is_none() {
+            let k = self.n_expert_used;
+            let raw = dev.vk.download(&self.cs.route_ids, (4 * t * k) as u64)?;
+            let vals: Vec<usize> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c) as usize)
+                .collect();
+            let ids_rows: Vec<Vec<usize>> = vals.chunks(k).map(<[usize]>::to_vec).collect();
+            let mut rec = dev.vk.record()?;
+            let res = self
+                .record_moe_routed(dev, &mut rec, &ids_rows)
+                .and_then(|()| dev.vk.finish(&rec))
+                .and_then(|()| dev.vk.submit(&rec));
+            dev.vk.free_recorder(rec);
+            res?;
+        }
         let raw = dev
             .vk
             .download(&self.cs.final_out, (4 * t * self.e) as u64)?;
@@ -700,7 +750,7 @@ impl<'a> Qwen3Layer<'a> {
     }
 }
 
-/// A `qwen3moe` model on one native Vulkan device (queue item 4).
+/// A `qwen3moe` or dense `qwen3` model on one native Vulkan device (queue items 4 and 7).
 pub struct Qwen3Vk<'a> {
     model: Qwen3Moe<'a>,
     id: String,
@@ -719,23 +769,17 @@ pub struct Qwen3Vk<'a> {
 }
 
 impl<'a> Qwen3Vk<'a> {
-    /// Loads a `qwen3moe` file for at most `max_ctx` tokens.
+    /// Loads a `qwen3moe` or dense `qwen3` file for at most `max_ctx` tokens.
     ///
     /// # Errors
-    /// [`VkError`] for the dense `qwen3` sibling (item 7), an unsupported model/kind/rope scaling, a shader or device
-    /// allocation failure.
+    /// [`VkError`] for an unsupported model/kind/rope scaling, a shader or device allocation failure.
     pub fn open(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
         if max_ctx == 0 {
             return Err(err("context must be at least one cell"));
         }
         let model = Qwen3Moe::load(set).map_err(|e| err(format!("model: {e}")))?;
         let hp = model.hp.clone();
-        if hp.n_expert == 0 {
-            return Err(err(
-                "Qwen3Vk runs qwen3moe; dense qwen3 is queue item 7 (Arc::Qwen3Moe dense path not wired)",
-            ));
-        }
-        if hp.n_expert > 256 || hp.n_expert_used == 0 || hp.n_expert_used > 8 {
+        if hp.n_expert > 0 && (hp.n_expert > 256 || hp.n_expert_used == 0 || hp.n_expert_used > 8) {
             return Err(err(format!(
                 "the route_fast kernel needs 1..=256 experts and 1..=8 used, got {} and {}",
                 hp.n_expert, hp.n_expert_used
@@ -743,12 +787,12 @@ impl<'a> Qwen3Vk<'a> {
         }
         if model.rope_scaling().kind != RopeScalingType::None {
             return Err(err(
-                "rope scaling is not implemented for qwen3moe on Vulkan",
+                "rope scaling is not implemented for qwen3/qwen3moe on Vulkan",
             ));
         }
         let vk = Vulkan::new()?;
         let e = hp.n_embd;
-        let pipes = Pipes::load(&vk, false, true, true, e)?;
+        let pipes = Pipes::load(&vk, false, true, hp.n_expert > 0, e)?;
         let output_norm = vec_f32(&vk, set, "output_norm.weight", e)?;
         let out_name = if set.tensor_info("output.weight").is_some() {
             "output.weight"
@@ -1104,6 +1148,16 @@ mod tests {
         )
     }
 
+    fn dense_bytes(quantised: bool) -> Vec<u8> {
+        testkit::tiny_qwen3_dense_opts(
+            11,
+            &testkit::Qwen3Opts {
+                quantised,
+                ..testkit::Qwen3Opts::default()
+            },
+        )
+    }
+
     fn cpu_logits(model: &Qwen3Moe<'_>, tokens: &[u32]) -> Vec<Vec<f32>> {
         let mut st = model.new_state();
         tokens
@@ -1269,10 +1323,93 @@ mod tests {
     }
 
     #[test]
-    fn qwen3_engine_refuses_the_dense_sibling() {
-        let dense = testkit::tiny_qwen3_dense_opts(11, &testkit::Qwen3Opts::default());
-        let set = set_of(&dense);
+    fn synthetic_qwen3_dense_decode_matches_cpu() {
+        for quantised in [false, true] {
+            let bytes = dense_bytes(quantised);
+            let set = set_of(&bytes);
+            let model = Qwen3Moe::load(&set).unwrap();
+            let tokens = [7u32, 19, 3, 42];
+            let want = cpu_logits(&model, &tokens);
+            let mut dev = Qwen3Vk::open(&set, 16).unwrap();
+            let mut worst_rel = 0f64;
+            for (&tok, w) in tokens.iter().zip(&want) {
+                let got = dev.step(tok).unwrap();
+                assert_eq!(got.len(), w.len());
+                assert_eq!(argmax(&got), argmax(w), "greedy token after {tok}");
+                worst_rel = worst_rel.max(worst(&got, w));
+            }
+            assert_eq!(dev.positions(), tokens.len());
+            let tol = if quantised { 2e-5 } else { 2e-4 };
+            assert!(worst_rel < tol, "dense qwen3 decode worst {worst_rel:e}");
+            dev.reset().unwrap();
+            let again = dev.step(tokens[0]).unwrap();
+            assert_eq!(argmax(&again), argmax(&want[0]));
+            assert!(worst(&again, &want[0]) < tol);
+            eprintln!("dense qwen3 quantised={quantised} decode worst rel {worst_rel:e}");
+        }
+    }
+
+    #[test]
+    fn synthetic_qwen3_dense_prefill_and_slots_match_cpu() {
+        let bytes = dense_bytes(true);
+        let set = set_of(&bytes);
+        let model = Qwen3Moe::load(&set).unwrap();
+        let id = set.model_id().to_string();
+        let tokens = [7u32, 19, 3];
+        let mut st = model.new_state();
+        let want = model.forward_batch(&mut st, &tokens).unwrap();
+        let want_next = model.forward(&mut st, 42).unwrap();
+        let mut dev = Qwen3Vk::open(&set, 16).unwrap();
+        let got = dev.prefill(&tokens).unwrap();
+        assert_eq!(argmax(&got), argmax(&want));
+        let prefill_err = worst(&got, &want);
+        assert!(prefill_err < 2e-5, "dense prefill error {prefill_err:e}");
+        let slot_bytes = dev.slot_bytes(&tokens, &got).unwrap();
+        let cpu_state = Slot::decode(&slot_bytes, &id)
+            .unwrap()
+            .into_qwen3(&model)
+            .unwrap();
+        assert_eq!(cpu_state.pos, tokens.len() as u32);
+        let mut cpu_cont = cpu_state;
+        let cpu_next = model.forward(&mut cpu_cont, 42).unwrap();
+        let got_next = dev.step(42).unwrap();
+        assert_eq!(argmax(&got_next), argmax(&want_next));
+        assert_eq!(argmax(&got_next), argmax(&cpu_next));
+        assert!(worst(&got_next, &want_next) < 2e-5);
+        let mut b = Qwen3Vk::open(&set, 16).unwrap();
+        let (ids, logits) = b.load_slot(&slot_bytes).unwrap();
+        assert_eq!(ids, tokens);
+        assert_eq!(logits, got);
+        let restored = b.step(42).unwrap();
+        assert_eq!(worst(&restored, &got_next), 0.0);
+        let mut cpu_fresh = model.new_state();
+        let mut cpu_logits = Vec::new();
+        for &tok in &tokens {
+            cpu_logits = model.forward(&mut cpu_fresh, tok).unwrap();
+        }
+        let cpu_slot = Slot::encode_qwen3(&id, &tokens, &cpu_fresh, &cpu_logits);
+        let mut c = Qwen3Vk::open(&set, 16).unwrap();
+        let (ids, loaded) = c.load_slot(&cpu_slot).unwrap();
+        assert_eq!(ids, tokens);
+        assert_eq!(loaded, cpu_logits);
+        let got_cpu = c.step(42).unwrap();
+        assert_eq!(argmax(&got_cpu), argmax(&cpu_next));
+        assert!(worst(&got_cpu, &cpu_next) < 2e-5);
+        let long: Vec<u32> = (0..CHUNK3 + 2).map(|i| ((i * 7 + 3) % 96) as u32).collect();
+        let mut st = model.new_state();
+        let want = model.forward_batch(&mut st, &long).unwrap();
+        let mut dev = Qwen3Vk::open(&set, 128).unwrap();
+        let got = dev.prefill(&long).unwrap();
+        assert_eq!(argmax(&got), argmax(&want));
+        let err = worst(&got, &want);
+        assert!(err < 2e-5, "dense multi-chunk prefill error {err:e}");
+    }
+
+    #[test]
+    fn qwen3_engine_refuses_another_architecture() {
+        let other = testkit::tiny_qwen2moe_opts(11, &testkit::Qwen2Opts::default());
+        let set = set_of(&other);
         let e = Qwen3Vk::open(&set, 16).err().unwrap().to_string();
-        assert!(e.contains("dense qwen3"), "{e}");
+        assert!(e.contains("model:"), "{e}");
     }
 }

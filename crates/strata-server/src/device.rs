@@ -605,13 +605,13 @@ fn vulkan_attempt(
     let qwen4 = arch == Arch::Qwen4Exp;
     let qwen35vk = arch == Arch::Qwen35Moe
         || (arch == Arch::Qwen35 && !strata_engine::hadamard::is_folded(&set));
-    let qwen3vk = arch == Arch::Qwen3Moe;
+    let qwen3vk = arch == Arch::Qwen3Moe || arch == Arch::Qwen3;
     let qwen2vk = arch == Arch::Qwen2Moe;
     let mixtralvk = arch == Arch::Mixtral;
     let engine_scope = if qwen4 {
         "qwen4exp on Vulkan supports --kv f32, f16, int8, q4_0 or k8v4, ADR 0061"
     } else if qwen35vk || qwen3vk || qwen2vk || mixtralvk {
-        "qwen35moe/dense qwen35, qwen3moe, qwen2moe and mixtral on Vulkan currently support an f32 KV cache only, queue items 3/4/5/6"
+        "qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe and mixtral on Vulkan currently support an f32 KV cache only, queue items 3/4/5/6/7"
     } else {
         "it runs the whole dense model with an f32, f16, int8, q4_0 or k8v4 KV cache; no --mtp path (the head comes from the main file), ADR 0047"
     };
@@ -623,7 +623,7 @@ fn vulkan_attempt(
     if (qwen35vk || qwen3vk || qwen2vk || mixtralvk) && req.kv != KvFormat::F32 {
         return Err(refuse(
             "--kv",
-            "qwen35moe/dense qwen35, qwen3moe, qwen2moe and mixtral currently have an f32 KV cache only on Vulkan",
+            "qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe and mixtral currently have an f32 KV cache only on Vulkan",
         ));
     }
     if req.kv_resident.is_some() {
@@ -761,6 +761,7 @@ fn vulkan_attempt(
     if !matches!(
         arch,
         Arch::Qwen3Moe
+            | Arch::Qwen3
             | Arch::Qwen2Moe
             | Arch::Mixtral
             | Arch::Qwen35Moe
@@ -768,7 +769,7 @@ fn vulkan_attempt(
             | Arch::Qwen4Exp
     ) {
         return Err(Refusal::Architecture(format!(
-            "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe, qwen2moe, mixtral and qwen4exp (ADR 0047, ADR 0061)",
+            "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral and qwen4exp (ADR 0047, ADR 0061)",
             arch.name()
         )));
     }
