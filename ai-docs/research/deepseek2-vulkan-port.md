@@ -167,3 +167,33 @@ Evidence (2026-12-29):
   DeepSeek-V3.2 quant kinds/store.
 - `crates/strata-vulkan/tests/moe_real.rs` gained optional `STRATA_REAL_RESET=1` (reset before each of the three runs, same
   workload) and `STRATA_REAL_STEPS=N` (fixed token count instead of calibrating).
+
+
+## Local CPU-exact MLA attention core (2026-12-29)
+
+After the transport pass the host MLA core was still the CPU engine's `attend_projected`, which builds a full f32 `kbuf`
+copy of the layer cache and fresh `kbuf`/`vt`/per-head buffers on every layer and token; at longer contexts that dominated
+and slowed each successive benchmark run. For non-indexer models (`deepseek2`, not `deepseek32`) `Deepseek2Vk` now loads the
+per-head `attn_k_b`/`attn_v_b` weights (or splits the legacy `attn_kv_b` key half into f32 and keeps the value half as the
+stored type, exactly as the CPU loader does) and runs a local `attend_local` core:
+
+- It reads the layer's f32 cache through `KvStore::as_f32()` without copying the whole cache, and reuses `vt` (the transposed
+  latent rows), per-head score/latent buffers and the absorbed query scratch in an `AttnScratch` kept on the engine.
+- It uses the same `rope_text_interleaved_scaling`, `rms_norm_weighted`, `dot`, `softmax`, ray-per-head schedule and per-head
+  `matvec_seq` as the CPU engine, so the result is bit-identical to `attend_projected` on the synthetic fixtures.
+- `deepseek32` keeps the CPU engine's indexer path unchanged.
+
+Evidence (2026-12-29):
+- `cargo test -p strata-vulkan --lib deepseek2`: **4 passed**, worst rel unchanged (V2 `1.0467e-6`, V3 `7.5553e-7`, lite
+  `3.0975e-6`, dsa `8.0544e-7`).
+- Real V2-Lite Q4_K_M: parity unchanged (**rel 1.851e-2**, top-1 `3883`, 4 greedy equal). Fixed 213-step A/B at the same
+  context trajectory: transport pass **5.276 / 6.853 / 8.796 s = 24.77 / 32.18 / 41.29 ms/token (40.37 / 31.08 /
+  24.22 tok/s)** -> with the local core **4.692 / 5.974 / 7.207 s = 22.03 / 28.05 / 33.84 ms/token (45.40 / 35.65 /
+  29.56 tok/s)** (from the original host split 10.780 / 12.507 / 15.852 s = 50.61 / 58.72 / 74.42 ms/token). About 18% of
+  `matvec_q8_0` work also moves to the shared bit-identical coalesced Q8_0 kernel for matrices with more than 512 rows
+  (`qwen35::matvec_rows`; the MoE gate/up/down matrices qualify).
+- Reset-per-run 536 steps x3 (~13.6 s each, `STRATA_REAL_RESET=1`): **13.661 / 13.630 / 13.671 s = 25.49 / 25.43 /
+  25.51 ms/token (39.24 / 39.33 / 39.21 tok/s)**, from 28.14 / 29.04 / 28.36 ms/token (35.54 / 34.44 / 35.27 tok/s).
+- Remaining gap: HIP fast-mode device MLA attention, device routing and slot-indexed expert launches (S24-R014/R022/R026,
+  ~127 tok/s on V2-Lite) are still open; the host core is still O(context), as are batched prompt chunks and the
+  DeepSeek-V3.2 quant kinds/store. Full `scripts/ci.sh` pending.

@@ -6,10 +6,14 @@
 //! are bit-exact by construction (the exact-mode split of the HIP reference). One token at a time in `prefill` for
 //! now; slots use the CPU `Slot::encode_deepseek2` kind.
 
-use strata_engine::deepseek2::{AttnProjections, Deepseek2};
-use strata_engine::model::SeqState;
+use rayon::prelude::*;
+use strata_engine::deepseek2::{AttnProjections, Deepseek2, Deepseek2Hparams};
+use strata_engine::model::{LayerState, SeqState};
+use strata_engine::moe::ExpertSet;
+use strata_engine::ops::{dot, rms_norm_weighted, softmax};
+use strata_engine::rope::{RopeScaling, rope_text_interleaved_scaling};
 use strata_engine::slotfile::Slot;
-use strata_gguf::{GgmlType, GgufSet};
+use strata_gguf::{Dims, GgmlType, GgufSet};
 
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, act_fmt_code, bytes_f32, d, err, f32s, matvec_rows,
@@ -279,12 +283,123 @@ impl HostIo {
     }
 }
 
+/// The per-head absorbed attention matrices held on the host for the CPU-exact MLA core.
+enum HostKeyB<'a> {
+    Split(ExpertSet<'a>),
+    Legacy(Vec<f32>),
+}
+
+impl HostKeyB<'_> {
+    fn apply(&self, h: usize, nope: usize, kl: usize, x: &[f32], out: &mut [f32]) {
+        match self {
+            Self::Split(set) => set.get(h).matvec_seq(x, out),
+            Self::Legacy(w) => {
+                out.fill(0.0);
+                for (c, &xc) in x.iter().enumerate().take(nope) {
+                    let row = &w[(h * nope + c) * kl..][..kl];
+                    for (o, &r) in out.iter_mut().zip(row) {
+                        *o += xc * r;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Attention weights of one layer for the host MLA core (`None` when the CPU engine runs the indexer path).
+struct HostAttnW<'a> {
+    kv_a_norm: Vec<f32>,
+    wk_b: HostKeyB<'a>,
+    wv_b: ExpertSet<'a>,
+}
+
+/// Reusable buffers of the host MLA core, sized once and resized as the context grows.
+#[derive(Default)]
+struct AttnScratch {
+    qa: Vec<f32>,
+    vt: Vec<f32>,
+    scores: Vec<f32>,
+    lat: Vec<f32>,
+}
+
+fn load_host_attn<'a>(
+    set: &'a GgufSet,
+    il: usize,
+    hp: &Deepseek2Hparams,
+) -> Result<Option<HostAttnW<'a>>, VkError> {
+    if hp.indexer.is_some() {
+        return Ok(None);
+    }
+    let t = |s: &str| format!("blk.{il}.{s}");
+    let kv_a_norm = set
+        .values(&t("attn_kv_a_norm.weight"), hp.kv_lora)
+        .map_err(|e| err(format!("blk.{il}.attn_kv_a_norm.weight: {e}")))?;
+    let legacy = set.tensor_info("blk.0.attn_kv_b.weight").is_some()
+        && set.tensor_info("blk.0.attn_k_b.weight").is_none();
+    if legacy {
+        let per = hp.nope + hp.v_dim;
+        let view = set
+            .view(
+                &t("attn_kv_b.weight"),
+                &[hp.kv_lora, hp.n_head * per],
+                Dims::Exact,
+            )
+            .map_err(|e| err(format!("blk.{il}.attn_kv_b.weight: {e}")))?;
+        let all = ExpertSet::new(view.data, view.ty, per, hp.kv_lora, hp.n_head)
+            .map_err(|e| err(format!("blk.{il}.attn_kv_b.weight: {e}")))?;
+        let mut w = vec![0f32; hp.n_head * hp.nope * hp.kv_lora];
+        for h in 0..hp.n_head {
+            let m = all.rows_view(0, hp.nope).get(h);
+            for c in 0..hp.nope {
+                m.row_into(c, &mut w[(h * hp.nope + c) * hp.kv_lora..][..hp.kv_lora]);
+            }
+        }
+        let wv_b = all.rows_view(hp.nope, hp.v_dim);
+        Ok(Some(HostAttnW {
+            kv_a_norm,
+            wk_b: HostKeyB::Legacy(w),
+            wv_b,
+        }))
+    } else {
+        let kview = set
+            .view(
+                &t("attn_k_b.weight"),
+                &[hp.nope, hp.kv_lora, hp.n_head],
+                Dims::Padded,
+            )
+            .map_err(|e| err(format!("blk.{il}.attn_k_b.weight: {e}")))?;
+        let wk_b = HostKeyB::Split(
+            ExpertSet::new(kview.data, kview.ty, hp.kv_lora, hp.nope, hp.n_head)
+                .map_err(|e| err(format!("blk.{il}.attn_k_b.weight: {e}")))?,
+        );
+        let vview = set
+            .view(
+                &t("attn_v_b.weight"),
+                &[hp.kv_lora, hp.v_dim, hp.n_head],
+                Dims::Padded,
+            )
+            .map_err(|e| err(format!("blk.{il}.attn_v_b.weight: {e}")))?;
+        let wv_b = ExpertSet::new(vview.data, vview.ty, hp.v_dim, hp.kv_lora, hp.n_head)
+            .map_err(|e| err(format!("blk.{il}.attn_v_b.weight: {e}")))?;
+        Ok(Some(HostAttnW {
+            kv_a_norm,
+            wk_b,
+            wv_b,
+        }))
+    }
+}
+
 /// A `deepseek2` model on one native Vulkan device (queue item 10; exact host attention/routing split).
 pub struct Deepseek2Vk<'a> {
     model: Deepseek2<'a>,
     state: SeqState,
     id: String,
     layers: Vec<DsLayer>,
+    /// Host attention weights for models without the lightning indexer (the CPU-exact local MLA core).
+    host_attn: Option<Vec<HostAttnW<'a>>>,
+    attn_scratch: AttnScratch,
+    attn_scale: f32,
+    rope_scaling: RopeScaling,
     pipes: Pipes,
     work: Work,
     scratch: ActScratch,
@@ -301,6 +416,87 @@ pub struct Deepseek2Vk<'a> {
     pos: usize,
     /// Declared last: buffers and pipelines above free themselves on drop and need the device alive.
     vk: Vulkan,
+}
+
+/// The CPU-exact MLA attention core for models without the lightning indexer, with the dequantised key read
+/// borrowed when the cache is f32 and the per-head scratch buffers reused across layers and tokens.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the state, weights, scratch, hparams and projections of one attention call are all in scope"
+)]
+fn attend_local(
+    state: &mut SeqState,
+    lw: &HostAttnW<'_>,
+    attn_scratch: &mut AttnScratch,
+    hp: &Deepseek2Hparams,
+    scale: f32,
+    rope_scaling: &RopeScaling,
+    il: usize,
+    pos: u32,
+    mut q: Vec<f32>,
+    mut kv: Vec<f32>,
+) -> Result<Vec<f32>, VkError> {
+    let (nh, nope, rp, kl, vd) = (hp.n_head, hp.nope, hp.rope, hp.kv_lora, hp.v_dim);
+    let kd = nope + rp;
+    let w = kl + rp;
+    let LayerState::Attn(cache) = &mut state.layers[il] else {
+        return Err(err("deepseek2 layer state is not an attention cache"));
+    };
+    let (c_raw, k_pe) = kv.split_at_mut(kl);
+    rope_text_interleaved_scaling(k_pe, rp, rp, pos, rope_scaling);
+    let mut c = vec![0f32; kl];
+    rms_norm_weighted(c_raw, &lw.kv_a_norm, hp.eps, &mut c);
+    let qa_len = nh * w;
+    attn_scratch.qa.resize(qa_len, 0.0);
+    for h in 0..nh {
+        let qh = &mut q[h * kd..(h + 1) * kd];
+        rope_text_interleaved_scaling(&mut qh[nope..], rp, rp, pos, rope_scaling);
+        let out = &mut attn_scratch.qa[h * w..(h + 1) * w];
+        lw.wk_b.apply(h, nope, kl, &qh[..nope], &mut out[..kl]);
+        out[kl..].copy_from_slice(&qh[nope..]);
+    }
+    let mut krow = c;
+    krow.extend_from_slice(k_pe);
+    cache.k.push(&krow, w);
+    let n = cache.k.len() / w;
+    let kbuf_cow = cache.k.as_f32();
+    let kbuf: &[f32] = kbuf_cow.as_ref();
+    let need = kl.saturating_mul(n);
+    attn_scratch.vt.resize(need, 0.0);
+    for (p, row) in kbuf.chunks_exact(w).take(n).enumerate() {
+        for (d, &v) in row.iter().enumerate().take(kl) {
+            attn_scratch.vt[d * n + p] = v;
+        }
+    }
+    attn_scratch.scores.resize(nh * n, 0.0);
+    attn_scratch.lat.resize(nh * kl, 0.0);
+    let AttnScratch {
+        qa,
+        vt,
+        scores,
+        lat,
+    } = attn_scratch;
+    let qa = &qa[..qa_len];
+    let vt = &vt[..need];
+    let scores_all = &mut scores[..nh * n];
+    let lat_all = &mut lat[..nh * kl];
+    let mut att = vec![0f32; nh * vd];
+    att.par_chunks_mut(vd)
+        .zip(scores_all.par_chunks_mut(n))
+        .zip(lat_all.par_chunks_mut(kl))
+        .enumerate()
+        .for_each(|(h, ((out, head_scores), head_lat))| {
+            let qh = &qa[h * w..(h + 1) * w];
+            for (p, sc) in head_scores.iter_mut().enumerate() {
+                *sc = dot(qh, &kbuf[p * w..p * w + w]) * scale;
+            }
+            softmax(head_scores);
+            for (d, l) in head_lat.iter_mut().enumerate() {
+                *l = dot(&vt[d * n..(d + 1) * n], head_scores);
+            }
+            lw.wv_b.get(h).matvec_seq(head_lat, out);
+        });
+    Ok(att)
 }
 
 impl<'a> Deepseek2Vk<'a> {
@@ -469,12 +665,29 @@ impl<'a> Deepseek2Vk<'a> {
         let head_scratch = ActScratch::new(&vk, e, 1)?;
         let logits = zero(&vk, 4 * hp.n_vocab as u64)?;
         let id = set.model_id().to_string();
+        let attn_scale = model.attn_scale();
+        let rope_scaling = model.rope_scaling();
+        let host_attn = if hp.indexer.is_none() {
+            let mut v = Vec::with_capacity(hp.n_layer);
+            for il in 0..hp.n_layer {
+                let w = load_host_attn(set, il, &hp)?
+                    .ok_or_else(|| err(format!("layer {il} has no host attention weights")))?;
+                v.push(w);
+            }
+            Some(v)
+        } else {
+            None
+        };
         let state = model.new_state();
         Ok(Self {
             model,
             state,
             id,
             layers,
+            host_attn,
+            attn_scratch: AttnScratch::default(),
+            attn_scale,
+            rope_scaling,
             pipes,
             work,
             scratch,
@@ -878,14 +1091,14 @@ impl<'a> Deepseek2Vk<'a> {
             .map_err(|e| err(format!("embed: {e}")))?;
         self.host_io.x.write(0, &f32s(&x))?;
         let pos = self.pos;
-        let dev = Dev {
-            vk: &self.vk,
-            pipes: &self.pipes,
-        };
 
         if self.layers.is_empty() {
             let mut rec = self.vk.record()?;
             let res = (|| -> Result<(), VkError> {
+                let dev = Dev {
+                    vk: &self.vk,
+                    pipes: &self.pipes,
+                };
                 self.vk.barrier(&mut rec);
                 self.vk.copy_range(
                     &mut rec,
@@ -914,6 +1127,10 @@ impl<'a> Deepseek2Vk<'a> {
         // Submission 0: copy the embedding into the device residual and run layer 0's projections.
         let mut rec = self.vk.record()?;
         let res = (|| -> Result<(), VkError> {
+            let dev = Dev {
+                vk: &self.vk,
+                pipes: &self.pipes,
+            };
             self.vk.barrier(&mut rec);
             self.vk.copy_range(
                 &mut rec,
@@ -938,31 +1155,54 @@ impl<'a> Deepseek2Vk<'a> {
             // Host MLA attention and indexer selection from the projections copied at the end of the last submission.
             let q = self.read_rd(self.host_io.q_off, qdim)?;
             let kv = self.read_rd(self.host_io.kv_off, kvdim)?;
-            let (idx_q, idx_k_raw, idx_wts) = match hp.indexer {
-                Some(ixh) if self.layers[il].indexer.is_some() => (
-                    self.read_rd(self.host_io.iq_off, ixh.n_head * ixh.head_dim)?,
-                    self.read_rd(self.host_io.ik_off, ixh.head_dim)?,
-                    self.read_rd(self.host_io.iw_off, ixh.n_head)?,
-                ),
-                _ => (Vec::new(), Vec::new(), Vec::new()),
-            };
-            let att = self.model.attend_projected(
-                il,
-                &mut self.state,
-                pos as u32,
-                AttnProjections {
+            let att = if let Some(weights) = self
+                .host_attn
+                .as_ref()
+                .filter(|_| self.layers[il].indexer.is_none())
+            {
+                attend_local(
+                    &mut self.state,
+                    &weights[il],
+                    &mut self.attn_scratch,
+                    &hp,
+                    self.attn_scale,
+                    &self.rope_scaling,
+                    il,
+                    pos as u32,
                     q,
                     kv,
-                    idx_q,
-                    idx_k_raw,
-                    idx_wts,
-                },
-            );
+                )?
+            } else {
+                let (idx_q, idx_k_raw, idx_wts) = match hp.indexer {
+                    Some(ixh) if self.layers[il].indexer.is_some() => (
+                        self.read_rd(self.host_io.iq_off, ixh.n_head * ixh.head_dim)?,
+                        self.read_rd(self.host_io.ik_off, ixh.head_dim)?,
+                        self.read_rd(self.host_io.iw_off, ixh.n_head)?,
+                    ),
+                    _ => (Vec::new(), Vec::new(), Vec::new()),
+                };
+                self.model.attend_projected(
+                    il,
+                    &mut self.state,
+                    pos as u32,
+                    AttnProjections {
+                        q,
+                        kv,
+                        idx_q,
+                        idx_k_raw,
+                        idx_wts,
+                    },
+                )
+            };
             self.host_io.att.write(0, &f32s(&att))?;
 
             // Submission B: wo, residual, post-attention norm, then either the dense FFN or the router.
             let mut rec = self.vk.record()?;
             let res = (|| -> Result<(), VkError> {
+                let dev = Dev {
+                    vk: &self.vk,
+                    pipes: &self.pipes,
+                };
                 self.vk.barrier(&mut rec);
                 self.vk.copy_range(
                     &mut rec,
@@ -1077,6 +1317,10 @@ impl<'a> Deepseek2Vk<'a> {
                 // projections or the head).
                 let mut rec = self.vk.record()?;
                 let res = (|| -> Result<(), VkError> {
+                    let dev = Dev {
+                        vk: &self.vk,
+                        pipes: &self.pipes,
+                    };
                     self.vk.barrier(&mut rec);
                     self.vk.copy_range(
                         &mut rec,
