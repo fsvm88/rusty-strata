@@ -249,8 +249,9 @@ below was written before the port; the current state is in this block and in `vu
     reduction: h=128/64/32 shared, h=16..1 warp-0 butterfly, bit-identical to the old tree) and `804ab092` (word-based
     Q6_K scale/offset loads) bring the same 300-token benchmark to **17.6 ms/token (56.7-57.0 tok/s) at 8,192 MiB** and
     **16.9-17.0 ms (58.8-59.0 tok/s) at 9,216 MiB**; 5-token parity values are unchanged. The fast Q8_K quantiser and
-    split-K reduction keep their synthetic-exact gates (production only for the Q8_K shader). Full `scripts/ci.sh` after
-    these three commits is pending (the 511 s decode-pass run covered through `57a8866e`).
+    split-K reduction keep their synthetic-exact gates (production only for the Q8_K shader). Full `scripts/ci.sh` green
+    after these three commits: **512 s, 2,808 default + 1,051 device tests, 760/780 requirements** (the previous 511 s
+    decode-pass run covered through `57a8866e`).
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
