@@ -253,4 +253,5 @@ Evidence (2026-12-29):
   **12.013 / 12.065 / 11.816 s = 22.41 / 22.51 / 22.04 ms/token (44.62 / 44.42 / 45.36 tok/s)**, from 25.60 / 25.39 /
   25.58 ms (39.06 / 39.39 / 39.10 tok/s).
 - Remaining gap: HIP fast mode's device MLA attention over a device latent cache (~127 tok/s on V2-Lite), batched prompt
-  chunks and the V3.2 quant kinds/store stay open. Full `scripts/ci.sh` on this commit pending.
+  chunks and the V3.2 quant kinds/store stay open. Full `scripts/ci.sh` on `03f11839`: **536 s, 2,904 default passed
+  (2 slow, 206 skipped), 1,117 device passed (8 skipped), 760/780 requirements**.
