@@ -610,10 +610,11 @@ fn vulkan_attempt(
     let mixtralvk = arch == Arch::Mixtral;
     let gptossvk = arch == Arch::GptOss;
     let deepseek2vk = matches!(arch, Arch::Deepseek2 | Arch::Deepseek32);
+    let gemma4vk = arch == Arch::Gemma4;
     let engine_scope = if qwen4 {
         "qwen4exp on Vulkan supports --kv f32, f16, int8, q4_0 or k8v4, ADR 0061"
-    } else if qwen35vk || qwen3vk || qwen2vk || mixtralvk || gptossvk || deepseek2vk {
-        "qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss and deepseek2/deepseek32 on Vulkan currently support an f32 KV cache only, queue items 3/4/5/6/7/9/10/11"
+    } else if qwen35vk || qwen3vk || qwen2vk || mixtralvk || gptossvk || deepseek2vk || gemma4vk {
+        "qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32 and gemma4 on Vulkan currently support an f32 KV cache only, queue items 3/4/5/6/7/9/10/11/12"
     } else {
         "it runs the whole dense model with an f32, f16, int8, q4_0 or k8v4 KV cache; no --mtp path (the head comes from the main file), ADR 0047"
     };
@@ -622,12 +623,12 @@ fn vulkan_attempt(
             "{key} on the Vulkan engine ({why}; {engine_scope})"
         ))
     };
-    if (qwen35vk || qwen3vk || qwen2vk || mixtralvk || gptossvk || deepseek2vk)
+    if (qwen35vk || qwen3vk || qwen2vk || mixtralvk || gptossvk || deepseek2vk || gemma4vk)
         && req.kv != KvFormat::F32
     {
         return Err(refuse(
             "--kv",
-            "qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss and deepseek2/deepseek32 currently have an f32 KV cache only on Vulkan",
+            "qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32 and gemma4 currently have an f32 KV cache only on Vulkan",
         ));
     }
     if req.kv_resident.is_some() {
@@ -771,12 +772,13 @@ fn vulkan_attempt(
             | Arch::GptOss
             | Arch::Deepseek2
             | Arch::Deepseek32
+            | Arch::Gemma4
             | Arch::Qwen35Moe
             | Arch::Qwen35
             | Arch::Qwen4Exp
     ) {
         return Err(Refusal::Architecture(format!(
-            "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32 and qwen4exp (ADR 0047, ADR 0061)",
+            "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, gemma4 and qwen4exp (ADR 0047, ADR 0061)",
             arch.name()
         )));
     }

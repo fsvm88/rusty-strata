@@ -17,7 +17,7 @@ verification. The pre-existing files were `bonsai25/` (21 GB), `nemochonk-nano-q
 | `qwen35-9b/Qwen3.5-9B-Q4_K_M.gguf` | 5,680,522,464 | Q4_K/Q5_K/Q6_K/Q8_0/F32 | item 8 real-file gate: rel 2.713e-2 / decode 46.46/45.86/45.21 tok/s (added Q8_0 SSM gates) |
 | `gpt-oss-20b/gpt-oss-20b-MXFP4.gguf` | 12,109,566,624 | MXFP4/Q8_0/F32 | item 9 real-file engine parity rel 2.820e-2 / decode 29.93/31.21/30.26 tok/s; server needs gpt-4o pre-tokenizer |
 | `dsv2-lite/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf` | 10,364,416,768 | Q4_K/Q6_K/Q8_0/Q5_0/F32 | item 10 real-file engine gate: legacy `attn_kv_b`, Q5_0 via shared repack; parity rel 1.851e-2 (tokens 760,6511,314,9338), top-1 + 4 greedy equal, 3x decode 19.76/17.03/13.44 tok/s |
-| `gemma4-26b/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf` | 16,947,541,728 | Q8_0/Q4_K/Q5_1/F32 | item 12 real file; Q5_1 unsupported, 16.95 GB > 16 GB resident |
+| `gemma4-26b/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf` | 16,947,541,728 | Q8_0/Q4_K/Q5_1/F32 | item 12 engine done synthetic (rel 4.07e-7); real-file run blocked by Q5_1 matrices and 16.95 GB > 16 GB resident |
 | `nemotron-3-nano/Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf` | 24,574,373,664 | Q4_K/Q8_0/Q5_0/Q5_1/F32 | item 13 real file; 24.57 GB > 16 GB resident, needs store |
 | `lfm2-8b/LFM2.5-8B-A1B-Q4_K_M.gguf` | 5,155,564,768 | Q4_K/Q6_K/F32 | item 14 real file |
 | `granite-4-tiny/granite-4.0-h-tiny-Q4_K_M.gguf` | 4,254,815,392 | Q4_K/Q5_K/Q6_K/F32 | item 15 real file |
