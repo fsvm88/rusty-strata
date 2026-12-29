@@ -176,7 +176,8 @@ Evidence:
 
 ## Coalesced MXFP4 chunk expert prefill (2026-12-29)
 
-`expert_mxfp4.comp` (the chunk-prefill MXFP4 kernel, used by `mx_mv` grouped by expert) had the same uncoalesced
+`expert_mxfp4_chunk.comp` (the new chunk-prefill MXFP4 kernel used by `mx_mv` grouped by expert; the offload path keeps
+the original `expert_mxfp4.comp` unchanged so its fault-injection tests and bit-exactness are unaffected) had the same uncoalesced
 one-thread-per-row layout as the old decode kernel. It now uses one 256-thread workgroup for four rows of an item
 (64 lanes per row), spreading the row's blocks over the lanes and adding the exact per-block terms in block order in lane
 0 (bit-identical to the old serial sum), with `mx_mv` dispatching `[ceil(rows / 4), n_rows]`. Combined with the earlier

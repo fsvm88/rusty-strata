@@ -222,9 +222,9 @@ fn mx_mv(
     )?;
     let pipe = dev
         .pipes
-        .mxfp4
+        .mxfp4_chunk
         .as_ref()
-        .ok_or_else(|| err("expert_mxfp4 pipeline missing"))?;
+        .ok_or_else(|| err("expert_mxfp4_chunk pipeline missing"))?;
     let items = Bind::range(items_buf, (items_offset * 8) as u64, (n_rows * 8) as u64);
     d(
         vk,
