@@ -1,0 +1,86 @@
+# `qwen35moe` on the native Vulkan engine (queue item 3)
+
+Status: **design / first slice, 2026-12-29 — no engine or loader code yet.** This is the plan for item 3 of
+`research/vulkan-port-queue.md`. Real `qwen35moe` files are gone from this machine (see the queue's model note), so
+the gate is synthetic fixtures against the CPU engine (`strata_engine::model::Qwen35Moe`) plus the existing
+fixture builders in `strata_testkit::device::qwen35`; a real-file speed/reply run is open until a file is supplied.
+
+## What the architecture needs
+
+The CPU reference is `strata_engine::model::Qwen35Moe` (`Hparams`, `Layer`, `Mixer`, `LayerFfn`). Shared-machinery
+evidence against llama.cpp is in `specs/S04-qwen4exp-forward.md` (the real Qwen3.6-35B-A3B IQ2_M file was checked
+before the cleanup; it is not here now). Per `S04` the differences from `qwen4exp` are:
+
+- one `n_embd` residual stream (no hyper-connections, no PLE, no indexer/QSA);
+- plain `attn_norm` / `post_attention_norm` and `output_norm` RMS norms;
+- alternating gated delta-net (SiLU output gate, not qwen4exp's sigmoid) and gated attention (`attn_qkv_gate`,
+  doubled Q/gate, Q/K RMS norm, IMRoPE sections, output gate) by `full_attention_interval`;
+- an ordinary MoE FFN (`ffn_gate_inp` router, F32 on the real pack; `ffn_gate_exps`/`ffn_up_exps`/`ffn_down_exps`
+  routed experts; `ffn_gate_inp_shexp` sigmoid-gated shared expert `ffn_gate_shexp`/`ffn_up_shexp`/
+  `ffn_down_shexp`) or a dense SwiGLU FFN for the `qwen35` sibling;
+- optional next-token (`nextn`) block / MTP if the file carries one (the CPU model has `nextn_predict_layers`; the
+  HIP engine has `model35/mtp.rs`; the wgpu engine does not arm MTP on qwen35moe);
+- weight kinds seen in the real pack: quantised projections/experts/shared experts (Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL/
+  Q8_0), F16/BF16 `ssm_alpha`/`ssm_beta` (loaded as f32 on the CPU), F32 router and norms, F32 or quantised
+  `output.weight`. The synthetic builder (`Cfg35`) writes the same shapes at width 256 and supports F32/BF16/F16
+  refusal cases, IMRoPE sections, and the dense/non-dense switch.
+
+## What already exists to reuse
+
+- **`strata-vulkan` Bonsai engine (`src/engine.rs`)**: the dense Ternary Bonsai `qwen35` engine already has the
+  mixer side of `qwen35`: gated delta-net and gated attention kernels (`gdn*`, `delta_*`, `attn_*`, `attention_*`,
+  `kv_store_*`, `rope_neox*`, `rmsnorm`, `hadamard*`), chunked prefill (`CHUNK = 256`), f32/f16/int8/q4_0/k8v4 KV,
+  recurrent state, slots, rewind windows and an MTP head (`engine/mtp.rs`). It refuses MoE (`hp.n_expert != 0` in
+  `VkBonsai::load`) and only accepts `PTQ1_0`/`PQ2X` packed weights; its Hadamard-folded path is not used by
+  non-folded `qwen35moe`.
+- **`strata-vulkan` Qwen4 engine (`src/qwen4.rs`)**: production decode/prefill kernels for Q8_0 and k-quant dense
+  matrices (`matvec_q8_0_*`, `kquant_matvec*`, `gemm_q8_0_*`, `kquant_matvec_coop`), activation quantisation
+  (`quant_q8_0_fast`, `quant_q8_k_fast`), router (`route_fast`, 256 experts / top-k <= 8 with CPU order),
+  shared-expert SwiGLU and combine (`moe::moe_combine`, `swiglu_quant_k_exp`, `silu_mul_q8`) and slot-indexed
+  MoE/expert-store machinery (`ExpertCache`, `experts::Store` is the separate MXFP4 NemoChonk store). The
+  Qwen4-specific HC/PLE/QSA layers and `matvec_q8_0_up_gate` do not apply.
+- **Structural references**: `strata-gpu/src/engine35.rs` + `layer35.rs` + `delta.rs` + `gattn.rs` +
+  `moe_block.rs` (device layer split, ordering, state); `strata-hip/src/model35.rs` (bit-exact device orders,
+  expert placement/chunk paths, MTP); `strata-engine/src/model.rs` (the CPU reference and its exact arithmetic).
+- **Tests/fixtures**: `strata_testkit::device::qwen35::{Cfg35, write}` builds tiny 4-layer alternating files with
+  configurable kinds, router/projection refusal cases, IMRoPE sections and `nextn`; `strata-engine/tests/
+  qwen35moe_*` and `strata-testkit/src/device/qwen35.rs` hold the CPU/synthetic expectations. `tests/qwen35_synth`
+  style fixtures can be driven through `Qwen35Moe::load` without a real file.
+
+## Proposed slices (docs/tests before each code slice)
+
+1. **V0 — shared weight loading and exact kernels.** Extract/share the Qwen4 loader helpers for Q8_0 and k-quant
+   row packing (and BF16/F16 `ssm_alpha`/`ssm_beta` conversion to f32) in a device-free module, with unit tests for
+   shapes, padding, refusals (wrong dims/type, router F16/BF16/quantised refused) and the synthetic `Cfg35` file.
+   Keep the arithmetic exact to the CPU/HIP orders; reuse `kquant_items.glsl` for the k-quant kernels.
+2. **V1 — one `Layer35` and token decode without MoE.** Load `attn_norm`/`post_attention_norm`, a delta-net or gated
+   attention mixer (Q/K norm, IMRoPE sections, gated output), state (conv history, recurrent state, KV), and the
+   residual; a tiny synthetic parity test binds every mixer op against the CPU layer (or the CPU `forward_layers`
+   for a two-token sequence). The Bonsai engine's delta/attention kernels are the starting points; the differences
+   are SiLU vs sigmoid out-gate and the plain residual/norm order.
+3. **V2 — MoE FFN (and dense SwiGLU).** Add F32 router matvec, softmax/top-k/normalisation with the CPU order
+   (`route_fast` for <=256 experts/top-k<=8; general path otherwise), shared-expert sigmoid gate and SwiGLU,
+   routed gate/up/down with the Q8_0/k-quant matvecs, and combine; synthetic parity for one MoE layer, then four
+   layers alternating delta/attention. Dense `ffn_gate/up/down` uses the same dense matvec path.
+4. **V3 — whole-model token decode and chunked prefill.** Embedding/output head and device stack; chunk path for
+   `T > 1` (delta/attention batched rows, routed expert rows as in the CPU/HIP chunk order, cooperative prompt
+   GEMMs where measured); parity CPU vs device on the synthetic fixture for greedy tokens and a chunk.
+5. **V4 — sequence state, slots, and server/CLI wiring.** Reuse `SeqState`/`Slot::encode_qwen35` layouts for conv
+   history, delta state and KV cells; reset, rollback/prefix rules (recurrent: reset or snapshot, as S19-R104/105),
+   `Arch::Qwen35Moe` dispatch in the server's Vulkan path, `device_select`/server tests. Expert placement/cache for
+   a real file (the synthetic test files are small; a real file would need the Qwen4 store or a resident path to be
+   chosen once the file exists).
+6. **V5 — MTP (if the file carries `nextn`).** Wire the `nextn.*` block through `engine/mtp.rs` only if a synthetic
+   `Cfg35 { nextn: true }` fixture and a parity test pass; otherwise document it open as the queue permits.
+
+## Gate and open questions
+
+- Gate for closing item 3 in this checkout: `scripts/ci.sh` green; new synthetic tests for V0-V4 (bit-exact where the
+  CPU kernels are exact, documented tolerance where the quantised format only matches to its CPU dot-product
+  order); CLI/server dispatch; no regression in existing Bonsai/Qwen4/NemoChonk tests. Real-file speed/reply parity
+  is **open/unmeasured** because the file is absent, and must be marked so in the queue.
+- Open decisions to settle when V1/V2 start: whether the new engine is a sibling of `VkBonsai` (`Qwen35Vk`) or a
+  generalised `VkBonsai` (non-folded + MoE); whether the first path is all-resident (synthetic and an 11.5 GB file
+  might fit the 13.5 GB cap) or uses the Qwen4 expert slot store from the start; and whether the prompt path keeps
+  exact k-quant decode kernels or adds cooperative GEMMs (measure with a ~10 s synthetic/real workload, 3x, per the
+  working rules).
