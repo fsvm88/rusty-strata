@@ -25,7 +25,8 @@ use strata_engine::slotfile::Slot;
 use strata_gguf::{GgufSet, dequantize_row};
 
 use crate::weights::{
-    MatGeom, PreparedKind, PreparedMat, WKind, f32s, mat_geom, prep_rows, row_bytes,
+    MatGeom, PreparedKind, PreparedMat, WKind, f32s, kquant_tables_words, mat_geom, prep_rows,
+    row_bytes,
 };
 use crate::{
     Bind, Buffer, HostBuffer, KvKind, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader,
@@ -1851,11 +1852,8 @@ impl<'a> Qwen4Vk<'a> {
         let act_q = vk.buffer(max_cols as u64)?;
         vk.fill_zero(&act_q)?;
         let act_d = alloc_zero(&vk, (max_cols / 32).max(1))?;
-        let kvt_words: Vec<u32> = strata_gguf::vecdot::kvalues_iq4nl()
-            .iter()
-            .map(|&b| u32::from(b as u8))
-            .collect();
-        let kvt = vk.buffer(64)?;
+        let kvt_words = kquant_tables_words();
+        let kvt = vk.buffer((4 * kvt_words.len()) as u64)?;
         vk.upload(
             &kvt,
             &kvt_words

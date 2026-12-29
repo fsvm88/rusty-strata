@@ -207,3 +207,34 @@ expert kinds (needs kernels; resident size fits the card).
   might fit the 13.5 GB cap) or uses the Qwen4 expert slot store from the start; and whether the prompt path keeps
   exact k-quant decode kernels or adds cooperative GEMMs (measure with a ~10 s synthetic/real workload, 3x, per the
   working rules).
+
+
+## IQ2_XXS/IQ3_XXS K-quant kernels and real-file run (2026-12-29)
+
+`Qwen3.6-35B-A3B-UD-IQ2_M.gguf` (11,522,702,304 bytes, 40 layers, no `nextn` tensors) stores its routed expert
+gate/up stacks as IQ2_XXS (type 16) and most down stacks as IQ3_XXS (type 18), with Q4_K/Q5_K/Q6_K/IQ4_XS/F32
+elsewhere and F32 `ssm_alpha`/`ssm_beta`. Added both kinds to the GLSL K-quant kernels (`kquant_matvec.glsl` and
+`kquant_matvec_t.glsl`, item functions ported from the existing `strata-gpu` WGSL and `strata_gguf::vecdot` scalar
+semantics: 0.125 factor for IQ2_XXS, 0.25 for IQ3_XXS, exact integer block sums). The single `kvt` table binding now
+holds 16 IQ4_NL values, 256 IQ2_XXS grid entries (two words), 256 IQ3_XXS grid entries and 128 sign masks, built by
+`weights::kquant_tables_words` and uploaded by `Pipes::load` (and Qwen4's table buffer, widened for consistency; Qwen4's
+`prep_rows` policy is unchanged). `Q35Role::Matrix` accepts the two kinds; `Q35Role::Half` now accepts F32 as well as
+F16/BF16/Q8_0 (the real pack has F32 SSM gates). `prep_rows_impl` enables kinds 5/6 only for the Qwen35 loader.
+
+Evidence:
+- `cargo test -p strata-vulkan --test kquant_matvec --test kquant_matvec_t`: passed; both tests now cover kinds 5
+  (IQ2_XXS) and 6 (IQ3_XXS) on 3x256 and 10x1536 shapes against `strata_gguf::vecdot` and multi-vs-single bit
+  equality.
+- `cargo test -p strata-vulkan --lib synthetic_qwen35_whole_model_iq2xxs_iq3xxs_matches_cpu`: passed, whole-model
+  decode vs CPU worst rel **1.694e-6** (mix Q6_K, experts IQ2_XXS/IQ3_XXS, shared IQ2_XXS/IQ3_XXS); qwen35 lib
+  **21 passed**, weights policy **3 passed**, clippy clean.
+- Real `qwen35-35b/Qwen3.6-35B-A3B-UD-IQ2_M.gguf` engine run (`STRATA_REAL_QWEN35=... STRATA_REAL_CTX=256
+  STRATA_REAL_TOKENS=760,6511,314,9338 cargo test --release -p strata-vulkan --test moe_real
+  qwen35moe_real_matches_cpu -- --ignored --nocapture`): 40 layers loaded resident, prefill 4 tokens **rel
+  4.975e-2**, top-1 `369` equal, **4 greedy continuation tokens equal**. No nextn tensors are present, so the
+  conditional V5 MTP slice does not apply to this file.
+- Real-file speed is **unmeasured**: the resident 11.5 GB model leaves almost no VRAM headroom on the 16 GB card
+  alongside the desktop; a speed/prefill workload was launched and drove the card into an unrecoverable OOM, so it
+  was abandoned and no qwen35moe real speed number is claimed. Item 3 is closed on the synthetic + real-file parity
+  gate with that speed caveat, resident experts, host chunk chain and K-quant cooperative GEMM still listed as open
+  engineering limits.

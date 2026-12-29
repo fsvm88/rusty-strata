@@ -9,7 +9,7 @@ verification. The pre-existing files were `bonsai25/` (21 GB), `nemochonk-nano-q
 | Model / file (under `/var/lib/strata/Strata-data/models/`) | Bytes | Types (GGUF inventory) | Queue use / status |
 |---|---:|---|---|
 | `qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf` | 18,556,686,912 | Q4_K/Q6_K/F32 | item 4 real file; kinds supported, exceeds 16 GB card resident (needs expert store/offload or smaller supported-kind quant) |
-| `qwen35-35b/Qwen3.6-35B-A3B-UD-IQ2_M.gguf` | 11,522,702,304 | Q5_K/Q6_K/Q4_K/IQ4_XS/IQ2_XXS/IQ3_XXS/F32 | item 3 real file; fits card, blocked by IQ2_XXS/IQ3_XXS kernels |
+| `qwen35-35b/Qwen3.6-35B-A3B-UD-IQ2_M.gguf` | 11,522,702,304 | Q5_K/Q6_K/Q4_K/IQ4_XS/IQ2_XXS/IQ3_XXS/F32 | item 3 real-file parity: 4 tokens rel 4.975e-2 top-1 369 + 4 greedy equal; speed unmeasured (resident model OOM risk) |
 | `qwen2moe-1.5/Qwen1.5-MoE-A2.7B-Chat-Q4_K_M.gguf` | 9,496,236,768 | Q4_K/Q6_K/Q8_0/Q5_0/F32 | item 5 real-file gate: Q5_0 repacked to signed-int8 Q8_0 layout; parity rel 5.501e-2, greedy equal, decode 31.84/28.95/26.05 tok/s |
 | `Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf` (at the models root) | 5,890,163,424 | Q2_K/Q3_K/Q6_K/IQ4_NL/F32 | historical item-5 file; Vulkan refuses Q2_K/Q3_K |
 | `Mixtral-8x7B-Instruct-v0.1.Q2_K.gguf` (at the models root, the old test doc path) | 15,644,035,008 | Q2_K/Q3_K/Q8_0/Q6_K/F16/F32 | item 6 real file; Q2_K/Q3_K unsupported, larger supported-kind quants exceed resident card |

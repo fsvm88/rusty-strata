@@ -57,6 +57,23 @@ pub(crate) fn quant_kind_of(ty: GgmlType) -> Option<u32> {
     }
 }
 
+/// Packed lookup tables read by the K-quant shaders (`kvt` binding): 16 IQ4_NL values first, then the 256 IQ2_XXS grid
+/// entries (two u32 words each), the 256 IQ3_XXS grid entries, and the 128 IQ2_XXS sign masks as u32 values.
+pub(crate) fn kquant_tables_words() -> Vec<u32> {
+    use strata_gguf::vecdot::{iq2xxs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl};
+    let mut words: Vec<u32> = kvalues_iq4nl()
+        .iter()
+        .map(|&b| u32::from(b as u8))
+        .collect();
+    for &e in iq2xxs_grid() {
+        words.push(e as u32);
+        words.push((e >> 32) as u32);
+    }
+    words.extend_from_slice(iq3xxs_grid());
+    words.extend(ksigns_iq2xs().iter().map(|&b| u32::from(b)));
+    words
+}
+
 /// The device geometry of one matrix tensor (rows x cols) from the GGUF type, without reading its data.
 pub(crate) fn mat_geom(
     set: &GgufSet,
@@ -146,8 +163,13 @@ impl Q35Role {
                     | GgmlType::Q5_0
                     | GgmlType::Iq4Xs
                     | GgmlType::Iq4Nl
+                    | GgmlType::Iq2Xxs
+                    | GgmlType::Iq3Xxs
             ),
-            Self::Half => matches!(ty, GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0),
+            Self::Half => matches!(
+                ty,
+                GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0
+            ),
             Self::Router => ty == GgmlType::F32,
         }
     }
@@ -155,7 +177,7 @@ impl Q35Role {
     fn name(self) -> &'static str {
         match self {
             Self::Matrix => "matrix",
-            Self::Half => "16-bit or Q8_0 ssm gate",
+            Self::Half => "F32/16-bit or Q8_0 ssm gate",
             Self::Router => "F32 router",
         }
     }
@@ -181,7 +203,15 @@ pub(crate) fn q35_prep_rows(
             role.name()
         )));
     }
-    prep_rows(set, name, cols, rows, base_row, expert)
+    prep_rows_impl(
+        set,
+        name,
+        cols,
+        rows,
+        base_row,
+        expert,
+        matches!(info.ty, GgmlType::Iq2Xxs | GgmlType::Iq3Xxs),
+    )
 }
 
 /// Reads rows `[base_row .. base_row + rows]` of a 2-D tensor (or of expert `expert` in a 3-D `[cols, rows, nexp]`
@@ -193,6 +223,18 @@ pub(crate) fn prep_rows(
     rows: usize,
     base_row: usize,
     expert: Option<(usize, usize)>,
+) -> Result<PreparedMat, VkError> {
+    prep_rows_impl(set, name, cols, rows, base_row, expert, false)
+}
+
+fn prep_rows_impl(
+    set: &GgufSet,
+    name: &str,
+    cols: usize,
+    rows: usize,
+    base_row: usize,
+    expert: Option<(usize, usize)>,
+    iq_xxs: bool,
 ) -> Result<PreparedMat, VkError> {
     let info = set
         .tensor_info(name)
@@ -331,6 +373,8 @@ pub(crate) fn prep_rows(
         GgmlType::Q6K => Some(2),
         GgmlType::Iq4Xs => Some(3),
         GgmlType::Iq4Nl => Some(4),
+        GgmlType::Iq2Xxs if iq_xxs => Some(5),
+        GgmlType::Iq3Xxs if iq_xxs => Some(6),
         _ => None,
     };
     if let Some(kind) = quant_kind {
@@ -582,17 +626,26 @@ mod tests {
                 "{err}"
             );
         }
-        // ssm_alpha/ssm_beta are 16-bit or Q8_0 only.
+        // ssm_alpha/ssm_beta accept F32, 16-bit and Q8_0; a quantised BLAS kind is refused.
         let mut c = cfg.clone();
         c.half = GgmlType::F32;
+        let s = set_of(&c);
+        assert!(matches!(
+            q35_prep_rows(&s, "blk.0.ssm_beta.weight", e, nv, 0, None, Q35Role::Half)
+                .unwrap()
+                .kind,
+            PreparedKind::F32
+        ));
+        let mut c = cfg.clone();
+        c.half = GgmlType::Q4K;
         let s = set_of(&c);
         let err = q35_prep_rows(&s, "blk.0.ssm_beta.weight", e, nv, 0, None, Q35Role::Half)
             .unwrap_err()
             .to_string();
         assert!(
             err.contains("blk.0.ssm_beta.weight")
-                && err.contains("16-bit or Q8_0 ssm gate")
-                && err.contains("F32"),
+                && err.contains("F32/16-bit or Q8_0 ssm gate")
+                && err.contains("Q4K"),
             "{err}"
         );
         // Projections refuse a type the Vulkan kernels do not implement.

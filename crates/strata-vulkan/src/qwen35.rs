@@ -14,7 +14,7 @@ use strata_engine::rope::{Sections, pair_on_extra_track, theta_scale};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
-use crate::weights::{PreparedKind, Q35Role, WKind, q35_prep_rows};
+use crate::weights::{PreparedKind, Q35Role, WKind, kquant_tables_words, q35_prep_rows};
 use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader};
 
 /// Maximum tokens in one batched prefill chunk.
@@ -152,11 +152,8 @@ impl Pipes {
         moe: bool,
         n_embd: usize,
     ) -> Result<Self, VkError> {
-        let kvt_words: Vec<u32> = strata_gguf::vecdot::kvalues_iq4nl()
-            .iter()
-            .map(|&b| u32::from(b as u8))
-            .collect();
-        let kvt = vk.buffer(64)?;
+        let kvt_words = kquant_tables_words();
+        let kvt = vk.buffer((4 * kvt_words.len()) as u64)?;
         vk.upload(
             &kvt,
             &kvt_words
@@ -3195,6 +3192,20 @@ mod tests {
         cfg.output = strata_gguf::GgmlType::Q8_0;
         let worst = check_whole_model(&cfg, 5e-3);
         eprintln!("qwen35 whole model quantised worst rel {worst:e}");
+    }
+
+    #[test]
+    fn synthetic_qwen35_whole_model_iq2xxs_iq3xxs_matches_cpu() {
+        let mut cfg = config(false);
+        cfg.kinds = Kinds4 {
+            mix: strata_gguf::GgmlType::Q6K,
+            exp_gu: strata_gguf::GgmlType::Iq2Xxs,
+            exp_down: strata_gguf::GgmlType::Iq3Xxs,
+            sh_gu: strata_gguf::GgmlType::Iq2Xxs,
+            sh_down: strata_gguf::GgmlType::Iq3Xxs,
+        };
+        let worst = check_whole_model(&cfg, 5e-3);
+        eprintln!("qwen35 whole model IQ2_XXS/IQ3_XXS worst rel {worst:e}");
     }
 
     #[test]

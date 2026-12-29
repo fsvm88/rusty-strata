@@ -5,7 +5,9 @@
 mod common;
 use common::{Rng, bytes, device, floats, pc};
 use strata_engine::quant::{quantize_q8_0, quantize_q8_k};
-use strata_gguf::vecdot::{kvalues_iq4nl, vec_dot, vec_dot_q8_0};
+use strata_gguf::vecdot::{
+    iq2xxs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, vec_dot, vec_dot_q8_0,
+};
 use strata_gguf::{GgmlType, f16_to_f32, f32_to_f16};
 use strata_vulkan::{Bind, Vulkan, shader};
 
@@ -16,7 +18,9 @@ fn layout(kind: u32) -> (usize, usize) {
         1 => (256, 176),
         2 => (256, 210),
         3 => (256, 136),
-        _ => (32, 18),
+        4 => (32, 18),
+        5 => (256, 66),
+        _ => (256, 98),
     }
 }
 
@@ -42,6 +46,20 @@ fn random_weights(kind: u32, rows: usize, cols: usize, rng: &mut Rng) -> Vec<u8>
         }
     }
     raw
+}
+
+fn kvt_table() -> Vec<u8> {
+    let mut words: Vec<u32> = kvalues_iq4nl()
+        .iter()
+        .map(|&v| u32::from(v as u8))
+        .collect();
+    for &e in iq2xxs_grid() {
+        words.push(e as u32);
+        words.push((e >> 32) as u32);
+    }
+    words.extend_from_slice(iq3xxs_grid());
+    words.extend(ksigns_iq2xs().iter().map(|&b| u32::from(b)));
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
 fn run_kind(
@@ -112,14 +130,7 @@ fn run_kind(
     let mut wbuf = raw;
     let padded = wbuf.len().next_multiple_of(4) + 8;
     wbuf.resize(padded, 0);
-    let kvt: Vec<u8> = if kind >= 3 {
-        kvalues_iq4nl()
-            .iter()
-            .flat_map(|&v| u32::from(v as u8).to_le_bytes())
-            .collect()
-    } else {
-        0u32.to_le_bytes().to_vec()
-    };
+    let kvt = kvt_table();
 
     let bw = vk.buffer(wbuf.len() as u64).expect("w");
     vk.upload(&bw, &wbuf).expect("up w");
@@ -191,6 +202,8 @@ fn kquant_matvec_matches_the_cpu() {
         (2, GgmlType::Q6K),
         (3, GgmlType::Iq4Xs),
         (4, GgmlType::Iq4Nl),
+        (5, GgmlType::Iq2Xxs),
+        (6, GgmlType::Iq3Xxs),
     ];
     for (kind, ty) in kinds {
         // (3, 256): a partial workgroup; (10, 1536): two workgroups with a partial tail, and items beyond one per lane.

@@ -163,6 +163,61 @@ float iq4_nl_item(uint blk, uint ab) {
     return dall * float(s);
 }
 
+
+// kvt layout after the 16 IQ4_NL entries: IQ2_XXS grid (256 x 2 u32 words) at 16, IQ3_XXS grid (256 u32 words) at 528,
+// ksigns_iq2xs (128 u32 values) at 784.
+const uint IQ2_GRID_AT = 16u;
+const uint IQ3_GRID_AT = 528u;
+const uint IQ2_KSIGNS_AT = 784u;
+
+// Four sign bits to four mask bytes (0xFF where the bit is set), as ggml's ksigns masking.
+uint expand4(uint n) {
+    const uint m = (n & 1u) | ((n & 2u) << 7u) | ((n & 4u) << 14u) | ((n & 8u) << 21u);
+    return m * 255u;
+}
+
+// IQ2_XXS item: block 66 bytes (f16 d at 0, qs u16[32] at 2: per 32-value group four grid bytes + one u32 holding four
+// 7-bit sign masks and the 3-bit group scale). Item g is one 32-value group of one 256-value block; the factor is 0.125.
+float iq2_xxs_item(uint blk, uint ab, uint g) {
+    const float dall = f16_low(byte_word(blk)) * da[ab];
+    const uint o = blk + 2u + 8u * g;
+    const uint a0 = byte_word(o);
+    const uint a1 = byte_word(o + 4u);
+    const int ls = int(2u * (a1 >> 28u) + 1u);
+    int t = 0;
+    for (uint l = 0u; l < 4u; ++l) {
+        const uint idx = (a0 >> (8u * l)) & 0xFFu;
+        const uint g0 = kvt[IQ2_GRID_AT + 2u * idx];
+        const uint g1 = kvt[IQ2_GRID_AT + 2u * idx + 1u];
+        const uint ks = kvt[IQ2_KSIGNS_AT + ((a1 >> (7u * l)) & 127u)];
+        const int a_lo = int(qa[ab * 64u + g * 8u + 2u * l]);
+        const int a_hi = int(qa[ab * 64u + g * 8u + 2u * l + 1u]);
+        t += dotPacked4x8EXT(int(g0), a_lo) - 2 * dotPacked4x8EXT(int(g0), a_lo & int(expand4(ks & 15u)))
+            + dotPacked4x8EXT(int(g1), a_hi) - 2 * dotPacked4x8EXT(int(g1), a_hi & int(expand4(ks >> 4u)));
+    }
+    return 0.125 * dall * float(ls * t);
+}
+
+// IQ3_XXS item: block 98 bytes (f16 d at 0, q3[64] at 2 = two grid indices per 8-value group, then per 32-value group
+// a u32 at 66 + 4g with four 7-bit sign masks and the 3-bit group scale). Item g is one 32-value group; factor 0.25.
+float iq3_xxs_item(uint blk, uint ab, uint g) {
+    const float dall = f16_low(byte_word(blk)) * da[ab];
+    const uint aux = byte_word(blk + 66u + 4u * g);
+    const int ls = int(2u * (aux >> 28u) + 1u);
+    int t = 0;
+    for (uint l = 0u; l < 4u; ++l) {
+        const uint qoff = blk + 2u + g * 8u + 2u * l;
+        const uint g1 = kvt[IQ3_GRID_AT + kbyte(qoff)];
+        const uint g2 = kvt[IQ3_GRID_AT + kbyte(qoff + 1u)];
+        const uint ks = kvt[IQ2_KSIGNS_AT + ((aux >> (7u * l)) & 127u)];
+        const int a_lo = int(qa[ab * 64u + g * 8u + 2u * l]);
+        const int a_hi = int(qa[ab * 64u + g * 8u + 2u * l + 1u]);
+        t += dotPacked4x8EXT(int(g1), a_lo) - 2 * dotPacked4x8EXT(int(g1), a_lo & int(expand4(ks & 15u)))
+            + dotPacked4x8EXT(int(g2), a_hi) - 2 * dotPacked4x8EXT(int(g2), a_hi & int(expand4(ks >> 4u)));
+    }
+    return 0.25 * dall * float(ls * t);
+}
+
 void main() {
     const uint t = gl_LocalInvocationID.x;
     const uint lane = t & 31u;
@@ -215,6 +270,24 @@ void main() {
         const uint tok_base = tok * blocks;
         for (uint it = lane; it < blocks; it += 32u) {
             acc += iq4_nl_item(base + it * 18u, tok_base + it);
+        }
+    } else if (pc.kind == 5u) {
+        const uint blocks = pc.cols >> 8u;
+        const uint base = row * blocks * 66u;
+        const uint items = blocks * 8u;
+        const uint tok_base = tok * blocks;
+        for (uint it = lane; it < items; it += 32u) {
+            const uint b = it >> 3u;
+            acc += iq2_xxs_item(base + b * 66u, tok_base + b, it - b * 8u);
+        }
+    } else if (pc.kind == 6u) {
+        const uint blocks = pc.cols >> 8u;
+        const uint base = row * blocks * 98u;
+        const uint items = blocks * 8u;
+        const uint tok_base = tok * blocks;
+        for (uint it = lane; it < items; it += 32u) {
+            const uint b = it >> 3u;
+            acc += iq3_xxs_item(base + b * 98u, tok_base + b, it - b * 8u);
         }
     }
     red[t] = acc;
