@@ -168,5 +168,7 @@ Evidence:
   14.76 ms/token = 67.86 / 67.68 / 67.73 tok/s**, flat within noise against the 14.75 ms from before the stack change
   (longer per-run context is dominated by GPU attention/experts). Real parity re-checked unchanged (rel 2.820e-2,
   top-1 `13`, 4 greedy equal, prefill 85.8 ms); synthetic gptoss lib 7 passed.
+- Full `scripts/ci.sh` green on the stack-change commit `f4268a36`: **526 s, 2,903 default passed (1 slow, 206
+  skipped), 1,117 device passed (8 skipped), 760/780 requirements**.
 - Remaining open: prefill kernel coalescing/speed, the remaining gap to HIP's ~77-124 tok/s, per-token host recording
-  and device MLA/routing for DeepSeek2. Full `scripts/ci.sh` on the stack-change commit pending.
+  and device MLA/routing for DeepSeek2.

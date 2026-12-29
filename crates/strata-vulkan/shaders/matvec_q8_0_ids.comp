@@ -1,0 +1,74 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+// Device-id indexed Q8_0 matvec: the selected expert ids come straight from the on-device router and the weight matrix
+// address from the per-(layer,expert) address table. Same item arithmetic, FMA order and reduction as
+// `matvec_q8_0_coalesced`/`matvec_q8_0_exact`, bit-identical to them. Grid [ceil(rows / 8), slots, 1]; bindings: ids,
+// expert matrix addresses (uvec2 per (flat expert * 3 + mat)), qa, da, y; push { rows, nb, base, per_slot } where
+// `addr[base + id * 3]` is the selected expert's matrix and `per_slot != 0` reads each slot's own activation blocks.
+layout(local_size_x = 64) in;
+const uint AHEAD = 8u;
+layout(push_constant) uniform Pc { uint rows; uint nb; uint base; uint per_slot; } pc;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer W { int w[]; };
+layout(set = 0, binding = 0, std430) readonly buffer BufIds { uint ids[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufAddr { uvec2 addr[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufQ { int xq[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufD { float xd[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufY { float y[]; };
+shared float red[64];
+
+void main() {
+    const uint tin = gl_LocalInvocationID.x;
+    const uint row_in_wg = tin >> 3u;
+    const uint l = tin & 7u;
+    const uint r = gl_WorkGroupID.x * 8u + row_in_wg;
+    const uint g = gl_WorkGroupID.y;
+    const bool in_row = r < pc.rows;
+    const uint id = ids[g];
+    W wb = W(addr[pc.base + id * 3u]);
+    const uint first = (pc.per_slot != 0u ? g : 0u) * pc.nb;
+    const uint sbase = r * pc.nb * 9u;
+    const uint wbase = sbase + pc.nb;
+    precise float a = 0.0;
+    if (in_row) {
+        uint b = 0u;
+        for (; b + AHEAD <= pc.nb; b += AHEAD) {
+            uint words[AHEAD];
+            uint scales[AHEAD];
+            int xwords[AHEAD];
+            float xscales[AHEAD];
+            [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+                scales[k] = uint(wb.w[sbase + b + k]);
+                words[k] = uint(wb.w[wbase + (b + k) * 8u + l]);
+                xwords[k] = xq[(first + b + k) * 8u + l];
+                xscales[k] = xd[first + b + k];
+            }
+            [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+                precise float d = uintBitsToFloat(scales[k]) * xscales[k];
+                const int s = dotPacked4x8EXT(int(words[k]), xwords[k]);
+                a = fma(d, float(s), a);
+            }
+        }
+        for (; b < pc.nb; ++b) {
+            precise float d = uintBitsToFloat(uint(wb.w[sbase + b])) * xd[first + b];
+            const int s = dotPacked4x8EXT(wb.w[wbase + b * 8u + l], xq[(first + b) * 8u + l]);
+            a = fma(d, float(s), a);
+        }
+    }
+    red[tin] = a;
+    barrier();
+    if (in_row && l == 0u) {
+        const uint o = row_in_wg * 8u;
+        precise float s04 = red[o] + red[o + 4u];
+        precise float s26 = red[o + 2u] + red[o + 6u];
+        precise float s15 = red[o + 1u] + red[o + 5u];
+        precise float s37 = red[o + 3u] + red[o + 7u];
+        precise float even = s04 + s26;
+        precise float odd = s15 + s37;
+        y[g * pc.rows + r] = even + odd;
+    }
+}

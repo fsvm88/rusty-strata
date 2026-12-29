@@ -7,7 +7,7 @@
 //! now; slots use the CPU `Slot::encode_deepseek2` kind.
 
 use rayon::prelude::*;
-use strata_engine::deepseek2::{AttnProjections, Deepseek2, Deepseek2Hparams};
+use strata_engine::deepseek2::{AttnProjections, Deepseek2, Deepseek2Hparams, Gating};
 use strata_engine::model::{LayerState, SeqState};
 use strata_engine::moe::ExpertSet;
 use strata_engine::ops::{dot, rms_norm_weighted, softmax};
@@ -144,6 +144,15 @@ struct DsLayer {
     indexer: Option<DIndexerW>,
     ffn_norm: Buffer,
     ffn: FfnW,
+    /// Selection bias of the router (zero when the model has none), read by the device routing kernel.
+    select_bias: Buffer,
+    /// True when the MoE layer's experts can run through the device-id indexed kernels.
+    device_routing: bool,
+}
+
+/// Per-(layer, expert) matrix device addresses (`uvec2` x 3 per expert), for the device-id indexed expert kernels.
+struct ExpertIds {
+    table: Buffer,
 }
 
 struct Work {
@@ -165,6 +174,9 @@ struct Work {
     sh: Buffer,
     down_all: Buffer,
     wts: Buffer,
+    route_ids: Buffer,
+    route_probs: Buffer,
+    route_scores: Buffer,
     zero: Buffer,
     router_logits: Buffer,
     iq: Buffer,
@@ -211,6 +223,9 @@ impl Work {
             sh: b(e)?,
             down_all: b(k.max(1) * e)?,
             wts: b(k.max(1))?,
+            route_ids: b(k.max(1))?,
+            route_probs: b(ne.max(1))?,
+            route_scores: b(ne.max(1))?,
             zero: zero(vk, 4 * e as u64)?,
             router_logits: b(ne.max(1))?,
             iq: b(iq)?,
@@ -406,6 +421,7 @@ pub struct Deepseek2Vk<'a> {
     /// Second activation scratch for the MoE down projections, so the normed input's quantised copy stays reusable
     /// for every expert's gate/up matvec across the layer.
     scratch2: ActScratch,
+    expert_ids: Option<ExpertIds>,
     output_norm: Buffer,
     output: Mat,
     host_io: HostIo,
@@ -529,7 +545,10 @@ impl<'a> Deepseek2Vk<'a> {
         } else {
             let shared = hp.n_ff_exp * hp.n_expert_shared;
             (
-                hp.n_ff.max(hp.n_ff_exp).max(shared),
+                hp.n_ff
+                    .max(hp.n_ff_exp)
+                    .max(shared)
+                    .max(hp.n_expert_used.saturating_mul(hp.n_ff_exp)),
                 hp.n_expert,
                 hp.n_expert_used,
             )
@@ -631,6 +650,46 @@ impl<'a> Deepseek2Vk<'a> {
                     shared,
                 }
             };
+            let device_routing = match &ffn {
+                FfnW::Dense(_) => false,
+                FfnW::Moe { experts, .. } => {
+                    let kinds_ok = |k: WKind| matches!(k, WKind::Q8_0 | WKind::Quant(0..=3));
+                    let Some(first) = experts.first() else {
+                        return Err(err("MoE layer without experts"));
+                    };
+                    let (gk, uk, dk) = (first.gate.kind, first.up.kind, first.down.kind);
+                    vk.buffer_device_address()
+                        && pipes.route_ds2.is_some()
+                        && pipes.q8_ids.is_some()
+                        && pipes.kquant_ids.is_some()
+                        && hp.n_expert > 0
+                        && hp.n_expert <= 512
+                        && hp.n_expert_groups <= 64
+                        && hp.n_expert_used <= 16
+                        && hp.n_group_used <= 16
+                        && kinds_ok(gk)
+                        && kinds_ok(uk)
+                        && kinds_ok(dk)
+                        && experts.iter().all(|ex| {
+                            ex.gate.kind == gk
+                                && ex.up.kind == uk
+                                && ex.down.kind == dk
+                                && ex.gate.buf.device_address() != 0
+                                && ex.up.buf.device_address() != 0
+                                && ex.down.buf.device_address() != 0
+                        })
+                }
+            };
+            let select_bias = if matches!(ffn, FfnW::Moe { .. }) {
+                let bias = model
+                    .select_bias(il)
+                    .map_or_else(|| vec![0f32; hp.n_expert], <[f32]>::to_vec);
+                let buf = vk.buffer((4 * hp.n_expert.max(1)) as u64)?;
+                vk.upload(&buf, &f32s(&bias))?;
+                buf
+            } else {
+                zero(&vk, 4)?
+            };
             layers.push(DsLayer {
                 attn_norm,
                 query,
@@ -639,7 +698,61 @@ impl<'a> Deepseek2Vk<'a> {
                 indexer,
                 ffn_norm,
                 ffn,
+                select_bias,
+                device_routing,
             });
+        }
+        let mut table = Vec::new();
+        let mut ids_ok = vk.buffer_device_address()
+            && hp.n_expert > 0
+            && hp.n_expert <= 512
+            && hp.n_expert_groups <= 64
+            && hp.n_expert_used <= 16
+            && hp.n_group_used <= 16;
+        for layer in &layers {
+            match &layer.ffn {
+                FfnW::Dense(_) => table.resize(table.len() + hp.n_expert * 3 * 8, 0),
+                FfnW::Moe { experts, .. } => {
+                    if experts.is_empty() {
+                        ids_ok = false;
+                        continue;
+                    }
+                    let (gk, uk, dk) = (
+                        experts[0].gate.kind,
+                        experts[0].up.kind,
+                        experts[0].down.kind,
+                    );
+                    for m in [gk, uk, dk] {
+                        if !matches!(m, WKind::Q8_0 | WKind::Quant(0..=3)) {
+                            ids_ok = false;
+                        }
+                    }
+                    for ex in experts {
+                        if ex.gate.kind != gk || ex.up.kind != uk || ex.down.kind != dk {
+                            ids_ok = false;
+                        }
+                        for m in [&ex.gate, &ex.up, &ex.down] {
+                            let addr = m.buf.device_address();
+                            if addr == 0 {
+                                ids_ok = false;
+                            }
+                            table.extend_from_slice(&addr.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        let expert_ids = if ids_ok && !table.is_empty() {
+            let table_buf = vk.buffer(table.len() as u64)?;
+            vk.upload(&table_buf, &table)?;
+            Some(ExpertIds { table: table_buf })
+        } else {
+            None
+        };
+        if expert_ids.is_none() {
+            for layer in &mut layers {
+                layer.device_routing = false;
+            }
         }
         let output_norm = vec_f32(&vk, set, "output_norm.weight", e)?;
         let out_name = if set.tensor_info("output.weight").is_some() {
@@ -692,6 +805,7 @@ impl<'a> Deepseek2Vk<'a> {
             work,
             scratch,
             scratch2,
+            expert_ids,
             output_norm,
             output,
             host_io,
@@ -1048,6 +1162,256 @@ impl<'a> Deepseek2Vk<'a> {
         Ok(())
     }
 
+    /// Dispatches one device-id indexed expert matrix for all selected slots; the selected expert ids and its address
+    /// come from device buffers. The activation is quantised on demand and reused while its format matches.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, matrix, base index, activation, ids, address table and output are all in scope"
+    )]
+    fn expert_ids_mv(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        mat: &Mat,
+        base_index: usize,
+        per_slot: bool,
+        x: &Buffer,
+        cols: usize,
+        rows: usize,
+        ids: &Buffer,
+        table: &Buffer,
+        y: Bind<'_>,
+        qfmt: &mut Option<u8>,
+    ) -> Result<(), VkError> {
+        let f = act_fmt_code(mat)
+            .ok_or_else(|| err("device-id expert matrix has no quantised activation"))?;
+        if *qfmt != Some(f) {
+            quantize_act_for(dev, &self.scratch, rec, Bind::all(x), cols, rows, f)?;
+            *qfmt = Some(f);
+        }
+        let k = self.model.hp.n_expert_used as u32;
+        let grid = [(mat.rows as u32).div_ceil(8).max(1), k, 1];
+        match mat.kind {
+            WKind::Q8_0 => {
+                let pipe = dev
+                    .pipes
+                    .q8_ids
+                    .as_ref()
+                    .ok_or_else(|| err("matvec_q8_0_ids pipeline missing"))?;
+                d(
+                    dev.vk,
+                    rec,
+                    pipe,
+                    &[
+                        Bind::all(ids),
+                        Bind::all(table),
+                        Bind::all(&self.scratch.q),
+                        Bind::all(&self.scratch.d),
+                        y,
+                    ],
+                    &pc(&[
+                        mat.rows as u32,
+                        (mat.cols / 32) as u32,
+                        base_index as u32,
+                        u32::from(per_slot),
+                    ]),
+                    grid,
+                )
+            }
+            WKind::Quant(kind) => {
+                let pipe = dev
+                    .pipes
+                    .kquant_ids
+                    .as_ref()
+                    .ok_or_else(|| err("kquant_matvec_ids pipeline missing"))?;
+                let kind = kind | if per_slot { 0x100 } else { 0 };
+                d(
+                    dev.vk,
+                    rec,
+                    pipe,
+                    &[
+                        Bind::all(ids),
+                        Bind::all(table),
+                        Bind::all(&self.scratch.q),
+                        Bind::all(&self.scratch.d),
+                        y,
+                        Bind::all(&dev.pipes.kvt),
+                    ],
+                    &pc(&[mat.rows as u32, mat.cols as u32, kind, base_index as u32]),
+                    grid,
+                )
+            }
+            WKind::F32 => Err(err("F32 expert matrix has no device-id kernel")),
+        }
+    }
+
+    /// Records the device-routed MoE layer: route kernel, all selected experts in three indexed matvecs, shared expert,
+    /// combine and residual (plus the next layer's projections or the head).
+    fn record_moe_device(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        il: usize,
+        x_out: &Buffer,
+        want_logits: bool,
+    ) -> Result<(), VkError> {
+        let hp = &self.model.hp;
+        let e = hp.n_embd;
+        let k = hp.n_expert_used;
+        let ff = hp.n_ff_exp;
+        let layer = &self.layers[il];
+        let FfnW::Moe {
+            experts, shared, ..
+        } = &layer.ffn
+        else {
+            return Err(err("device-routed FFN on a dense layer"));
+        };
+        let first = experts
+            .first()
+            .ok_or_else(|| err("MoE layer without experts"))?;
+        let eid = self
+            .expert_ids
+            .as_ref()
+            .ok_or_else(|| err("device expert address table missing"))?;
+        let route = dev
+            .pipes
+            .route_ds2
+            .as_ref()
+            .ok_or_else(|| err("route_ds2 pipeline missing"))?;
+        let sigmoid = u32::from(matches!(hp.gating, Gating::Sigmoid));
+        d(
+            dev.vk,
+            rec,
+            route,
+            &[
+                Bind::all(&self.work.router_logits),
+                Bind::all(&layer.select_bias),
+                Bind::all(&self.work.route_probs),
+                Bind::all(&self.work.route_scores),
+                Bind::all(&self.work.route_ids),
+                Bind::all(&self.work.wts),
+            ],
+            &pc(&[
+                hp.n_expert as u32,
+                k as u32,
+                sigmoid,
+                hp.n_expert_groups as u32,
+                hp.n_group_used as u32,
+                u32::from(hp.expert_weights_norm),
+                hp.expert_weights_scale.to_bits(),
+                0,
+            ]),
+            [1, 1, 1],
+        )?;
+        let base = il * hp.n_expert * 3;
+        let mut qn = None;
+        self.expert_ids_mv(
+            dev,
+            rec,
+            &first.gate,
+            base,
+            false,
+            &self.work.norm2,
+            e,
+            1,
+            &self.work.route_ids,
+            &eid.table,
+            Bind::all(&self.work.g),
+            &mut qn,
+        )?;
+        self.expert_ids_mv(
+            dev,
+            rec,
+            &first.up,
+            base + 1,
+            false,
+            &self.work.norm2,
+            e,
+            1,
+            &self.work.route_ids,
+            &eid.table,
+            Bind::all(&self.work.u),
+            &mut qn,
+        )?;
+        silu_mul_flat(dev, rec, &self.work.g, &self.work.u, &self.work.act, k * ff)?;
+        let mut qd = None;
+        self.expert_ids_mv(
+            dev,
+            rec,
+            &first.down,
+            base + 2,
+            true,
+            &self.work.act,
+            ff,
+            k,
+            &self.work.route_ids,
+            &eid.table,
+            Bind::all(&self.work.down_all),
+            &mut qd,
+        )?;
+        let shared_w = ff * hp.n_expert_shared;
+        let mut qs = None;
+        self.mv_pre(
+            dev,
+            rec,
+            &shared.gate,
+            &self.work.norm2,
+            Bind::all(&self.work.g),
+            &mut qs,
+            false,
+        )?;
+        self.mv_pre(
+            dev,
+            rec,
+            &shared.up,
+            &self.work.norm2,
+            Bind::all(&self.work.u),
+            &mut qs,
+            false,
+        )?;
+        silu_mul_flat(
+            dev,
+            rec,
+            &self.work.g,
+            &self.work.u,
+            &self.work.act,
+            shared_w,
+        )?;
+        let mut qa = None;
+        self.mv_pre(
+            dev,
+            rec,
+            &shared.down,
+            &self.work.act,
+            Bind::all(&self.work.sh),
+            &mut qa,
+            true,
+        )?;
+        let combine = dev
+            .pipes
+            .moe_combine_t
+            .as_ref()
+            .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+        d(
+            dev.vk,
+            rec,
+            combine,
+            &[
+                Bind::all(&self.work.zero),
+                Bind::all(&self.work.down_all),
+                Bind::all(&self.work.wts),
+                Bind::all(&self.work.zero),
+                Bind::all(&self.work.zero),
+                Bind::all(&self.work.ffn),
+            ],
+            &pc(&[e as u32, k as u32, 0, 0, 1, 0, 0, 0]),
+            [(e as u32).div_ceil(64).max(1), 1, 1],
+        )?;
+        self.add(dev, rec, &self.work.ffn, &self.work.sh, &self.work.mixed)?;
+        self.add(dev, rec, &self.work.residual, &self.work.mixed, x_out)?;
+        self.record_tail(dev, rec, il, x_out, want_logits)
+    }
+
     /// Records, at the end of the current command buffer, the next layer's projections (or the head after the last
     /// layer) on the freshly produced residual `x_out`.
     fn record_tail(
@@ -1284,18 +1648,22 @@ impl<'a> Deepseek2Vk<'a> {
                             &mut qn,
                             false,
                         )?;
-                        let n = (4 * hp.n_expert.max(1)) as u64;
-                        self.vk.barrier(&mut rec);
-                        self.vk.copy_range(
-                            &mut rec,
-                            Bind::all(&self.work.router_logits),
-                            Bind::range(
-                                self.host_io.rd.buffer(),
-                                self.host_io.router_off as u64,
+                        if layer.device_routing {
+                            self.record_moe_device(&dev, &mut rec, il, x_out, want_logits)?;
+                        } else {
+                            let n = (4 * hp.n_expert.max(1)) as u64;
+                            self.vk.barrier(&mut rec);
+                            self.vk.copy_range(
+                                &mut rec,
+                                Bind::all(&self.work.router_logits),
+                                Bind::range(
+                                    self.host_io.rd.buffer(),
+                                    self.host_io.router_off as u64,
+                                    n,
+                                ),
                                 n,
-                            ),
-                            n,
-                        );
+                            );
+                        }
                     }
                 }
                 Ok(())
@@ -1303,7 +1671,7 @@ impl<'a> Deepseek2Vk<'a> {
             let sub = res.and_then(|()| self.submit(&mut rec));
             self.submit_failed(rec, sub)?;
 
-            if is_moe {
+            if is_moe && !self.layers[il].device_routing {
                 let lg = self.read_rd(self.host_io.router_off, hp.n_expert)?;
                 let (ids, weights) = self
                     .model
@@ -1654,6 +2022,46 @@ mod tests {
         let next = b.step(42).unwrap();
         assert_eq!(argmax(&next), argmax(&want_next));
         assert!(worst(&next, &want_next) < 2e-4);
+    }
+
+    #[test]
+    fn synthetic_deepseek2_device_routed_experts_match_cpu() {
+        for (name, opts) in [
+            (
+                "v2-wide",
+                testkit::Deepseek2Opts {
+                    wide_mla: true,
+                    ..testkit::Deepseek2Opts::default()
+                },
+            ),
+            (
+                "v3-wide",
+                testkit::Deepseek2Opts {
+                    wide_mla: true,
+                    v3: true,
+                    ..testkit::Deepseek2Opts::default()
+                },
+            ),
+        ] {
+            let bytes = model_bytes(&opts);
+            let set = set_of(&bytes);
+            let model = Deepseek2::load(&set).unwrap();
+            let tokens = [7u32, 19, 3, 42];
+            let want = cpu_logits(&model, &tokens);
+            let mut dev = Deepseek2Vk::open(&set, 64).unwrap();
+            assert!(
+                dev.layers.iter().any(|l| l.device_routing),
+                "{name}: device routing not enabled"
+            );
+            let mut worst_rel = 0f64;
+            for (&tok, w) in tokens.iter().zip(&want) {
+                let got = dev.step(tok).unwrap();
+                assert_eq!(argmax(&got), argmax(w), "{name} greedy after {tok}");
+                worst_rel = worst_rel.max(worst(&got, w));
+            }
+            assert!(worst_rel < 2e-4, "{name} device routed worst {worst_rel:e}");
+            eprintln!("deepseek2 {name} device-routed decode worst rel {worst_rel:e}");
+        }
     }
 
     #[test]

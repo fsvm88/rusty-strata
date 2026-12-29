@@ -215,4 +215,42 @@ before) through prefill vs CPU (`5` deepseek2 lib tests passed; V2 1.0467e-6, V3
   top-1 `3883`, 4 greedy equal); fixed 213-step A/B **4.654 / 5.915 / 7.219 s = 21.85 / 27.77 / 33.89 ms/token
   (45.76 / 36.01 / 29.50 tok/s)**; reset 536 steps x3 **13.724 / 13.609 / 13.708 s = 25.60 / 25.39 / 25.58 ms/token
   (39.06 / 39.39 / 39.10 tok/s)**. Remaining: HIP fast-mode device MLA attention/routing/slot-indexed experts (~127 tok/s
-  on V2-Lite), batched prompt chunks, DeepSeek-V3.2 quant kinds/store; full CI on this final commit pending.
+  on V2-Lite), batched prompt chunks, DeepSeek-V3.2 quant kinds/store. Full CI on `f4268a36` (stack descriptors +
+  24-token test): **526 s, 2,903 default passed (1 slow, 206 skipped), 1,117 device passed (8 skipped), 760/780
+  requirements**.
+
+
+## Device routing and indexed expert kernels (2026-12-29)
+
+The host router still forced a readback and a second submission per MoE layer and ran each selected expert as three
+separate matvecs. For models whose routed expert matrices have supported quantised layouts (`Q8_0` or `Q4_K/Q5_K/Q6_K/
+IQ4_XS`) and the device has `bufferDeviceAddress`, `Deepseek2Vk` now runs routing and the routed experts on the device:
+
+- `route::route_ds2` (new rust-gpu kernel, parallel over 256 threads): sigmoid or softmax (CPU `exp_ggml`/f64 sum),
+  selection bias, expert groups (group score = sum of its two best selection scores, top `group_used` kept), top-k and
+  weight normalisation/scale, writing `route_ids` and `wts` device buffers. Limits `n <= 512`, `k <= 16`,
+  `groups <= 64`, `group_used <= 16`.
+- `ExpertIds` builds one `uvec2` address table (per layer, expert, gate/up/down) from the existing expert buffers; no
+  weight repacking. `matvec_q8_0_ids.comp` is the new device-id indexed Q8_0 kernel (same FMA order/reduction as
+  `matvec_q8_0_coalesced`/`exact`, bit-identical on the synthetic wide fixture); Q4_K/Q5_K/Q6_K/IQ4_XS reuse the existing
+  Qwen4 `kquant_matvec_ids` shader with the same address table.
+- The layer now records router -> route -> gate/up/down (all `k` slots in three dispatches, shared `norm2` quantised once)
+  -> shared expert -> combine -> residual -> next projections/head in **one submission per MoE layer** (28 submissions per
+  token for V2-Lite instead of 53, and 2 for the previous transport pass before that). The host attention core is
+  unchanged. A dense layer or unsupported kinds/no BDA keep the previous host-routing fallback.
+- `route_ds2` first measured 319 us/layer single-threaded (local arrays) and 90 us with partial parallelism; the fully
+  parallel tree version takes **21.8 us/layer** at position 100 (profile: route 21.8 us, two `kquant_matvec_ids` 54.6 us,
+  one `matvec_q8_0_ids` 39.2 us, shared `kquant_matvec_t` 67.6 us, quantisers ~33 us).
+
+Evidence (2026-12-29):
+- `cargo test -p strata-vulkan --lib deepseek2`: **6 passed**; the new `synthetic_deepseek2_device_routed_experts_match_cpu`
+  runs the Q8_0 `wide_mla` V2 and V3 fixtures through the device path (`device_routing` asserted true) with worst rel
+  **4.229e-7** (V2) and **1.555e-7** (V3); the four F32/indexer tests unchanged.
+- Real V2-Lite Q4_K_M: prefill **rel 2.676e-2** (was 1.851e-2 with the host router; top-1 `3883` equal and 4 greedy
+  continuation tokens equal; the device routing/quantised kernels shift a near-tie/expert choice slightly, recorded
+  honestly). Fixed 213-step A/B **4.077 / 5.287 / 6.473 s = 19.14 / 24.82 / 30.39 ms/token (52.24 / 40.29 / 32.91
+  tok/s)**, from 21.85 / 27.77 / 33.89 ms (45.76 / 36.01 / 29.50 tok/s) without device routing. Reset 536 steps x3
+  **12.013 / 12.065 / 11.816 s = 22.41 / 22.51 / 22.04 ms/token (44.62 / 44.42 / 45.36 tok/s)**, from 25.60 / 25.39 /
+  25.58 ms (39.06 / 39.39 / 39.10 tok/s).
+- Remaining gap: HIP fast mode's device MLA attention over a device latent cache (~127 tok/s on V2-Lite), batched prompt
+  chunks and the V3.2 quant kinds/store stay open. Full `scripts/ci.sh` on this commit pending.
