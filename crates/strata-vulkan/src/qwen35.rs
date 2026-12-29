@@ -125,6 +125,7 @@ pub(crate) struct Pipes {
     pub(crate) quant_q8_k: Pipeline,
     pub(crate) quant_f16: Pipeline,
     pub(crate) matvec_q8_0: Pipeline,
+    pub(crate) matvec_q8_0_coalesced: Pipeline,
     pub(crate) kquant: Pipeline,
     pub(crate) gemm_q8_0_coop: Pipeline,
     pub(crate) gemm_f32_coop: Pipeline,
@@ -193,6 +194,7 @@ impl Pipes {
             quant_q8_k: mk_rust(vk, "q8k::quant_q8_k", 3, 16, None)?,
             quant_f16: mk(vk, "quant_f16", 3, 16, None)?,
             matvec_q8_0: mk(vk, "matvec_q8_0_exact", 4, 8, None)?,
+            matvec_q8_0_coalesced: mk(vk, "matvec_q8_0_coalesced", 4, 8, None)?,
             kquant: mk(vk, "kquant_matvec_t", 5, 16, None)?,
             gemm_q8_0_coop: mk(vk, "gemm_q8_0_coop", 3, 12, Some(32))?,
             gemm_f32_coop: mk(vk, "gemm_f32_coop", 3, 12, Some(32))?,
@@ -775,19 +777,35 @@ pub(crate) fn matvec_rows(
                     ],
                 );
             }
-            d(
-                vk,
-                rec,
-                &pipes.matvec_q8_0,
-                &[
-                    Bind::all(&m.buf),
-                    Bind::all(&scratch.q),
-                    Bind::all(&scratch.d),
-                    y,
-                ],
-                &pc(&[m.rows as u32, nb as u32]),
-                [(m.rows as u32).div_ceil(64).max(1), t, 1],
-            )
+            if m.rows > 512 {
+                d(
+                    vk,
+                    rec,
+                    &pipes.matvec_q8_0_coalesced,
+                    &[
+                        Bind::all(&m.buf),
+                        Bind::all(&scratch.q),
+                        Bind::all(&scratch.d),
+                        y,
+                    ],
+                    &pc(&[m.rows as u32, nb as u32]),
+                    [(m.rows as u32).div_ceil(8).max(1), t, 1],
+                )
+            } else {
+                d(
+                    vk,
+                    rec,
+                    &pipes.matvec_q8_0,
+                    &[
+                        Bind::all(&m.buf),
+                        Bind::all(&scratch.q),
+                        Bind::all(&scratch.d),
+                        y,
+                    ],
+                    &pc(&[m.rows as u32, nb as u32]),
+                    [(m.rows as u32).div_ceil(64).max(1), t, 1],
+                )
+            }
         }
         WKind::Quant(kind) => {
             let fmt =
@@ -846,19 +864,35 @@ pub(crate) fn matvec_rows_prepared(
     match m.kind {
         WKind::Q8_0 => {
             let nb = m.cols / 32;
-            d(
-                vk,
-                rec,
-                &pipes.matvec_q8_0,
-                &[
-                    Bind::all(&m.buf),
-                    Bind::all(&scratch.q),
-                    Bind::all(&scratch.d),
-                    y,
-                ],
-                &pc(&[m.rows as u32, nb as u32]),
-                [(m.rows as u32).div_ceil(64).max(1), 1, 1],
-            )
+            if m.rows > 512 {
+                d(
+                    vk,
+                    rec,
+                    &pipes.matvec_q8_0_coalesced,
+                    &[
+                        Bind::all(&m.buf),
+                        Bind::all(&scratch.q),
+                        Bind::all(&scratch.d),
+                        y,
+                    ],
+                    &pc(&[m.rows as u32, nb as u32]),
+                    [(m.rows as u32).div_ceil(8).max(1), 1, 1],
+                )
+            } else {
+                d(
+                    vk,
+                    rec,
+                    &pipes.matvec_q8_0,
+                    &[
+                        Bind::all(&m.buf),
+                        Bind::all(&scratch.q),
+                        Bind::all(&scratch.d),
+                        y,
+                    ],
+                    &pc(&[m.rows as u32, nb as u32]),
+                    [(m.rows as u32).div_ceil(64).max(1), 1, 1],
+                )
+            }
         }
         WKind::Quant(kind) => d(
             vk,

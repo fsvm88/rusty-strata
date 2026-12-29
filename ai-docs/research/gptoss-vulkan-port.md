@@ -120,3 +120,32 @@ Evidence (2026-12-29):
   count/record overhead, resident-weight reads). Prefill speed on long prompts is unchanged. Full `scripts/ci.sh`
   green on `77420e0a`: **536 s, 2,902 default passed (1 slow, 206 skipped), 1,117 device passed (8 skipped),
   760/780 requirements**.
+
+
+## Coalesced MXFP4 decode kernel and shared Q8_0 coalesced matvec (2026-12-29)
+
+The one-submission fast path left the MXFP4 expert matvec uncoalesced: `expert_mxfp4_ids` gave each thread one weight row
+and walked its blocks serially, so the 32 lanes of a warp read 32 rows far apart. The kernel now launches one 64-thread
+workgroup per (row, slot): lanes spread the row's blocks (coalesced weight reads), each computes the exact per-block term
+into shared memory, and lane 0 adds the terms in block order, so the `precise` f32 result stays bit-identical to the
+serial sum. A 4-rows-per-256-thread variant measured the same/slightly slower (13.90 vs 13.82 ms/token) and was not kept.
+The shared `Pipes` now also loads the existing bit-identical `matvec_q8_0_coalesced` kernel (Qwen4's large-row layout) for
+Q8_0 matrices with more than 512 rows; gpt-oss attention/head products take that path in both `matvec_rows` and
+`matvec_rows_prepared` (all engines get it). Profiling the real model at position 100 (wall 14.05 ms/token) gave:
+`expert_mxfp4_ids` 4.40 ms (72 launches), Q8_0 coalesced 2.23 + exact 0.81 ms (97), `attention_sink_window` 1.42 ms,
+`quant_q8_0` 0.61 ms (145), `rmsnorm` 0.57 ms, `bias_rows` 0.39 ms, `expert_bias_ids` 0.27 ms, the rest under 0.2 ms
+each; ~2.7 ms is host recording/submission/readback of ~755 dispatches.
+
+Evidence (2026-12-29):
+- `cargo test -p strata-vulkan --lib gptoss`: **7 passed**; MXFP4 worst rel still `1.0133e-6`, F32 `7.3910e-6`.
+- Real `gpt-oss-20b-MXFP4.gguf`: prefill parity unchanged (**rel 2.820e-2**, top-1 `13`, 4 greedy continuation tokens
+  equal), prefill 82.7 ms vs CPU 272.2 ms.
+- `gptoss_real_decode_speed` 300 tokens x3 (same harness as before): **4.410 / 4.953 / 5.478 s = 14.70 / 16.51 /
+  18.26 ms/token = 68.03 / 60.57 / 54.77 tok/s** (prior fast path 5.558 / 5.649 / 5.524 s = 53.98 / 53.11 / 54.31 tok/s;
+  pre-fast-path 33.4 / 32.0 / 33.0 ms/token = 29.93 / 31.21 / 30.26 tok/s). The run-to-run growth is the full-attention
+  layers reading a longer cache as context accumulates.
+- Reset-per-run ~10 s workload (`STRATA_REAL_GPTOSS_RESET=1`, 720 steps x3): **10.620 / 10.608 / 10.623 s = 14.75 / 14.73
+  / 14.75 ms/token = 67.80 / 67.87 / 67.78 tok/s**. `gptoss_real.rs` gained the `STRATA_REAL_GPTOSS_RESET` option.
+- Remaining gap: HIP's ~77-124 tok/s is still higher; the named leftovers are per-token host recording of ~755 dispatches
+  (~2.7 ms), the still-largest MXFP4 read (~4.4 ms, ~270 GB/s effective), attention/head matvecs, and prefill speed.
+  Full `scripts/ci.sh` pending.

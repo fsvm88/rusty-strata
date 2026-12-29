@@ -92,7 +92,11 @@ fn gptoss_real_decode_speed() {
     eprintln!("open {:?}", t_open.elapsed());
     let warm: Vec<u32> = (0..8u32).collect();
     vk.prefill(&warm).expect("warm prefill");
+    let reset_each = std::env::var_os("STRATA_REAL_GPTOSS_RESET").is_some();
     for run in 0..3 {
+        if reset_each {
+            vk.reset().expect("reset");
+        }
         let t = std::time::Instant::now();
         for i in 0..steps {
             vk.step(((i * 17 + 5) % 1000) as u32).expect("step");
