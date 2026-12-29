@@ -580,15 +580,7 @@ fn gpt_oss_has_no_device_path_and_auto_names_why() {
             .expect("vulkan skipped");
         assert_eq!(v.reason, Refusal::NoAdapter);
     } else {
-        let v = skipped
-            .iter()
-            .find(|s| s.backend == "vulkan")
-            .expect("vulkan skipped");
-        assert!(
-            matches!(v.reason, Refusal::NotBuiltVulkan),
-            "{:?}",
-            v.reason
-        );
+        assert!(skipped.iter().all(|s| s.backend != "vulkan"));
     }
     assert!(matches!(last, Refusal::Architecture(_)), "{last:?}");
     assert!(
