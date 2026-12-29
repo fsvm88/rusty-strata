@@ -308,7 +308,9 @@ below was written before the port; the current state is in this block and in `vu
     next HC combine+norm (`hc_moe_combine_norm_q8` with the shared sigmoid precomputed in the swiglu rust kernel;
     bit-exact but neutral because four stream workgroups recompute the MoE sum), precomputed 16-value Q8_K
     activation sums in the slot kernel (slower in the slot microbenchmark), one-barrier lane-0 slot reduction and
-    warp-shuffle reductions for the slot/f32 matvecs (slower/neutral on this GPU).
+    warp-shuffle reductions for the slot/f32 matvecs (slower/neutral on this GPU). Full `scripts/ci.sh` green after
+    this pass: **514 s: 2,813 default tests passed (194 skipped), 1,051 device tests passed (8 skipped), 760/780
+    requirements**.
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
