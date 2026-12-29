@@ -42,7 +42,8 @@ Q5_K/Q6_K experts, IQ4_XS/IQ4_NL shared, IMRoPE sections) matches CPU `forward_b
 on the next token after continuation; reset reproduces token 0; bad token/context/empty-prefill and unsupported kind/
 router refusals pass. `cargo test -p strata-vulkan --lib` **50 passed**; clippy lib (panic policy) and all-targets clean.
 Real qwen35moe weights are quantised and much larger: expert placement/caching, batched chunk/cooperative prompt GEMMs,
-slots and server wiring are still open. Full `scripts/ci.sh` after V3a is pending. Real `qwen35moe` files are gone from
+slots and server wiring are still open. Full `scripts/ci.sh` after V3a is green (538 s, 2,829 default tests passed,
+194 skipped, 1,034 device tests passed, 8 skipped, 760/780 requirements). Real `qwen35moe` files are gone from
 this machine (see the queue's model note), so the gate is synthetic fixtures against the CPU engine
 (`strata_engine::model::Qwen35Moe`) plus the existing fixture builders in `strata_testkit::device::qwen35`; a real-file
 speed/reply run is open until a file is supplied.
