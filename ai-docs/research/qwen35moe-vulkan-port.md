@@ -238,3 +238,5 @@ Evidence:
   was abandoned and no qwen35moe real speed number is claimed. Item 3 is closed on the synthetic + real-file parity
   gate with that speed caveat, resident experts, host chunk chain and K-quant cooperative GEMM still listed as open
   engineering limits.
+- Full `scripts/ci.sh` green on `8fad7597`: **699 s, 2,908 default passed (2 slow, 207 skipped), 1,117 device passed
+  (8 skipped), 760/780 requirements**.
