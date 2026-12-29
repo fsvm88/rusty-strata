@@ -415,3 +415,6 @@ Evidence (2026-12-29):
   continuation tokens equal).
 - Open: the quantised-activation mismatch on quantised `k_b`/`v_b`, the 1 GiB device gate/indexer fallback, and
   DeepSeek-V3.2 quant kinds/store remain.
+- Full `scripts/ci.sh` green on `ec635e51`: **597 s, 2,907 default passed (2 slow, 207 skipped), 1,117 device passed
+  (8 skipped), 760/780 requirements** (includes the `unsafe_policy` allowlist entries for the shader IndexUnchecked
+  accesses).

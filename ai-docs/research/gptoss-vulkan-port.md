@@ -318,3 +318,5 @@ Evidence (2026-12-29):
   8-subgroup split kernel for prompt chunks (same prefill speed, worse parity), 16-pair batch, exp polynomial in
   the cell loop (no speed gain vs hardware `Exp`). Remaining gap: HIP fast long-context prefill still uses
   cooperative-matrix/WMMA attention; at 4096 tokens our attention core still scales with context (~1.4 s of 5.7 s).
+- Full `scripts/ci.sh` green on `ec635e51`: **597 s, 2,907 default passed (2 slow, 207 skipped), 1,117 device passed
+  (8 skipped), 760/780 requirements**.
