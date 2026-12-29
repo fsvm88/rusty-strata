@@ -41,7 +41,8 @@ same shared `Vulkan`/`Pipes` device and shared matrix/activation/cooperative-GEM
 - `device_select`: **32 passed** with the Vulkan feature, including Mixtral acceptance with f32 KV and
   f16/int8/q4_0/k8v4 refusals
 - clippy lib (panic policy) and all-targets clean for both crates
-- full `scripts/ci.sh` after the item-6 commit: record in the queue/session state.
+- full `scripts/ci.sh` green after the item-6 commit (`61b54ae2`): **589 s, 2,857 default tests passed (194 skipped),
+  1,063 device tests passed (8 skipped), 760/780 requirements**.
 
 ## Open
 
