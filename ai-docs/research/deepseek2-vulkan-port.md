@@ -122,7 +122,8 @@ Evidence (synthetic `tiny_deepseek2_opts { dsa: true }`, 4 layers, 2 indexer hea
   2 MiB test-thread stack, aborting all `vulkan_qwen4`/`vulkan_qwen35` tests. Fixed by moving each engine constructor
   into its own `#[inline(never)]` helper returning `VulkanModel` (`build_qwen4`, `build_qwen35`, ..., `build_bonsai`);
   focused `vulkan_qwen4` 11, `vulkan_qwen35` 7, `vulkan_deepseek2` 8 and `device_select` 36 tests pass again. The
-  full CI for item 11 + this fix is rerun after the merge.
+  merged item 11 + stack fix (`fbd5df55`) full `scripts/ci.sh` was green: **537 s, 2,874 default tests passed
+  (203 skipped), 1,082 device tests passed (8 skipped), 760/780 requirements**.
 - Real-file `deepseek32`: **none available/run.** `README` S17g notes no real indexer file; the fetched
   `DeepSeek-V3.2-UD-TQ1_0.gguf` is arch key `deepseek2` without indexer tensors, and its IQ1_S/IQ2_XXS/IQ3_XXS/IQ4_NL/
   Q2_K mix plus 161 GB size are blocked by missing Vulkan quant kernels and an expert store. This real-file gap and the
