@@ -53,3 +53,6 @@ Added `crates/strata-server/tests/vulkan_deepseek4.rs` and updated `device_selec
   clippy clean.
 - Closure caveats: the engine is a host-stateful F32 matrix offload (not native Vulkan graph kernels); non-F32 kinds
   and expert store are not wired; the real 155 GB/233 GB packs are absent and speed/memory are unmeasured.
+
+- Full `scripts/ci.sh` green on `7a91095a` (after server wiring + device_select test fix): **511 s, 2,910 default passed
+  (1 slow, 207 skipped), 1,122 device passed (8 skipped), 760/780 requirements**.
