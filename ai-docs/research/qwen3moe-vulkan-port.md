@@ -39,8 +39,9 @@ preparation in `weights.rs`.
   typed context overflow, lazy load, slot save/restore/resave, repeat-prompt session reuse, lookup drafts keep text)
 - `device_select`: 30 passed with the Vulkan feature (39 with `vulkan,hip,gpu`), including qwen3moe acceptance with
   f32 KV and f16/int8/q4_0/k8v4 refusals
-- clippy lib (panic policy) and all-targets clean for both crates; full `scripts/ci.sh` after the item-4 commit is
-  recorded in the queue/session state.
+- clippy lib (panic policy) and all-targets clean for both crates
+- full `scripts/ci.sh` green after the item-4 commit: **564 s, 2,843 default tests passed (194 skipped), 1,049 device
+  tests passed (8 skipped), 760/780 requirements**.
 
 ## Open
 
