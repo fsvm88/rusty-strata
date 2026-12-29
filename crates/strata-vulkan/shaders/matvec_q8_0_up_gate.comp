@@ -23,7 +23,6 @@ layout(set = 0, binding = 3, std430) writeonly buffer BufCur { float cur[]; };
 layout(set = 0, binding = 4, std430) writeonly buffer BufQa { uint qa[]; };
 layout(set = 0, binding = 5, std430) writeonly buffer BufDa { float da[]; };
 layout(set = 0, binding = 6, std430) buffer BufInject { float inject[]; };
-shared float red[1024];
 shared float hcval[128];
 shared uint qa_sh[64];
 shared float da_sh[8];
@@ -130,17 +129,11 @@ void main() {
         const int s = dotPacked4x8EXT(w[wbase + k * 8u + l], int(qa_sh[k * 8u + l]));
         a = fma(d, float(s), a);
     }
-    red[tin] = a;
-    barrier();
+    const precise float p4 = a + subgroupShuffleXor(a, 4u);
+    const precise float p2 = p4 + subgroupShuffleXor(p4, 2u);
+    const precise float sum = p2 + subgroupShuffleXor(p2, 1u);
     if (l == 0u) {
-        const uint o = row_local * 8u;
-        precise float s04 = red[o] + red[o + 4u];
-        precise float s26 = red[o + 2u] + red[o + 6u];
-        precise float s15 = red[o + 1u] + red[o + 5u];
-        precise float s37 = red[o + 3u] + red[o + 7u];
-        precise float even = s04 + s26;
-        precise float odd = s15 + s37;
-        hcval[row_local] = even + odd;
+        hcval[row_local] = sum;
     }
     barrier();
     if (tin < 32u) {
