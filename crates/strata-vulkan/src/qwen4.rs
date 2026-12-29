@@ -6168,7 +6168,7 @@ impl<'a> Qwen4Vk<'a> {
         if self.cpu.hp.n_embd >= 1024 {
             // Quantise the FFN input once while the router runs: the routed experts need Q8_K and the shared
             // expert needs the shared gate's format (Q8_0); both overlap with `route_fast` on a 1-workgroup grid.
-            if let Some((gk, _)) = self.indexed_expert_kinds(&l.moe, &hp) {
+            if let Some((gk, _)) = self.indexed_expert_kinds(&l.moe, hp) {
                 self.quantize_act_b(
                     rec,
                     &self.sc.cur,
@@ -6261,6 +6261,10 @@ impl<'a> Qwen4Vk<'a> {
     }
 
     /// [`Self::quantize_act`] with optional trailing barrier (for use beside other independent work).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "recorder, input, shape, scratch buffers and the barrier flag are all in scope"
+    )]
     fn quantize_act_b(
         &self,
         rec: &mut Recorder,
@@ -6301,6 +6305,10 @@ impl<'a> Qwen4Vk<'a> {
     }
 
     /// A Q8_0 or k-quant matvec with its activation already quantised in `q`/`d` by [`Self::quantize_act`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "recorder, matrix, output, quantised activation, format and barrier flag are all in scope"
+    )]
     fn mv_ref_preq(
         &self,
         rec: &mut Recorder,
