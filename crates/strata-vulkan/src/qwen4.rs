@@ -6321,8 +6321,8 @@ impl<'a> Qwen4Vk<'a> {
     fn q8_coop_ok(&self, m: &MatRef<'_>, rows: u32) -> bool {
         rows >= 32
             && self.cpu.hp.n_embd >= 1024
-            && m.rows % 64 == 0
-            && m.cols % 64 == 0
+            && m.rows.is_multiple_of(64)
+            && m.cols.is_multiple_of(64)
             && m.cols >= 256
     }
 
@@ -6449,7 +6449,7 @@ impl<'a> Qwen4Vk<'a> {
                 if self.cpu.hp.n_embd >= 1024
                     && m.rows >= 64
                     && m.cols >= 512
-                    && m.cols % 32 == 0
+                    && m.cols.is_multiple_of(32)
                     && rows >= 32
                 {
                     let mut push = Vec::new();
@@ -6457,7 +6457,7 @@ impl<'a> Qwen4Vk<'a> {
                         push.extend_from_slice(&v.to_le_bytes());
                     }
                     let w = Bind::range(m.buffer, m.offset, m.len);
-                    if m.rows % 64 == 0 && m.cols % 64 == 0 && rows >= 128 {
+                    if m.rows.is_multiple_of(64) && m.cols.is_multiple_of(64) && rows >= 128 {
                         return run(
                             &self.vk,
                             rec,
@@ -7073,13 +7073,17 @@ impl<'a> Qwen4Vk<'a> {
         };
         let w = Bind::range(m.buffer, m.offset, m.len);
         let y_bytes = (rows as usize * m.rows * 4) as u64;
-        if self.cpu.hp.n_embd >= 1024 && m.rows >= 64 && cols >= 512 && cols % 32 == 0 && rows >= 32
+        if self.cpu.hp.n_embd >= 1024
+            && m.rows >= 64
+            && cols >= 512
+            && cols.is_multiple_of(32)
+            && rows >= 32
         {
             let mut push = Vec::new();
             for v in [rows, m.rows as u32, cols as u32] {
                 push.extend_from_slice(&v.to_le_bytes());
             }
-            if m.rows % 64 == 0 && cols % 64 == 0 && rows >= 128 {
+            if m.rows.is_multiple_of(64) && cols.is_multiple_of(64) && rows >= 128 {
                 let y_off = (y_row0 * m.rows * 4) as u64;
                 return run(
                     &self.vk,
