@@ -939,6 +939,11 @@ struct Scratch {
     ff_gate: Buffer,
     ff_up: Buffer,
     ff_act: Buffer,
+    sh_ff_gate: Buffer,
+    sh_ff_up: Buffer,
+    sh_ff_act: Buffer,
+    sh_act_q: Buffer,
+    sh_act_d: Buffer,
     down_out: Buffer,
     shared_out: Buffer,
     shared_z: Buffer,
@@ -1093,6 +1098,10 @@ pub struct Qwen4Vk<'a> {
     cpu_stats: CpuPoolStats,
     /// QSA cell selections dispatched so far (decode and chunk rows past the indexer's dense width).
     qsa_selections: AtomicU64,
+    /// Mapped readback targets for the output logits and the last residual stream (copied inside the step's own
+    /// submission, so the host reads them without a second submission).
+    logits_host: HostBuffer,
+    residual_host: HostBuffer,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
     vk: Vulkan,
 }
@@ -2089,6 +2098,11 @@ impl<'a> Qwen4Vk<'a> {
             ff_gate: alloc_zero(&vk, ffmax * hp.n_expert_used)?,
             ff_up: alloc_zero(&vk, ffmax * hp.n_expert_used)?,
             ff_act: alloc_zero(&vk, ffmax * hp.n_expert_used)?,
+            sh_ff_gate: alloc_zero(&vk, ffmax)?,
+            sh_ff_up: alloc_zero(&vk, ffmax)?,
+            sh_ff_act: alloc_zero(&vk, ffmax)?,
+            sh_act_q: vk.buffer(max_cols as u64)?,
+            sh_act_d: alloc_zero(&vk, (max_cols / 32).max(1))?,
             down_out: alloc_zero(&vk, hp.n_expert_used * e)?,
             shared_out: alloc_zero(&vk, e)?,
             shared_z: alloc_zero(&vk, 1)?,
@@ -2167,6 +2181,10 @@ impl<'a> Qwen4Vk<'a> {
         }
         let mut expert_addrs = vk.device_buffer_mapped((route_len * 24).max(24) as u64)?;
         expert_addrs.write(0, &vec![0u8; (route_len * 24).max(24)])?;
+        let n_vocab_out = hp.n_vocab;
+        let he_out = hp.n_embd * hp.hc;
+        let logits_host = vk.host_readback_mapped((n_vocab_out * 4).max(4) as u64)?;
+        let residual_host = vk.host_readback_mapped((he_out * 4).max(4) as u64)?;
         let engine = Self {
             cpu,
             set,
@@ -2196,6 +2214,8 @@ impl<'a> Qwen4Vk<'a> {
             cpu_layers: (0..n_layer).map(|_| None).collect::<Vec<_>>(),
             cpu_stats: CpuPoolStats::new(),
             qsa_selections: AtomicU64::new(0),
+            logits_host,
+            residual_host,
             vk,
         };
         if let Some(prof) = profile {
@@ -3605,39 +3625,36 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.sc.logits),
             )?;
         }
+        if want_logits {
+            self.vk.copy_range(
+                &mut rec,
+                Bind::all(&self.sc.logits),
+                Bind::all(self.logits_host.buffer()),
+                (hp.n_vocab * 4) as u64,
+            );
+            self.vk.barrier(&mut rec);
+        }
+        if want_residual {
+            self.vk.copy_range(
+                &mut rec,
+                Bind::all(&self.sc.res),
+                Bind::all(self.residual_host.buffer()),
+                (he * 4) as u64,
+            );
+            self.vk.barrier(&mut rec);
+        }
         self.vk.finish(&rec)?;
         self.vk.submit(&rec)?;
         self.vk.free_recorder(rec);
-        let (logits, residual) = if want_logits || want_residual {
-            let mut parts: Vec<(&Buffer, u64)> = Vec::new();
-            if want_logits {
-                parts.push((&self.sc.logits, (hp.n_vocab * 4) as u64));
-            }
-            if want_residual {
-                parts.push((&self.sc.res, (he * 4) as u64));
-            }
-            let mut raw = self.vk.download_many(&parts)?.into_iter();
-            let parse = |b: Vec<u8>| -> Vec<f32> {
-                b.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c))
-                    .collect()
-            };
-            (
-                if want_logits {
-                    Some(parse(raw.next().unwrap_or_default()))
-                } else {
-                    None
-                },
-                if want_residual {
-                    Some(parse(raw.next().unwrap_or_default()))
-                } else {
-                    None
-                },
-            )
+        let logits = if want_logits {
+            Some(self.logits_host.read_f32(hp.n_vocab)?)
         } else {
-            (None, None)
+            None
+        };
+        let residual = if want_residual {
+            Some(self.residual_host.read_f32(he)?)
+        } else {
+            None
         };
         self.pos += 1;
         if let Some(ph) = &hp.ple {
@@ -8626,34 +8643,6 @@ impl<'a> Qwen4Vk<'a> {
             p
         };
         let tabs = self.slot_tabs.borrow();
-        run_nb(
-            &self.vk,
-            rec,
-            pipe,
-            &[
-                Bind::all(tabs[phase * 3].buffer()),
-                Bind::all(&self.sc.act_q2),
-                Bind::all(&self.sc.act_d2),
-                Bind::all(&self.sc.ff_gate),
-                Bind::all(&self.sc.kvt),
-            ],
-            &push_mat(ff, e, gk),
-            [(ff as u32).div_ceil(8).max(1), n_active, 1],
-        )?;
-        run(
-            &self.vk,
-            rec,
-            pipe,
-            &[
-                Bind::all(tabs[phase * 3 + 1].buffer()),
-                Bind::all(&self.sc.act_q2),
-                Bind::all(&self.sc.act_d2),
-                Bind::all(&self.sc.ff_up),
-                Bind::all(&self.sc.kvt),
-            ],
-            &push_mat(ff, e, gk),
-            [(ff as u32).div_ceil(8).max(1), n_active, 1],
-        )?;
         let nblocks = (n_active as usize * (ff / 256)) as u32;
         let push = nblocks.to_le_bytes().to_vec();
         let sm = &self.w.layers[il].moe;
@@ -8668,11 +8657,72 @@ impl<'a> Qwen4Vk<'a> {
             && act_fmt(sh_gate_r.kind) == act_fmt(sh_up_r.kind)
             && sh_down_r.kind == WKind::Q8_0
             && hp.n_ff_shexp.is_multiple_of(32);
+        let gate_run = |rec: &mut Recorder, bar: bool| -> Result<(), VkError> {
+            run_b(
+                &self.vk,
+                rec,
+                pipe,
+                &[
+                    Bind::all(tabs[phase * 3].buffer()),
+                    Bind::all(&self.sc.act_q2),
+                    Bind::all(&self.sc.act_d2),
+                    Bind::all(&self.sc.ff_gate),
+                    Bind::all(&self.sc.kvt),
+                ],
+                &push_mat(ff, e, gk),
+                [(ff as u32).div_ceil(8).max(1), n_active, 1],
+                bar,
+            )
+        };
+        let up_run = |rec: &mut Recorder, bar: bool| -> Result<(), VkError> {
+            run_b(
+                &self.vk,
+                rec,
+                pipe,
+                &[
+                    Bind::all(tabs[phase * 3 + 1].buffer()),
+                    Bind::all(&self.sc.act_q2),
+                    Bind::all(&self.sc.act_d2),
+                    Bind::all(&self.sc.ff_up),
+                    Bind::all(&self.sc.kvt),
+                ],
+                &push_mat(ff, e, gk),
+                [(ff as u32).div_ceil(8).max(1), n_active, 1],
+                bar,
+            )
+        };
         if interleave {
-            // The shared gate/up and gate-input projections ride with the routed down matvec; the two sides use
-            // disjoint scratch buffers at each step (the shared activation was quantised with the router).
+            // Routed and shared expert paths use disjoint scratch buffers: run each stage's independent work together
+            // and synchronise once per stage.
             let sfmt = act_fmt(sh_gate_r.kind).unwrap_or(ActFmt::Q8_0);
-            run(
+            gate_run(rec, false)?;
+            up_run(rec, false)?;
+            self.mv_ref_preq(
+                rec,
+                &sh_gate_r,
+                Bind::all(&self.sc.sh_ff_gate),
+                &self.sc.cur_sh_q,
+                &self.sc.cur_sh_d,
+                sfmt,
+                false,
+            )?;
+            self.mv_ref_preq(
+                rec,
+                &sh_up_r,
+                Bind::all(&self.sc.sh_ff_up),
+                &self.sc.cur_sh_q,
+                &self.sc.cur_sh_d,
+                sfmt,
+                false,
+            )?;
+            self.mv_f32_nb(
+                rec,
+                &sm.sh_gate_inp,
+                &self.sc.cur,
+                Bind::all(&self.sc.shared_z),
+            )?;
+            self.vk.barrier(rec);
+            run_nb(
                 &self.vk,
                 rec,
                 &self.pipes.swiglu_quant_k,
@@ -8686,31 +8736,23 @@ impl<'a> Qwen4Vk<'a> {
                 &push,
                 [nblocks.max(1), 1, 1],
             )?;
-            self.mv_ref_preq(
-                rec,
-                &sh_gate_r,
-                Bind::all(&self.sc.ff_gate),
-                &self.sc.cur_sh_q,
-                &self.sc.cur_sh_d,
-                sfmt,
-                false,
-            )?;
-            self.mv_ref_preq(
-                rec,
-                &sh_up_r,
-                Bind::all(&self.sc.ff_up),
-                &self.sc.cur_sh_q,
-                &self.sc.cur_sh_d,
-                sfmt,
-                false,
-            )?;
-            self.mv_f32_nb(
-                rec,
-                &sm.sh_gate_inp,
-                &self.sc.cur,
-                Bind::all(&self.sc.shared_z),
-            )?;
+            let snblocks = (hp.n_ff_shexp / 32) as u32;
+            let spush = (hp.n_ff_shexp as u32).to_le_bytes().to_vec();
             run(
+                &self.vk,
+                rec,
+                &self.pipes.silu_mul_q8,
+                &[
+                    Bind::all(&self.sc.sh_ff_gate),
+                    Bind::all(&self.sc.sh_ff_up),
+                    Bind::all(&self.sc.sh_ff_act),
+                    Bind::all(&self.sc.sh_act_q),
+                    Bind::all(&self.sc.sh_act_d),
+                ],
+                &spush,
+                [snblocks.div_ceil(8), 1, 1],
+            )?;
+            run_nb(
                 &self.vk,
                 rec,
                 pipe,
@@ -8724,33 +8766,20 @@ impl<'a> Qwen4Vk<'a> {
                 &push_mat(e, ff, dk),
                 [(e as u32).div_ceil(8).max(1), n_active, 1],
             )?;
-            let snblocks = (hp.n_ff_shexp / 32) as u32;
-            let spush = (hp.n_ff_shexp as u32).to_le_bytes().to_vec();
-            run(
-                &self.vk,
-                rec,
-                &self.pipes.silu_mul_q8,
-                &[
-                    Bind::all(&self.sc.ff_gate),
-                    Bind::all(&self.sc.ff_up),
-                    Bind::all(&self.sc.ff_act),
-                    Bind::all(&self.sc.act_q),
-                    Bind::all(&self.sc.act_d),
-                ],
-                &spush,
-                [snblocks.div_ceil(8), 1, 1],
-            )?;
             self.mv_ref_preq(
                 rec,
                 &sh_down_r,
                 Bind::all(&self.sc.shared_out),
-                &self.sc.act_q,
-                &self.sc.act_d,
+                &self.sc.sh_act_q,
+                &self.sc.sh_act_d,
                 ActFmt::Q8_0,
-                true,
+                false,
             )?;
+            self.vk.barrier(rec);
             return Ok(());
         }
+        gate_run(rec, false)?;
+        up_run(rec, true)?;
         run(
             &self.vk,
             rec,

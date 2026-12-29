@@ -377,6 +377,36 @@ impl HostBuffer {
         };
         Ok(v)
     }
+
+    /// Reads `count` little-endian f32 values from offset 0 (after the GPU work that wrote them has completed) into a
+    /// fresh vector with one copy.
+    ///
+    /// # Errors
+    /// [`VkError`] when the read would leave the buffer.
+    pub fn read_f32(&self, count: usize) -> Result<Vec<f32>, VkError> {
+        let len = count.saturating_mul(4);
+        if len > self.buf.size as usize {
+            return Err(VkError::new(format!(
+                "{len} bytes from a host buffer of {}",
+                self.buf.size
+            )));
+        }
+        if cfg!(target_endian = "little") {
+            let mut v: Vec<f32> = Vec::with_capacity(count);
+            // SAFETY: the range was checked, the mapped memory is 4-byte aligned and the host is little-endian.
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.ptr.cast::<f32>(), v.as_mut_ptr(), count);
+                v.set_len(count);
+            }
+            Ok(v)
+        } else {
+            let mut v = Vec::with_capacity(count);
+            for c in self.read(0, len)?.as_chunks::<4>().0 {
+                v.push(f32::from_le_bytes(*c));
+            }
+            Ok(v)
+        }
+    }
 }
 
 /// A submission not waited for yet ([`Vulkan::start`]).
