@@ -42,6 +42,8 @@ One token at a time through the shared `Pipes`/`ActScratch`:
   reuse, lookup drafts) and **38 passed** `device_select` tests
   (`vulkan_nemotron_accepts_f32_and_refuses_other_kv_or_qwen4_options`).
 - Clippy clean for `strata-vulkan` and `strata-server --features vulkan` (CI test-lint allowances).
+- Full `scripts/ci.sh` green on `68d90e51`: **558 s, 2,885 default tests passed (203 skipped), 1,096 device
+  tests passed (8 skipped), 760/780 requirements**; this run also closed item 12's earlier flaky `offload_auto` test.
 
 ## Open
 

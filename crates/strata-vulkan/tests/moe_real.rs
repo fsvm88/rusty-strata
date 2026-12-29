@@ -81,7 +81,11 @@ macro_rules! real_test {
             let tokens = prompt();
             let mut st = cpu.new_state();
             let want = cpu.forward_batch(&mut st, &tokens).expect("cpu prefill");
-            let mut vk = <$vk_ty>::open(&set, 2048).expect("vulkan open");
+            let max_ctx = std::env::var("STRATA_REAL_CTX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2048usize);
+            let mut vk = <$vk_ty>::open(&set, max_ctx).expect("vulkan open");
             let got = vk.prefill(&tokens).expect("vulkan prefill");
             let err = rel(&got, &want);
             eprintln!(
@@ -168,4 +172,11 @@ real_test!(
     "lfm2",
     strata_engine::lfm2::Lfm2Moe,
     strata_vulkan::Lfm2Vk
+);
+real_test!(
+    granite_real_matches_cpu,
+    "STRATA_REAL_GRANITE",
+    "granite",
+    strata_engine::granitehybrid::GraniteHybrid,
+    strata_vulkan::GraniteVk
 );

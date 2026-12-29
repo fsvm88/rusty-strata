@@ -49,8 +49,9 @@ kernels:
   203 skipped**), test-doc, clippy-device, check-gpu/hip/vulkan-alone; `test-device` stopped on one unrelated
   `strata-cli::offload_auto serve_auto_with_an_option_the_offload_refuses_is_the_cpu_engine` failure (health showed
   Vulkan matvec with the expert store off instead of CPU; consistent with the test's ephemeral-port rebind race, root
-  cause not proven). The single test and the full 12-test `offload_auto` file passed on rerun; the full CI is rerun with
-  item 13 as the final gate for both.
+  cause not proven). The single test and the full 12-test `offload_auto` file passed on rerun; the full CI rerun on `68d90e51`
+  (item 13 merged) was green: **558 s, 2,885 default tests passed (203 skipped), 1,096 device tests passed (8 skipped),
+  760/780 requirements**.
 
 ## Open
 

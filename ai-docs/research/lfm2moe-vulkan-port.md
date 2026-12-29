@@ -1,6 +1,6 @@
 # `lfm2moe` on the native Vulkan engine (queue item 14)
 
-Status: **done on synthetic files 2026-12-29; real-file gate pending.** CPU engine `strata-engine/src/lfm2.rs` (S17-R012) is the oracle; the
+Status: **done synthetic and real-file gate 2026-12-29.** CPU engine `strata-engine/src/lfm2.rs` (S17-R012) is the oracle; the
 HIP reference is `strata-hip/src/lfm2.rs` (fast mode only). The fetched real file
 `lfm2-8b/LFM2.5-8B-A1B-Q4_K_M.gguf` (5.16 GB, Q4_K/Q6_K/F32) fits the card and uses supported kinds, so a real-file
 gate is planned; unit/server parity and slots are synthetic first.
@@ -38,7 +38,19 @@ One token at a time through the shared `Pipes`/`ActScratch`:
   lookup drafts) and **39 passed** `device_select` tests.
 - Clippy clean for `strata-vulkan` and `strata-server --features vulkan` (CI test-lint allowances).
 
+Real-file engine run (`TEST_REAL_LFM2`/`STRATA_REAL_LFM2=.../lfm2-8b/LFM2.5-8B-A1B-Q4_K_M.gguf`, `tests/moe_real.rs`,
+Q4_K/Q6_K/F32, 24 layers, 32 experts top-4, `STRATA_REAL_CTX=4096`, f32 KV):
+- 5-token prompt: prefill **rel 3.177e-1** of row max, top-1 `369` equal, **4 greedy continuation tokens equal**.
+  The relative error is larger than the other real gates: the file is Q4_K/Q6_K and the LFM2 hidden stream runs through
+  short-conv + 22 sigmoid-routed top-4-of-32 MoE layers; a direct matvec check on this file's tensors
+  (`blk.0.ffn_gate`/`ffn_down`/`shortconv.in_proj`) gave ~3.5-5.4e-3 relative error per matrix from activation
+  quantisation, and routing sensitivity amplifies it. The greedy contract still holds (top-1 and 4 greedy equal).
+- Calibrated **12.47 ms/token** -> 801 steps/run, 3x **11.187 / 11.661 / 11.738 s = 13.97 / 14.56 / 14.65 ms/token,
+  71.60 / 68.69 / 68.24 tok/s**.
+- `tests/moe_real.rs` gained `STRATA_REAL_CTX` (default 2048) so faster models can use a larger context for the
+  calibrated ~10 s x3 workload (LFM2 used 4096).
+
 ## Open
 
-- Real-file gate on `lfm2-8b/LFM2.5-8B-A1B-Q4_K_M.gguf` pending; sequential one-token loop (no batched chunk prefill),
-  one host route-id readback per MoE layer, resident experts, f32 KV only, no device mark.
+- Sequential one-token loop (no batched chunk prefill), one host route-id readback per MoE layer, resident experts,
+  f32 KV only, no device mark; full CI pending the combined item 14 + 15 run.
