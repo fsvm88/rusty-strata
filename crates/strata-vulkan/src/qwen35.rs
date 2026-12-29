@@ -1,7 +1,9 @@
-//! `qwen35moe` on the native Vulkan layer (queue item 3, V1/V2): one layer on the device: RMS norm + gated delta-net
-//! (SiLU out-gate) or gated full attention (Q/K norm, IMRoPE, output gate), residual, post-norm, then a routed MoE FFN
-//! with a sigmoid-gated shared expert or the dense SwiGLU FFN. The embedding/head, chunk prefill, slots and MTP are
-//! later slices; this module exposes the layer to its parity tests and will become the engine's layer type.
+//! `qwen35moe` on the native Vulkan layer (queue item 3, V1-V3a): a whole model on one shared device: each layer is RMS
+//! norm + gated delta-net (SiLU out-gate) or gated full attention (Q/K norm, IMRoPE, output gate), residual, post-norm,
+//! then a routed MoE FFN with a sigmoid-gated shared expert or the dense SwiGLU FFN; the engine adds CPU embedding-row
+//! lookup, output norm and head. `prefill` is a sequential token loop for now (V3b adds batched T-row paths); slots and
+//! MTP are later slices. Matrices are F32/F16/BF16 (dequantised, with activation rounding) or Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/
+//! IQ4_NL with the existing quantised activation + exact/k-quant matvec kernels.
 
 use std::marker::PhantomData;
 
@@ -9,7 +11,7 @@ use strata_engine::model::Qwen35Moe;
 use strata_engine::rope::{Sections, pair_on_extra_track, theta_scale};
 use strata_gguf::GgufSet;
 
-use crate::weights::{PreparedKind, Q35Role, q35_prep_rows};
+use crate::weights::{PreparedKind, Q35Role, WKind, q35_prep_rows};
 use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader};
 
 fn err(s: impl Into<String>) -> VkError {
@@ -39,11 +41,27 @@ fn rope_pairs(n_rot: usize, pos: u32, freq_base: f32, sections: Option<&Sections
     out
 }
 
-struct MatF32 {
+struct Mat {
     buf: Buffer,
     rows: usize,
     cols: usize,
+    kind: WKind,
     round: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActFmt {
+    Q8_0,
+    Q8K,
+}
+
+fn act_fmt(kind: WKind) -> Option<ActFmt> {
+    match kind {
+        WKind::Q8_0 => Some(ActFmt::Q8_0),
+        WKind::Quant(4) => Some(ActFmt::Q8_0),
+        WKind::Quant(_) => Some(ActFmt::Q8K),
+        WKind::F32 => None,
+    }
 }
 
 struct Pipes {
@@ -62,26 +80,94 @@ struct Pipes {
     silu_mul: Pipeline,
     route: Option<Pipeline>,
     moe_combine: Option<Pipeline>,
+    quant_q8_0: Pipeline,
+    quant_q8_k: Pipeline,
+    matvec_q8_0: Pipeline,
+    kquant: Pipeline,
+    kvt: Buffer,
+}
+
+impl Pipes {
+    fn load(vk: &Vulkan, delta: bool, attn: bool, moe: bool) -> Result<Self, VkError> {
+        let kvt_words: Vec<u32> = strata_gguf::vecdot::kvalues_iq4nl()
+            .iter()
+            .map(|&b| u32::from(b as u8))
+            .collect();
+        let kvt = vk.buffer(64)?;
+        vk.upload(
+            &kvt,
+            &kvt_words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )?;
+        Ok(Self {
+            rmsnorm: mk(vk, "rmsnorm", 3, 12, None)?,
+            mv32: mk(vk, "matvec_f32_t", 3, 12, None)?,
+            round_act: mk_rust(vk, "round_act::round_act", 2, 16, None)?,
+            add: mk(vk, "add", 3, 4, None)?,
+            delta_gates: opt(vk, delta, "delta_gates", 5, 8, None)?,
+            delta_conv: opt(vk, delta, "delta_conv", 5, 16, None)?,
+            gdn_gate: opt(vk, delta, "gdn_gate", 8, 20, None)?,
+            attn_split: opt(vk, attn, "attn_split", 3, 12, None)?,
+            rope: opt(vk, attn, "rope_neox", 3, 24, None)?,
+            copy_rows: opt(vk, attn, "copy_rows", 2, 12, None)?,
+            attention: opt(vk, attn, "attention_prompt", 4, 24, None)?,
+            sigmoid_gate: opt(vk, attn, "sigmoid_gate", 2, 4, None)?,
+            silu_mul: mk(vk, "silu_mul", 3, 4, None)?,
+            route: opt(vk, moe, "route_fast", 4, 16, Some(32))?,
+            moe_combine: opt_rust(vk, moe, "moe::moe_combine", 6, 16, None)?,
+            quant_q8_0: mk_rust(vk, "q8k::quant_q8_0", 3, 16, None)?,
+            quant_q8_k: mk_rust(vk, "q8k::quant_q8_k", 3, 16, None)?,
+            matvec_q8_0: mk(vk, "matvec_q8_0_exact", 4, 8, None)?,
+            kquant: mk(vk, "kquant_matvec", 5, 16, None)?,
+            kvt,
+        })
+    }
+}
+
+/// A borrowed shared device + pipeline set for layer/head calls.
+#[derive(Clone, Copy)]
+pub(crate) struct Dev<'a> {
+    vk: &'a Vulkan,
+    pipes: &'a Pipes,
+}
+
+/// Per-token activation scratch sized for the widest matrix input of the caller.
+struct ActScratch {
+    rounded: Buffer,
+    q: Buffer,
+    d: Buffer,
+}
+
+impl ActScratch {
+    fn new(vk: &Vulkan, max_cols: usize) -> Result<Self, VkError> {
+        Ok(Self {
+            rounded: vk.buffer(4 * max_cols as u64)?,
+            q: vk.buffer(4 * max_cols as u64)?,
+            d: vk.buffer(4 * max_cols.div_ceil(32).max(1) as u64)?,
+        })
+    }
 }
 
 struct ExpertW {
-    gate: MatF32,
-    up: MatF32,
-    down: MatF32,
+    gate: Mat,
+    up: Mat,
+    down: Mat,
 }
 
 struct DenseW {
-    gate: MatF32,
-    up: MatF32,
-    down: MatF32,
+    gate: Mat,
+    up: Mat,
+    down: Mat,
 }
 
 struct MoeW {
-    router: MatF32,
-    sh_gate: MatF32,
-    sh_up: MatF32,
-    sh_down: MatF32,
-    sh_gate_inp: MatF32,
+    router: Mat,
+    sh_gate: Mat,
+    sh_up: Mat,
+    sh_down: Mat,
+    sh_gate_inp: Mat,
     experts: Vec<ExpertW>,
 }
 
@@ -103,11 +189,11 @@ enum Ffn {
 }
 
 struct DeltaW {
-    qkv: MatF32,
-    gate: MatF32,
-    alpha: MatF32,
-    beta: MatF32,
-    out: MatF32,
+    qkv: Mat,
+    gate: Mat,
+    alpha: Mat,
+    beta: Mat,
+    out: Mat,
     conv_w: Buffer,
     dt_bias: Buffer,
     a_gain: Buffer,
@@ -129,10 +215,10 @@ struct DeltaScratch {
 }
 
 struct AttnW {
-    q: MatF32,
-    k: MatF32,
-    v: MatF32,
-    o: MatF32,
+    q: Mat,
+    k: Mat,
+    v: Mat,
+    o: Mat,
     q_norm: Buffer,
     k_norm: Buffer,
 }
@@ -158,13 +244,12 @@ enum Mixer {
     Attn(AttnW, AttnScratch),
 }
 
-/// One `qwen35moe` layer on the device (V2): norm + mixer + residual + post-norm + MoE/dense FFN.
+/// One `qwen35moe` layer on the device: norm + mixer + residual + post-norm + MoE/dense FFN.
 pub(crate) struct Qwen35Layer<'a> {
     attn_norm: Buffer,
     post_norm: Buffer,
     mixer: Mixer,
     ffn: Ffn,
-    pipes: Pipes,
     x: Buffer,
     cur: Buffer,
     mixed: Buffer,
@@ -176,7 +261,7 @@ pub(crate) struct Qwen35Layer<'a> {
     temp_down: Buffer,
     ffn_out: Buffer,
     final_out: Buffer,
-    rounded: Buffer,
+    scratch: ActScratch,
     e: usize,
     n_expert: usize,
     n_expert_used: usize,
@@ -196,8 +281,6 @@ pub(crate) struct Qwen35Layer<'a> {
     max_ctx: usize,
     pos: usize,
     _set: PhantomData<&'a GgufSet>,
-    /// Declared last: the buffers and pipelines above free themselves on drop and need the device alive.
-    vk: Vulkan,
 }
 
 fn mk(vk: &Vulkan, name: &str, nb: u32, push: u32, sg: Option<u32>) -> Result<Pipeline, VkError> {
@@ -281,27 +364,33 @@ fn load_mat_ex(
     rows: usize,
     expert: Option<(usize, usize)>,
     role: Q35Role,
-) -> Result<MatF32, VkError> {
+) -> Result<Mat, VkError> {
     let p = q35_prep_rows(set, name, cols, rows, 0, expert, role)?;
-    let PreparedKind::F32 = p.kind else {
-        return Err(err(format!(
-            "{name}: V1/V2 supports F32/F16/BF16 weights only (prepared a quantised weight)"
-        )));
+    let kind = match p.kind {
+        PreparedKind::F32 => {
+            if p.bytes.len() != rows * cols * 4 {
+                return Err(err(format!(
+                    "{name}: prepared {} bytes, expected {}",
+                    p.bytes.len(),
+                    rows * cols * 4
+                )));
+            }
+            WKind::F32
+        }
+        PreparedKind::Q8_0 => WKind::Q8_0,
+        PreparedKind::Quant(k) => WKind::Quant(k),
     };
-    if p.bytes.len() != rows * cols * 4 {
-        return Err(err(format!(
-            "{name}: prepared {} bytes, expected {}",
-            p.bytes.len(),
-            rows * cols * 4
-        )));
+    if p.bytes.is_empty() {
+        return Err(err(format!("{name}: prepared no bytes")));
     }
     let round = p.round;
     let buf = vk.buffer(p.bytes.len() as u64)?;
     vk.upload(&buf, &p.bytes)?;
-    Ok(MatF32 {
+    Ok(Mat {
         buf,
         rows,
         cols,
+        kind,
         round,
     })
 }
@@ -313,7 +402,7 @@ fn load_mat(
     cols: usize,
     rows: usize,
     role: Q35Role,
-) -> Result<MatF32, VkError> {
+) -> Result<Mat, VkError> {
     load_mat_ex(vk, set, name, cols, rows, None, role)
 }
 
@@ -355,12 +444,120 @@ fn rmsnorm(
     )
 }
 
+fn quantize_act(
+    dev: &Dev,
+    scratch: &ActScratch,
+    rec: &mut Recorder,
+    x: &Buffer,
+    cols: usize,
+    fmt: ActFmt,
+) -> Result<(), VkError> {
+    let nb = match fmt {
+        ActFmt::Q8_0 => cols / 32,
+        ActFmt::Q8K => cols / 256,
+    };
+    let pipe = match fmt {
+        ActFmt::Q8_0 => &dev.pipes.quant_q8_0,
+        ActFmt::Q8K => &dev.pipes.quant_q8_k,
+    };
+    d(
+        dev.vk,
+        rec,
+        pipe,
+        &[Bind::all(x), Bind::all(&scratch.q), Bind::all(&scratch.d)],
+        &pc(&[nb as u32, 0, 0, 0]),
+        [nb.max(1) as u32, 1, 1],
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device, activation scratch, recorder, matrix, input and output are all in scope"
+)]
+fn matvec(
+    dev: &Dev,
+    scratch: &ActScratch,
+    rec: &mut Recorder,
+    m: &Mat,
+    x: &Buffer,
+    y: &Buffer,
+) -> Result<(), VkError> {
+    let vk = dev.vk;
+    let pipes = dev.pipes;
+    match m.kind {
+        WKind::F32 => {
+            let input = if let Some(mode) = m.round {
+                d(
+                    vk,
+                    rec,
+                    &pipes.round_act,
+                    &[Bind::all(x), Bind::all(&scratch.rounded)],
+                    &pc(&[m.cols as u32, mode, 0, 0]),
+                    [(m.cols as u32).div_ceil(64).max(1), 1, 1],
+                )?;
+                &scratch.rounded
+            } else {
+                x
+            };
+            d(
+                vk,
+                rec,
+                &pipes.mv32,
+                &[Bind::all(&m.buf), Bind::all(input), Bind::all(y)],
+                &pc(&[m.rows as u32, m.cols as u32, 1]),
+                [m.rows as u32, 1, 1],
+            )
+        }
+        WKind::Q8_0 => {
+            let nb = m.cols / 32;
+            quantize_act(dev, scratch, rec, x, m.cols, ActFmt::Q8_0)?;
+            d(
+                vk,
+                rec,
+                &pipes.matvec_q8_0,
+                &[
+                    Bind::all(&m.buf),
+                    Bind::all(&scratch.q),
+                    Bind::all(&scratch.d),
+                    Bind::all(y),
+                ],
+                &pc(&[m.rows as u32, nb as u32]),
+                [m.rows as u32, 1, 1],
+            )
+        }
+        WKind::Quant(kind) => {
+            let fmt =
+                act_fmt(m.kind).ok_or_else(|| err("quantised matrix has no activation format"))?;
+            quantize_act(dev, scratch, rec, x, m.cols, fmt)?;
+            d(
+                vk,
+                rec,
+                &pipes.kquant,
+                &[
+                    Bind::all(&m.buf),
+                    Bind::all(&scratch.q),
+                    Bind::all(&scratch.d),
+                    Bind::all(y),
+                    Bind::all(&pipes.kvt),
+                ],
+                &pc(&[m.rows as u32, m.cols as u32, kind, 0]),
+                [(m.rows as u32).div_ceil(8).max(1), 1, 1],
+            )
+        }
+    }
+}
+
 impl<'a> Qwen35Layer<'a> {
-    /// Loads layer `il` of the file's `qwen35moe` weights for token decode (V1: F32/F16/BF16 projections only).
+    /// Loads layer `il` of the file's `qwen35moe` weights into the shared device/pipelines.
     ///
     /// # Errors
-    /// [`VkError`] for an unsupported model/layer/type, a missing device or shader, or an allocation failure.
-    pub(crate) fn load(set: &'a GgufSet, il: usize, max_ctx: usize) -> Result<Self, VkError> {
+    /// [`VkError`] for an unsupported model/layer/type, a missing shader, or an allocation failure.
+    pub(crate) fn load(
+        vk: &Vulkan,
+        set: &'a GgufSet,
+        il: usize,
+        max_ctx: usize,
+    ) -> Result<Self, VkError> {
         let model = Qwen35Moe::load(set).map_err(|e| err(format!("model: {e}")))?;
         let hp = model.hp.clone();
         if il >= hp.n_layer {
@@ -372,7 +569,6 @@ impl<'a> Qwen35Layer<'a> {
         if max_ctx == 0 {
             return Err(err("context must be at least one cell"));
         }
-        let vk = Vulkan::new()?;
         let e = hp.n_embd;
         let t = |s: &str| format!("blk.{il}.{s}");
         let attn = model.is_attention_layer(il);
@@ -383,25 +579,13 @@ impl<'a> Qwen35Layer<'a> {
                 hp.linear.head_dim
             )));
         }
-        let pipes = Pipes {
-            rmsnorm: mk(&vk, "rmsnorm", 3, 12, None)?,
-            mv32: mk(&vk, "matvec_f32_t", 3, 12, None)?,
-            round_act: mk_rust(&vk, "round_act::round_act", 2, 16, None)?,
-            add: mk(&vk, "add", 3, 4, None)?,
-            delta_gates: opt(&vk, !attn, "delta_gates", 5, 8, None)?,
-            delta_conv: opt(&vk, !attn, "delta_conv", 5, 16, None)?,
-            gdn_gate: opt(&vk, !attn, "gdn_gate", 8, 20, None)?,
-            attn_split: opt(&vk, attn, "attn_split", 3, 12, None)?,
-            rope: opt(&vk, attn, "rope_neox", 3, 24, None)?,
-            copy_rows: opt(&vk, attn, "copy_rows", 2, 12, None)?,
-            attention: opt(&vk, attn, "attention_prompt", 4, 24, None)?,
-            sigmoid_gate: opt(&vk, attn, "sigmoid_gate", 2, 4, None)?,
-            silu_mul: mk(&vk, "silu_mul", 3, 4, None)?,
-            route: opt(&vk, !dense, "route_fast", 4, 16, Some(32))?,
-            moe_combine: opt_rust(&vk, !dense, "moe::moe_combine", 6, 16, None)?,
+        let max_ff = if dense {
+            hp.n_ff
+        } else {
+            hp.n_ff_exp.max(hp.n_ff_shexp)
         };
-        let attn_norm = vec_f32(&vk, set, &t("attn_norm.weight"), e)?;
-        let post_norm = vec_f32(&vk, set, &t("post_attention_norm.weight"), e)?;
+        let attn_norm = vec_f32(vk, set, &t("attn_norm.weight"), e)?;
+        let post_norm = vec_f32(vk, set, &t("post_attention_norm.weight"), e)?;
         let (n_head, n_head_kv, head_dim, n_rot) = (hp.n_head, hp.n_head_kv, hp.head_dim, hp.n_rot);
         let mut n_k_heads = 0;
         let mut n_v_heads = 0;
@@ -411,13 +595,13 @@ impl<'a> Qwen35Layer<'a> {
         let mixer = if attn {
             let qdim = n_head * head_dim;
             let kvdim = n_head_kv * head_dim;
-            max_cols = e.max(qdim);
-            let q = load_mat(&vk, set, &t("attn_q.weight"), e, 2 * qdim, Q35Role::Matrix)?;
-            let k = load_mat(&vk, set, &t("attn_k.weight"), e, kvdim, Q35Role::Matrix)?;
-            let v = load_mat(&vk, set, &t("attn_v.weight"), e, kvdim, Q35Role::Matrix)?;
-            let o = load_mat(&vk, set, &t("attn_output.weight"), qdim, e, Q35Role::Matrix)?;
-            let q_norm = vec_f32(&vk, set, &t("attn_q_norm.weight"), head_dim)?;
-            let k_norm = vec_f32(&vk, set, &t("attn_k_norm.weight"), head_dim)?;
+            max_cols = e.max(qdim).max(max_ff);
+            let q = load_mat(vk, set, &t("attn_q.weight"), e, 2 * qdim, Q35Role::Matrix)?;
+            let k = load_mat(vk, set, &t("attn_k.weight"), e, kvdim, Q35Role::Matrix)?;
+            let v = load_mat(vk, set, &t("attn_v.weight"), e, kvdim, Q35Role::Matrix)?;
+            let o = load_mat(vk, set, &t("attn_output.weight"), qdim, e, Q35Role::Matrix)?;
+            let q_norm = vec_f32(vk, set, &t("attn_q_norm.weight"), head_dim)?;
+            let k_norm = vec_f32(vk, set, &t("attn_k_norm.weight"), head_dim)?;
             let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer(4 * n as u64) };
             Mixer::Attn(
                 AttnW {
@@ -438,28 +622,28 @@ impl<'a> Qwen35Layer<'a> {
                     kn: b(kvdim)?,
                     qrot: b(qdim)?,
                     att: b(qdim)?,
-                    kc: zero(&vk, (4 * max_ctx * kvdim) as u64)?,
-                    vc: zero(&vk, (4 * max_ctx * kvdim) as u64)?,
+                    kc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
+                    vc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
                     cs: b(n_rot.max(1))?,
                 },
             )
         } else {
             let linear = &hp.linear;
             let (cd, vd, nv) = (linear.conv_dim(), linear.value_dim(), linear.n_v_heads);
-            max_cols = e.max(vd);
+            max_cols = e.max(vd).max(max_ff);
             n_k_heads = linear.n_k_heads;
             n_v_heads = nv;
             conv_kernel = linear.conv_kernel;
             conv_dim = cd;
-            let qkv = load_mat(&vk, set, &t("attn_qkv.weight"), e, cd, Q35Role::Matrix)?;
-            let gate = load_mat(&vk, set, &t("attn_gate.weight"), e, vd, Q35Role::Matrix)?;
-            let alpha = load_mat(&vk, set, &t("ssm_alpha.weight"), e, nv, Q35Role::Half)?;
-            let beta = load_mat(&vk, set, &t("ssm_beta.weight"), e, nv, Q35Role::Half)?;
-            let out = load_mat(&vk, set, &t("ssm_out.weight"), vd, e, Q35Role::Matrix)?;
-            let conv_w = vec_f32(&vk, set, &t("ssm_conv1d.weight"), linear.conv_kernel * cd)?;
-            let dt_bias = vec_f32(&vk, set, &t("ssm_dt.bias"), nv)?;
-            let a_gain = vec_f32(&vk, set, &t("ssm_a"), nv)?;
-            let norm = vec_f32(&vk, set, &t("ssm_norm.weight"), linear.head_dim)?;
+            let qkv = load_mat(vk, set, &t("attn_qkv.weight"), e, cd, Q35Role::Matrix)?;
+            let gate = load_mat(vk, set, &t("attn_gate.weight"), e, vd, Q35Role::Matrix)?;
+            let alpha = load_mat(vk, set, &t("ssm_alpha.weight"), e, nv, Q35Role::Half)?;
+            let beta = load_mat(vk, set, &t("ssm_beta.weight"), e, nv, Q35Role::Half)?;
+            let out = load_mat(vk, set, &t("ssm_out.weight"), vd, e, Q35Role::Matrix)?;
+            let conv_w = vec_f32(vk, set, &t("ssm_conv1d.weight"), linear.conv_kernel * cd)?;
+            let dt_bias = vec_f32(vk, set, &t("ssm_dt.bias"), nv)?;
+            let a_gain = vec_f32(vk, set, &t("ssm_a"), nv)?;
+            let norm = vec_f32(vk, set, &t("ssm_norm.weight"), linear.head_dim)?;
             let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer(4 * n as u64) };
             Mixer::Delta(
                 DeltaW {
@@ -482,57 +666,39 @@ impl<'a> Qwen35Layer<'a> {
                     gb: b(2 * nv)?,
                     o: b(vd)?,
                     normed: b(vd)?,
-                    hist: zero(&vk, 4 * linear.window_len() as u64)?,
-                    state: zero(&vk, 4 * linear.state_len() as u64)?,
-                    snap: zero(&vk, 4)?,
+                    hist: zero(vk, 4 * linear.window_len() as u64)?,
+                    state: zero(vk, 4 * linear.state_len() as u64)?,
+                    snap: zero(vk, 4)?,
                 },
             )
         };
         let (n_expert, n_expert_used, n_ff) = (hp.n_expert, hp.n_expert_used, hp.n_ff);
-        let max_ff = if dense {
-            hp.n_ff
-        } else {
-            hp.n_ff_exp.max(hp.n_ff_shexp)
-        };
         let ffn = if dense {
             Ffn::Dense(DenseW {
-                gate: load_mat(&vk, set, &t("ffn_gate.weight"), e, hp.n_ff, Q35Role::Matrix)?,
-                up: load_mat(&vk, set, &t("ffn_up.weight"), e, hp.n_ff, Q35Role::Matrix)?,
-                down: load_mat(&vk, set, &t("ffn_down.weight"), hp.n_ff, e, Q35Role::Matrix)?,
+                gate: load_mat(vk, set, &t("ffn_gate.weight"), e, hp.n_ff, Q35Role::Matrix)?,
+                up: load_mat(vk, set, &t("ffn_up.weight"), e, hp.n_ff, Q35Role::Matrix)?,
+                down: load_mat(vk, set, &t("ffn_down.weight"), hp.n_ff, e, Q35Role::Matrix)?,
             })
         } else {
             let ne = hp.n_expert;
             let ff = hp.n_ff_exp;
             let sh = hp.n_ff_shexp;
-            let router = load_mat(&vk, set, &t("ffn_gate_inp.weight"), e, ne, Q35Role::Router)?;
-            let sh_gate = load_mat(
-                &vk,
-                set,
-                &t("ffn_gate_shexp.weight"),
-                e,
-                sh,
-                Q35Role::Matrix,
-            )?;
-            let sh_up = load_mat(&vk, set, &t("ffn_up_shexp.weight"), e, sh, Q35Role::Matrix)?;
-            let sh_down = load_mat(
-                &vk,
-                set,
-                &t("ffn_down_shexp.weight"),
-                sh,
-                e,
-                Q35Role::Matrix,
-            )?;
-            let sh_gate_inp = MatF32 {
-                buf: vec_f32(&vk, set, &t("ffn_gate_inp_shexp.weight"), e)?,
+            let router = load_mat(vk, set, &t("ffn_gate_inp.weight"), e, ne, Q35Role::Router)?;
+            let sh_gate = load_mat(vk, set, &t("ffn_gate_shexp.weight"), e, sh, Q35Role::Matrix)?;
+            let sh_up = load_mat(vk, set, &t("ffn_up_shexp.weight"), e, sh, Q35Role::Matrix)?;
+            let sh_down = load_mat(vk, set, &t("ffn_down_shexp.weight"), sh, e, Q35Role::Matrix)?;
+            let sh_gate_inp = Mat {
+                buf: vec_f32(vk, set, &t("ffn_gate_inp_shexp.weight"), e)?,
                 rows: 1,
                 cols: e,
+                kind: WKind::F32,
                 round: None,
             };
             let mut experts = Vec::with_capacity(ne);
             for ex in 0..ne {
                 experts.push(ExpertW {
                     gate: load_mat_ex(
-                        &vk,
+                        vk,
                         set,
                         &t("ffn_gate_exps.weight"),
                         e,
@@ -541,7 +707,7 @@ impl<'a> Qwen35Layer<'a> {
                         Q35Role::Matrix,
                     )?,
                     up: load_mat_ex(
-                        &vk,
+                        vk,
                         set,
                         &t("ffn_up_exps.weight"),
                         e,
@@ -550,7 +716,7 @@ impl<'a> Qwen35Layer<'a> {
                         Q35Role::Matrix,
                     )?,
                     down: load_mat_ex(
-                        &vk,
+                        vk,
                         set,
                         &t("ffn_down_exps.weight"),
                         ff,
@@ -579,7 +745,7 @@ impl<'a> Qwen35Layer<'a> {
                     sh_out: b(e)?,
                     sg: b(1)?,
                     down_all: b(k * e)?,
-                    zero: zero(&vk, 4 * e as u64)?,
+                    zero: zero(vk, 4 * e as u64)?,
                 },
             )
         };
@@ -588,7 +754,7 @@ impl<'a> Qwen35Layer<'a> {
             vk.fill_zero(&x)?;
             Ok(x)
         };
-        let rounded = vk.buffer(4 * max_cols as u64)?;
+        let scratch = ActScratch::new(vk, max_cols)?;
         Ok(Self {
             x: b(e)?,
             cur: b(e)?,
@@ -601,13 +767,11 @@ impl<'a> Qwen35Layer<'a> {
             temp_down: b(e)?,
             ffn_out: b(e)?,
             final_out: b(e)?,
-            rounded,
-            vk,
+            scratch,
             attn_norm,
             post_norm,
             mixer,
             ffn,
-            pipes,
             e,
             n_expert,
             n_expert_used,
@@ -630,6 +794,7 @@ impl<'a> Qwen35Layer<'a> {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn positions(&self) -> usize {
         self.pos
     }
@@ -638,53 +803,23 @@ impl<'a> Qwen35Layer<'a> {
     ///
     /// # Errors
     /// [`VkError`] when a clear fails.
-    pub(crate) fn reset(&mut self) -> Result<(), VkError> {
+    pub(crate) fn reset(&mut self, dev: &Dev) -> Result<(), VkError> {
         match &self.mixer {
             Mixer::Delta(_, s) => {
-                self.vk.fill_zero(&s.hist)?;
-                self.vk.fill_zero(&s.state)?;
+                dev.vk.fill_zero(&s.hist)?;
+                dev.vk.fill_zero(&s.state)?;
             }
             Mixer::Attn(_, s) => {
-                self.vk.fill_zero(&s.kc)?;
-                self.vk.fill_zero(&s.vc)?;
+                dev.vk.fill_zero(&s.kc)?;
+                dev.vk.fill_zero(&s.vc)?;
             }
         }
         self.pos = 0;
         Ok(())
     }
 
-    fn matvec(
-        &self,
-        rec: &mut Recorder,
-        m: &MatF32,
-        x: &Buffer,
-        y: &Buffer,
-    ) -> Result<(), VkError> {
-        let input = if let Some(mode) = m.round {
-            d(
-                &self.vk,
-                rec,
-                &self.pipes.round_act,
-                &[Bind::all(x), Bind::all(&self.rounded)],
-                &pc(&[m.cols as u32, mode, 0, 0]),
-                [(m.cols as u32).div_ceil(64).max(1), 1, 1],
-            )?;
-            &self.rounded
-        } else {
-            x
-        };
-        d(
-            &self.vk,
-            rec,
-            &self.pipes.mv32,
-            &[Bind::all(&m.buf), Bind::all(input), Bind::all(y)],
-            &pc(&[m.rows as u32, m.cols as u32, 1]),
-            [m.rows as u32, 1, 1],
-        )
-    }
-
-    fn upload_token(&self, x: &[f32]) -> Result<(), VkError> {
-        self.vk.upload(&self.x, &f32s(x))?;
+    fn upload_token(&self, dev: &Dev, x: &[f32]) -> Result<(), VkError> {
+        dev.vk.upload(&self.x, &f32s(x))?;
         if let Mixer::Attn(_, s) = &self.mixer {
             let cs = rope_pairs(
                 self.n_rot,
@@ -692,19 +827,19 @@ impl<'a> Qwen35Layer<'a> {
                 self.rope_base,
                 self.rope_sections.as_ref(),
             );
-            self.vk.upload(&s.cs, &f32s(&cs))?;
+            dev.vk.upload(&s.cs, &f32s(&cs))?;
         }
         Ok(())
     }
 
     /// Records `rmsnorm(x, attn_norm) -> mixer -> x + mixed` into `self.residual`.
-    fn record_mixer(&self, rec: &mut Recorder) -> Result<(), VkError> {
+    fn record_mixer(&self, dev: &Dev, rec: &mut Recorder) -> Result<(), VkError> {
         let e = self.e;
         let eps = self.eps;
         rmsnorm(
-            &self.vk,
+            dev.vk,
             rec,
-            &self.pipes.rmsnorm,
+            &dev.pipes.rmsnorm,
             &self.x,
             &self.attn_norm,
             &self.cur,
@@ -720,17 +855,17 @@ impl<'a> Qwen35Layer<'a> {
                     self.conv_kernel,
                     self.conv_dim,
                 );
-                self.matvec(rec, &w.qkv, &self.cur, &s.qkv)?;
-                self.matvec(rec, &w.gate, &self.cur, &s.z)?;
-                self.matvec(rec, &w.alpha, &self.cur, &s.alpha)?;
-                self.matvec(rec, &w.beta, &self.cur, &s.beta)?;
-                let gates = self
+                matvec(dev, &self.scratch, rec, &w.qkv, &self.cur, &s.qkv)?;
+                matvec(dev, &self.scratch, rec, &w.gate, &self.cur, &s.z)?;
+                matvec(dev, &self.scratch, rec, &w.alpha, &self.cur, &s.alpha)?;
+                matvec(dev, &self.scratch, rec, &w.beta, &self.cur, &s.beta)?;
+                let gates = dev
                     .pipes
                     .delta_gates
                     .as_ref()
                     .ok_or_else(|| err("delta_gates pipeline missing"))?;
                 d(
-                    &self.vk,
+                    dev.vk,
                     rec,
                     gates,
                     &[
@@ -743,13 +878,13 @@ impl<'a> Qwen35Layer<'a> {
                     &pc(&[nv as u32, 1]),
                     [(nv as u32).div_ceil(64).max(1), 1, 1],
                 )?;
-                let conv = self
+                let conv = dev
                     .pipes
                     .delta_conv
                     .as_ref()
                     .ok_or_else(|| err("delta_conv pipeline missing"))?;
                 d(
-                    &self.vk,
+                    dev.vk,
                     rec,
                     conv,
                     &[
@@ -762,13 +897,13 @@ impl<'a> Qwen35Layer<'a> {
                     &pc(&[cd as u32, ck as u32, 1, 0]),
                     [(cd as u32).div_ceil(64).max(1), 1, 1],
                 )?;
-                let gdn = self
+                let gdn = dev
                     .pipes
                     .gdn_gate
                     .as_ref()
                     .ok_or_else(|| err("gdn_gate pipeline missing"))?;
                 d(
-                    &self.vk,
+                    dev.vk,
                     rec,
                     gdn,
                     &[
@@ -784,21 +919,21 @@ impl<'a> Qwen35Layer<'a> {
                     &pc(&[nk as u32, nv as u32, 1, eps.to_bits(), 0]),
                     [nv as u32, 1, 1],
                 )?;
-                self.matvec(rec, &w.out, &s.normed, &self.mixed)?;
+                matvec(dev, &self.scratch, rec, &w.out, &s.normed, &self.mixed)?;
             }
             Mixer::Attn(w, s) => {
                 let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
                 let (qdim, kvdim) = (nh * hd, nkv * hd);
-                self.matvec(rec, &w.q, &self.cur, &s.qfull)?;
-                self.matvec(rec, &w.k, &self.cur, &s.kraw)?;
-                self.matvec(rec, &w.v, &self.cur, &s.vraw)?;
-                let split = self
+                matvec(dev, &self.scratch, rec, &w.q, &self.cur, &s.qfull)?;
+                matvec(dev, &self.scratch, rec, &w.k, &self.cur, &s.kraw)?;
+                matvec(dev, &self.scratch, rec, &w.v, &self.cur, &s.vraw)?;
+                let split = dev
                     .pipes
                     .attn_split
                     .as_ref()
                     .ok_or_else(|| err("attn_split pipeline missing"))?;
                 d(
-                    &self.vk,
+                    dev.vk,
                     rec,
                     split,
                     &[Bind::all(&s.qfull), Bind::all(&s.qraw), Bind::all(&s.gate)],
@@ -806,9 +941,9 @@ impl<'a> Qwen35Layer<'a> {
                     [(qdim as u32).div_ceil(64).max(1), 1, 1],
                 )?;
                 rmsnorm(
-                    &self.vk,
+                    dev.vk,
                     rec,
-                    &self.pipes.rmsnorm,
+                    &dev.pipes.rmsnorm,
                     &s.qraw,
                     &w.q_norm,
                     &s.qn,
@@ -817,9 +952,9 @@ impl<'a> Qwen35Layer<'a> {
                     eps,
                 )?;
                 rmsnorm(
-                    &self.vk,
+                    dev.vk,
                     rec,
-                    &self.pipes.rmsnorm,
+                    &dev.pipes.rmsnorm,
                     &s.kraw,
                     &w.k_norm,
                     &s.kn,
@@ -827,13 +962,13 @@ impl<'a> Qwen35Layer<'a> {
                     nkv,
                     eps,
                 )?;
-                let rope = self
+                let rope = dev
                     .pipes
                     .rope
                     .as_ref()
                     .ok_or_else(|| err("rope_neox pipeline missing"))?;
                 d(
-                    &self.vk,
+                    dev.vk,
                     rec,
                     rope,
                     &[Bind::all(&s.qn), Bind::all(&s.cs), Bind::all(&s.qrot)],
@@ -841,7 +976,7 @@ impl<'a> Qwen35Layer<'a> {
                     [(qdim as u32).div_ceil(64).max(1), 1, 1],
                 )?;
                 d(
-                    &self.vk,
+                    dev.vk,
                     rec,
                     rope,
                     &[Bind::all(&s.kn), Bind::all(&s.cs), Bind::all(&s.kc)],
@@ -855,27 +990,27 @@ impl<'a> Qwen35Layer<'a> {
                     ]),
                     [(kvdim as u32).div_ceil(64).max(1), 1, 1],
                 )?;
-                let copy = self
+                let copy = dev
                     .pipes
                     .copy_rows
                     .as_ref()
                     .ok_or_else(|| err("copy_rows pipeline missing"))?;
                 d(
-                    &self.vk,
+                    dev.vk,
                     rec,
                     copy,
                     &[Bind::all(&s.vraw), Bind::all(&s.vc)],
                     &pc(&[kvdim as u32, kvdim as u32, self.pos as u32]),
                     [(kvdim as u32).div_ceil(256).max(1), 1, 1],
                 )?;
-                let attn = self
+                let attn = dev
                     .pipes
                     .attention
                     .as_ref()
                     .ok_or_else(|| err("attention_prompt pipeline missing"))?;
                 let scale = 1.0f32 / (hd as f32).sqrt();
                 d(
-                    &self.vk,
+                    dev.vk,
                     rec,
                     attn,
                     &[
@@ -894,26 +1029,26 @@ impl<'a> Qwen35Layer<'a> {
                     ]),
                     [nh as u32, 1, 1],
                 )?;
-                let gate = self
+                let gate = dev
                     .pipes
                     .sigmoid_gate
                     .as_ref()
                     .ok_or_else(|| err("sigmoid_gate pipeline missing"))?;
                 d(
-                    &self.vk,
+                    dev.vk,
                     rec,
                     gate,
                     &[Bind::all(&s.att), Bind::all(&s.gate)],
                     &pc(&[qdim as u32]),
                     [(qdim as u32).div_ceil(64).max(1), 1, 1],
                 )?;
-                self.matvec(rec, &w.o, &s.att, &self.mixed)?;
+                matvec(dev, &self.scratch, rec, &w.o, &s.att, &self.mixed)?;
             }
         }
         d(
-            &self.vk,
+            dev.vk,
             rec,
-            &self.pipes.add,
+            &dev.pipes.add,
             &[
                 Bind::all(&self.x),
                 Bind::all(&self.mixed),
@@ -924,11 +1059,11 @@ impl<'a> Qwen35Layer<'a> {
         )
     }
 
-    fn record_post_norm(&self, rec: &mut Recorder) -> Result<(), VkError> {
+    fn record_post_norm(&self, dev: &Dev, rec: &mut Recorder) -> Result<(), VkError> {
         rmsnorm(
-            &self.vk,
+            dev.vk,
             rec,
-            &self.pipes.rmsnorm,
+            &dev.pipes.rmsnorm,
             &self.residual,
             &self.post_norm,
             &self.cur2,
@@ -938,26 +1073,26 @@ impl<'a> Qwen35Layer<'a> {
         )
     }
 
-    fn silu_mul(&self, rec: &mut Recorder, n: usize) -> Result<(), VkError> {
+    fn silu_mul(&self, dev: &Dev, rec: &mut Recorder, n: usize) -> Result<(), VkError> {
         d(
-            &self.vk,
+            dev.vk,
             rec,
-            &self.pipes.silu_mul,
+            &dev.pipes.silu_mul,
             &[Bind::all(&self.g), Bind::all(&self.u), Bind::all(&self.act)],
             &pc(&[n as u32]),
             [(n as u32).div_ceil(64).max(1), 1, 1],
         )
     }
 
-    fn record_dense_ffn(&self, rec: &mut Recorder, w: &DenseW) -> Result<(), VkError> {
-        self.matvec(rec, &w.gate, &self.cur2, &self.g)?;
-        self.matvec(rec, &w.up, &self.cur2, &self.u)?;
-        self.silu_mul(rec, self.n_ff)?;
-        self.matvec(rec, &w.down, &self.act, &self.ffn_out)?;
+    fn record_dense_ffn(&self, dev: &Dev, rec: &mut Recorder, w: &DenseW) -> Result<(), VkError> {
+        matvec(dev, &self.scratch, rec, &w.gate, &self.cur2, &self.g)?;
+        matvec(dev, &self.scratch, rec, &w.up, &self.cur2, &self.u)?;
+        self.silu_mul(dev, rec, self.n_ff)?;
+        matvec(dev, &self.scratch, rec, &w.down, &self.act, &self.ffn_out)?;
         d(
-            &self.vk,
+            dev.vk,
             rec,
-            &self.pipes.add,
+            &dev.pipes.add,
             &[
                 Bind::all(&self.residual),
                 Bind::all(&self.ffn_out),
@@ -970,18 +1105,19 @@ impl<'a> Qwen35Layer<'a> {
 
     fn record_moe_router(
         &self,
+        dev: &Dev,
         rec: &mut Recorder,
         m: &MoeW,
         s: &MoeScratch,
     ) -> Result<(), VkError> {
-        self.matvec(rec, &m.router, &self.cur2, &s.logits)?;
-        let route = self
+        matvec(dev, &self.scratch, rec, &m.router, &self.cur2, &s.logits)?;
+        let route = dev
             .pipes
             .route
             .as_ref()
             .ok_or_else(|| err("route_fast pipeline missing"))?;
         d(
-            &self.vk,
+            dev.vk,
             rec,
             route,
             &[
@@ -997,6 +1133,7 @@ impl<'a> Qwen35Layer<'a> {
 
     fn record_moe_experts(
         &self,
+        dev: &Dev,
         rec: &mut Recorder,
         m: &MoeW,
         s: &MoeScratch,
@@ -1006,35 +1143,42 @@ impl<'a> Qwen35Layer<'a> {
         let sh = self.max_ff;
         let ff = m.experts.first().map_or(0, |x| x.gate.rows);
         // shared expert: gate/up -> SwiGLU -> down; its scalar gate rides in `s.sg`.
-        self.matvec(rec, &m.sh_gate, &self.cur2, &self.g)?;
-        self.matvec(rec, &m.sh_up, &self.cur2, &self.u)?;
-        self.silu_mul(rec, sh)?;
-        self.matvec(rec, &m.sh_down, &self.act, &s.sh_out)?;
-        self.matvec(rec, &m.sh_gate_inp, &self.cur2, &s.sg)?;
+        matvec(dev, &self.scratch, rec, &m.sh_gate, &self.cur2, &self.g)?;
+        matvec(dev, &self.scratch, rec, &m.sh_up, &self.cur2, &self.u)?;
+        self.silu_mul(dev, rec, sh)?;
+        matvec(dev, &self.scratch, rec, &m.sh_down, &self.act, &s.sh_out)?;
+        matvec(dev, &self.scratch, rec, &m.sh_gate_inp, &self.cur2, &s.sg)?;
         for (slot, &id) in ids.iter().enumerate() {
             let ex = m
                 .experts
                 .get(id)
                 .ok_or_else(|| err(format!("expert {id} outside {} experts", m.experts.len())))?;
-            self.matvec(rec, &ex.gate, &self.cur2, &self.g)?;
-            self.matvec(rec, &ex.up, &self.cur2, &self.u)?;
-            self.silu_mul(rec, ff)?;
-            self.matvec(rec, &ex.down, &self.act, &self.temp_down)?;
-            self.vk.copy_range(
+            matvec(dev, &self.scratch, rec, &ex.gate, &self.cur2, &self.g)?;
+            matvec(dev, &self.scratch, rec, &ex.up, &self.cur2, &self.u)?;
+            self.silu_mul(dev, rec, ff)?;
+            matvec(
+                dev,
+                &self.scratch,
+                rec,
+                &ex.down,
+                &self.act,
+                &self.temp_down,
+            )?;
+            dev.vk.copy_range(
                 rec,
                 Bind::all(&self.temp_down),
                 Bind::range(&s.down_all, (slot * e * 4) as u64, (e * 4) as u64),
                 (e * 4) as u64,
             );
-            self.vk.barrier(rec);
+            dev.vk.barrier(rec);
         }
-        let combine = self
+        let combine = dev
             .pipes
             .moe_combine
             .as_ref()
             .ok_or_else(|| err("moe_combine pipeline missing"))?;
         d(
-            &self.vk,
+            dev.vk,
             rec,
             combine,
             &[
@@ -1049,9 +1193,9 @@ impl<'a> Qwen35Layer<'a> {
             [(e as u32).div_ceil(64).max(1), 1, 1],
         )?;
         d(
-            &self.vk,
+            dev.vk,
             rec,
-            &self.pipes.add,
+            &dev.pipes.add,
             &[
                 Bind::all(&self.residual),
                 Bind::all(&self.ffn_out),
@@ -1066,7 +1210,8 @@ impl<'a> Qwen35Layer<'a> {
     ///
     /// # Errors
     /// [`VkError`] for a wrong input length, a full context, or a device failure.
-    pub(crate) fn forward_mixer(&mut self, x: &[f32]) -> Result<Vec<f32>, VkError> {
+    #[cfg(test)]
+    pub(crate) fn forward_mixer(&mut self, dev: &Dev, x: &[f32]) -> Result<Vec<f32>, VkError> {
         if x.len() != self.e {
             return Err(err(format!(
                 "input has {} values, expected {}",
@@ -1077,15 +1222,15 @@ impl<'a> Qwen35Layer<'a> {
         if self.pos >= self.max_ctx {
             return Err(err(format!("context {} exceeded", self.max_ctx)));
         }
-        self.upload_token(x)?;
-        let mut rec = self.vk.record()?;
-        let res = self.record_mixer(&mut rec);
+        self.upload_token(dev, x)?;
+        let mut rec = dev.vk.record()?;
+        let res = self.record_mixer(dev, &mut rec);
         let done = res
-            .and_then(|()| self.vk.finish(&rec))
-            .and_then(|()| self.vk.submit(&rec));
-        self.vk.free_recorder(rec);
+            .and_then(|()| dev.vk.finish(&rec))
+            .and_then(|()| dev.vk.submit(&rec));
+        dev.vk.free_recorder(rec);
         done?;
-        let raw = self.vk.download(&self.residual, 4 * self.e as u64)?;
+        let raw = dev.vk.download(&self.residual, 4 * self.e as u64)?;
         let out: Vec<f32> = raw
             .as_chunks::<4>()
             .0
@@ -1100,7 +1245,7 @@ impl<'a> Qwen35Layer<'a> {
     ///
     /// # Errors
     /// [`VkError`] for a wrong input length, a full context, a bad route, or a device failure.
-    pub(crate) fn forward(&mut self, x: &[f32]) -> Result<Vec<f32>, VkError> {
+    pub(crate) fn forward(&mut self, dev: &Dev, x: &[f32]) -> Result<Vec<f32>, VkError> {
         if x.len() != self.e {
             return Err(err(format!(
                 "input has {} values, expected {}",
@@ -1111,47 +1256,47 @@ impl<'a> Qwen35Layer<'a> {
         if self.pos >= self.max_ctx {
             return Err(err(format!("context {} exceeded", self.max_ctx)));
         }
-        self.upload_token(x)?;
+        self.upload_token(dev, x)?;
         match &self.ffn {
             Ffn::Dense(w) => {
-                let mut rec = self.vk.record()?;
+                let mut rec = dev.vk.record()?;
                 let res = self
-                    .record_mixer(&mut rec)
-                    .and_then(|()| self.record_post_norm(&mut rec))
-                    .and_then(|()| self.record_dense_ffn(&mut rec, w))
-                    .and_then(|()| self.vk.finish(&rec))
-                    .and_then(|()| self.vk.submit(&rec));
-                self.vk.free_recorder(rec);
+                    .record_mixer(dev, &mut rec)
+                    .and_then(|()| self.record_post_norm(dev, &mut rec))
+                    .and_then(|()| self.record_dense_ffn(dev, &mut rec, w))
+                    .and_then(|()| dev.vk.finish(&rec))
+                    .and_then(|()| dev.vk.submit(&rec));
+                dev.vk.free_recorder(rec);
                 res?;
             }
             Ffn::Moe(m, s) => {
-                let mut rec = self.vk.record()?;
+                let mut rec = dev.vk.record()?;
                 let res = self
-                    .record_mixer(&mut rec)
-                    .and_then(|()| self.record_post_norm(&mut rec))
-                    .and_then(|()| self.record_moe_router(&mut rec, m, s))
-                    .and_then(|()| self.vk.finish(&rec))
-                    .and_then(|()| self.vk.submit(&rec));
-                self.vk.free_recorder(rec);
+                    .record_mixer(dev, &mut rec)
+                    .and_then(|()| self.record_post_norm(dev, &mut rec))
+                    .and_then(|()| self.record_moe_router(dev, &mut rec, m, s))
+                    .and_then(|()| dev.vk.finish(&rec))
+                    .and_then(|()| dev.vk.submit(&rec));
+                dev.vk.free_recorder(rec);
                 res?;
                 let k = self.n_expert_used;
-                let raw = self.vk.download(&s.ids, 4 * k as u64)?;
+                let raw = dev.vk.download(&s.ids, 4 * k as u64)?;
                 let ids: Vec<usize> = raw
                     .as_chunks::<4>()
                     .0
                     .iter()
                     .map(|c| u32::from_le_bytes(*c) as usize)
                     .collect();
-                let mut rec = self.vk.record()?;
+                let mut rec = dev.vk.record()?;
                 let res = self
-                    .record_moe_experts(&mut rec, m, s, &ids)
-                    .and_then(|()| self.vk.finish(&rec))
-                    .and_then(|()| self.vk.submit(&rec));
-                self.vk.free_recorder(rec);
+                    .record_moe_experts(dev, &mut rec, m, s, &ids)
+                    .and_then(|()| dev.vk.finish(&rec))
+                    .and_then(|()| dev.vk.submit(&rec));
+                dev.vk.free_recorder(rec);
                 res?;
             }
         }
-        let raw = self.vk.download(&self.final_out, 4 * self.e as u64)?;
+        let raw = dev.vk.download(&self.final_out, 4 * self.e as u64)?;
         let out: Vec<f32> = raw
             .as_chunks::<4>()
             .0
@@ -1160,6 +1305,209 @@ impl<'a> Qwen35Layer<'a> {
             .collect();
         self.pos += 1;
         Ok(out)
+    }
+}
+
+/// A whole `qwen35moe` (or dense `qwen35`) model on one native Vulkan device (queue item 3, V3a).
+///
+/// Matrices are F32/F16/BF16 or Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL; the router is F32, `ssm_alpha`/`ssm_beta` are
+/// 16-bit, and all expert stacks are resident on the device for now (no expert cache/offload). The token embedding is
+/// dequantised a row at a time on the host as in `Qwen4Vk`; `prefill` is a sequential token loop (V3b adds batched
+/// T-row paths). The engine lets the buffers/pipelines drop before the device (declared last).
+pub struct Qwen35Vk<'a> {
+    model: Qwen35Moe<'a>,
+    layers: Vec<Qwen35Layer<'a>>,
+    pipes: Pipes,
+    output_norm: Buffer,
+    output: Mat,
+    head_x: Buffer,
+    head_normed: Buffer,
+    head_scratch: ActScratch,
+    logits: Buffer,
+    max_ctx: usize,
+    pos: usize,
+    /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
+    vk: Vulkan,
+}
+
+impl<'a> Qwen35Vk<'a> {
+    /// Loads the file's model for at most `max_ctx` tokens on the Vulkan device.
+    ///
+    /// # Errors
+    /// [`VkError`] for an unsupported model, kind, router size, shader or device allocation.
+    pub fn open(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
+        if max_ctx == 0 {
+            return Err(err("context must be at least one cell"));
+        }
+        let model = Qwen35Moe::load(set).map_err(|e| err(format!("model: {e}")))?;
+        let hp = model.hp.clone();
+        if hp.n_expert > 0 && (hp.n_expert > 256 || hp.n_expert_used == 0 || hp.n_expert_used > 8) {
+            return Err(err(format!(
+                "the route_fast kernel needs 1..=256 experts and 1..=8 used, got {} and {}",
+                hp.n_expert, hp.n_expert_used
+            )));
+        }
+        let vk = Vulkan::new()?;
+        let need_delta = (0..hp.n_layer).any(|il| !model.is_attention_layer(il));
+        let need_attn = (0..hp.n_layer).any(|il| model.is_attention_layer(il));
+        let moe = hp.n_expert != 0;
+        let pipes = Pipes::load(&vk, need_delta, need_attn, moe)?;
+        let e = hp.n_embd;
+        let output_norm = vec_f32(&vk, set, "output_norm.weight", e)?;
+        let output = load_mat(&vk, set, "output.weight", e, hp.n_vocab, Q35Role::Matrix)?;
+        let mut layers = Vec::with_capacity(hp.n_layer);
+        for il in 0..hp.n_layer {
+            layers.push(Qwen35Layer::load(&vk, set, il, max_ctx)?);
+        }
+        let head_x = zero(&vk, 4 * e as u64)?;
+        let head_normed = zero(&vk, 4 * e as u64)?;
+        let head_scratch = ActScratch::new(&vk, e)?;
+        let logits = zero(&vk, 4 * hp.n_vocab as u64)?;
+        Ok(Self {
+            model,
+            layers,
+            pipes,
+            output_norm,
+            output,
+            head_x,
+            head_normed,
+            head_scratch,
+            logits,
+            max_ctx,
+            pos: 0,
+            vk,
+        })
+    }
+
+    /// Tokens already run in the current sequence.
+    #[must_use]
+    pub fn positions(&self) -> usize {
+        self.pos
+    }
+
+    /// Starts a new sequence: clears every layer's recurrent/KV state and the position.
+    ///
+    /// # Errors
+    /// [`VkError`] when a clear fails.
+    pub fn reset(&mut self) -> Result<(), VkError> {
+        let dev = Dev {
+            vk: &self.vk,
+            pipes: &self.pipes,
+        };
+        for layer in &mut self.layers {
+            layer.reset(&dev)?;
+        }
+        self.pos = 0;
+        Ok(())
+    }
+
+    fn validate_tokens(&self, tokens: &[u32]) -> Result<(), VkError> {
+        if tokens.is_empty() {
+            return Err(err("no tokens"));
+        }
+        let n_vocab = self.model.hp.n_vocab;
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= n_vocab) {
+            return Err(err(format!(
+                "token {t} outside the vocabulary of {n_vocab}"
+            )));
+        }
+        if self.pos + tokens.len() > self.max_ctx {
+            return Err(err(format!(
+                "{} + {} tokens leave the context of {} cells",
+                self.pos,
+                tokens.len(),
+                self.max_ctx
+            )));
+        }
+        Ok(())
+    }
+
+    fn run_layers(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
+        let mut x = self
+            .model
+            .embed(token, None)
+            .map_err(|e| err(format!("embed: {e}")))?;
+        let dev = Dev {
+            vk: &self.vk,
+            pipes: &self.pipes,
+        };
+        for layer in &mut self.layers {
+            x = layer.forward(&dev, &x)?;
+        }
+        self.pos += 1;
+        Ok(x)
+    }
+
+    fn head(&self, dev: &Dev, x: &[f32]) -> Result<Vec<f32>, VkError> {
+        let hp = &self.model.hp;
+        dev.vk.upload(&self.head_x, &f32s(x))?;
+        let mut rec = dev.vk.record()?;
+        let res = rmsnorm(
+            dev.vk,
+            &mut rec,
+            &dev.pipes.rmsnorm,
+            &self.head_x,
+            &self.output_norm,
+            &self.head_normed,
+            hp.n_embd,
+            1,
+            hp.eps,
+        )
+        .and_then(|()| {
+            matvec(
+                dev,
+                &self.head_scratch,
+                &mut rec,
+                &self.output,
+                &self.head_normed,
+                &self.logits,
+            )
+        })
+        .and_then(|()| dev.vk.finish(&rec))
+        .and_then(|()| dev.vk.submit(&rec));
+        dev.vk.free_recorder(rec);
+        res?;
+        let raw = dev.vk.download(&self.logits, 4 * hp.n_vocab as u64)?;
+        Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect())
+    }
+
+    /// Feeds one token and returns its logits (`n_vocab` values).
+    ///
+    /// # Errors
+    /// [`VkError`] for an out-of-vocabulary token, a full context, or a device failure.
+    pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
+        self.validate_tokens(&[token])?;
+        let x = self.run_layers(token)?;
+        let dev = Dev {
+            vk: &self.vk,
+            pipes: &self.pipes,
+        };
+        self.head(&dev, &x)
+    }
+
+    /// Feeds a prompt chunk and returns the logits after its last token.
+    ///
+    /// V3a runs the chunk as a sequential token loop (state and logits match feeding one token at a time); the batched
+    /// T-row path is V3b. On error the state is unspecified.
+    ///
+    /// # Errors
+    /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
+        self.validate_tokens(tokens)?;
+        let mut x = Vec::new();
+        for &token in tokens {
+            x = self.run_layers(token)?;
+        }
+        let dev = Dev {
+            vk: &self.vk,
+            pipes: &self.pipes,
+        };
+        self.head(&dev, &x)
     }
 }
 
@@ -1232,17 +1580,24 @@ mod tests {
             .iter()
             .map(|&t| model.embed(t, None).unwrap())
             .collect();
-        let mut layer = Qwen35Layer::load(&set, il, 16).unwrap();
+        let vk = Vulkan::new().unwrap();
+        let attn = model.is_attention_layer(il);
+        let pipes = Pipes::load(&vk, !attn, attn, model.hp.n_expert != 0).unwrap();
+        let dev = Dev {
+            vk: &vk,
+            pipes: &pipes,
+        };
+        let mut layer = Qwen35Layer::load(&vk, &set, il, 16).unwrap();
         assert_eq!(layer.positions(), 0);
         let mut worst_rel = 0f64;
         for (x, w) in inputs.iter().zip(&want) {
-            let got = layer.forward_mixer(x).unwrap();
+            let got = layer.forward_mixer(&dev, x).unwrap();
             worst_rel = worst_rel.max(worst(&got, w));
         }
         assert_eq!(layer.positions(), tokens.len());
         // resetting forgets the state: the first token again has the first token's result.
-        layer.reset().unwrap();
-        let again = layer.forward_mixer(&inputs[0]).unwrap();
+        layer.reset(&dev).unwrap();
+        let again = layer.forward_mixer(&dev, &inputs[0]).unwrap();
         assert!(worst(&again, &want[0]) <= worst_rel + 1e-7);
         worst_rel
     }
@@ -1256,15 +1611,22 @@ mod tests {
             .iter()
             .map(|&t| model.embed(t, None).unwrap())
             .collect();
-        let mut layer = Qwen35Layer::load(&set, il, 16).unwrap();
+        let vk = Vulkan::new().unwrap();
+        let attn = model.is_attention_layer(il);
+        let pipes = Pipes::load(&vk, !attn, attn, model.hp.n_expert != 0).unwrap();
+        let dev = Dev {
+            vk: &vk,
+            pipes: &pipes,
+        };
+        let mut layer = Qwen35Layer::load(&vk, &set, il, 16).unwrap();
         let mut worst_rel = 0f64;
         for (x, w) in inputs.iter().zip(&want) {
-            let got = layer.forward(x).unwrap();
+            let got = layer.forward(&dev, x).unwrap();
             worst_rel = worst_rel.max(worst(&got, w));
         }
         assert_eq!(layer.positions(), tokens.len());
-        layer.reset().unwrap();
-        let again = layer.forward(&inputs[0]).unwrap();
+        layer.reset(&dev).unwrap();
+        let again = layer.forward(&dev, &inputs[0]).unwrap();
         assert!(worst(&again, &want[0]) <= worst_rel + 1e-7);
         worst_rel
     }
@@ -1292,26 +1654,28 @@ mod tests {
     }
 
     #[test]
-    fn qwen35_mixer_refuses_a_quantised_projection_in_v1() {
+    fn qwen35_mixer_refuses_an_unsupported_projection() {
         let mut cfg = config(false);
-        cfg.kinds.mix = strata_gguf::GgmlType::Q8_0;
+        cfg.kinds.mix = strata_gguf::GgmlType::Iq2S;
         let set = set_of(&cfg);
-        let err = Qwen35Layer::load(&set, 0, 16)
+        let vk = Vulkan::new().unwrap();
+        let err = Qwen35Layer::load(&vk, &set, 0, 16)
             .err()
-            .expect("V1 has F32/F16/BF16 projections only")
+            .expect("IQ2_S projection refused")
             .to_string();
         assert!(
-            err.contains("blk.0.attn_qkv.weight") && err.contains("V1"),
+            err.contains("blk.0.attn_qkv.weight") && err.contains("Iq2S"),
             "{err}"
         );
     }
 
     #[test]
-    fn qwen35_layer_refuses_a_bad_router_or_quantised_expert_in_v2() {
+    fn qwen35_layer_refuses_a_bad_router_or_unsupported_expert_kind() {
         let mut cfg = config(false);
         cfg.router = strata_gguf::GgmlType::F16;
         let set = set_of(&cfg);
-        let err = Qwen35Layer::load(&set, 0, 16)
+        let vk = Vulkan::new().unwrap();
+        let err = Qwen35Layer::load(&vk, &set, 0, 16)
             .err()
             .expect("F16 router refused")
             .to_string();
@@ -1322,14 +1686,14 @@ mod tests {
             "{err}"
         );
         let mut cfg = config(false);
-        cfg.kinds.exp_gu = strata_gguf::GgmlType::Q8_0;
+        cfg.kinds.exp_gu = strata_gguf::GgmlType::Iq2S;
         let set = set_of(&cfg);
-        let err = Qwen35Layer::load(&set, 0, 16)
+        let err = Qwen35Layer::load(&vk, &set, 0, 16)
             .err()
-            .expect("quantised expert refused in V2")
+            .expect("IQ2_S expert refused")
             .to_string();
         assert!(
-            err.contains("blk.0.ffn_gate_exps.weight") && err.contains("F32/F16/BF16"),
+            err.contains("blk.0.ffn_gate_exps.weight") && err.contains("Iq2S"),
             "{err}"
         );
     }
@@ -1351,5 +1715,123 @@ mod tests {
             worst < 2e-4,
             "attention mixer worst relative error {worst:e}"
         );
+    }
+
+    fn argmax(v: &[f32]) -> usize {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    fn cpu_logits(model: &Qwen35Moe<'_>, tokens: &[u32]) -> Vec<Vec<f32>> {
+        let mut st = model.new_state();
+        tokens
+            .iter()
+            .map(|&t| model.forward(&mut st, t, None).unwrap())
+            .collect()
+    }
+
+    fn check_whole_model(cfg: &Cfg35, tolerance: f64) -> f64 {
+        let set = set_of(cfg);
+        let model = Qwen35Moe::load(&set).unwrap();
+        let tokens = [7u32, 19, 3, 42];
+        let want = cpu_logits(&model, &tokens);
+        let mut dev = Qwen35Vk::open(&set, 16).unwrap();
+        let mut worst_rel = 0f64;
+        for (&token, w) in tokens.iter().zip(&want) {
+            let got = dev.step(token).unwrap();
+            assert_eq!(got.len(), w.len());
+            assert_eq!(argmax(&got), argmax(w), "greedy token after {token}");
+            let err = worst(&got, w);
+            worst_rel = worst_rel.max(err);
+        }
+        assert_eq!(dev.positions(), tokens.len());
+        // resetting forgets the sequence: token 7 again has the fresh-sequence logits.
+        dev.reset().unwrap();
+        assert_eq!(dev.positions(), 0);
+        let again = dev.step(tokens[0]).unwrap();
+        assert!(worst(&again, &want[0]) <= worst_rel + 1e-7);
+        assert!(
+            worst_rel < tolerance,
+            "whole model worst relative error {worst_rel:e}"
+        );
+        worst_rel
+    }
+
+    #[test]
+    fn synthetic_qwen35_whole_model_f32_decode_matches_cpu() {
+        let cfg = config(false);
+        let worst = check_whole_model(&cfg, 2e-4);
+        eprintln!("qwen35 whole model F32 worst rel {worst:e}");
+    }
+
+    #[test]
+    fn synthetic_qwen35_whole_model_dense_f32_decode_matches_cpu() {
+        let mut cfg = config(false);
+        cfg.dense = true;
+        let worst = check_whole_model(&cfg, 2e-4);
+        eprintln!("qwen35 whole model dense F32 worst rel {worst:e}");
+    }
+
+    #[test]
+    fn synthetic_qwen35_whole_model_quantised_decode_matches_cpu() {
+        let mut cfg = config(false);
+        cfg.kinds = Kinds4 {
+            mix: strata_gguf::GgmlType::Q6K,
+            exp_gu: strata_gguf::GgmlType::Iq4Xs,
+            exp_down: strata_gguf::GgmlType::Q4K,
+            sh_gu: strata_gguf::GgmlType::Q5K,
+            sh_down: strata_gguf::GgmlType::Iq4Nl,
+        };
+        cfg.output = strata_gguf::GgmlType::Q8_0;
+        let worst = check_whole_model(&cfg, 5e-3);
+        eprintln!("qwen35 whole model quantised worst rel {worst:e}");
+    }
+
+    #[test]
+    fn synthetic_qwen35_prefill_continues_and_matches_cpu_batch() {
+        let mut cfg = config(true);
+        cfg.kinds = Kinds4 {
+            mix: strata_gguf::GgmlType::Q8_0,
+            exp_gu: strata_gguf::GgmlType::Q5K,
+            exp_down: strata_gguf::GgmlType::Q6K,
+            sh_gu: strata_gguf::GgmlType::Iq4Xs,
+            sh_down: strata_gguf::GgmlType::Iq4Nl,
+        };
+        let set = set_of(&cfg);
+        let model = Qwen35Moe::load(&set).unwrap();
+        let tokens = [7u32, 19, 3];
+        let mut st = model.new_state();
+        let want_prefill = model.forward_batch(&mut st, &tokens).unwrap();
+        let want_next = model.forward(&mut st, 42, None).unwrap();
+        let mut dev = Qwen35Vk::open(&set, 16).unwrap();
+        let got_prefill = dev.prefill(&tokens).unwrap();
+        assert_eq!(argmax(&got_prefill), argmax(&want_prefill));
+        let prefill_err = worst(&got_prefill, &want_prefill);
+        assert!(prefill_err < 5e-3, "prefill error {prefill_err:e}");
+        assert_eq!(dev.positions(), tokens.len());
+        let got_next = dev.step(42).unwrap();
+        assert_eq!(argmax(&got_next), argmax(&want_next));
+        let next_err = worst(&got_next, &want_next);
+        assert!(next_err < 5e-3, "step after prefill error {next_err:e}");
+        eprintln!("qwen35 prefill worst rel {prefill_err:e}, continuation {next_err:e}");
+    }
+
+    #[test]
+    fn qwen35_engine_refuses_bad_tokens_context_and_empty_prefill() {
+        let set = set_of(&config(false));
+        let mut dev = Qwen35Vk::open(&set, 2).unwrap();
+        let e = dev.prefill(&[]).unwrap_err().to_string();
+        assert!(e.contains("no tokens"), "{e}");
+        let e = dev.step(9999).unwrap_err().to_string();
+        assert!(e.contains("vocabulary"), "{e}");
+        dev.step(7).unwrap();
+        dev.step(19).unwrap();
+        let e = dev.step(3).unwrap_err().to_string();
+        assert!(e.contains("context"), "{e}");
+        let e = dev.prefill(&[3]).unwrap_err().to_string();
+        assert!(e.contains("context"), "{e}");
     }
 }

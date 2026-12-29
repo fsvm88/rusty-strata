@@ -1,6 +1,6 @@
 # `qwen35moe` on the native Vulkan engine (queue item 3)
 
-Status: **V0-V2 done 2026-12-29 (test-only module); V3-V5 not started — no engine/embedding/head/chunk/slots yet.** This is the plan for item 3 of
+Status: **V0-V2 and V3a done 2026-12-29; V3b (batched T-row chunk) and V4-V5 not started — no real-file run, slots, MTP or server wiring yet.** This is the plan for item 3 of
 `research/vulkan-port-queue.md`. V0 extracted the device-free matrix loader (`crates/strata-vulkan/src/weights.rs`:
 `round_mode`/`row_bytes`/`quant_kind_of`/`mat_geom`/`prep_rows`/`PreparedMat`/`WKind`, shared with `qwen4.rs`) and
 added unit tests over the synthetic `Cfg35` file (`weights::tests::synthetic_qwen35_*`) for Q8_0 aligned rows, F32
@@ -26,13 +26,26 @@ weights, test-only): `Qwen35Layer` loads `post_attention_norm`, the dense `ffn_g
 -> host readback of the selected ids (2 submissions per MoE token for now) -> shared SwiGLU + sigmoid gate scalar ->
 each selected expert's gate/up/SwiGLU/down -> `moe_combine` -> residual add, or the dense gate/up/SwiGLU/down path.
 Synthetic `Cfg35` full-layer tests against CPU `l_out-{il}` over 3 tokens pass: MoE delta layer 0 worst **2.62e-6**,
-MoE attention layer 1 **1.55e-6**, dense FFN layer **2.62e-6**; a F16 router and a Q8_0 expert are refused by the
-layer load; reset reproduces token 0. `cargo test -p strata-vulkan --lib` **45 passed**; clippy lib and all-targets
-clean. Real qwen35moe weights are quantised (Q4_K/Q5_K/Q6_K/IQ4/...) and much larger: those loaders/kernels, expert
-placement/caching, chunked prefill, embedding/head, slots and server wiring are V3+. Full `scripts/ci.sh` after V2 is
-pending. Real `qwen35moe` files are gone from this machine (see the queue's model note), so
-the gate is synthetic fixtures against the CPU engine (`strata_engine::model::Qwen35Moe`) plus the existing
-fixture builders in `strata_testkit::device::qwen35`; a real-file speed/reply run is open until a file is supplied.
+MoE attention layer 1 **1.55e-6**, dense FFN layer **2.62e-6**; at V2 a F16 router and a Q8_0 expert were refused by
+the layer load (V3a adds Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL; IQ2_S and other kinds without a Vulkan kernel remain
+refused), and reset reproduces token 0. `cargo test -p strata-vulkan --lib` **45 passed**; clippy lib and all-targets
+clean at V2. V3a made `src/qwen35.rs` a non-test module with the shared `Pipes`/`Dev` (one `Vulkan` device for all
+layers), a public `Qwen35Vk` (`lib.rs` re-export) with `open`, `step`, `prefill`, `reset`, `positions`, CPU
+embedding-row lookup (any GGUF row type via `Qwen35Moe::embed`) + device `output_norm`/`output.weight` head, and
+quantised matrices: Q8_0 (`quant_q8_0` + `matvec_q8_0_exact`) and Q4_K/Q5_K/Q6_K/IQ4_XS (`quant_q8_k` +
+`kquant_matvec`) plus IQ4_NL (`quant_q8_0` + `kquant_matvec`, kinds 0..4). `prefill` is a sequential token loop for
+now (V3b adds batched T-row paths); expert stacks are resident, with no placement/cache. Tests on `Cfg35`
+(`state=128`, `groups=2`, `nv=2`, BF16 half, 4 layers alternating delta/attention, greedy decode of 4 tokens against
+CPU `Qwen35Moe::forward`): whole model F32 worst rel **2.77e-5** (all 4 greedy tokens top-1 equal), dense F32 **5.54e-6**,
+mixed quantised (mix Q6_K, experts IQ4_XS/Q4_K, shared Q5_K/IQ4_NL, head Q8_0) **0e0**; prefill API (Q8_0 mix,
+Q5_K/Q6_K experts, IQ4_XS/IQ4_NL shared, IMRoPE sections) matches CPU `forward_batch`: **1.31e-6** prefill, **2.86e-6**
+on the next token after continuation; reset reproduces token 0; bad token/context/empty-prefill and unsupported kind/
+router refusals pass. `cargo test -p strata-vulkan --lib` **50 passed**; clippy lib (panic policy) and all-targets clean.
+Real qwen35moe weights are quantised and much larger: expert placement/caching, batched chunk/cooperative prompt GEMMs,
+slots and server wiring are still open. Full `scripts/ci.sh` after V3a is pending. Real `qwen35moe` files are gone from
+this machine (see the queue's model note), so the gate is synthetic fixtures against the CPU engine
+(`strata_engine::model::Qwen35Moe`) plus the existing fixture builders in `strata_testkit::device::qwen35`; a real-file
+speed/reply run is open until a file is supplied.
 
 ## What the architecture needs
 
@@ -94,6 +107,14 @@ before the cleanup; it is not here now). Per `S04` the differences from `qwen4ex
 4. **V3 — whole-model token decode and chunked prefill.** Embedding/output head and device stack; chunk path for
    `T > 1` (delta/attention batched rows, routed expert rows as in the CPU/HIP chunk order, cooperative prompt
    GEMMs where measured); parity CPU vs device on the synthetic fixture for greedy tokens and a chunk.
+   **V3a (in progress):** one shared `Vulkan` device and pipeline set for all layers, a public `Qwen35Vk`
+   (`open`, `step`, `prefill`, `reset`, `positions`), CPU embedding-row lookup (any GGUF row type) + `output_norm`
+   + `output.weight` head on the device, and quantised matrix support for Q8_0 and Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL with
+   the existing Q8_0/Q8_K activation quantisers and exact/k-quant matvecs (rust-gpu quantisers, GLSL integer-dot
+   matvecs per ADR 0061). `prefill` is a sequential token loop over the batch for now (correct state and last-token
+   logits, not a batched GEMM/chunk); the batched T-row delta/attention/MoE chunk path and cooperative prompt GEMMs
+   remain V3b. Tests: whole-model decode on synthetic `Cfg35` against CPU `Qwen35Moe` (F32 and a mixed quantised
+   fixture exercising Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL + the head), prefill continuation and reset, refusals.
 5. **V4 — sequence state, slots, and server/CLI wiring.** Reuse `SeqState`/`Slot::encode_qwen35` layouts for conv
    history, delta state and KV cells; reset, rollback/prefix rules (recurrent: reset or snapshot, as S19-R104/105),
    `Arch::Qwen35Moe` dispatch in the server's Vulkan path, `device_select`/server tests. Expert placement/cache for

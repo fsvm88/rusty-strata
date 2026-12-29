@@ -124,7 +124,6 @@ pub(crate) struct PreparedMat {
 
 /// What a `qwen35moe` weight tensor is used for, for the device type policy (queue item 3, V1): projections and
 /// experts take the kernels the Vulkan path implements, `ssm_alpha`/`ssm_beta` are 16-bit, the router is F32.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Q35Role {
     Matrix,
@@ -132,7 +131,6 @@ pub(crate) enum Q35Role {
     Router,
 }
 
-#[cfg(test)]
 impl Q35Role {
     fn allowed(self, ty: GgmlType) -> bool {
         match self {
@@ -163,7 +161,6 @@ impl Q35Role {
 }
 
 /// [`prep_rows`] with the qwen35 weight-role type policy checked first, naming the tensor and type on refusal.
-#[cfg(test)]
 pub(crate) fn q35_prep_rows(
     set: &GgufSet,
     name: &str,
