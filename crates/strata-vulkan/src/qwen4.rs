@@ -837,6 +837,7 @@ struct Pipes {
     hc_silu_q8: Pipeline,
     hc_gate: Pipeline,
     hc_gate_q8: Pipeline,
+    hc_combine_norm_q8: Pipeline,
     hc_gate_rows: Pipeline,
     hc_combine: Pipeline,
     hc_combine_rows: Pipeline,
@@ -1769,7 +1770,8 @@ impl<'a> Qwen4Vk<'a> {
             hc_silu: rust(&vk, "hc::hc_silu", 1, 16, None)?,
             hc_silu_q8: glsl(&vk, "hc_silu_q8", 3, 16, Some(32))?,
             hc_gate: rust(&vk, "hc::hc_gate", 3, 16, None)?,
-            hc_gate_q8: rust(&vk, "hc::hc_gate_q8", 5, 16, Some(32))?,
+            hc_gate_q8: rust(&vk, "hc::hc_gate_q8", 6, 16, Some(32))?,
+            hc_combine_norm_q8: glsl(&vk, "hc_combine_norm_q8", 7, 16, Some(32))?,
             hc_gate_rows: rust(&vk, "hc::hc_gate_rows", 3, 20, None)?,
             hc_combine: rust(&vk, "hc::hc_combine", 3, 16, None)?,
             hc_combine_rows: rust(&vk, "hc::hc_combine_rows", 3, 20, None)?,
@@ -3388,15 +3390,6 @@ impl<'a> Qwen4Vk<'a> {
                 self.moe_routed_indexed_device(&mut rec, il, &hp, kinds)?;
                 self.moe_shared(&mut rec, il, &hp)?;
                 self.moe_combine(&mut rec, il, &hp)?;
-                self.hc_combine(
-                    &mut rec,
-                    &self.sc.ffn,
-                    &self.sc.inject_f,
-                    e,
-                    hc,
-                    he,
-                    1.0 / hc as f32,
-                )?;
             }
         } else {
             self.layer_prefix(&mut rec, 0, &hp, pos, ple_emb.as_deref())?;
@@ -3585,15 +3578,6 @@ impl<'a> Qwen4Vk<'a> {
                         self.moe_routed(&mut rec_e, il, &hp, &ids, &cpu_slots, Some(&miss_mask))?;
                     }
                     self.moe_combine(&mut rec_e, il, &hp)?;
-                    self.hc_combine(
-                        &mut rec_e,
-                        &self.sc.ffn,
-                        &self.sc.inject_f,
-                        e,
-                        hc,
-                        he,
-                        1.0 / hc as f32,
-                    )?;
                 } else {
                     rec_e = self.vk.record()?;
                     self.ensure_experts_into(&mut rec_e, il, &device_ids, true)?;
@@ -3605,15 +3589,6 @@ impl<'a> Qwen4Vk<'a> {
                     } else {
                         self.moe_experts(&mut rec_e, il, &hp, &ids, &cpu_slots)?;
                     }
-                    self.hc_combine(
-                        &mut rec_e,
-                        &self.sc.ffn,
-                        &self.sc.inject_f,
-                        e,
-                        hc,
-                        he,
-                        1.0 / hc as f32,
-                    )?;
                 }
                 if il + 1 < hp.n_layer {
                     self.vk.finish(&rec_e)?;
@@ -3671,6 +3646,11 @@ impl<'a> Qwen4Vk<'a> {
                 && e.is_multiple_of(64)
                 && out_ref.kind == WKind::Q8_0
                 && out_ref.cols == e;
+            let head_fused = self
+                .w
+                .layers
+                .last()
+                .is_some_and(|l| self.hc_fused_ok(l, &hp));
             self.hc_norm_read(
                 &mut rec,
                 &self.w.head.norm,
@@ -3683,7 +3663,13 @@ impl<'a> Qwen4Vk<'a> {
                 rank,
                 eps,
                 inv,
-                head_q8,
+                if head_q8 {
+                    Some((&self.sc.act_q2, &self.sc.act_d2))
+                } else {
+                    None
+                },
+                false,
+                Some((&self.sc.ffn, &self.sc.inject_f, head_fused)),
             )?;
             if head_q8 {
                 self.mv_ref_preq(
@@ -5462,7 +5448,9 @@ impl<'a> Qwen4Vk<'a> {
                 rank,
                 eps,
                 inv,
+                None,
                 false,
+                None,
             )?;
             self.mv(
                 &mut rec,
@@ -5525,12 +5513,17 @@ impl<'a> Qwen4Vk<'a> {
         let (nh, nkv, hd, n_rot) = (hp.n_head, hp.n_head_kv, hp.head_dim, hp.n_rot);
         let inv = 1.0f32 / hc as f32;
         let l = &self.w.layers[il];
-        if il > 0
-            && let (Some(p), Some(emb)) = (&l.ple, ple_emb)
-        {
-            self.ple_apply(rec, p, emb, e, hc, he, eps)?;
+        let fused_hc = self.hc_fused_ok(l, hp);
+        let ple_runs = il > 0 && l.ple.is_some() && ple_emb.is_some();
+        if ple_runs {
+            // PLE adds to the combined residual before the attention HC norm, so a PLE layer applies the previous
+            // FFN combine standalone (with the raw inject projection) before PLE runs.
+            self.hc_combine(rec, &self.sc.ffn, &self.sc.inject_f, e, hc, he, inv)?;
+            if let (Some(p), Some(emb)) = (&l.ple, ple_emb) {
+                self.ple_apply(rec, p, emb, e, hc, he, eps)?;
+            }
         }
-        let cur_q8 = self.cpu.hp.n_embd >= 1024
+        let cur_q8 = fused_hc
             && e.is_multiple_of(64)
             && match &l.mixer {
                 MixerW::Delta { qkv, .. } => {
@@ -5554,7 +5547,17 @@ impl<'a> Qwen4Vk<'a> {
             rank,
             eps,
             inv,
-            cur_q8,
+            if fused_hc {
+                Some((&self.sc.act_q2, &self.sc.act_d2))
+            } else {
+                None
+            },
+            fused_hc,
+            if il > 0 && !ple_runs {
+                Some((&self.sc.ffn, &self.sc.inject_f, fused_hc))
+            } else {
+                None
+            },
         )?;
         match &l.mixer {
             MixerW::Delta {
@@ -6139,7 +6142,8 @@ impl<'a> Qwen4Vk<'a> {
                 self.mv(rec, o, &self.sc.attn, Bind::all(&self.sc.mixed))?;
             }
         }
-        self.hc_combine(rec, &self.sc.mixed, &self.sc.inject_a, e, hc, he, inv)?;
+        let next_ple_runs =
+            il + 1 < hp.n_layer && self.w.layers[il + 1].ple.is_some() && ple_emb.is_some();
         self.hc_norm_read(
             rec,
             &l.hc_ffn.norm,
@@ -6152,7 +6156,13 @@ impl<'a> Qwen4Vk<'a> {
             rank,
             eps,
             inv,
-            false,
+            if fused_hc {
+                Some((&self.sc.cur_sh_q, &self.sc.cur_sh_d))
+            } else {
+                None
+            },
+            fused_hc && !next_ple_runs,
+            Some((&self.sc.mixed, &self.sc.inject_a, fused_hc)),
         )?;
         let l = &self.w.layers[il];
         self.mv(
@@ -6176,18 +6186,6 @@ impl<'a> Qwen4Vk<'a> {
                     WKind::Quant(gk),
                     &self.sc.act_q2,
                     &self.sc.act_d2,
-                    false,
-                )?;
-            }
-            let sh_gate = l.moe.sh_gate.as_ref();
-            if sh_gate.cols == e && act_fmt(sh_gate.kind).is_some() {
-                self.quantize_act_b(
-                    rec,
-                    &self.sc.cur,
-                    e,
-                    sh_gate.kind,
-                    &self.sc.cur_sh_q,
-                    &self.sc.cur_sh_d,
                     false,
                 )?;
             }
@@ -7866,6 +7864,29 @@ impl<'a> Qwen4Vk<'a> {
         Ok(())
     }
 
+    /// Whether the production fused HC combine + norm + Q8_0 path can run for this layer's two HC blocks.
+    fn hc_fused_ok(&self, l: &LayerW, hp: &Hp4) -> bool {
+        let (e, hc, he) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc);
+        let down_ok = |m: &Mat| {
+            let r = m.as_ref();
+            r.kind == WKind::Q8_0 && r.cols == he
+        };
+        let inject_ok = |m: &Option<Mat>| {
+            m.as_ref().is_some_and(|m| {
+                let r = m.as_ref();
+                r.kind == WKind::Q8_0 && r.cols == he
+            })
+        };
+        self.cpu.hp.n_embd >= 1024
+            && e <= 2048
+            && e.is_multiple_of(32)
+            && he == hc * e
+            && down_ok(&l.hc_attn.down)
+            && down_ok(&l.hc_ffn.down)
+            && inject_ok(&l.hc_attn.inject)
+            && inject_ok(&l.hc_ffn.inject)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn hc_norm_read(
         &self,
@@ -7880,7 +7901,9 @@ impl<'a> Qwen4Vk<'a> {
         rank: usize,
         eps: f32,
         inv: f32,
-        q8_cur: bool,
+        q8_target: Option<(&Buffer, &Buffer)>,
+        transform_inject: bool,
+        combine: Option<(&Buffer, &Buffer, bool)>,
     ) -> Result<(), VkError> {
         let mut push = Vec::new();
         push.extend_from_slice(&(he as u32).to_le_bytes());
@@ -7898,21 +7921,53 @@ impl<'a> Qwen4Vk<'a> {
             && inj_ref.is_none_or(|ir| ir.kind == WKind::Q8_0 && ir.cols == down_ref.cols);
         let mut cached = None;
         let mut early_inject = false;
+        let norm_q8_binds = [
+            Bind::all(&self.sc.res),
+            Bind::all(norm),
+            Bind::all(&self.sc.xn),
+            Bind::all(&self.sc.act_q2),
+            Bind::all(&self.sc.act_d2),
+        ];
         if fused_q8 {
-            run(
-                &self.vk,
-                rec,
-                &self.pipes.hc_norm_q8,
-                &[
-                    Bind::all(&self.sc.res),
-                    Bind::all(norm),
-                    Bind::all(&self.sc.xn),
-                    Bind::all(&self.sc.act_q2),
-                    Bind::all(&self.sc.act_d2),
-                ],
-                &push,
-                [hc as u32, 1, 1],
-            )?;
+            if let Some((block_out, inject_vals, w_ready)) = combine {
+                if w_ready {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.hc_combine_norm_q8,
+                        &[
+                            Bind::all(&self.sc.res),
+                            Bind::all(norm),
+                            Bind::all(&self.sc.xn),
+                            Bind::all(&self.sc.act_q2),
+                            Bind::all(&self.sc.act_d2),
+                            Bind::all(block_out),
+                            Bind::all(inject_vals),
+                        ],
+                        &push,
+                        [hc as u32, 1, 1],
+                    )?;
+                } else {
+                    self.hc_combine(rec, block_out, inject_vals, e, hc, he, inv)?;
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.hc_norm_q8,
+                        &norm_q8_binds,
+                        &push,
+                        [hc as u32, 1, 1],
+                    )?;
+                }
+            } else {
+                run(
+                    &self.vk,
+                    rec,
+                    &self.pipes.hc_norm_q8,
+                    &norm_q8_binds,
+                    &push,
+                    [hc as u32, 1, 1],
+                )?;
+            }
             if let Some((inj, dst)) = inject {
                 // The inject projection reads the same quantised activation as the down projection; dispatch it
                 // ahead of down without a barrier of its own (the down matvec's barrier publishes both).
@@ -7938,6 +7993,9 @@ impl<'a> Qwen4Vk<'a> {
             )?;
             cached = Some(ActFmt::Q8_0);
         } else {
+            if let Some((block_out, inject_vals, _)) = combine {
+                self.hc_combine(rec, block_out, inject_vals, e, hc, he, inv)?;
+            }
             let norm_pipe = if self.cpu.hp.n_embd >= 1024 {
                 &self.pipes.hc_norm_fast
             } else {
@@ -8027,9 +8085,17 @@ impl<'a> Qwen4Vk<'a> {
         let mut push = Vec::new();
         push.extend_from_slice(&(he as u32).to_le_bytes());
         push.extend_from_slice(&(e as u32).to_le_bytes());
-        push.extend_from_slice(&0f32.to_bits().to_le_bytes());
+        let flag = if transform_inject {
+            1.0f32.to_bits()
+        } else {
+            0u32
+        };
+        push.extend_from_slice(&flag.to_le_bytes());
         push.extend_from_slice(&inv.to_le_bytes());
-        if q8_cur && self.cpu.hp.n_embd >= 1024 {
+        if let Some((q_buf, d_buf)) = q8_target
+            && self.cpu.hp.n_embd >= 1024
+        {
+            let inj_buf = inject.map(|(_, dst)| dst).unwrap_or(&self.sc.zero);
             run(
                 &self.vk,
                 rec,
@@ -8038,8 +8104,9 @@ impl<'a> Qwen4Vk<'a> {
                     Bind::all(&self.sc.xn),
                     Bind::all(&self.sc.hcgate),
                     Bind::all(&self.sc.cur),
-                    Bind::all(&self.sc.act_q2),
-                    Bind::all(&self.sc.act_d2),
+                    Bind::all(q_buf),
+                    Bind::all(d_buf),
+                    Bind::all(inj_buf),
                 ],
                 &push,
                 [(e as u32).div_ceil(64).max(1), 1, 1],

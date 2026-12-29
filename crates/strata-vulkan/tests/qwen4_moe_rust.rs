@@ -475,8 +475,9 @@ fn hc_gate_q8_matches_hc_gate_then_quant_q8_0_fast_bit_for_bit() {
         .unwrap();
     let fused_spv = strata_vulkan::rust_shader("hc::hc_gate_q8").unwrap();
     let fused = vk
-        .pipeline_named("hc::hc_gate_q8", fused_spv, 5, 16, Some(32))
+        .pipeline_named("hc::hc_gate_q8", fused_spv, 6, 16, Some(32))
         .unwrap();
+    let binj = buf(&vk, &[0.0f32; 4]);
     let quant_spv = shader("quant_q8_0_fast").unwrap();
     let quant = vk.pipeline(quant_spv, 3, 16, Some(32)).unwrap();
     let qpush: Vec<u8> = [nb as u32, 0, 0, 0]
@@ -511,6 +512,7 @@ fn hc_gate_q8_matches_hc_gate_then_quant_q8_0_fast_bit_for_bit() {
             Bind::all(&by2),
             Bind::all(&bqa2),
             Bind::all(&bda2),
+            Bind::all(&binj),
         ],
         &push,
         [2, 1, 1],
@@ -532,10 +534,161 @@ fn hc_gate_q8_matches_hc_gate_then_quant_q8_0_fast_bit_for_bit() {
     let d1 = vk.download(&bda1, (nb * 4) as u64).unwrap();
     let d2 = vk.download(&bda2, (nb * 4) as u64).unwrap();
     assert_eq!(d1, d2, "da");
-    for b in [bx, bg, by1, by2, bqa1, bqa2, bda1, bda2] {
+    for b in [bx, bg, by1, by2, bqa1, bqa2, bda1, bda2, binj] {
         vk.free_buffer(b);
     }
     vk.free_pipeline(gate);
     vk.free_pipeline(fused);
     vk.free_pipeline(quant);
+}
+
+#[test]
+fn hc_combine_norm_q8_glsl_matches_the_two_kernels_bit_for_bit() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(911);
+    let (h, e) = (4usize, 2048usize);
+    let he = h * e;
+    let res0 = rng.vec(he, 1.0);
+    let block = rng.vec(e, 1.0);
+    let inject = rng.vec(h, 1.0);
+    let norm = rng.vec(he, 1.0);
+    let bres1 = buf(&vk, &res0);
+    let bres2 = buf(&vk, &res0);
+    let bblock = buf(&vk, &block);
+    let binj = buf(&vk, &inject);
+    let bnorm = buf(&vk, &norm);
+    let by1 = vk.buffer((he * 4) as u64).unwrap();
+    let by2 = vk.buffer((he * 4) as u64).unwrap();
+    let blocks = e / 32;
+    let bq1 = vk.buffer((h * blocks * 8 * 4) as u64).unwrap();
+    let bq2 = vk.buffer((h * blocks * 8 * 4) as u64).unwrap();
+    let bd1 = vk.buffer((h * blocks * 4) as u64).unwrap();
+    let bd2 = vk.buffer((h * blocks * 4) as u64).unwrap();
+    let mut push = Vec::new();
+    for w in [
+        he as u32,
+        e as u32,
+        1e-6f32.to_bits(),
+        (1.0f32 / h as f32).to_bits(),
+    ] {
+        push.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut cpush = Vec::new();
+    for w in [he as u32, e as u32, (1.0f32 / h as f32).to_bits(), 1u32] {
+        cpush.extend_from_slice(&w.to_le_bytes());
+    }
+    let comb_spv = strata_vulkan::rust_shader("hc::hc_combine").unwrap();
+    let comb = vk
+        .pipeline_named("hc::hc_combine", comb_spv, 3, 16, None)
+        .unwrap();
+    let ones = buf(&vk, &vec![1.0f32; e]);
+    let zeros = buf(&vk, &vec![0.0f32; he]);
+    let bwords = buf(&vk, &vec![1.0f32; he]);
+    // Extract w from hc_combine: res = 0 + 1 * w.
+    let mut rec = vk.record().unwrap();
+    vk.dispatch(
+        &mut rec,
+        &comb,
+        &[Bind::all(&zeros), Bind::all(&ones), Bind::all(&binj)],
+        &cpush,
+        [he as u32 / 64, 1, 1],
+    )
+    .unwrap();
+    vk.finish(&rec).unwrap();
+    vk.submit(&rec).unwrap();
+    vk.free_recorder(rec);
+    let wres = floats(&vk.download(&zeros, (he * 4) as u64).unwrap());
+    let wvals: Vec<f32> = (0..h).map(|c| wres[c * e]).collect();
+    let bw = buf(&vk, &wvals);
+    let norm_spv = shader("hc_norm_q8").unwrap();
+    let normt = vk.pipeline(norm_spv, 5, 16, Some(32)).unwrap();
+    let fused_spv = shader("hc_combine_norm_q8").unwrap();
+    let fused = vk.pipeline(fused_spv, 7, 16, Some(32)).unwrap();
+    let mut rec = vk.record().unwrap();
+    vk.dispatch(
+        &mut rec,
+        &comb,
+        &[Bind::all(&bres1), Bind::all(&bblock), Bind::all(&binj)],
+        &cpush,
+        [he as u32 / 64, 1, 1],
+    )
+    .unwrap();
+    vk.barrier(&mut rec);
+    vk.dispatch(
+        &mut rec,
+        &normt,
+        &[
+            Bind::all(&bres1),
+            Bind::all(&bnorm),
+            Bind::all(&by1),
+            Bind::all(&bq1),
+            Bind::all(&bd1),
+        ],
+        &push,
+        [h as u32, 1, 1],
+    )
+    .unwrap();
+    vk.barrier(&mut rec);
+    vk.dispatch(
+        &mut rec,
+        &fused,
+        &[
+            Bind::all(&bres2),
+            Bind::all(&bnorm),
+            Bind::all(&by2),
+            Bind::all(&bq2),
+            Bind::all(&bd2),
+            Bind::all(&bblock),
+            Bind::all(&bw),
+        ],
+        &push,
+        [h as u32, 1, 1],
+    )
+    .unwrap();
+    vk.finish(&rec).unwrap();
+    vk.submit(&rec).unwrap();
+    vk.free_recorder(rec);
+    let r1 = floats(&vk.download(&bres1, (he * 4) as u64).unwrap());
+    let r2 = floats(&vk.download(&bres2, (he * 4) as u64).unwrap());
+    let diffs: Vec<usize> = (0..he)
+        .filter(|&i| r1[i].to_bits() != r2[i].to_bits())
+        .collect();
+    eprintln!(
+        "res diffs {} first {:?} r1 {:?} r2 {:?} w {:?}",
+        diffs.len(),
+        diffs.first(),
+        diffs.first().map(|&i| r1[i]),
+        diffs.first().map(|&i| r2[i]),
+        wvals
+    );
+    assert_eq!(
+        r1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        r2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "res"
+    );
+    let y1 = floats(&vk.download(&by1, (he * 4) as u64).unwrap());
+    let y2 = floats(&vk.download(&by2, (he * 4) as u64).unwrap());
+    assert_eq!(
+        y1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        y2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "y"
+    );
+    assert_eq!(
+        vk.download(&bq1, (h * blocks * 8 * 4) as u64).unwrap(),
+        vk.download(&bq2, (h * blocks * 8 * 4) as u64).unwrap(),
+        "qa"
+    );
+    assert_eq!(
+        vk.download(&bd1, (h * blocks * 4) as u64).unwrap(),
+        vk.download(&bd2, (h * blocks * 4) as u64).unwrap(),
+        "da"
+    );
+    for b in [
+        bres1, bres2, bblock, binj, bnorm, by1, by2, bq1, bq2, bd1, bd2, ones, zeros, bwords, bw,
+    ] {
+        vk.free_buffer(b);
+    }
+    vk.free_pipeline(comb);
+    vk.free_pipeline(normt);
+    vk.free_pipeline(fused);
 }

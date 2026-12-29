@@ -271,7 +271,9 @@ pub fn hc_combine_rows(
 /// Fused [`hc_gate`] plus Q8_0 quantisation of its output (`y`, and the same blocks as `q8k::quant_q8_0` into
 /// `qa`/`da`), one 64-thread workgroup per two 32-value blocks (`wg.x * 64 + lid.x` is the column): each warp owns one
 /// block, reduces its absolute maximum with butterfly shuffles, and writes the packed words from the four lanes of
-/// each word. Bindings: x, g, y, qa, da; push: [`Params`] (`n = H * E`, `e = E`, `scale = 1 / H`).
+/// each word. When the `eps` push word is non-zero the first `H` lanes of workgroup 0 also turn the raw `inject`
+/// projections into the HC combine weights (`2 * sigmoid(inject * scale)`, the same `exp` as `hc_combine`).
+/// Bindings: x, g, y, qa, da, inject; push: [`Params`] (`n = H * E`, `e = E`, `eps` = transform flag, `scale = 1 / H`).
 #[spirv(compute(threads(64)))]
 pub fn hc_gate_q8(
     #[spirv(workgroup_id)] wg: UVec3,
@@ -282,7 +284,15 @@ pub fn hc_gate_q8(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] y: &mut [f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] qa: &mut [u32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] da: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 5)] inject: &mut [f32],
 ) {
+    if pc.eps != 0.0 && wg.x == 0 {
+        let hc = pc.n / pc.e;
+        if lid.x < hc {
+            let z = inject[lid.x as usize] * pc.scale;
+            inject[lid.x as usize] = (1.0 / (1.0 + (-z).exp())) * 2.0;
+        }
+    }
     let lane = lid.x & 31;
     let warp = lid.x >> 5;
     let block = wg.x * 2 + warp;

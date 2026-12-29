@@ -1,0 +1,156 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// Fused HC stream residual combine (with per-stream weights precomputed by the gate kernel) and RMS norm + Q8_0
+// activation quantisation: one 1024-thread workgroup per stream (e <= 2048). Bindings x (res, updated in place),
+// g (norm), y (xn), qa, da, block_out, inject_w; same arithmetic as `hc_combine` + `hc_norm_q8` with the weight
+// computed once by `hc_gate_q8`. The norm sum uses 32-warp butterfly reductions; the normalised values are kept in shared memory and
+// quantised in place into the bit-identical Q8_0 blocks of `quant_q8_0_fast` (same f16-rounded scale and nearest-even
+// rounding), so the HC down/inject matvecs skip a separate quantisation dispatch and an extra global pass. Push
+// { n, e, eps, scale } (the hc_norm Params layout); bindings x, g, y, qa, da; grid [streams, 1, 1], subgroup size 32
+// enforced.
+
+layout(local_size_x = 1024) in;
+layout(push_constant) uniform Pc { uint n; uint e; float eps; float scale; } pc;
+layout(set = 0, binding = 0, std430) buffer BufX { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufG { float g[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufY { float y[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufQa { uint qa[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufDa { float da[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufBlock { float block_out[]; };
+layout(set = 0, binding = 6, std430) readonly buffer BufW { float inject_w[]; };
+shared float wsum[32];
+shared float sh_scale;
+shared float shx[2048];
+shared int qs[2048];
+
+float round_even(float x) {
+    const float f = floor(x);
+    const float d = x - f;
+    if (d > 0.5) {
+        return f + 1.0;
+    } else if (d < 0.5) {
+        return f;
+    } else if ((int(f) & 1) == 0) {
+        return f;
+    }
+    return f + 1.0;
+}
+
+float f16_round(float v) {
+    const uint bits = floatBitsToUint(v);
+    const uint sign = bits & 0x80000000u;
+    const uint abs = bits & 0x7FFFFFFFu;
+    const int exp = int((abs >> 23u) & 0xFFu);
+    const uint man = abs & 0x007FFFFFu;
+    if (exp == 0xFF) {
+        if (man != 0u) {
+            return v;
+        }
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    const int e = exp - 127 + 15;
+    if (e >= 0x1F) {
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    if (e <= 0) {
+        if (e < -10) {
+            return uintBitsToFloat(sign);
+        }
+        const uint m = man | 0x00800000u;
+        const uint shift = uint(14 - e);
+        const uint half_ = m >> shift;
+        const uint rem = m & ((1u << shift) - 1u);
+        const uint halfway = 1u << (shift - 1u);
+        const bool up = rem > halfway || (rem == halfway && (half_ & 1u) == 1u);
+        const uint h = half_ + (up ? 1u : 0u);
+        const float val = float(h) * 5.9604645e-08;
+        return uintBitsToFloat(sign | floatBitsToUint(val));
+    }
+    const uint half_ = (uint(e) << 10u) | (man >> 13u);
+    const uint rem = man & 0x1FFFu;
+    const bool up = rem > 0x1000u || (rem == 0x1000u && (half_ & 1u) == 1u);
+    const uint h = half_ + (up ? 1u : 0u);
+    if (h >= 0x7C00u) {
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    const uint obits = (((h >> 10u) + 127u - 15u) << 23u) | ((h & 0x3FFu) << 13u);
+    return uintBitsToFloat(sign | obits);
+}
+
+void main() {
+    const uint stream = gl_WorkGroupID.x;
+    const uint base = stream * pc.e;
+    const uint t = gl_LocalInvocationID.x;
+    const uint warp = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const float w = inject_w[stream];
+    float s = 0.0;
+    for (uint i = t; i < pc.e; i += 1024u) {
+        const uint k = base + i;
+        const float prod = block_out[i] * w;
+        const float upd = x[k] + prod;
+        x[k] = upd;
+        s = fma(upd, upd, s);
+    }
+    s += subgroupShuffleXor(s, 16u);
+    s += subgroupShuffleXor(s, 8u);
+    s += subgroupShuffleXor(s, 4u);
+    s += subgroupShuffleXor(s, 2u);
+    s += subgroupShuffleXor(s, 1u);
+    if (lane == 0u) {
+        wsum[warp] = s;
+    }
+    barrier();
+    if (warp == 0u) {
+        float v = wsum[lane];
+        v += subgroupShuffleXor(v, 16u);
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+        if (lane == 0u) {
+            sh_scale = inversesqrt(v / float(pc.e) + pc.eps);
+        }
+    }
+    barrier();
+    const float sc = sh_scale;
+    for (uint i = t; i < pc.e; i += 1024u) {
+        const float v = (x[base + i] * sc) * g[base + i];
+        y[base + i] = v;
+        shx[i] = v;
+    }
+    barrier();
+    const uint blocks = pc.e >> 5u;
+    for (uint block = warp; block < blocks; block += 32u) {
+        const uint idx = block * 32u + lane;
+        const float val = shx[idx];
+        float amax = abs(val);
+        amax = max(amax, subgroupShuffleXor(amax, 16u));
+        amax = max(amax, subgroupShuffleXor(amax, 8u));
+        amax = max(amax, subgroupShuffleXor(amax, 4u));
+        amax = max(amax, subgroupShuffleXor(amax, 2u));
+        amax = max(amax, subgroupShuffleXor(amax, 1u));
+        const float scaleq = amax / 127.0;
+        const float d = f16_round(scaleq);
+        const float inv = scaleq != 0.0 ? 1.0 / scaleq : 0.0;
+        const float qf = inv != 0.0 ? round_even(val * inv) : 0.0;
+        qs[idx] = int(clamp(qf, -127.0, 127.0));
+        if (lane == 0u) {
+            da[stream * blocks + block] = d;
+        }
+    }
+    barrier();
+    for (uint block = warp; block < blocks; block += 32u) {
+        if (lane < 8u) {
+            uint word = 0u;
+            const uint bq = block * 32u + lane * 4u;
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                word |= ((uint(qs[bq + j])) & 0xFFu) << (8u * j);
+            }
+            qa[(stream * blocks + block) * 8u + lane] = word;
+        }
+    }
+}
