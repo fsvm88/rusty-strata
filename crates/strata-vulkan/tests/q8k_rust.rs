@@ -211,6 +211,51 @@ fn swiglu_quant_k_matches_cpu_silu_and_quant_q8_k() {
 }
 
 #[test]
+fn quant_q8_k_fast_is_bit_identical() {
+    let Some(vk) = device() else { return };
+    let Some(spv) = shader("quant_q8_k_fast") else {
+        eprintln!("SKIP: quant_q8_k_fast shader not built");
+        return;
+    };
+    let mut rng = Rng(0x9093);
+    let nb = 5usize;
+    let mut x: Vec<f32> = (0..nb * 256).map(|_| rng.unit() * 4.0).collect();
+    x[256..512].fill(0.0);
+    // A tie for the max absolute value: the lower index must win.
+    x[512] = 2.5;
+    x[512 + 200] = -2.5;
+    let bx = buf(&vk, &x);
+    let bq1 = vk.buffer((nb * 64 * 4) as u64).unwrap();
+    let bd1 = vk.buffer((nb * 4) as u64).unwrap();
+    let bq2 = vk.buffer((nb * 64 * 4) as u64).unwrap();
+    let bd2 = vk.buffer((nb * 4) as u64).unwrap();
+    let push = pc(&[nb as u32, 0, 0, 0]);
+    let a = dispatch(
+        &vk,
+        "q8k::quant_q8_k",
+        &[&bx, &bq1, &bd1],
+        &push,
+        [nb as u32, 1, 1],
+    );
+    let b = dispatch_named(
+        &vk,
+        "quant_q8_k_fast",
+        "main",
+        spv,
+        Some(32),
+        &[&bx, &bq2, &bd2],
+        &push,
+        [nb as u32, 1, 1],
+    );
+    assert_eq!(a[1], b[1], "qa");
+    assert_eq!(a[2], b[2], "da");
+    vk.free_buffer(bx);
+    for b in [bq1, bd1, bq2, bd2] {
+        vk.free_buffer(b);
+    }
+}
+
+#[test]
 fn quant_q8_0_fast_is_bit_identical() {
     let Some(vk) = device() else { return };
     let Some(spv) = shader("quant_q8_0_fast") else {

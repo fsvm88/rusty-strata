@@ -1,0 +1,93 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// Fast Q8_K activation quantisation, bit-identical to the rust-gpu `q8k::quant_q8_k` for finite blocks: one 256-thread
+// workgroup per 256-value block. The max-abs index is reduced in the eight warps with butterfly shuffles (higher abs,
+// lower index on ties) and once across the eight warp winners in thread 0, then all 256 values quantise in parallel
+// and the first 64 lanes pack the words. Three barriers instead of the rust kernel's shared reduction tree. Grid
+// [nblocks, 1, 1], subgroup size 32 enforced. Push { nblocks, 0, 0, 0 }.
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint nblocks; uint _p0; uint _p1; uint _p2; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufQa { uint qa[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufDa { float da[]; };
+shared float wabs[8];
+shared uint widx[8];
+shared float sh_isc;
+shared int qs[256];
+
+float round_even(float x) {
+    const float f = floor(x);
+    const float d = x - f;
+    if (d > 0.5) {
+        return f + 1.0;
+    } else if (d < 0.5) {
+        return f;
+    } else if ((int(f) & 1) == 0) {
+        return f;
+    }
+    return f + 1.0;
+}
+
+void main() {
+    const uint b = gl_WorkGroupID.x;
+    if (b >= pc.nblocks) {
+        return;
+    }
+    const uint t = gl_LocalInvocationID.x;
+    const uint warp = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint base = b * 256u;
+    const float v = x[base + t];
+    float av = abs(v);
+    uint ai = t;
+    [[unroll]] for (uint off = 16u; off > 0u; off >>= 1u) {
+        const float oa = subgroupShuffleXor(av, off);
+        const uint oi = subgroupShuffleXor(ai, off);
+        if (oa > av || (oa == av && oi < ai)) {
+            av = oa;
+            ai = oi;
+        }
+    }
+    if (lane == 0u) {
+        wabs[warp] = av;
+        widx[warp] = ai;
+    }
+    barrier();
+    if (t == 0u) {
+        float amax = wabs[0];
+        uint best = widx[0];
+        [[unroll]] for (uint w = 1u; w < 8u; ++w) {
+            const float oa = wabs[w];
+            const uint oi = widx[w];
+            if (oa > amax || (oa == amax && oi < best)) {
+                amax = oa;
+                best = oi;
+            }
+        }
+        if (amax > 0.0) {
+            const float xb = x[base + best];
+            const float isc = -127.0 / xb;
+            sh_isc = isc;
+            da[b] = 1.0 / isc;
+        } else {
+            sh_isc = 0.0;
+            da[b] = 0.0;
+        }
+    }
+    barrier();
+    const float isc = sh_isc;
+    const int q = isc != 0.0 ? int(clamp(round_even(isc * v), -127.0, 127.0)) : 0;
+    qs[t] = q;
+    barrier();
+    if (t < 64u) {
+        uint word = 0u;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            word |= (uint(qs[t * 4u + k]) & 0xFFu) << (8u * k);
+        }
+        qa[b * 64u + t] = word;
+    }
+}

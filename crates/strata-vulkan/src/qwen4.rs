@@ -887,6 +887,7 @@ struct Pipes {
     quant_q8_0: Pipeline,
     quant_q8_0_fast: Pipeline,
     quant_q8_k: Pipeline,
+    quant_q8_k_fast: Pipeline,
     quant_f16: Pipeline,
     sgate: Pipeline,
     silu_mul: Pipeline,
@@ -1780,6 +1781,7 @@ impl<'a> Qwen4Vk<'a> {
             quant_q8_0: rust(&vk, "q8k::quant_q8_0", 3, 16, None)?,
             quant_q8_0_fast: glsl(&vk, "quant_q8_0_fast", 3, 16, Some(32))?,
             quant_q8_k: rust(&vk, "q8k::quant_q8_k", 3, 16, None)?,
+            quant_q8_k_fast: glsl(&vk, "quant_q8_k_fast", 3, 16, Some(32))?,
             quant_f16: glsl(&vk, "quant_f16", 3, 16, None)?,
             sgate: glsl(&vk, "sigmoid_gate", 2, 4, None)?,
             silu_mul: rust(&vk, "silu_mul", 3, 4, None)?,
@@ -6051,6 +6053,7 @@ impl<'a> Qwen4Vk<'a> {
         let (pipe, per_wg) = match fmt {
             ActFmt::Q8_0 if self.cpu.hp.n_embd >= 1024 => (&self.pipes.quant_q8_0_fast, 8usize),
             ActFmt::Q8_0 => (&self.pipes.quant_q8_0, 1),
+            ActFmt::Q8K if self.cpu.hp.n_embd >= 1024 => (&self.pipes.quant_q8_k_fast, 1),
             ActFmt::Q8K => (&self.pipes.quant_q8_k, 1),
         };
         let mut push = Vec::new();
@@ -6248,6 +6251,8 @@ impl<'a> Qwen4Vk<'a> {
                     (&self.pipes.quant_q8_0_fast, 8usize)
                 } else if kind == 4 {
                     (&self.pipes.quant_q8_0, 1)
+                } else if self.cpu.hp.n_embd >= 1024 {
+                    (&self.pipes.quant_q8_k_fast, 1)
                 } else {
                     (&self.pipes.quant_q8_k, 1)
                 };
@@ -6308,6 +6313,7 @@ impl<'a> Qwen4Vk<'a> {
         let (pipe, per_wg) = match fmt {
             ActFmt::Q8_0 if self.cpu.hp.n_embd >= 1024 => (&self.pipes.quant_q8_0_fast, 8usize),
             ActFmt::Q8_0 => (&self.pipes.quant_q8_0, 1),
+            ActFmt::Q8K if self.cpu.hp.n_embd >= 1024 => (&self.pipes.quant_q8_k_fast, 1),
             ActFmt::Q8K => (&self.pipes.quant_q8_k, 1),
         };
         let mut push = Vec::new();
