@@ -45,6 +45,12 @@ kernels:
   tests (CPU greedy parity, context-full, lazy load, slot save/restore/resave identity, repeat reuse, lookup drafts)
   and **37 passed** `device_select` tests (`vulkan_gemma4_accepts_f32_and_refuses_other_kv_or_qwen4_options`).
 - Clippy clean for `strata-vulkan` and `strata-server --features vulkan` (CI test-lint allowances).
+- Full `scripts/ci.sh` on `84e06c69`: passed fmt, clippy-default, clippy-panic-policy, test-default (**2,879 passed,
+  203 skipped**), test-doc, clippy-device, check-gpu/hip/vulkan-alone; `test-device` stopped on one unrelated
+  `strata-cli::offload_auto serve_auto_with_an_option_the_offload_refuses_is_the_cpu_engine` failure (health showed
+  Vulkan matvec with the expert store off instead of CPU; consistent with the test's ephemeral-port rebind race, root
+  cause not proven). The single test and the full 12-test `offload_auto` file passed on rerun; the full CI is rerun with
+  item 13 as the final gate for both.
 
 ## Open
 

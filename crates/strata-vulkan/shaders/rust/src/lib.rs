@@ -19,6 +19,7 @@ pub mod gemma4;
 pub mod gptoss;
 pub mod hc;
 pub mod moe;
+pub mod nemotron;
 pub mod ple;
 pub mod q8k;
 pub mod rope;
