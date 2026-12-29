@@ -327,8 +327,8 @@ below was written before the port; the current state is in this block and in `vu
     (ctx 512, f32 KV, `q5xl-profile.bin`, 3x): **13.6 ms/token (73.30-73.33 tok/s) at 9,216 MiB** (from 14.1-14.2 /
     70.3-70.8) and **13.8 ms/token (72.55-72.71 tok/s) at 8,192 MiB** (from 14.4 / 69.3-69.5); hits/misses unchanged
     (308.6/11.4 and 306.8/13.2). Pair submission alone measured 14.0 ms (71.4-71.7 tok/s) at 9,216 MiB before the
-    fused kernel. Full `scripts/ci.sh` pending after this change (scoped qwen4/recorder/matvec tests and both clippy
-    policies green).
+    fused kernel. Full `scripts/ci.sh` green after this change: **523 s: 2,815 default tests passed (194 skipped),
+    1,051 device tests passed (8 skipped), 760/780 requirements**.
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
