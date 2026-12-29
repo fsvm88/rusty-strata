@@ -1,0 +1,47 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Fast production HC stream RMS norm (one 256-thread workgroup per stream): each thread accumulates strided squared
+// values, the eight warps reduce with butterfly shuffles, and the total is shared once before the gated output pass
+// (two workgroup barriers instead of the rust kernel's eight-barrier shared tree). Same bindings and 16-byte push
+// constant as `hc::hc_norm`: x, g, y; grid [streams, 1, 1], subgroup size 32 enforced.
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n; uint e; float eps; float scale; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufG { float g[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufY { float y[]; };
+shared float wsum[8];
+shared float sh_scale;
+
+void main() {
+    const uint base = gl_WorkGroupID.x * pc.e;
+    const uint t = gl_LocalInvocationID.x;
+    const uint warp = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    float s = 0.0;
+    for (uint i = t; i < pc.e; i += 256u) {
+        const float v = x[base + i];
+        s = fma(v, v, s);
+    }
+    s += subgroupShuffleXor(s, 16u);
+    s += subgroupShuffleXor(s, 8u);
+    s += subgroupShuffleXor(s, 4u);
+    s += subgroupShuffleXor(s, 2u);
+    s += subgroupShuffleXor(s, 1u);
+    if (lane == 0u) {
+        wsum[warp] = s;
+    }
+    barrier();
+    if (t == 0u) {
+        const float total = ((wsum[0] + wsum[1]) + (wsum[2] + wsum[3]))
+            + ((wsum[4] + wsum[5]) + (wsum[6] + wsum[7]));
+        sh_scale = inversesqrt(total / float(pc.e) + pc.eps);
+    }
+    barrier();
+    const float sc = sh_scale;
+    for (uint i = t; i < pc.e; i += 256u) {
+        y[base + i] = (x[base + i] * sc) * g[base + i];
+    }
+}

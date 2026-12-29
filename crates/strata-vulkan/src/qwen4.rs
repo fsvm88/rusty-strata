@@ -829,6 +829,7 @@ struct Pipes {
     rmsnorm: Pipeline,
     round_act: Pipeline,
     hc_norm: Pipeline,
+    hc_norm_fast: Pipeline,
     hc_norm_rows: Pipeline,
     hc_silu: Pipeline,
     hc_gate: Pipeline,
@@ -1706,6 +1707,7 @@ impl<'a> Qwen4Vk<'a> {
             rmsnorm: glsl(&vk, "rmsnorm", 3, 12, None)?,
             round_act: rust(&vk, "round_act::round_act", 2, 16, None)?,
             hc_norm: rust(&vk, "hc::hc_norm", 3, 16, None)?,
+            hc_norm_fast: glsl(&vk, "hc_norm_fast", 3, 16, Some(32))?,
             hc_norm_rows: rust(&vk, "hc::hc_norm_rows", 3, 20, None)?,
             hc_silu: rust(&vk, "hc::hc_silu", 1, 16, None)?,
             hc_gate: rust(&vk, "hc::hc_gate", 3, 16, None)?,
@@ -7603,10 +7605,15 @@ impl<'a> Qwen4Vk<'a> {
         push.extend_from_slice(&(e as u32).to_le_bytes());
         push.extend_from_slice(&eps.to_le_bytes());
         push.extend_from_slice(&inv.to_le_bytes());
+        let norm_pipe = if self.cpu.hp.n_embd >= 1024 {
+            &self.pipes.hc_norm_fast
+        } else {
+            &self.pipes.hc_norm
+        };
         run(
             &self.vk,
             rec,
-            &self.pipes.hc_norm,
+            norm_pipe,
             &[
                 Bind::all(&self.sc.res),
                 Bind::all(norm),
