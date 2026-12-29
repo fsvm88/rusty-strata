@@ -100,24 +100,32 @@ float q6_k_item(W wbuf, uint blk, uint ab, uint j) {
     }
     int tdot = 0;
     int sq = 0;
-    const uint qlb = blk + n * 64u + (s & 1u) * 32u + l0;
-    const uint qhb = blk + 128u + n * 32u + l0;
-    for (uint q = 0u; q < 4u; q++) {
-        const uint qo = qlb + 4u * q;
-        const uint qlo = uint(wbuf.w[qo >> 2u]);
-        const uint qlw = (qo & 3u) == 0u
-            ? qlo
-            : (qlo >> 16u) | (uint(wbuf.w[(qo >> 2u) + 1u]) << 16u);
-        const uint nib = nibbles(qlw, s >= 2u);
-        const uint ho = qhb + 4u * q;
-        const uint hlo = uint(wbuf.w[ho >> 2u]);
-        const uint qhw = (ho & 3u) == 0u
-            ? hlo
-            : (hlo >> 16u) | (uint(wbuf.w[(ho >> 2u) + 1u]) << 16u);
-        const uint au = nib | (((qhw >> (2u * s)) & 0x03030303u) << 4u);
-        const uint aw = qa[ab * 64u + j * 4u + q];
-        tdot += dotPacked4x8EXT(int(au), int(aw));
-        sq += dotPacked4x8EXT(int(0x01010101u), int(aw));
+    const uint qlw0 = (blk + n * 64u + (s & 1u) * 32u + l0) >> 2u;
+    const uint qhw0 = (blk + 128u + n * 32u + l0) >> 2u;
+    // The block base is either 4-byte aligned or two bytes past it (210-byte blocks on a 4-byte-aligned row);
+    // branch once on the alignment instead of per load.
+    if ((blk & 3u) == 0u) {
+        for (uint q = 0u; q < 4u; q++) {
+            const uint qlw = uint(wbuf.w[qlw0 + q]);
+            const uint nib = nibbles(qlw, s >= 2u);
+            const uint qhw = uint(wbuf.w[qhw0 + q]);
+            const uint au = nib | (((qhw >> (2u * s)) & 0x03030303u) << 4u);
+            const uint aw = qa[ab * 64u + j * 4u + q];
+            tdot += dotPacked4x8EXT(int(au), int(aw));
+            sq += dotPacked4x8EXT(int(0x01010101u), int(aw));
+        }
+    } else {
+        for (uint q = 0u; q < 4u; q++) {
+            const uint qlo = uint(wbuf.w[qlw0 + q]);
+            const uint qlw = (qlo >> 16u) | (uint(wbuf.w[qlw0 + q + 1u]) << 16u);
+            const uint nib = nibbles(qlw, s >= 2u);
+            const uint hlo = uint(wbuf.w[qhw0 + q]);
+            const uint qhw = (hlo >> 16u) | (uint(wbuf.w[qhw0 + q + 1u]) << 16u);
+            const uint au = nib | (((qhw >> (2u * s)) & 0x03030303u) << 4u);
+            const uint aw = qa[ab * 64u + j * 4u + q];
+            tdot += dotPacked4x8EXT(int(au), int(aw));
+            sq += dotPacked4x8EXT(int(0x01010101u), int(aw));
+        }
     }
     const uint dwi = (blk + 208u) >> 2u;
     const uint dw = uint(wbuf.w[dwi]);
