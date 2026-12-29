@@ -25,8 +25,7 @@ use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::{
-    Bind, Buffer, HostBuffer, KvKind, Pipeline, Recorder, Semaphore, VkError, Vulkan, rust_shader,
-    shader,
+    Bind, Buffer, HostBuffer, KvKind, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader,
 };
 
 /// The most prompt rows one prefill chunk carries; scratch is sized for it.
@@ -816,6 +815,7 @@ struct Pipes {
     matvec_q8_0_coalesced: Pipeline,
     matvec_q8_0_split2: Pipeline,
     matvec_q8_0_pair: Pipeline,
+    matvec_q8_0_up_gate: Pipeline,
     kquant: Pipeline,
     kquant_t: Pipeline,
     kquant_slots: Option<Pipeline>,
@@ -1110,14 +1110,36 @@ pub struct Qwen4Vk<'a> {
     residual_host: HostBuffer,
     /// Host-visible source for the QSA key rope table copied into `sc.qsa_cs_key` inside the layer recorder.
     qsa_key_host: RefCell<HostBuffer>,
-    /// Semaphore chaining each layer's expert submission into the next layer's prefix submission.
-    chain_sem: Semaphore,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
     vk: Vulkan,
 }
 
 fn f32s(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// A pre-recorded command buffer that frees itself on drop unless taken, so an error path cannot leak it.
+struct HeldRecorder<'a> {
+    vk: &'a Vulkan,
+    rec: Option<Recorder>,
+}
+
+impl<'a> HeldRecorder<'a> {
+    fn new(vk: &'a Vulkan, rec: Recorder) -> Self {
+        Self { vk, rec: Some(rec) }
+    }
+
+    fn take(&mut self) -> Option<Recorder> {
+        self.rec.take()
+    }
+}
+
+impl Drop for HeldRecorder<'_> {
+    fn drop(&mut self) {
+        if let Some(rec) = self.rec.take() {
+            self.vk.free_recorder(rec);
+        }
+    }
 }
 
 /// KV splits of a long f32 decode attention: 0 keeps the single-workgroup kernel (short context).
@@ -1742,6 +1764,7 @@ impl<'a> Qwen4Vk<'a> {
             matvec_q8_0_coalesced: glsl(&vk, "matvec_q8_0_coalesced", 4, 8, None)?,
             matvec_q8_0_split2: glsl(&vk, "matvec_q8_0_splitk2", 6, 16, Some(32))?,
             matvec_q8_0_pair: glsl(&vk, "matvec_q8_0_pair", 6, 16, None)?,
+            matvec_q8_0_up_gate: glsl(&vk, "matvec_q8_0_up_gate", 7, 16, Some(32))?,
             kquant: glsl(&vk, "kquant_matvec", 5, 16, None)?,
             kquant_t: glsl(&vk, "kquant_matvec_t", 5, 16, None)?,
             kquant_slots: if vk.buffer_device_address() {
@@ -2201,7 +2224,6 @@ impl<'a> Qwen4Vk<'a> {
         let logits_host = vk.host_readback_mapped((n_vocab_out * 4).max(4) as u64)?;
         let residual_host = vk.host_readback_mapped((he_out * 4).max(4) as u64)?;
         let qsa_key_host = RefCell::new(vk.host_buffer_mapped((hp.n_rot.max(1) * 4) as u64)?);
-        let chain_sem = vk.new_semaphore()?;
         let engine = Self {
             cpu,
             set,
@@ -2234,7 +2256,6 @@ impl<'a> Qwen4Vk<'a> {
             logits_host,
             residual_host,
             qsa_key_host,
-            chain_sem,
             vk,
         };
         if let Some(prof) = profile {
@@ -3402,8 +3423,29 @@ impl<'a> Qwen4Vk<'a> {
         } else {
             self.layer_prefix(&mut rec, 0, &hp, pos, ple_emb.as_deref())?;
             self.vk.finish(&rec)?;
-            self.vk.submit(&rec)?;
+            let pending0 = match self.vk.start(&rec) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.vk.free_recorder(rec);
+                    return Err(e);
+                }
+            };
+            // Record layer 1's prefix while layer 0's prefix runs; each later prefix is recorded while the previous
+            // layer's prefix runs, hiding the ~32 us per layer of host recording in the GPU wait.
+            let mut pre_prefix: Option<HeldRecorder<'_>> = None;
+            if hp.n_layer > 1 && self.prefix_recording_can_overlap(0, 1) {
+                match self.record_prefix(1, &hp, pos, ple_emb.as_deref()) {
+                    Ok(r) => pre_prefix = Some(HeldRecorder::new(&self.vk, r)),
+                    Err(e) => {
+                        let _ = self.vk.wait(pending0);
+                        self.vk.free_recorder(rec);
+                        return Err(e);
+                    }
+                }
+            }
+            let w0 = self.vk.wait(pending0);
             self.vk.free_recorder(rec);
+            w0?;
             let mut route_raw = self.sc.route_ids.read(0, hp.n_expert_used * 4)?;
             let mut last: Option<Recorder> = None;
             for il in 0..hp.n_layer {
@@ -3600,48 +3642,51 @@ impl<'a> Qwen4Vk<'a> {
                 }
                 if il + 1 < hp.n_layer {
                     self.vk.finish(&rec_e)?;
-                    if let Err(err) = self.vk.submit_signal(&rec_e, &self.chain_sem) {
-                        let _ = self.vk.settle();
-                        self.vk.free_recorder(rec_e);
-                        self.chain_sem = self.vk.new_semaphore()?;
-                        return Err(err);
-                    }
-                    let mut rec_p = self.vk.record()?;
-                    self.vk.barrier(&mut rec_p);
-                    let prefix =
-                        self.layer_prefix(&mut rec_p, il + 1, &hp, pos, ple_emb.as_deref());
-                    if let Err(err) = prefix {
-                        let _ = self.vk.settle();
-                        self.vk.free_recorder(rec_e);
-                        self.vk.free_recorder(rec_p);
-                        self.chain_sem = self.vk.new_semaphore()?;
-                        return Err(err);
-                    }
-                    let fin = self.vk.finish(&rec_p);
-                    if let Err(err) = fin {
-                        let _ = self.vk.settle();
-                        self.vk.free_recorder(rec_e);
-                        self.vk.free_recorder(rec_p);
-                        self.chain_sem = self.vk.new_semaphore()?;
-                        return Err(err);
-                    }
-                    let pending_p = self.vk.start_sem(&rec_p, Some(&self.chain_sem), None);
+                    let rec_p = match pre_prefix.take().and_then(|mut h| h.take()) {
+                        Some(r) => r,
+                        None => match self.record_prefix(il + 1, &hp, pos, ple_emb.as_deref()) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                let _ = self.vk.settle();
+                                self.vk.free_recorder(rec_e);
+                                return Err(err);
+                            }
+                        },
+                    };
+                    let pending_p = self.vk.start_pair(&rec_e, &rec_p);
                     let pending_p = match pending_p {
                         Ok(p) => p,
                         Err(err) => {
                             let _ = self.vk.settle();
                             self.vk.free_recorder(rec_e);
                             self.vk.free_recorder(rec_p);
-                            self.chain_sem = self.vk.new_semaphore()?;
                             return Err(err);
                         }
                     };
+                    // Record the following layer's prefix while the pair's GPU work runs.
+                    let next_pre = if il + 2 < hp.n_layer
+                        && self.prefix_recording_can_overlap(il + 1, il + 2)
+                    {
+                        match self.record_prefix(il + 2, &hp, pos, ple_emb.as_deref()) {
+                            Ok(r) => Some(HeldRecorder::new(&self.vk, r)),
+                            Err(err) => {
+                                let _ = self.vk.wait(pending_p);
+                                self.vk.free_recorder(rec_e);
+                                self.vk.free_recorder(rec_p);
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let waited_p = self.vk.wait(pending_p);
-                    self.vk.free_recorder(rec_p);
                     self.vk.free_recorder(rec_e);
+                    self.vk.free_recorder(rec_p);
                     waited_p?;
                     route_raw = self.sc.route_ids.read(0, hp.n_expert_used * 4)?;
+                    pre_prefix = next_pre;
                 } else {
+                    drop(pre_prefix.take());
                     last = Some(rec_e);
                 }
             }
@@ -5507,6 +5552,36 @@ impl<'a> Qwen4Vk<'a> {
             self.prev.clear();
         }
         Ok((logits, residual))
+    }
+
+    /// Records layer `il`'s decode prefix into a fresh finished command buffer (starting with the barrier that
+    /// publishes the previous expert submission). Used to record the next layer's prefix while the current one runs.
+    fn record_prefix(
+        &self,
+        il: usize,
+        hp: &Hp4,
+        pos: u32,
+        ple_emb: Option<&[f32]>,
+    ) -> Result<Recorder, VkError> {
+        let mut rec = self.vk.record()?;
+        self.vk.barrier(&mut rec);
+        if let Err(e) = self.layer_prefix(&mut rec, il, hp, pos, ple_emb) {
+            self.vk.free_recorder(rec);
+            return Err(e);
+        }
+        if let Err(e) = self.vk.finish(&rec) {
+            self.vk.free_recorder(rec);
+            return Err(e);
+        }
+        Ok(rec)
+    }
+
+    /// Whether the prefix of layer `next` can be recorded while the prefix of `in_flight` still executes: both may
+    /// write the shared QSA key RoPE host buffer when recording, which a running prefix reads only if it has QSA.
+    fn prefix_recording_can_overlap(&self, in_flight: usize, next: usize) -> bool {
+        let uses_qsa =
+            |li: usize| matches!(&self.w.layers[li].mixer, MixerW::Attn { qsa: Some(_), .. });
+        !(uses_qsa(in_flight) && uses_qsa(next))
     }
 
     fn layer_prefix(
@@ -8257,28 +8332,67 @@ impl<'a> Qwen4Vk<'a> {
         push.extend_from_slice(&0f32.to_bits().to_le_bytes());
         push.extend_from_slice(&inv.to_le_bytes());
         let up_ref = up.as_ref();
+        let flag = if transform_inject {
+            1.0f32.to_bits()
+        } else {
+            0u32
+        };
+        let fuse_up_gate = self.cpu.hp.n_embd >= 1024
+            && rank == 256
+            && hc == 4
+            && e.is_multiple_of(32)
+            && up_ref.kind == WKind::Q8_0
+            && up_ref.cols == rank
+            && up_ref.rows == hc * e
+            && up_ref.rows > 512
+            && q8_target.is_some();
         if self.cpu.hp.n_embd >= 1024 && rank == 256 && up_ref.kind == WKind::Q8_0 {
-            run(
-                &self.vk,
-                rec,
-                &self.pipes.hc_silu_q8,
-                &[
-                    Bind::all(&self.sc.lo),
-                    Bind::all(&self.sc.act_q),
-                    Bind::all(&self.sc.act_d),
-                ],
-                &push,
-                [1, 1, 1],
-            )?;
-            self.mv_ref_preq(
-                rec,
-                &up_ref,
-                Bind::all(&self.sc.hcgate),
-                &self.sc.act_q,
-                &self.sc.act_d,
-                ActFmt::Q8_0,
-                true,
-            )?;
+            if fuse_up_gate && let Some((q_buf, d_buf)) = q8_target {
+                let inj_buf = inject.map(|(_, dst)| dst).unwrap_or(&self.sc.zero);
+                let mut up_push = Vec::with_capacity(16);
+                for w in [e as u32, inv.to_bits(), flag, 0u32] {
+                    up_push.extend_from_slice(&w.to_le_bytes());
+                }
+                let w = Bind::range(up_ref.buffer, up_ref.offset, up_ref.len);
+                run(
+                    &self.vk,
+                    rec,
+                    &self.pipes.matvec_q8_0_up_gate,
+                    &[
+                        w,
+                        Bind::all(&self.sc.lo),
+                        Bind::all(&self.sc.xn),
+                        Bind::all(&self.sc.cur),
+                        Bind::all(q_buf),
+                        Bind::all(d_buf),
+                        Bind::all(inj_buf),
+                    ],
+                    &up_push,
+                    [(e as u32 / 32).max(1), 1, 1],
+                )?;
+            } else {
+                run(
+                    &self.vk,
+                    rec,
+                    &self.pipes.hc_silu_q8,
+                    &[
+                        Bind::all(&self.sc.lo),
+                        Bind::all(&self.sc.act_q),
+                        Bind::all(&self.sc.act_d),
+                    ],
+                    &push,
+                    [1, 1, 1],
+                )?;
+                self.mv_ref_preq(
+                    rec,
+                    &up_ref,
+                    Bind::all(&self.sc.hcgate),
+                    &self.sc.act_q,
+                    &self.sc.act_d,
+                    ActFmt::Q8_0,
+                    true,
+                )?;
+            }
         } else {
             run(
                 &self.vk,
@@ -8290,48 +8404,45 @@ impl<'a> Qwen4Vk<'a> {
             )?;
             self.mv(rec, up, &self.sc.lo, Bind::all(&self.sc.hcgate))?;
         }
-        let mut push = Vec::new();
-        push.extend_from_slice(&(he as u32).to_le_bytes());
-        push.extend_from_slice(&(e as u32).to_le_bytes());
-        let flag = if transform_inject {
-            1.0f32.to_bits()
-        } else {
-            0u32
-        };
-        push.extend_from_slice(&flag.to_le_bytes());
-        push.extend_from_slice(&inv.to_le_bytes());
-        if let Some((q_buf, d_buf)) = q8_target
-            && self.cpu.hp.n_embd >= 1024
-        {
-            let inj_buf = inject.map(|(_, dst)| dst).unwrap_or(&self.sc.zero);
-            run(
-                &self.vk,
-                rec,
-                &self.pipes.hc_gate_q8,
-                &[
-                    Bind::all(&self.sc.xn),
-                    Bind::all(&self.sc.hcgate),
-                    Bind::all(&self.sc.cur),
-                    Bind::all(q_buf),
-                    Bind::all(d_buf),
-                    Bind::all(inj_buf),
-                ],
-                &push,
-                [(e as u32).div_ceil(64).max(1), 1, 1],
-            )?;
-        } else {
-            run(
-                &self.vk,
-                rec,
-                &self.pipes.hc_gate,
-                &[
-                    Bind::all(&self.sc.xn),
-                    Bind::all(&self.sc.hcgate),
-                    Bind::all(&self.sc.cur),
-                ],
-                &push,
-                [(e as u32).div_ceil(64).max(1), 1, 1],
-            )?;
+        if !fuse_up_gate {
+            let mut push = Vec::new();
+            push.extend_from_slice(&(he as u32).to_le_bytes());
+            push.extend_from_slice(&(e as u32).to_le_bytes());
+            push.extend_from_slice(&flag.to_le_bytes());
+            push.extend_from_slice(&inv.to_le_bytes());
+            if let Some((q_buf, d_buf)) = q8_target
+                && self.cpu.hp.n_embd >= 1024
+            {
+                let inj_buf = inject.map(|(_, dst)| dst).unwrap_or(&self.sc.zero);
+                run(
+                    &self.vk,
+                    rec,
+                    &self.pipes.hc_gate_q8,
+                    &[
+                        Bind::all(&self.sc.xn),
+                        Bind::all(&self.sc.hcgate),
+                        Bind::all(&self.sc.cur),
+                        Bind::all(q_buf),
+                        Bind::all(d_buf),
+                        Bind::all(inj_buf),
+                    ],
+                    &push,
+                    [(e as u32).div_ceil(64).max(1), 1, 1],
+                )?;
+            } else {
+                run(
+                    &self.vk,
+                    rec,
+                    &self.pipes.hc_gate,
+                    &[
+                        Bind::all(&self.sc.xn),
+                        Bind::all(&self.sc.hcgate),
+                        Bind::all(&self.sc.cur),
+                    ],
+                    &push,
+                    [(e as u32).div_ceil(64).max(1), 1, 1],
+                )?;
+            }
         }
         if !early_inject && let Some((inj, dst)) = inject {
             let ir = inj.as_ref();

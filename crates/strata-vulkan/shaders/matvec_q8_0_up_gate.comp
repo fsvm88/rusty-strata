@@ -1,0 +1,178 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+// Fused HC bottleneck SiLU + Q8_0 quantisation, up-projection and HC gate + Q8_0 quantisation for the production
+// (E=2048, HC=4, rank=256) decode path: 64 workgroups of 1024 threads, one per 32-column block of the output. Each
+// workgroup first quantises the rank-256 bottleneck activation from `lo` into shared memory (the exact `hc_silu_q8`
+// arithmetic), computes its 128 up rows of the four hyper-connection streams with the coalesced Q8_0 matvec's lane
+// mapping and reduction order (bit-identical to `matvec_q8_0_coalesced`), applies the `hc_gate_q8` weighted sigmoid
+// combination (the same `GLSL.std.450` `exp` arithmetic), writes `cur`, and emits the Q8_0 block of the gate output
+// (and transforms the raw inject projection when the flag is set). Bindings W, lo, xn, cur, qa, da, inject; push
+// { e, inv, transform, pad }; grid [e / 32, 1, 1].
+
+layout(local_size_x = 1024) in;
+const uint BLOCKS = 8u;
+layout(push_constant) uniform Pc { uint e; float inv; uint transform; uint pad; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { int w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufLo { float lo[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufXn { float xn[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufCur { float cur[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufQa { uint qa[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer BufDa { float da[]; };
+layout(set = 0, binding = 6, std430) buffer BufInject { float inject[]; };
+shared float red[1024];
+shared float hcval[128];
+shared uint qa_sh[64];
+shared float da_sh[8];
+
+float round_even(float x) {
+    const float f = floor(x);
+    const float d = x - f;
+    if (d > 0.5) {
+        return f + 1.0;
+    } else if (d < 0.5) {
+        return f;
+    } else if ((int(f) & 1) == 0) {
+        return f;
+    }
+    return f + 1.0;
+}
+
+float f16_round(float v) {
+    const uint bits = floatBitsToUint(v);
+    const uint sign = bits & 0x80000000u;
+    const uint abs = bits & 0x7FFFFFFFu;
+    const int exp = int((abs >> 23u) & 0xFFu);
+    const uint man = abs & 0x007FFFFFu;
+    if (exp == 0xFF) {
+        if (man != 0u) {
+            return v;
+        }
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    const int e = exp - 127 + 15;
+    if (e >= 0x1F) {
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    if (e <= 0) {
+        if (e < -10) {
+            return uintBitsToFloat(sign);
+        }
+        const uint m = man | 0x00800000u;
+        const uint shift = uint(14 - e);
+        const uint half_ = m >> shift;
+        const uint rem = m & ((1u << shift) - 1u);
+        const uint halfway = 1u << (shift - 1u);
+        const bool up = rem > halfway || (rem == halfway && (half_ & 1u) == 1u);
+        const uint h = half_ + (up ? 1u : 0u);
+        const float val = float(h) * 5.9604645e-08;
+        return uintBitsToFloat(sign | floatBitsToUint(val));
+    }
+    const uint half_ = (uint(e) << 10u) | (man >> 13u);
+    const uint rem = man & 0x1FFFu;
+    const bool up = rem > 0x1000u || (rem == 0x1000u && (half_ & 1u) == 1u);
+    const uint h = half_ + (up ? 1u : 0u);
+    if (h >= 0x7C00u) {
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    const uint obits = (((h >> 10u) + 127u - 15u) << 23u) | ((h & 0x3FFu) << 13u);
+    return uintBitsToFloat(sign | obits);
+}
+
+void main() {
+    const uint tin = gl_LocalInvocationID.x;
+    if (pc.transform != 0u && gl_WorkGroupID.x == 0u && tin < 4u) {
+        const float z = inject[tin] * pc.inv;
+        inject[tin] = (1.0 / (1.0 + exp(-z))) * 2.0;
+    }
+    if (tin < 256u) {
+        const uint block = tin >> 5u;
+        const uint lane = tin & 31u;
+        const float v = lo[tin] * pc.inv;
+        const float sv = v / (1.0 + exp(-v));
+        float amax = abs(sv);
+        amax = max(amax, subgroupShuffleXor(amax, 16u));
+        amax = max(amax, subgroupShuffleXor(amax, 8u));
+        amax = max(amax, subgroupShuffleXor(amax, 4u));
+        amax = max(amax, subgroupShuffleXor(amax, 2u));
+        amax = max(amax, subgroupShuffleXor(amax, 1u));
+        const float scaleq = amax / 127.0;
+        const float invq = scaleq != 0.0 ? 1.0 / scaleq : 0.0;
+        const float qf = invq != 0.0 ? round_even(sv * invq) : 0.0;
+        const uint q = uint(int(clamp(qf, -127.0, 127.0))) & 0xFFu;
+        const uint qb = lane & ~3u;
+        const uint q1 = subgroupShuffle(q, qb + 1u);
+        const uint q2 = subgroupShuffle(q, qb + 2u);
+        const uint q3 = subgroupShuffle(q, qb + 3u);
+        if ((lane & 3u) == 0u) {
+            qa_sh[block * 8u + lane / 4u] = q | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+        }
+        if (lane == 0u) {
+            da_sh[block] = f16_round(scaleq);
+        }
+    }
+    barrier();
+    const uint row_local = tin >> 3u;
+    const uint l = tin & 7u;
+    const uint stream = row_local >> 5u;
+    const uint j = row_local & 31u;
+    const uint i0 = gl_WorkGroupID.x * 32u;
+    const uint i = i0 + j;
+    const uint r = stream * pc.e + i;
+    const uint sbase = r * BLOCKS * 9u;
+    const uint wbase = sbase + BLOCKS;
+    precise float a = 0.0;
+    [[unroll]] for (uint k = 0u; k < BLOCKS; ++k) {
+        precise float d = uintBitsToFloat(uint(w[sbase + k])) * da_sh[k];
+        const int s = dotPacked4x8EXT(w[wbase + k * 8u + l], int(qa_sh[k * 8u + l]));
+        a = fma(d, float(s), a);
+    }
+    red[tin] = a;
+    barrier();
+    if (l == 0u) {
+        const uint o = row_local * 8u;
+        precise float s04 = red[o] + red[o + 4u];
+        precise float s26 = red[o + 2u] + red[o + 6u];
+        precise float s15 = red[o + 1u] + red[o + 5u];
+        precise float s37 = red[o + 3u] + red[o + 7u];
+        precise float even = s04 + s26;
+        precise float odd = s15 + s37;
+        hcval[row_local] = even + odd;
+    }
+    barrier();
+    if (tin < 32u) {
+        const uint col = i0 + tin;
+        float acc = xn[col] * (1.0 / (1.0 + exp(-hcval[tin])));
+        for (uint c = 1u; c < 4u; ++c) {
+            const uint k = c * pc.e + col;
+            acc += xn[k] * (1.0 / (1.0 + exp(-hcval[c * 32u + tin])));
+        }
+        const float v = acc * pc.inv;
+        cur[col] = v;
+        const uint block = gl_WorkGroupID.x;
+        float amax = abs(v);
+        amax = max(amax, subgroupShuffleXor(amax, 16u));
+        amax = max(amax, subgroupShuffleXor(amax, 8u));
+        amax = max(amax, subgroupShuffleXor(amax, 4u));
+        amax = max(amax, subgroupShuffleXor(amax, 2u));
+        amax = max(amax, subgroupShuffleXor(amax, 1u));
+        const float scaleq = amax / 127.0;
+        const float d = f16_round(scaleq);
+        const float invq = scaleq != 0.0 ? 1.0 / scaleq : 0.0;
+        const float qf = invq != 0.0 ? round_even(v * invq) : 0.0;
+        const uint q = uint(int(clamp(qf, -127.0, 127.0))) & 0xFFu;
+        const uint qb = tin & ~3u;
+        const uint q1 = subgroupShuffle(q, qb + 1u);
+        const uint q2 = subgroupShuffle(q, qb + 2u);
+        const uint q3 = subgroupShuffle(q, qb + 3u);
+        if ((tin & 3u) == 0u) {
+            qa[block * 8u + tin / 4u] = q | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+        }
+        if (tin == 0u) {
+            da[block] = d;
+        }
+    }
+}

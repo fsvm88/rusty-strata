@@ -311,6 +311,24 @@ below was written before the port; the current state is in this block and in `vu
     warp-shuffle reductions for the slot/f32 matvecs (slower/neutral on this GPU). Full `scripts/ci.sh` green after
     this pass: **514 s: 2,813 default tests passed (194 skipped), 1,051 device tests passed (8 skipped), 760/780
     requirements**.
+  - **Decode pair submission and fused HC SiLU+up+gate, 2026-12-29:** `Vulkan::start_pair` submits two finished
+    command buffers in order in one queue submission with one fence (tested by
+    `tests/recorder.rs::a_pair_submission_orders_buffers_and_refuses_an_invalid_second`: the second recorder observes
+    the first's output after its initial barrier, and a bad second recorder refuses the pair without running the
+    first); Qwen4's partial-cache decode now submits `[experts, next prefix]` through `start_pair` instead of the
+    `chain_sem` semaphore (removed), recording the following layer's prefix during the wait where QSA key tables do
+    not conflict, with a drop guard freeing a pre-recorded prefix on error paths. New GLSL `matvec_q8_0_up_gate.comp`
+    fuses the rank-256 HC bottleneck SiLU+Q8_0 quantisation (in shared memory per workgroup), the coalesced Q8_0 up
+    matvec, the `hc_gate_q8` weighted sigmoid combination (plain GLSL `exp`, matching rust-gpu's
+    `GLSL.std.450 Exp`), the gate Q8_0 quantisation and the inject projection transform; bit-exact against
+    `hc_silu_q8` + `matvec_q8_0_coalesced` + `hc_gate_q8` across random, zero, negative and near-zero activation
+    cases (`tests/qwen4_decode_fusions.rs::up_gate_matvec_matches_silu_up_then_hc_gate_q8`). 5-token parity values
+    are bit-identical (top-1 5/5, rel 2.213e-2, 8.357e-2, 4.450e-2, 4.653e-2, 4.921e-2). Steady 300-token decode
+    (ctx 512, f32 KV, `q5xl-profile.bin`, 3x): **13.6 ms/token (73.30-73.33 tok/s) at 9,216 MiB** (from 14.1-14.2 /
+    70.3-70.8) and **13.8 ms/token (72.55-72.71 tok/s) at 8,192 MiB** (from 14.4 / 69.3-69.5); hits/misses unchanged
+    (308.6/11.4 and 306.8/13.2). Pair submission alone measured 14.0 ms (71.4-71.7 tok/s) at 9,216 MiB before the
+    fused kernel. Full `scripts/ci.sh` pending after this change (scoped qwen4/recorder/matvec tests and both clippy
+    policies green).
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
@@ -361,9 +379,11 @@ below was written before the port; the current state is in this block and in `vu
   HIP's 1,740-1,768, after the 2026-12-29 prompt pass; 2,060 tokens 1,347 tok/s; the 64k run was not repeated after
   that pass), while **decode** is still below HIP: the steady 300-token workload (ctx 512, 8,192 MiB cache, f32 KV)
   improved from 46.2-47.6 tok/s to 55.1-55.3 tok/s (17.3 ms at a 9,216 MiB budget, 57.6-57.7 tok/s) in the
-  2026-12-29 decode pass, and after the 2026-12-29 decode overlap pass to **67.6-68.1 tok/s at 8,192 MiB** and
-  **69.0-69.4 tok/s at 9,216 MiB** (14.4-14.5 ms), level with HIP's ~69.5 server figure but still behind the
-  81.9-86 tok/s parity harness (~11.6-12.2 ms). The HIP diff above lists the
+  2026-12-29 decode pass, and after the 2026-12-29 decode overlap pass (14.4-14.5 ms at 9,216) and producer
+  fusions to **70.3-70.8 tok/s at 9,216 MiB** and **69.3-69.5 tok/s at 8,192 MiB** (14.1-14.2 / 14.4 ms), above
+  HIP's ~69.5 server figure but still behind the 81.9-86 tok/s parity harness (~11.6-12.2 ms); after the 2026-12-29
+  pair-submission and fused HC SiLU+up+gate pass it is **73.3 tok/s at 9,216 MiB (13.6 ms)** and **72.6 tok/s at
+  8,192 MiB (13.8 ms)**. The HIP diff above lists the
   open mechanisms: per-layer id readback and HIP-style next-layer staging prefetch (the current chunk overlap hides the
   staging of a mixed-resident layer behind its phase-0 compute; a side queue or next-layer prefetch is still absent),
   Q8_1 mmvq/Q6_K wave/row16, fused HC/shared epilogues and pair/triple launches, and the unoverlapped CPU pool (slower

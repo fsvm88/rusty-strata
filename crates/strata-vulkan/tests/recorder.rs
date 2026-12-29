@@ -340,6 +340,104 @@ fn the_first_copy_refusal_survives_finish_and_start() {
     assert_ne!(first, second, "the two cases need distinct refusals");
 }
 
+// a pair submission runs its command buffers in order, with the second's barrier publishing the first's writes,
+// and a refused second recorder prevents the first from being submitted
+#[test]
+fn a_pair_submission_orders_buffers_and_refuses_an_invalid_second() {
+    let Ok(vk) = Vulkan::new() else {
+        eprintln!("SKIP: no Vulkan device");
+        return;
+    };
+    let Some(spv) = shader("add") else {
+        eprintln!("SKIP: no glslc at build time");
+        return;
+    };
+    let pipe = vk.pipeline(spv, 3, 4, None).expect("pipeline");
+    let n = 64usize;
+    let floats = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let a: Vec<f32> = (0..n).map(|i| i as f32).collect();
+    let b: Vec<f32> = (0..n).map(|i| (i * 3) as f32).collect();
+    let d: Vec<f32> = (0..n).map(|i| 0.5 * i as f32).collect();
+    let ba = vk.buffer((n * 4) as u64).expect("a");
+    let bb = vk.buffer((n * 4) as u64).expect("b");
+    let bd = vk.buffer((n * 4) as u64).expect("d");
+    let bc = vk.buffer((n * 4) as u64).expect("c");
+    let bo = vk.buffer((n * 4) as u64).expect("o");
+    vk.upload(&ba, &floats(&a)).expect("upload a");
+    vk.upload(&bb, &floats(&b)).expect("upload b");
+    vk.upload(&bd, &floats(&d)).expect("upload d");
+    let push = (n as u32).to_le_bytes();
+    let mut rec1 = vk.record().expect("rec1");
+    vk.dispatch(
+        &mut rec1,
+        &pipe,
+        &[Bind::all(&ba), Bind::all(&bb), Bind::all(&bc)],
+        &push,
+        [1, 1, 1],
+    )
+    .expect("dispatch 1");
+    vk.finish(&rec1).expect("finish 1");
+    let mut rec2 = vk.record().expect("rec2");
+    vk.barrier(&mut rec2);
+    vk.dispatch(
+        &mut rec2,
+        &pipe,
+        &[Bind::all(&bc), Bind::all(&bd), Bind::all(&bo)],
+        &push,
+        [1, 1, 1],
+    )
+    .expect("dispatch 2");
+    vk.finish(&rec2).expect("finish 2");
+    let pending = vk.start_pair(&rec1, &rec2).expect("pair");
+    vk.wait(pending).expect("wait");
+    vk.free_recorder(rec1);
+    vk.free_recorder(rec2);
+    let out = vk.download(&bo, (n * 4) as u64).expect("download");
+    let got: Vec<f32> = out
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    let want: Vec<f32> = (0..n).map(|i| a[i] + b[i] + d[i]).collect();
+    assert_eq!(got, want, "second buffer saw the first buffer's output");
+
+    let mut hin = vk.host_buffer_mapped(16).expect("host in");
+    let mut hout = vk.host_buffer_mapped(16).expect("host out");
+    hin.write(0, &[1u8; 16]).expect("write in");
+    hout.write(0, &[0u8; 16]).expect("write out");
+    let mut good = vk.record().expect("good");
+    vk.copy_range(
+        &mut good,
+        Bind::all(hin.buffer()),
+        Bind::all(hout.buffer()),
+        16,
+    );
+    vk.finish(&good).expect("finish good");
+    let mut bad = vk.record().expect("bad");
+    vk.copy_range(&mut bad, Bind::range(&ba, 1, 4), Bind::all(&bb), 4);
+    assert!(vk.finish(&bad).is_err(), "invalid copy finished");
+    let r = vk.start_pair(&good, &bad);
+    let refused = r.is_err();
+    if let Ok(pending) = r {
+        vk.wait(pending).expect("wait refused pair");
+    }
+    vk.free_recorder(good);
+    vk.free_recorder(bad);
+    assert!(refused, "an invalid second recorder was submitted");
+    assert_eq!(
+        hout.read(0, 16).expect("read out"),
+        [0u8; 16],
+        "the first buffer ran despite the invalid second recorder"
+    );
+    vk.free_host_buffer(hin);
+    vk.free_host_buffer(hout);
+    for b in [ba, bb, bd, bc, bo] {
+        vk.free_buffer(b);
+    }
+    vk.free_pipeline(pipe);
+}
+
 // covers S27-R021: the offload writes its inputs and reads its outputs through these
 #[test]
 fn a_host_buffer_refuses_ranges_outside_it() {

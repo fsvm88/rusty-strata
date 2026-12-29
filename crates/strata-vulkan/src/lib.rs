@@ -1914,6 +1914,22 @@ impl Vulkan {
         .map_err(|e| vk_err("queue_submit", e))
     }
 
+    /// Submits two finished command buffers as one queue submission in order, without waiting, with a fence the
+    /// caller waits for through [`Vulkan::wait`]. The first buffer's writes are made visible to the second by the
+    /// latter's barrier; an error in either recorder is returned before anything is submitted.
+    ///
+    /// # Errors
+    /// [`VkError`] when either recorder holds an error, a fence cannot be created, or the submission fails.
+    pub fn start_pair(&self, first: &Recorder, second: &Recorder) -> Result<Pending, VkError> {
+        if let Some(e) = &first.error {
+            return Err(VkError::new(e.clone()));
+        }
+        if let Some(e) = &second.error {
+            return Err(VkError::new(e.clone()));
+        }
+        self.submit_buffers(&[first.cb, second.cb], None, None)
+    }
+
     /// [`Vulkan::start`] with an optional semaphore wait before and signal after the submission: the queue orders the
     /// waited submission before this one and makes its writes visible.
     ///
@@ -1928,11 +1944,21 @@ impl Vulkan {
         if let Some(e) = &rec.error {
             return Err(VkError::new(e.clone()));
         }
-        let cbs = [rec.cb];
+        self.submit_buffers(&[rec.cb], wait, signal)
+    }
+
+    /// Submits complete command buffers in order with an optional semaphore wait and signal, returning a fence-backed
+    /// [`Pending`] the caller must wait for.
+    fn submit_buffers(
+        &self,
+        cbs: &[vk::CommandBuffer],
+        wait: Option<&Semaphore>,
+        signal: Option<&Semaphore>,
+    ) -> Result<Pending, VkError> {
         let wait_sem = wait.map(|w| [w.raw]);
         let wait_stage = wait.map(|_| [vk::PipelineStageFlags::COMPUTE_SHADER]);
         let signal_sem = signal.map(|s| [s.raw]);
-        let mut submit = vk::SubmitInfo::default().command_buffers(&cbs);
+        let mut submit = vk::SubmitInfo::default().command_buffers(cbs);
         if let (Some(sem), Some(stages)) = (&wait_sem, &wait_stage) {
             submit = submit.wait_semaphores(sem).wait_dst_stage_mask(stages);
         }
@@ -1940,7 +1966,8 @@ impl Vulkan {
             submit = submit.signal_semaphores(sem);
         }
         let submit = [submit];
-        // SAFETY: the command buffer is complete and the queue belongs to this device; `wait` ends the use of the fence.
+        // SAFETY: every command buffer is complete, live for the submission and waited for before being freed; the
+        // queue belongs to this device and `wait` ends the fence's use.
         unsafe {
             let fence = match self.fence_pool.borrow_mut().pop() {
                 Some(f) => {
