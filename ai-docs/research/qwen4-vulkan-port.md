@@ -223,6 +223,26 @@ below was written before the port; the current state is in this block and in `vu
     pre-conversion above is kept). The synthetic fixtures keep the exact kernels. Full `scripts/ci.sh` green after this
     pass: **512 s: 2,806 default tests passed (194 skipped) + 1,051 device tests passed (8 skipped), 760/780
     requirements** (fixed two clippy lints in the new code on the way).
+  - **Decode speed pass, 2026-12-29:** a steady 300-token decode workload (tokens 10..309, ctx 512, 8,192 MiB expert
+    cache, f32 KV, `q5xl-profile.bin`, 300 tokens about 10 s with the open, repeated 3x) read **21.0-21.6 ms/token
+    (46.2-47.6 tok/s)**, 301.1 hits / 18.9 misses per token (42 MiB staged), against the earlier 10-token cold figure of
+    26.1 ms. After this pass it reads **18.1 ms/token (55.1-55.3 tok/s)** at 8,192 MiB and **17.3-17.4 ms (57.6-57.7
+    tok/s)** with the cache budget at 9,216 MiB (device 13,105,555,264 bytes under the cap; 307.1 hits / 12.9 misses).
+    Kernel changes: vectorised dense GQA decode attention `attention_decode_fast` (coalesced warp-per-cell QK, shared
+    value-part reduction; `attention_decode` 0.90 -> 0.16 ms/token), warp-shuffle `route_fast` (0.84 -> 0.35-0.37),
+    fast inline Q8_0 activation quantisation in `mv_ref`, `hc_norm_fast` and fused `hc_norm_q8` (norm + Q8_0 for the
+    HC down/inject; ~0.8 + 0.4 quant -> 0.57 ms), `hc_silu_q8` and `silu_mul_q8` producer+quant fusions, two-workgroup
+    `gdn_decode_fast` (0.51 -> 0.35), aligned per-row Q8_0 weight layout across `prep_rows`/`offload.rs` and the dense
+    matvec/GEMM shaders, aligned K-quant block loads (`k4_scale_min`/`q4`/`q5` item reads as words), and AHEAD 8 in
+    `matvec_q8_0_coalesced`. The 8k prompt is unchanged after the layout (4.54 s = 1,805 tok/s); 64-token warm prefill
+    295 ms and rel 1.311e-1 top-1 10248 unchanged; 5-token decode top-1 5/5 (rel 2.2e-2..8.4e-2 after the
+    approximate decode attention/router/norm kernels; token 1 is 8.36e-2 of the 1e-1 check). Tried and reverted:
+    coalesced warp-reduced split-K Q8_0 (top-1 drift on the 5-token check: rel 1.013e-1; the original reduction order
+    was restored), shared-staged coalesced split-K (slightly slower, 18.5 vs 18.0 ms), `matvec_f32_fast` (slower than
+    `matvec_f32_t` in isolation), and a fused GLSL `moe_combine_hc` (exp rounding changed token 0 top-1; reverted).
+    Decode remains below HIP's ~69.5 tok/s server / 81.9-86 parity harness; the remaining gap is the dense Q8_0
+    circulation (coalesced ~4.5 ms, split-K ~2.1 ms), slot experts (~2.9 ms), per-layer host recording/staging
+    (~2 ms), PLE f32 matvec (~0.8) and small-kernel launch floors. The synthetic fixtures keep the exact kernels.
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
@@ -271,8 +291,9 @@ below was written before the port; the current state is in this block and in `vu
   2,960 MiB, peak device bytes 12,637,865,792 (12.64 GB, under the 13.5 GB cap), finite logits.
 - **Open before item 1 can close (honest list):** prefill is at HIP parity on the 8k prompt (1,805-1,814 tok/s against
   HIP's 1,740-1,768, after the 2026-12-29 prompt pass; 2,060 tokens 1,347 tok/s; the 64k run was not repeated after
-  that pass), while **decode** is still below HIP (about 38 tok/s at 8 GiB on 10 tokens against 83-86 in the parity
-  harness; the 2026-12-29 changes touched prefill kernels only, so decode is unchanged). The HIP diff above lists the
+  that pass), while **decode** is still below HIP: the steady 300-token workload (ctx 512, 8,192 MiB cache, f32 KV)
+  improved from 46.2-47.6 tok/s to **55.1-55.3 tok/s** (17.3 ms at a 9,216 MiB budget, 57.6-57.7 tok/s) in the
+  2026-12-29 decode pass, against HIP's ~69.5 server / 81.9-86 parity-harness figures. The HIP diff above lists the
   open mechanisms: per-layer id readback and HIP-style next-layer staging prefetch (the current chunk overlap hides the
   staging of a mixed-resident layer behind its phase-0 compute; a side queue or next-layer prefetch is still absent),
   Q8_1 mmvq/Q6_K wave/row16, fused HC/shared epilogues and pair/triple launches, and the unoverlapped CPU pool (slower
