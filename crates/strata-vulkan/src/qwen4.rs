@@ -1674,7 +1674,7 @@ impl<'a> Qwen4Vk<'a> {
         let pipes = Box::new(Pipes {
             matvec: glsl(&vk, "matvec_f32_t", 3, 12, None)?,
             matvec_q8_0: glsl(&vk, "matvec_q8_0_exact", 4, 8, None)?,
-            matvec_q8_0_split: glsl(&vk, "matvec_q8_0_splitk", 4, 8, None)?,
+            matvec_q8_0_split: glsl(&vk, "matvec_q8_0_splitk", 4, 8, Some(32))?,
             matvec_q8_0_coalesced: glsl(&vk, "matvec_q8_0_coalesced", 4, 8, None)?,
             kquant: glsl(&vk, "kquant_matvec", 5, 16, None)?,
             kquant_t: glsl(&vk, "kquant_matvec_t", 5, 16, None)?,
@@ -6143,6 +6143,11 @@ impl<'a> Qwen4Vk<'a> {
             }
             WKind::Q8_0 => {
                 let nb = m.cols / 32;
+                let (quant_pipe, per_wg) = if self.cpu.hp.n_embd >= 1024 {
+                    (&self.pipes.quant_q8_0_fast, 8usize)
+                } else {
+                    (&self.pipes.quant_q8_0, 1)
+                };
                 let mut push = Vec::new();
                 for w in [nb as u32, 0, 0, 0] {
                     push.extend_from_slice(&w.to_le_bytes());
@@ -6150,14 +6155,14 @@ impl<'a> Qwen4Vk<'a> {
                 run(
                     &self.vk,
                     rec,
-                    &self.pipes.quant_q8_0,
+                    quant_pipe,
                     &[
                         Bind::all(x),
                         Bind::all(&self.sc.act_q),
                         Bind::all(&self.sc.act_d),
                     ],
                     &push,
-                    [nb as u32, 1, 1],
+                    [(nb as u32).div_ceil(per_wg as u32), 1, 1],
                 )?;
                 let mut push = Vec::new();
                 push.extend_from_slice(&(m.rows as u32).to_le_bytes());
@@ -6198,10 +6203,12 @@ impl<'a> Qwen4Vk<'a> {
                 for w in [nb as u32, 0, 0, 0] {
                     push.extend_from_slice(&w.to_le_bytes());
                 }
-                let quant_pipe = if kind == 4 {
-                    &self.pipes.quant_q8_0
+                let (quant_pipe, per_wg) = if kind == 4 && self.cpu.hp.n_embd >= 1024 {
+                    (&self.pipes.quant_q8_0_fast, 8usize)
+                } else if kind == 4 {
+                    (&self.pipes.quant_q8_0, 1)
                 } else {
-                    &self.pipes.quant_q8_k
+                    (&self.pipes.quant_q8_k, 1)
                 };
                 run(
                     &self.vk,
@@ -6213,7 +6220,7 @@ impl<'a> Qwen4Vk<'a> {
                         Bind::all(&self.sc.act_d),
                     ],
                     &push,
-                    [nb as u32, 1, 1],
+                    [(nb as u32).div_ceil(per_wg as u32), 1, 1],
                 )?;
                 let mut push = Vec::new();
                 push.extend_from_slice(&(m.rows as u32).to_le_bytes());

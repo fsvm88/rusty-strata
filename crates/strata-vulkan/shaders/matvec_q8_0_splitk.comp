@@ -2,17 +2,21 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
-// y[t][r] = W[r] . x[t] for Q8_0 weights on small-row, long-column matrices: one 256-thread workgroup per output row
-// spreads the row's blocks over threads instead of walking them on one thread, then reduces the eight per-block
-// accumulators in a workgroup tree. Grid [rows, n, 1]. Same 9-word repacked blocks as `matvec_q8_0_exact`; the block
-// summation order differs (split-K), so this is used only where the Qwen4 path does not need the CPU's exact order.
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+// y[t][r] = W[r] . x[t] for Q8_0 weights on small-row, long-column matrices: one 256-thread workgroup per output row.
+// Eight warps split the row's blocks (each warp takes four blocks at a time, eight lanes covering the eight int8 words
+// of a block, so the weight loads are coalesced), reduce each warp with a butterfly shuffle, and sum the eight warp
+// partials once in shared memory — one barrier instead of the old eight-barrier workgroup tree on strided word loads.
+// Grid [rows, n, 1]. Same 9-word repacked blocks as `matvec_q8_0_exact`; the block summation order differs (split-K),
+// so this is used only where the Qwen4 path does not need the CPU's exact order.
 layout(local_size_x = 256) in;
 layout(push_constant) uniform Pc { uint rows; uint nb; } pc;
 layout(set = 0, binding = 0, std430) readonly buffer BufW { int w[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufQ { int xq[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufD { float xd[]; };
 layout(set = 0, binding = 3, std430) writeonly buffer BufY { float y[]; };
-shared float red[8u * 256u];
+shared float wsum[8];
 
 void main() {
     const uint t = gl_LocalInvocationID.x;
@@ -21,39 +25,37 @@ void main() {
     if (r >= pc.rows) {
         return;
     }
+    const uint warp = t >> 5u;
+    const uint lane = t & 31u;
+    const uint slot = lane >> 3u;
+    const uint word = lane & 7u;
     const uint first = tok * pc.nb;
-    precise float a[8];
-    [[unroll]] for (uint l = 0u; l < 8u; ++l) {
-        a[l] = 0.0;
-    }
-    for (uint b = t; b < pc.nb; b += 256u) {
-        const uint at = (r * pc.nb + b) * 9u;
-        precise float d = uintBitsToFloat(uint(w[at])) * xd[first + b];
-        [[unroll]] for (uint l = 0u; l < 8u; ++l) {
-            const int s = dotPacked4x8EXT(w[at + 1u + l], xq[(first + b) * 8u + l]);
-            a[l] = fma(d, float(s), a[l]);
+    precise float a = 0.0;
+    for (uint b0 = warp * 4u; b0 < pc.nb; b0 += 32u) {
+        const uint b = b0 + slot;
+        if (b < pc.nb) {
+            const uint at = (r * pc.nb + b) * 9u;
+            const float d = uintBitsToFloat(uint(w[at])) * xd[first + b];
+            const int s = dotPacked4x8EXT(w[at + 1u + word], xq[(first + b) * 8u + word]);
+            a = fma(d, float(s), a);
         }
     }
-    [[unroll]] for (uint l = 0u; l < 8u; ++l) {
-        red[l * 256u + t] = a[l];
+    a += subgroupShuffleXor(a, 16u);
+    a += subgroupShuffleXor(a, 8u);
+    a += subgroupShuffleXor(a, 4u);
+    a += subgroupShuffleXor(a, 2u);
+    a += subgroupShuffleXor(a, 1u);
+    if (lane == 0u) {
+        wsum[warp] = a;
     }
     barrier();
-    for (uint h = 128u; h > 0u; h >>= 1u) {
-        if (t < h) {
-            [[unroll]] for (uint l = 0u; l < 8u; ++l) {
-                red[l * 256u + t] = red[l * 256u + t] + red[l * 256u + t + h];
-            }
-        }
-        barrier();
-    }
     if (t == 0u) {
-        precise float s04 = red[0u * 256u] + red[4u * 256u];
-        precise float s26 = red[2u * 256u] + red[6u * 256u];
-        precise float s15 = red[1u * 256u] + red[5u * 256u];
-        precise float s37 = red[3u * 256u] + red[7u * 256u];
-        precise float even = s04 + s26;
-        precise float odd = s15 + s37;
-        precise float sum = even + odd;
-        y[tok * pc.rows + r] = sum;
+        precise float s01 = wsum[0] + wsum[1];
+        precise float s23 = wsum[2] + wsum[3];
+        precise float s45 = wsum[4] + wsum[5];
+        precise float s67 = wsum[6] + wsum[7];
+        precise float even = s01 + s23;
+        precise float odd = s45 + s67;
+        y[tok * pc.rows + r] = even + odd;
     }
 }
