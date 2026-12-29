@@ -847,6 +847,7 @@ struct Pipes {
     delta_conv_hist: Pipeline,
     delta_gates: Pipeline,
     gdn: Pipeline,
+    gdn_decode_fast: Pipeline,
     gdn_norm_rows: Pipeline,
     gdn_chunk: Pipeline,
     delta_head_gate: Pipeline,
@@ -1728,6 +1729,7 @@ impl<'a> Qwen4Vk<'a> {
             delta_conv_hist: glsl(&vk, "delta_conv_hist", 2, 16, None)?,
             delta_gates: glsl(&vk, "delta_gates", 5, 8, None)?,
             gdn: glsl(&vk, "gdn", 5, 20, None)?,
+            gdn_decode_fast: glsl(&vk, "gdn_decode_fast", 5, 20, Some(32))?,
             gdn_norm_rows: glsl(&vk, "gdn_norm_rows", 2, 16, None)?,
             gdn_chunk: glsl(&vk, "gdn_chunk", 5, 20, None)?,
             delta_head_gate: glsl(&vk, "delta_head_gate", 4, 8, None)?,
@@ -5490,10 +5492,20 @@ impl<'a> Qwen4Vk<'a> {
                 push.extend_from_slice(&1u32.to_le_bytes());
                 push.extend_from_slice(&eps.to_bits().to_le_bytes());
                 push.extend_from_slice(&0u32.to_le_bytes());
+                let gdn_pipe = if self.cpu.hp.n_embd >= 1024 && nv > 0 {
+                    &self.pipes.gdn_decode_fast
+                } else {
+                    &self.pipes.gdn
+                };
+                let gdn_grid = if self.cpu.hp.n_embd >= 1024 && nv > 0 {
+                    nv as u32 * 2
+                } else {
+                    nv as u32
+                };
                 run(
                     &self.vk,
                     rec,
-                    &self.pipes.gdn,
+                    gdn_pipe,
                     &[
                         Bind::all(state),
                         Bind::all(&self.sc.conv_out),
@@ -5502,7 +5514,7 @@ impl<'a> Qwen4Vk<'a> {
                         Bind::all(&self.sc.zero),
                     ],
                     &push,
-                    [nv as u32, 1, 1],
+                    [gdn_grid, 1, 1],
                 )?;
                 let mut push = Vec::new();
                 push.extend_from_slice(&0u32.to_le_bytes());

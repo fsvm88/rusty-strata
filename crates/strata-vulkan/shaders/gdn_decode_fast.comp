@@ -1,0 +1,86 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+// Decode-side gated delta-net recurrence at head dimension 128, one token: two 64-thread workgroups per value head
+// (each owns 64 of the 128 independent state rows), so all 64 rows of the card's compute units can run at once
+// instead of the 32 workgroups of the all-heads kernel. q and k are L2-normalised per workgroup (two warps, butterfly
+// sums) and shared across the state rows; the per-row recurrence keeps the original increasing-key order. Bindings and
+// 20-byte push constant are those of `gdn.comp`; grid [2 * n_v, 1, 1], decode only (T == 1).
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint n_k; uint n_v; uint T; float eps; uint snap; } pc;
+layout(set = 0, binding = 0, std430) buffer BufS { float st[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufC { float conv[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufG { float gb[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufO { float outv[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufP { float snapv[]; };
+shared float qn[128];
+shared float kn[128];
+shared float wsumq[2];
+shared float wsumk[2];
+
+void main() {
+    const uint h = gl_WorkGroupID.x >> 1u;
+    const uint half_ = gl_WorkGroupID.x & 1u;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint kh = h % pc.n_k;
+    const uint kd = pc.n_k * 128u;
+    const uint cstride = 2u * kd + pc.n_v * 128u;
+    // This half's rows are not the same as the q/k index halves: both q/k halves are normalised here.
+    const float q0 = conv[kh * 128u + tid];
+    const float q1 = conv[kh * 128u + 64u + tid];
+    const float k0 = conv[kd + kh * 128u + tid];
+    const float k1 = conv[kd + kh * 128u + 64u + tid];
+    float sq = q0 * q0 + q1 * q1;
+    float sk = k0 * k0 + k1 * k1;
+    sq += subgroupShuffleXor(sq, 16u);
+    sq += subgroupShuffleXor(sq, 8u);
+    sq += subgroupShuffleXor(sq, 4u);
+    sq += subgroupShuffleXor(sq, 2u);
+    sq += subgroupShuffleXor(sq, 1u);
+    sk += subgroupShuffleXor(sk, 16u);
+    sk += subgroupShuffleXor(sk, 8u);
+    sk += subgroupShuffleXor(sk, 4u);
+    sk += subgroupShuffleXor(sk, 2u);
+    sk += subgroupShuffleXor(sk, 1u);
+    const uint warp = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    if (lane == 0u) {
+        wsumq[warp] = sq;
+        wsumk[warp] = sk;
+    }
+    barrier();
+    const float n = 128.0;
+    const float tt = 1.0 / sqrt(n);
+    const float sqt = 1.0 / sqrt((wsumq[0] + wsumq[1]) / n + pc.eps / n);
+    const float skt = 1.0 / sqrt((wsumk[0] + wsumk[1]) / n + pc.eps / n);
+    qn[tid] = ((q0 * sqt) * tt) * (1.0 / sqrt(n));
+    qn[tid + 64u] = ((q1 * sqt) * tt) * (1.0 / sqrt(n));
+    kn[tid] = (k0 * skt) * tt;
+    kn[tid + 64u] = (k1 * skt) * tt;
+    barrier();
+    const uint j = half_ * 64u + tid;
+    const uint sb = (h * 128u + j) * 128u;
+    float s[128];
+    for (uint i = 0u; i < 128u; ++i) {
+        s[i] = st[sb + i];
+    }
+    const float decay = exp(gb[h]);
+    const float beta = gb[pc.n_v + h];
+    const float vj = conv[2u * kd + h * 128u + j];
+    float skj = 0.0;
+    for (uint i = 0u; i < 128u; ++i) {
+        s[i] *= decay;
+        skj += s[i] * kn[i];
+    }
+    const float d = (vj - skj) * beta;
+    float o = 0.0;
+    for (uint i = 0u; i < 128u; ++i) {
+        s[i] += kn[i] * d;
+        o += s[i] * qn[i];
+    }
+    outv[h * 128u + j] = o;
+    for (uint i = 0u; i < 128u; ++i) {
+        st[sb + i] = s[i];
+    }
+}
