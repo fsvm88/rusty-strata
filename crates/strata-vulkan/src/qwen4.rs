@@ -830,6 +830,7 @@ struct Pipes {
     round_act: Pipeline,
     hc_norm: Pipeline,
     hc_norm_fast: Pipeline,
+    hc_norm_q8: Pipeline,
     hc_norm_rows: Pipeline,
     hc_silu: Pipeline,
     hc_silu_q8: Pipeline,
@@ -1710,6 +1711,7 @@ impl<'a> Qwen4Vk<'a> {
             round_act: rust(&vk, "round_act::round_act", 2, 16, None)?,
             hc_norm: rust(&vk, "hc::hc_norm", 3, 16, None)?,
             hc_norm_fast: glsl(&vk, "hc_norm_fast", 3, 16, Some(32))?,
+            hc_norm_q8: glsl(&vk, "hc_norm_q8", 5, 16, Some(32))?,
             hc_norm_rows: rust(&vk, "hc::hc_norm_rows", 3, 20, None)?,
             hc_silu: rust(&vk, "hc::hc_silu", 1, 16, None)?,
             hc_silu_q8: glsl(&vk, "hc_silu_q8", 3, 16, Some(32))?,
@@ -7609,53 +7611,86 @@ impl<'a> Qwen4Vk<'a> {
         push.extend_from_slice(&(e as u32).to_le_bytes());
         push.extend_from_slice(&eps.to_le_bytes());
         push.extend_from_slice(&inv.to_le_bytes());
-        let norm_pipe = if self.cpu.hp.n_embd >= 1024 {
-            &self.pipes.hc_norm_fast
-        } else {
-            &self.pipes.hc_norm
-        };
-        run(
-            &self.vk,
-            rec,
-            norm_pipe,
-            &[
-                Bind::all(&self.sc.res),
-                Bind::all(norm),
-                Bind::all(&self.sc.xn),
-            ],
-            &push,
-            [hc as u32, 1, 1],
-        )?;
         let down_ref = down.as_ref();
         let inj_ref = inject.map(|(m, _)| m.as_ref());
-        let share_xn = inj_ref.is_some_and(|ir| {
-            ir.cols == down_ref.cols
-                && act_fmt(ir.kind).is_some()
-                && act_fmt(ir.kind) == act_fmt(down_ref.kind)
-        });
+        let fused_q8 = self.cpu.hp.n_embd >= 1024
+            && down_ref.kind == WKind::Q8_0
+            && down_ref.cols == he
+            && he == hc * e
+            && e <= 2048
+            && e.is_multiple_of(32)
+            && inj_ref.is_none_or(|ir| ir.kind == WKind::Q8_0 && ir.cols == down_ref.cols);
         let mut cached = None;
-        if share_xn
-            && let Some(fmt) = self.quantize_act(
+        if fused_q8 {
+            run(
+                &self.vk,
                 rec,
-                &self.sc.xn,
-                down_ref.cols,
-                down_ref.kind,
-                &self.sc.act_q2,
-                &self.sc.act_d2,
-            )?
-        {
+                &self.pipes.hc_norm_q8,
+                &[
+                    Bind::all(&self.sc.res),
+                    Bind::all(norm),
+                    Bind::all(&self.sc.xn),
+                    Bind::all(&self.sc.act_q2),
+                    Bind::all(&self.sc.act_d2),
+                ],
+                &push,
+                [hc as u32, 1, 1],
+            )?;
             self.mv_ref_preq(
                 rec,
                 &down_ref,
                 Bind::all(&self.sc.lo),
                 &self.sc.act_q2,
                 &self.sc.act_d2,
-                fmt,
+                ActFmt::Q8_0,
             )?;
-            cached = Some(fmt);
-        }
-        if cached.is_none() {
-            self.mv_ref(rec, &down_ref, &self.sc.xn, Bind::all(&self.sc.lo))?;
+            cached = Some(ActFmt::Q8_0);
+        } else {
+            let norm_pipe = if self.cpu.hp.n_embd >= 1024 {
+                &self.pipes.hc_norm_fast
+            } else {
+                &self.pipes.hc_norm
+            };
+            run(
+                &self.vk,
+                rec,
+                norm_pipe,
+                &[
+                    Bind::all(&self.sc.res),
+                    Bind::all(norm),
+                    Bind::all(&self.sc.xn),
+                ],
+                &push,
+                [hc as u32, 1, 1],
+            )?;
+            let share_xn = inj_ref.is_some_and(|ir| {
+                ir.cols == down_ref.cols
+                    && act_fmt(ir.kind).is_some()
+                    && act_fmt(ir.kind) == act_fmt(down_ref.kind)
+            });
+            if share_xn
+                && let Some(fmt) = self.quantize_act(
+                    rec,
+                    &self.sc.xn,
+                    down_ref.cols,
+                    down_ref.kind,
+                    &self.sc.act_q2,
+                    &self.sc.act_d2,
+                )?
+            {
+                self.mv_ref_preq(
+                    rec,
+                    &down_ref,
+                    Bind::all(&self.sc.lo),
+                    &self.sc.act_q2,
+                    &self.sc.act_d2,
+                    fmt,
+                )?;
+                cached = Some(fmt);
+            }
+            if cached.is_none() {
+                self.mv_ref(rec, &down_ref, &self.sc.xn, Bind::all(&self.sc.lo))?;
+            }
         }
         let mut push = Vec::new();
         push.extend_from_slice(&(rank as u32).to_le_bytes());
