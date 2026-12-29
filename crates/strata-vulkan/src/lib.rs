@@ -17,9 +17,11 @@ pub mod offload;
 mod offload_fault_tests;
 pub use offload::VkOffload;
 mod plan;
+mod qwen3;
 mod qwen35;
 pub mod qwen4;
 mod weights;
+pub use qwen3::Qwen3Vk;
 pub use qwen4::{CpuPoolCounts, Qwen4Vk};
 pub use qwen35::Qwen35Vk;
 

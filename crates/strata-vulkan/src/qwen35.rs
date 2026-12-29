@@ -20,21 +20,21 @@ use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shad
 /// Maximum tokens in one batched prefill chunk.
 const CHUNK35: usize = 64;
 /// Rows allocated in chunk scratch: the cooperative GEMM tiles store 128 rows even for a partial chunk.
-const PAD_ROWS: usize = 128;
+pub(crate) const PAD_ROWS: usize = 128;
 
-fn err(s: impl Into<String>) -> VkError {
+pub(crate) fn err(s: impl Into<String>) -> VkError {
     VkError::new(s.into())
 }
 
-fn pc(words: &[u32]) -> Vec<u8> {
+pub(crate) fn pc(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-fn f32s(v: &[f32]) -> Vec<u8> {
+pub(crate) fn f32s(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn bytes_f32(v: &[u8]) -> Vec<f32> {
+pub(crate) fn bytes_f32(v: &[u8]) -> Vec<f32> {
     v.as_chunks::<4>()
         .0
         .iter()
@@ -42,7 +42,12 @@ fn bytes_f32(v: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn rope_pairs(n_rot: usize, pos: u32, freq_base: f32, sections: Option<&Sections>) -> Vec<f32> {
+pub(crate) fn rope_pairs(
+    n_rot: usize,
+    pos: u32,
+    freq_base: f32,
+    sections: Option<&Sections>,
+) -> Vec<f32> {
     let theta_scale = theta_scale(freq_base, n_rot);
     let mut theta = pos as f32;
     let mut out = Vec::with_capacity(n_rot);
@@ -57,12 +62,12 @@ fn rope_pairs(n_rot: usize, pos: u32, freq_base: f32, sections: Option<&Sections
     out
 }
 
-struct Mat {
-    buf: Buffer,
-    rows: usize,
-    cols: usize,
-    kind: WKind,
-    round: Option<u32>,
+pub(crate) struct Mat {
+    pub(crate) buf: Buffer,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) kind: WKind,
+    pub(crate) round: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,39 +85,39 @@ fn act_fmt(kind: WKind) -> Option<ActFmt> {
     }
 }
 
-struct Pipes {
-    rmsnorm: Pipeline,
-    mv32: Pipeline,
-    round_act: Pipeline,
-    add: Pipeline,
-    delta_gates: Option<Pipeline>,
-    delta_conv: Option<Pipeline>,
-    gdn_gate: Option<Pipeline>,
-    attn_split: Option<Pipeline>,
-    rope: Option<Pipeline>,
-    copy_rows: Option<Pipeline>,
-    attention: Option<Pipeline>,
-    sigmoid_gate: Option<Pipeline>,
-    silu_mul: Pipeline,
-    route: Option<Pipeline>,
-    route_t: Option<Pipeline>,
-    moe_combine: Option<Pipeline>,
-    moe_combine_t: Option<Pipeline>,
-    rows: Option<Pipeline>,
-    quant_q8_0: Pipeline,
-    quant_q8_k: Pipeline,
-    quant_f16: Pipeline,
-    matvec_q8_0: Pipeline,
-    kquant: Pipeline,
-    gemm_q8_0_coop: Pipeline,
-    gemm_f32_coop: Pipeline,
+pub(crate) struct Pipes {
+    pub(crate) rmsnorm: Pipeline,
+    pub(crate) mv32: Pipeline,
+    pub(crate) round_act: Pipeline,
+    pub(crate) add: Pipeline,
+    pub(crate) delta_gates: Option<Pipeline>,
+    pub(crate) delta_conv: Option<Pipeline>,
+    pub(crate) gdn_gate: Option<Pipeline>,
+    pub(crate) attn_split: Option<Pipeline>,
+    pub(crate) rope: Option<Pipeline>,
+    pub(crate) copy_rows: Option<Pipeline>,
+    pub(crate) attention: Option<Pipeline>,
+    pub(crate) sigmoid_gate: Option<Pipeline>,
+    pub(crate) silu_mul: Pipeline,
+    pub(crate) route: Option<Pipeline>,
+    pub(crate) route_t: Option<Pipeline>,
+    pub(crate) moe_combine: Option<Pipeline>,
+    pub(crate) moe_combine_t: Option<Pipeline>,
+    pub(crate) rows: Option<Pipeline>,
+    pub(crate) quant_q8_0: Pipeline,
+    pub(crate) quant_q8_k: Pipeline,
+    pub(crate) quant_f16: Pipeline,
+    pub(crate) matvec_q8_0: Pipeline,
+    pub(crate) kquant: Pipeline,
+    pub(crate) gemm_q8_0_coop: Pipeline,
+    pub(crate) gemm_f32_coop: Pipeline,
     /// Use the cooperative-matrix prompt GEMMs on production-width models.
-    coop: bool,
-    kvt: Buffer,
+    pub(crate) coop: bool,
+    pub(crate) kvt: Buffer,
 }
 
 impl Pipes {
-    fn load(
+    pub(crate) fn load(
         vk: &Vulkan,
         delta: bool,
         attn: bool,
@@ -166,12 +171,12 @@ impl Pipes {
 /// A borrowed shared device + pipeline set for layer/head calls.
 #[derive(Clone, Copy)]
 pub(crate) struct Dev<'a> {
-    vk: &'a Vulkan,
-    pipes: &'a Pipes,
+    pub(crate) vk: &'a Vulkan,
+    pub(crate) pipes: &'a Pipes,
 }
 
 /// Per-token activation scratch sized for the widest matrix input of the caller.
-struct ActScratch {
+pub(crate) struct ActScratch {
     rounded: Buffer,
     q: Buffer,
     d: Buffer,
@@ -180,7 +185,7 @@ struct ActScratch {
 }
 
 impl ActScratch {
-    fn new(vk: &Vulkan, max_cols: usize, rows: usize) -> Result<Self, VkError> {
+    pub(crate) fn new(vk: &Vulkan, max_cols: usize, rows: usize) -> Result<Self, VkError> {
         let values = rows * max_cols;
         Ok(Self {
             rounded: vk.buffer((4 * values) as u64)?,
@@ -483,19 +488,24 @@ fn opt_rust(
     }
 }
 
-fn upload_f32(vk: &Vulkan, v: &[f32]) -> Result<Buffer, VkError> {
+pub(crate) fn upload_f32(vk: &Vulkan, v: &[f32]) -> Result<Buffer, VkError> {
     let b = vk.buffer((4 * v.len()).max(4) as u64)?;
     vk.upload(&b, &f32s(v))?;
     Ok(b)
 }
 
-fn zero(vk: &Vulkan, bytes: u64) -> Result<Buffer, VkError> {
+pub(crate) fn zero(vk: &Vulkan, bytes: u64) -> Result<Buffer, VkError> {
     let b = vk.buffer(bytes.max(4))?;
     vk.fill_zero(&b)?;
     Ok(b)
 }
 
-fn vec_f32(vk: &Vulkan, set: &GgufSet, name: &str, len: usize) -> Result<Buffer, VkError> {
+pub(crate) fn vec_f32(
+    vk: &Vulkan,
+    set: &GgufSet,
+    name: &str,
+    len: usize,
+) -> Result<Buffer, VkError> {
     let v = set
         .values(name, len)
         .map_err(|e| err(format!("{name}: {e}")))?;
@@ -552,7 +562,7 @@ fn load_mat(
     load_mat_ex(vk, set, name, cols, rows, None, role)
 }
 
-fn d(
+pub(crate) fn d(
     vk: &Vulkan,
     rec: &mut Recorder,
     pipe: &Pipeline,
@@ -565,7 +575,7 @@ fn d(
     Ok(())
 }
 
-fn silu_mul_flat(
+pub(crate) fn silu_mul_flat(
     dev: &Dev,
     rec: &mut Recorder,
     g: &Buffer,
@@ -587,7 +597,7 @@ fn silu_mul_flat(
     clippy::too_many_arguments,
     reason = "device, recorder, pipeline, source, gain, destination, width, rows and eps"
 )]
-fn rmsnorm(
+pub(crate) fn rmsnorm(
     vk: &Vulkan,
     rec: &mut Recorder,
     pipe: &Pipeline,
@@ -640,7 +650,7 @@ fn quantize_act_rows(
     clippy::too_many_arguments,
     reason = "device, scratch, recorder, matrix, input/output ranges and row count are all in scope"
 )]
-fn matvec_rows(
+pub(crate) fn matvec_rows(
     dev: &Dev,
     scratch: &ActScratch,
     rec: &mut Recorder,
