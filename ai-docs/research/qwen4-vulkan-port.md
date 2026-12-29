@@ -288,7 +288,8 @@ below was written before the port; the current state is in this block and in `vu
     9,216 MiB** (from 14.4-14.5 / 69.0-69.4) and **14.5-14.6 ms (68.6-68.7 tok/s) at 8,192 MiB** (from 14.7-14.8 /
     67.6-68.1); hits/misses unchanged. Tried and reverted: 4-lane/row aligned `uvec2` coalesced Q8_0 (14.5-14.6 vs
     14.4 ms at 9,216), compute-only pipeline barriers (neutral), and a rust-gpu `hc_combine_norm_q8` (slower,
-    14.8 ms, and ulp drift at production e=2048).
+    14.8 ms, and ulp drift at production e=2048). Full `scripts/ci.sh` green after this fusion: **511 s:
+    2,810 default tests passed (194 skipped), 1,051 device tests passed (8 skipped), 760/780 requirements**.
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
