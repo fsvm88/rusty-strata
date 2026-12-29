@@ -1,0 +1,43 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+
+// Dequantises quantised chunk activations to f16 once, so the cooperative-matrix prompt GEMMs can load the activation
+// operand straight from global memory or copy it without repeating the scale/shift work for every weight tile.
+// Q8_0 (kind 0): 32 values / 8 words per block, 8 blocks per 256-thread workgroup; Q8_K (kind 1): 256 values / 64
+// words per block, one block per workgroup. Bindings: qa words, da scales, f16 output. Push { nblocks, kind, 0, 0 }.
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint nblocks; uint kind; uint _p0; uint _p1; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufQ { uint q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufD { float d[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufX { float16_t xf[]; };
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    if ((pc.kind & 0xFFu) == 0u) {
+        const uint blk = gl_WorkGroupID.x * 8u + (t >> 5u);
+        if (blk >= pc.nblocks) {
+            return;
+        }
+        const uint lane = t & 31u;
+        const uint word = q[blk * 8u + (lane >> 2u)];
+        int v = int((word >> (8u * (lane & 3u))) & 0xFFu);
+        if (v >= 128) {
+            v -= 256;
+        }
+        xf[blk * 32u + lane] = float16_t(d[blk] * float(v));
+    } else {
+        const uint b = gl_WorkGroupID.x;
+        if (b >= pc.nblocks) {
+            return;
+        }
+        const uint word = q[b * 64u + (t >> 2u)];
+        int v = int((word >> (8u * (t & 3u))) & 0xFFu);
+        if (v >= 128) {
+            v -= 256;
+        }
+        xf[b * 256u + t] = float16_t(d[b] * float(v));
+    }
+}

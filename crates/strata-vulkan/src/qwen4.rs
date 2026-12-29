@@ -666,6 +666,7 @@ struct ChunkScratch {
     ple_conv_out: Buffer,
     act_q: Buffer,
     act_d: Buffer,
+    act_f16: Buffer,
 }
 
 impl ChunkScratch {
@@ -801,6 +802,7 @@ impl ChunkScratch {
             ple_conv_out: f(t * he)?,
             act_q: vk.buffer((t * max_cols).max(4) as u64)?,
             act_d: f(t * (max_cols / 32).max(1))?,
+            act_f16: vk.buffer((t * max_cols * 2).max(4) as u64)?,
         })
     }
 }
@@ -879,6 +881,7 @@ struct Pipes {
     quant_q8_0: Pipeline,
     quant_q8_0_fast: Pipeline,
     quant_q8_k: Pipeline,
+    quant_f16: Pipeline,
     sgate: Pipeline,
     silu_mul: Pipeline,
     swiglu_quant_k: Pipeline,
@@ -1692,7 +1695,7 @@ impl<'a> Qwen4Vk<'a> {
                 None
             },
             gemm_q8_0: glsl(&vk, "gemm_q8_0_f32", 3, 12, None)?,
-            gemm_q8_0_coop: glsl(&vk, "gemm_q8_0_coop", 4, 12, Some(32))?,
+            gemm_q8_0_coop: glsl(&vk, "gemm_q8_0_coop", 3, 12, Some(32))?,
             gemm_f32: glsl(&vk, "gemm_f32_tile", 3, 12, None)?,
             gemm_f32_coop: glsl(&vk, "gemm_f32_coop", 3, 12, Some(32))?,
             route: rust(&vk, "route::route", 4, 16, None)?,
@@ -1759,6 +1762,7 @@ impl<'a> Qwen4Vk<'a> {
             quant_q8_0: rust(&vk, "q8k::quant_q8_0", 3, 16, None)?,
             quant_q8_0_fast: glsl(&vk, "quant_q8_0_fast", 3, 16, Some(32))?,
             quant_q8_k: rust(&vk, "q8k::quant_q8_k", 3, 16, None)?,
+            quant_f16: glsl(&vk, "quant_f16", 3, 16, None)?,
             sgate: glsl(&vk, "sigmoid_gate", 2, 4, None)?,
             silu_mul: rust(&vk, "silu_mul", 3, 4, None)?,
             swiglu_quant_k: rust(&vk, "q8k::swiglu_quant_k_exp", 5, 16, None)?,
@@ -6274,7 +6278,41 @@ impl<'a> Qwen4Vk<'a> {
             &push,
             [(nblocks as u32).div_ceil(per_wg as u32), 1, 1],
         )?;
+        if self.cpu.hp.n_embd >= 1024 {
+            self.dequant_chunk_act_f16(rec, fmt, nblocks)?;
+        }
         Ok(Some(fmt))
+    }
+
+    /// Dequantises the chunk's quantised activations (in the chunk scratch `act_q`/`act_d`) to f16 in `act_f16`:
+    /// `nblocks` blocks of `fmt`, one pass per quantisation so the cooperative GEMMs do not repeat the conversion in
+    /// every weight-row tile.
+    fn dequant_chunk_act_f16(
+        &self,
+        rec: &mut Recorder,
+        fmt: ActFmt,
+        nblocks: usize,
+    ) -> Result<(), VkError> {
+        let (kind, per_wg) = match fmt {
+            ActFmt::Q8_0 => (0u32, 8usize),
+            ActFmt::Q8K => (1u32, 1usize),
+        };
+        let mut push = Vec::new();
+        for w in [nblocks as u32, kind, 0, 0] {
+            push.extend_from_slice(&w.to_le_bytes());
+        }
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.quant_f16,
+            &[
+                Bind::all(&self.csc.act_q),
+                Bind::all(&self.csc.act_d),
+                Bind::all(&self.csc.act_f16),
+            ],
+            &push,
+            [(nblocks as u32).div_ceil(per_wg as u32), 1, 1],
+        )
     }
 
     /// Whether a Q8_0 projection can use the f16 cooperative-matrix prompt GEMM: production model width (synthetic
@@ -6317,7 +6355,7 @@ impl<'a> Qwen4Vk<'a> {
                         &self.vk,
                         rec,
                         &self.pipes.gemm_q8_0_coop,
-                        &[w, Bind::all(&cs.act_q), Bind::all(&cs.act_d), Bind::all(y)],
+                        &[w, Bind::all(&cs.act_f16), Bind::all(y)],
                         &push,
                         [
                             (m.rows as u32).div_ceil(64).max(1),

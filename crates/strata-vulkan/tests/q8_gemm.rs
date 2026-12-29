@@ -108,7 +108,7 @@ fn q8_coop_gemm_matches_f16_rounded_reference() {
     let Some(ps) = shader("gemm_q8_0_coop") else {
         return;
     };
-    let pipe = vk.pipeline(ps, 4, 12, Some(32)).unwrap();
+    let pipe = vk.pipeline(ps, 3, 12, Some(32)).unwrap();
     let mut rng = Rng(0x0860_0002);
     for (rows, nrows, cols) in [(64usize, 64usize, 256usize), (96, 128, 512), (128, 64, 256)] {
         let nb = cols / 32;
@@ -135,7 +135,7 @@ fn q8_coop_gemm_matches_f16_rounded_reference() {
                 }
             }
         }
-        let mut xq_words = Vec::new();
+        let mut xf16 = Vec::new();
         let mut xd = Vec::new();
         let mut xq = vec![0i8; rows * cols];
         for t in 0..rows {
@@ -148,27 +148,19 @@ fn q8_coop_gemm_matches_f16_rounded_reference() {
                     *q = ((rng.next() % 255) as i32 - 127) as i8;
                     xq[t * cols + b * 32 + k] = *q;
                 }
-                for k in 0..8 {
-                    let mut word = 0u32;
-                    for j in 0..4 {
-                        word |= u32::from(qs[4 * k + j] as u8) << (8 * j);
-                    }
-                    xq_words.extend_from_slice(&word.to_le_bytes());
+                for k in 0..32 {
+                    xf16.extend_from_slice(
+                        &strata_gguf::f32_to_f16(scale * f32::from(qs[k])).to_le_bytes(),
+                    );
                 }
             }
         }
         let bw = vk.buffer(w.len() as u64).unwrap();
-        let bxq = vk.buffer(xq_words.len() as u64).unwrap();
-        let bxd = vk.buffer((xd.len() * 4) as u64).unwrap();
+        let bxf = vk.buffer(xf16.len() as u64).unwrap();
         let padded = rows.div_ceil(128) * 128;
         let by = vk.buffer((padded * nrows * 4) as u64).unwrap();
         vk.upload(&bw, &w).unwrap();
-        vk.upload(&bxq, &xq_words).unwrap();
-        vk.upload(
-            &bxd,
-            &xd.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
-        )
-        .unwrap();
+        vk.upload(&bxf, &xf16).unwrap();
         let mut push = Vec::new();
         for v in [rows as u32, nrows as u32, cols as u32] {
             push.extend_from_slice(&v.to_le_bytes());
@@ -177,12 +169,7 @@ fn q8_coop_gemm_matches_f16_rounded_reference() {
         vk.dispatch(
             &mut rec,
             &pipe,
-            &[
-                Bind::all(&bw),
-                Bind::all(&bxq),
-                Bind::all(&bxd),
-                Bind::all(&by),
-            ],
+            &[Bind::all(&bw), Bind::all(&bxf), Bind::all(&by)],
             &push,
             [(nrows as u32).div_ceil(64), (rows as u32).div_ceil(128), 1],
         )
@@ -223,7 +210,7 @@ fn q8_coop_gemm_matches_f16_rounded_reference() {
             rel < 5e-4,
             "q8 coop gemm {rows}x{nrows}x{cols}: rel {rel:.3e}"
         );
-        for b in [bw, bxq, bxd, by] {
+        for b in [bw, bxf, by] {
             vk.free_buffer(b);
         }
     }
