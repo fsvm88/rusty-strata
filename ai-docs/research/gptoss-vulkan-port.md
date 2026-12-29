@@ -59,7 +59,9 @@ GGUF blocks: one E8M0 scale byte + 16 nibble bytes per 32 values).
 - `device_select`: **34 passed** with the Vulkan feature, including gpt-oss acceptance with f32 KV and
   f16/int8/q4_0/k8v4 refusals
 - clippy lib (panic policy) and all-targets clean for both crates; fmt clean
-- full `scripts/ci.sh` after the item-9 commit: record in the queue/session state.
+- full `scripts/ci.sh` green after the item-9 commit plus `bcc66cef` (the no-Vulkan-feature fix in the
+  `device_select` test): **594 s, 2,868 default tests passed (194 skipped), 1,072 device tests passed (8 skipped),
+  760/780 requirements**.
 
 ## Open
 
