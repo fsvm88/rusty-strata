@@ -6419,7 +6419,7 @@ impl<'a> Qwen4Vk<'a> {
                         push.extend_from_slice(&v.to_le_bytes());
                     }
                     let w = Bind::range(m.buffer, m.offset, m.len);
-                    if m.round.is_some() && m.rows % 64 == 0 && m.cols % 64 == 0 && rows >= 128 {
+                    if m.rows % 64 == 0 && m.cols % 64 == 0 && rows >= 128 {
                         return run(
                             &self.vk,
                             rec,
@@ -7041,7 +7041,7 @@ impl<'a> Qwen4Vk<'a> {
             for v in [rows, m.rows as u32, cols as u32] {
                 push.extend_from_slice(&v.to_le_bytes());
             }
-            if m.round.is_some() && m.rows % 64 == 0 && cols % 64 == 0 && rows >= 128 {
+            if m.rows % 64 == 0 && cols % 64 == 0 && rows >= 128 {
                 let y_off = (y_row0 * m.rows * 4) as u64;
                 return run(
                     &self.vk,

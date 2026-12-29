@@ -75,7 +75,7 @@ void main() {
     const uint lane = gl_SubgroupInvocationID;
     const uint b = gl_WorkGroupID.x * 8u + sub;
     const bool valid = b < pc.nblocks;
-    float d = 0.0;
+    float scale = 0.0;
     int qi = 0;
     if (valid) {
         const float v = x[b * 32u + lane];
@@ -85,17 +85,16 @@ void main() {
         amax = max(amax, subgroupShuffleXor(amax, 4u));
         amax = max(amax, subgroupShuffleXor(amax, 2u));
         amax = max(amax, subgroupShuffleXor(amax, 1u));
-        const float scale = amax / 127.0;
-        d = f16_round(scale);
+        scale = amax / 127.0;
         const float inv = scale != 0.0 ? 1.0 / scale : 0.0;
         const float qf = inv != 0.0 ? round_even(v * inv) : 0.0;
         qi = int(clamp(qf, -127.0, 127.0));
     }
+    if (valid && lane == 0u) {
+        da[b] = f16_round(scale);
+    }
     qs[sub * 32u + lane] = qi;
     barrier();
-    if (valid && lane == 0u) {
-        da[b] = d;
-    }
     if (valid && lane < 8u) {
         uint word = 0u;
         const uint base = sub * 32u + lane * 4u;
