@@ -220,8 +220,9 @@ below was written before the port; the current state is in this block and in `vu
     counts moved slightly (3,936/9,209 -> 3,932/9,240) from the f16 router approximation. Tried and reverted: feeding
     the K-quant cooperative kernel a pre-converted f16 activation buffer (scalar f16 gather and 2x activation bytes
     outweighed the saved decode: 8k 4.52 -> 4.67 s, profile `kquant_matvec_coop` 899 -> 1,114 ms; the Q8_0 activation
-    pre-conversion above is kept). The synthetic fixtures keep the exact kernels; full `scripts/ci.sh` has not been rerun
-    since `c8254c98` (534 s, 2,800 default + 1,051 device tests, 760/780 requirements) and is due before close.
+    pre-conversion above is kept). The synthetic fixtures keep the exact kernels. Full `scripts/ci.sh` green after this
+    pass: **512 s: 2,806 default tests passed (194 skipped) + 1,051 device tests passed (8 skipped), 760/780
+    requirements** (fixed two clippy lints in the new code on the way).
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
@@ -285,8 +286,9 @@ below was written before the port; the current state is in this block and in `vu
   device tests, 760/780 requirements), then after batched prompt attention/QSA rows and split-KV f32 decode attention
   (505 s: 2,798 default + 1,051 device tests, 760/780 requirements), then after profile-pinned eviction (522 s: 2,798
   default + 1,051 device tests, 760/780 requirements), then after four-pair grouping and adaptive pinning (567 s: 2,799
-  default + 1,051 device tests, 760/780 requirements), then after chunk staging/compute overlap (**534 s: 2,800 default + 1,051 device tests, 760/780 requirements**). The
-  speed gap against HIP is the remaining item-1 gate.
+  default + 1,051 device tests, 760/780 requirements), then after chunk staging/compute overlap (534 s: 2,800 default + 1,051 device tests, 760/780 requirements),
+  and finally after the 2026-12-29 prompt speed pass (**512 s: 2,806 default + 1,051 device tests, 760/780 requirements**).
+  Decode speed against HIP is the remaining item-1 gate; prefill is at parity on the 8k prompt.
 
 ## HIP vs Vulkan kernel diff (2026-12-28)
 
