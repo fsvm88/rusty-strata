@@ -11,10 +11,10 @@
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 
-// Grouped K-quant expert prompt GEMM on the matrix cores: one workgroup of 128 threads computes a 16-pair x 64-row
-// output tile for one group of up to 16 pairs sharing a weight matrix (Q4_K/Q5_K/Q6_K weights dequantised to f16 in
-// shared memory, Q8_K activations dequantised from qa/da into shared f16). Grid
-// [ceil(rows / 64), ceil(entries / 16), 1]; the table is the same group-of-16 uvec4 form as the other slot kernels:
+// Grouped K-quant expert prompt GEMM on the matrix cores: one workgroup of 128 threads computes a 64-row output
+// tile for one group of up to 128 same-expert pairs, reusing the dequantised weight tile across eight 16-pair groups
+// (Q4_K/Q5_K/Q6_K weights dequantised to f16 in shared memory, Q8_K activations dequantised from qa/da into shared
+// f16). Grid [ceil(rows / 64), groups, 1]; the table is the same group-of-16 uvec4 form as the other slot kernels:
 // xy = shared weight address, z = output row slot (bit 31 marks a padded inactive pair), w = activation block base.
 // Push { rows, cols, kind, extra }. Output is written only for active entries and rows below `rows`.
 
@@ -39,7 +39,7 @@ void main() {
     const uint t = gl_LocalInvocationID.x;
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
-    const uint base = gl_WorkGroupID.y * 64u;
+    const uint base = gl_WorkGroupID.y * 128u;
     if ((info[base].z & 0x80000000u) != 0u) {
         return;
     }
@@ -53,8 +53,8 @@ void main() {
     const uint wr = row_tile + tr;
     const uint ap = t >> 3u;
     const uint aw = t & 7u;
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4];
-    [[unroll]] for (uint g = 0u; g < 4u; ++g) {
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[8];
+    [[unroll]] for (uint g = 0u; g < 8u; ++g) {
         acc[g] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     }
     for (uint ks = 0u; ks < pc.cols / 64u; ++ks) {
@@ -130,7 +130,7 @@ void main() {
                 sb[sb_base + i] = float16_t(0.0);
             }
         }
-        [[unroll]] for (uint g = 0u; g < 4u; ++g) {
+        [[unroll]] for (uint g = 0u; g < 8u; ++g) {
             const uvec4 gent = info[base + g * 16u];
             const bool gactive = (gent.z & 0x80000000u) == 0u;
             if (gactive) {
@@ -172,7 +172,7 @@ void main() {
             barrier();
         }
     }
-    [[unroll]] for (uint g = 0u; g < 4u; ++g) {
+    [[unroll]] for (uint g = 0u; g < 8u; ++g) {
         const uvec4 gent = info[base + g * 16u];
         if ((gent.z & 0x80000000u) != 0u) {
             continue;

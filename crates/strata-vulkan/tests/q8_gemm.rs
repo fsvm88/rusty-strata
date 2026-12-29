@@ -160,7 +160,7 @@ fn q8_coop_gemm_matches_f16_rounded_reference() {
         let bw = vk.buffer(w.len() as u64).unwrap();
         let bxq = vk.buffer(xq_words.len() as u64).unwrap();
         let bxd = vk.buffer((xd.len() * 4) as u64).unwrap();
-        let padded = rows.div_ceil(64) * 64;
+        let padded = rows.div_ceil(128) * 128;
         let by = vk.buffer((padded * nrows * 4) as u64).unwrap();
         vk.upload(&bw, &w).unwrap();
         vk.upload(&bxq, &xq_words).unwrap();
@@ -184,7 +184,7 @@ fn q8_coop_gemm_matches_f16_rounded_reference() {
                 Bind::all(&by),
             ],
             &push,
-            [(nrows as u32).div_ceil(64), (rows as u32).div_ceil(64), 1],
+            [(nrows as u32).div_ceil(64), (rows as u32).div_ceil(128), 1],
         )
         .unwrap();
         vk.barrier(&mut rec);

@@ -676,7 +676,7 @@ impl ChunkScratch {
         chunk_rows: usize,
         max_dense_rows: usize,
     ) -> Result<Self, VkError> {
-        let t = chunk_rows.next_multiple_of(64);
+        let t = chunk_rows.next_multiple_of(128);
         let e = hp.n_embd;
         let he = e * hp.hc;
         let rank = hp.hc_rank;
@@ -4391,7 +4391,7 @@ impl<'a> Qwen4Vk<'a> {
         let e_blocks = (e / 256) as u32;
         let ff_blocks = (ff / 256) as u32;
         let mut groups4 = 0usize;
-        let mut groups64 = 0usize;
+        let mut groups128 = 0usize;
         {
             let mut at = 0usize;
             while at < np {
@@ -4401,12 +4401,12 @@ impl<'a> Qwen4Vk<'a> {
                     end += 1;
                 }
                 groups4 += (end - at).div_ceil(4);
-                groups64 += (end - at).div_ceil(64);
+                groups128 += (end - at).div_ceil(128);
                 at = end;
             }
         }
         // Same-expert pairs share one weight read in the multi-pair kernels. Production-width chunks use the
-        // cooperative-matrix kernel (up to 64 pairs = four 16-pair groups sharing one weight tile) when the padded
+        // cooperative-matrix kernel (up to 128 pairs = eight 16-pair groups sharing one weight tile) when the padded
         // group count stays under 150% of the pairs; smaller or synthetic shapes use the exact four-pair or one-pair
         // kernel.
         let kquant_ok = gk <= 2 && dk <= 2;
@@ -4414,21 +4414,21 @@ impl<'a> Qwen4Vk<'a> {
             && self.cpu.hp.n_embd >= 1024
             && rows >= 32
             && np >= 512
-            && groups64 * 64 <= self.chunk * hp.n_expert_used + 63 * hp.n_expert;
+            && groups128 * 128 <= self.chunk * hp.n_expert_used + 127 * hp.n_expert;
         let use4 = !use_coop
             && kquant_ok
             && np >= 4
             && groups4 * 4 <= np * 3 / 2
             && self.pipes.kquant_slots4.is_some();
         let tile = if use_coop {
-            64
+            128
         } else if use4 {
             4
         } else {
             1
         };
         let groups = if use_coop {
-            groups64
+            groups128
         } else if use4 {
             groups4
         } else {
@@ -6319,7 +6319,7 @@ impl<'a> Qwen4Vk<'a> {
                         &push,
                         [
                             (m.rows as u32).div_ceil(64).max(1),
-                            rows.div_ceil(64).max(1),
+                            rows.div_ceil(128).max(1),
                             1,
                         ],
                     );

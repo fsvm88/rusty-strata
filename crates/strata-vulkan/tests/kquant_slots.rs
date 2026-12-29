@@ -333,8 +333,8 @@ fn coop_grouped_kquant_matches_scalar_slots() {
     let rows = 128usize;
     let cols = 512usize;
     let blocks = cols / 256;
-    let np = 20usize;
-    let groups = np.div_ceil(64);
+    let np = 200usize;
+    let groups = np.div_ceil(128);
     for kind in 0u32..=2u32 {
         let block = match kind {
             0 => 144usize,
@@ -393,8 +393,8 @@ fn coop_grouped_kquant_matches_scalar_slots() {
         }
         let mut coop_info = Vec::new();
         for grp in 0..groups {
-            let first = grp * 64;
-            for k in 0..64 {
+            let first = grp * 128;
+            for k in 0..128 {
                 let g = first + k;
                 coop_info.extend_from_slice(&(addr as u32).to_le_bytes());
                 coop_info.extend_from_slice(&((addr >> 32) as u32).to_le_bytes());
@@ -412,8 +412,8 @@ fn coop_grouped_kquant_matches_scalar_slots() {
         let btabc = vk.buffer(coop_info.len() as u64).unwrap();
         vk.upload(&btabc, &coop_info).unwrap();
         let y1 = vk.buffer((np * rows * 4) as u64).unwrap();
-        let yc = vk.buffer((groups * 64 * rows * 4) as u64).unwrap();
-        vk.upload(&yc, &vec![0u8; groups * 64 * rows * 4]).unwrap();
+        let yc = vk.buffer((groups * 128 * rows * 4) as u64).unwrap();
+        vk.upload(&yc, &vec![0u8; groups * 128 * rows * 4]).unwrap();
         let mut rec = vk.record().unwrap();
         vk.dispatch(
             &mut rec,
@@ -448,7 +448,7 @@ fn coop_grouped_kquant_matches_scalar_slots() {
         vk.finish(&rec).unwrap();
         vk.submit(&rec).unwrap();
         let a = vk.download(&y1, (np * rows * 4) as u64).unwrap();
-        let b = vk.download(&yc, (groups * 64 * rows * 4) as u64).unwrap();
+        let b = vk.download(&yc, (groups * 128 * rows * 4) as u64).unwrap();
         let av: Vec<f32> = a
             .as_chunks::<4>()
             .0

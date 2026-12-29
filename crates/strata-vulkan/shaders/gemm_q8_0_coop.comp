@@ -11,18 +11,19 @@
 //   Y[t][r] (f32) = sum_k (xd[t][k/32] * xq[t][k]) * (wd[r][k/32] * wq[r][k])
 // W is the repacked Q8_0 device form (9 words per 32-value block: f32 scale bits, then 32 int8 values);
 // xq is 8 words per 32-value block and xd one f32 scale per block. Each block's dequantised values are rounded to f16
-// once into shared memory and the 16x16x16 cooperative matrices accumulate in f32. A workgroup of 128 threads
-// (4 subgroups) computes a 64-token x 64-row tile; M may be a multiple of 64 only up to the padded store rows
-// (chunk scratch holds CHUNK rows), while N and K must be multiples of 64. Push { M, N, K }.
+// once into shared memory and the 16x16x16 cooperative matrices accumulate in f32. A workgroup of 256 threads
+// (8 subgroups) computes a 128-token x 64-row tile so each weight decode serves twice as many token rows; M may be
+// any count up to the padded store rows (chunk scratch is padded to 128 rows), N and K must be multiples of 64.
+// Push { M, N, K }.
 
-layout(local_size_x = 128) in;
+layout(local_size_x = 256) in;
 layout(push_constant) uniform Pc { uint M; uint N; uint K; } pc;
 layout(set = 0, binding = 0, std430) readonly buffer BufW { int w[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufXq { int xq[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufXd { float xd[]; };
 layout(set = 0, binding = 3, std430) writeonly buffer BufY { float y[]; };
 
-const uint BM = 64u;
+const uint BM = 128u;
 const uint BN = 64u;
 const uint BK = 64u;
 const uint STRIDE = BK + 8u;
@@ -37,10 +38,10 @@ void main() {
     const uint blocks_k = pc.K >> 5u;
     const uint tok_tile = gl_WorkGroupID.y * BM;
     const uint row_tile = gl_WorkGroupID.x * BN;
-    const uint tr = t >> 1u;
+    const uint wr = row_tile + (t >> 2u);
+    const uint wsub = t & 3u;
+    const uint tok = tok_tile + (t >> 1u);
     const uint th = t & 1u;
-    const uint wr = row_tile + tr;
-    const uint tok = tok_tile + tr;
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][2];
     [[unroll]] for (uint i = 0u; i < 2u; ++i) {
         [[unroll]] for (uint j = 0u; j < 2u; ++j) {
@@ -48,13 +49,14 @@ void main() {
         }
     }
     for (uint ks = 0u; ks < pc.K / BK; ++ks) {
-        const uint blk = ks * 2u + th;
-        const uint sb_at = tr * STRIDE + th * 32u;
+        const uint sb_at = (t >> 2u) * STRIDE + wsub * 16u;
         if (wr < pc.N) {
+            const uint blk = ks * 2u + (wsub >> 1u);
             const uint at = (wr * blocks_k + blk) * 9u;
             const float d = uintBitsToFloat(uint(w[at]));
-            [[unroll]] for (uint l = 0u; l < 8u; ++l) {
-                const uint word = uint(w[at + 1u + l]);
+            const uint w0 = wsub & 1u;
+            [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+                const uint word = uint(w[at + 1u + w0 * 4u + l]);
                 [[unroll]] for (uint b = 0u; b < 4u; ++b) {
                     int q = int((word >> (8u * b)) & 0xFFu);
                     if (q >= 128) {
@@ -64,11 +66,12 @@ void main() {
                 }
             }
         } else {
-            [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+            [[unroll]] for (uint i = 0u; i < 16u; ++i) {
                 sb[sb_at + i] = float16_t(0.0);
             }
         }
-        const uint sa_at = tr * STRIDE + th * 32u;
+        const uint blk = ks * 2u + th;
+        const uint sa_at = (t >> 1u) * STRIDE + th * 32u;
         if (tok < pc.M) {
             const uint xb = tok * blocks_k + blk;
             const float xscale = xd[xb];
