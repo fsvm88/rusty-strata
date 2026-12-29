@@ -155,9 +155,10 @@ fn q8_coop_gemm_matches_f16_rounded_reference() {
                 }
             }
         }
+        let padded = rows.div_ceil(128) * 128;
+        xf16.resize(padded * cols * 2, 0);
         let bw = vk.buffer(w.len() as u64).unwrap();
         let bxf = vk.buffer(xf16.len() as u64).unwrap();
-        let padded = rows.div_ceil(128) * 128;
         let by = vk.buffer((padded * nrows * 4) as u64).unwrap();
         vk.upload(&bw, &w).unwrap();
         vk.upload(&bxf, &xf16).unwrap();

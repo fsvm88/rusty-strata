@@ -9,7 +9,7 @@
     clippy::single_element_loop
 )]
 mod common;
-use common::{Rng, buf, device, floats};
+use common::{Rng, buf, device, floats, pc};
 use strata_vulkan::{Bind, Buffer, Vulkan, rust_shader, shader};
 
 fn dispatch_named(
@@ -255,6 +255,106 @@ fn quant_q8_0_fast_is_bit_identical() {
     assert_eq!(a[2], b[2], "scales");
     vk.free_buffer(bx);
     for b in [bq1, bd1, bq2, bd2] {
+        vk.free_buffer(b);
+    }
+}
+
+#[test]
+fn quant_f16_dequantises_q8_0_and_q8_k() {
+    let Some(vk) = device() else { return };
+    let Some(spv) = shader("quant_f16") else {
+        eprintln!("SKIP: quant_f16 shader not built");
+        return;
+    };
+    let mut rng = Rng(0x1938);
+    // Q8_0: 9 blocks so the second workgroup has one active block.
+    let x: Vec<f32> = (0..9 * 32).map(|_| rng.unit() * 3.0).collect();
+    let blocks0 = strata_engine::quant::quantize_q8_0(&x);
+    let mut qa = Vec::new();
+    let mut da = Vec::new();
+    let mut want = Vec::new();
+    for b in &blocks0 {
+        for w in 0..8 {
+            let mut bytes = [0u8; 4];
+            for j in 0..4 {
+                bytes[j] = b.qs[w * 4 + j] as u8;
+            }
+            qa.extend_from_slice(&u32::from_le_bytes(bytes).to_le_bytes());
+        }
+        let d = strata_gguf::f16_to_f32(b.d);
+        da.push(d);
+        for &q in &b.qs {
+            want.extend_from_slice(&strata_gguf::f32_to_f16(d * f32::from(q)).to_le_bytes());
+        }
+    }
+    let bq = vk.buffer(qa.len() as u64).unwrap();
+    let bd = vk.buffer((da.len() * 4) as u64).unwrap();
+    let bx = vk.buffer(want.len() as u64).unwrap();
+    vk.upload(&bq, &qa).unwrap();
+    vk.upload(
+        &bd,
+        &da.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+    .unwrap();
+    let push = pc(&[blocks0.len() as u32, 0, 0, 0]);
+    dispatch_named(
+        &vk,
+        "quant_f16",
+        "main",
+        spv,
+        None,
+        &[&bq, &bd, &bx],
+        &push,
+        [(blocks0.len() as u32).div_ceil(8), 1, 1],
+    );
+    let got = vk.download(&bx, want.len() as u64).unwrap();
+    assert_eq!(got, want, "Q8_0 f16 dequant");
+    for b in [bq, bd, bx] {
+        vk.free_buffer(b);
+    }
+
+    // Q8_K: 2 blocks of 256.
+    let xk: Vec<f32> = (0..2 * 256).map(|_| rng.unit() * 5.0).collect();
+    let blocksk = strata_engine::quant::quantize_q8_k(&xk);
+    let mut qa = Vec::new();
+    let mut da = Vec::new();
+    let mut want = Vec::new();
+    for b in &blocksk {
+        for w in 0..64 {
+            let mut bytes = [0u8; 4];
+            for j in 0..4 {
+                bytes[j] = b.qs[w * 4 + j] as u8;
+            }
+            qa.extend_from_slice(&u32::from_le_bytes(bytes).to_le_bytes());
+        }
+        da.push(b.d);
+        for &q in &b.qs {
+            want.extend_from_slice(&strata_gguf::f32_to_f16(b.d * f32::from(q)).to_le_bytes());
+        }
+    }
+    let bq = vk.buffer(qa.len() as u64).unwrap();
+    let bd = vk.buffer((da.len() * 4) as u64).unwrap();
+    let bx = vk.buffer(want.len() as u64).unwrap();
+    vk.upload(&bq, &qa).unwrap();
+    vk.upload(
+        &bd,
+        &da.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+    .unwrap();
+    let push = pc(&[blocksk.len() as u32, 1, 0, 0]);
+    dispatch_named(
+        &vk,
+        "quant_f16",
+        "main",
+        spv,
+        None,
+        &[&bq, &bd, &bx],
+        &push,
+        [blocksk.len() as u32, 1, 1],
+    );
+    let got = vk.download(&bx, want.len() as u64).unwrap();
+    assert_eq!(got, want, "Q8_K f16 dequant");
+    for b in [bq, bd, bx] {
         vk.free_buffer(b);
     }
 }
