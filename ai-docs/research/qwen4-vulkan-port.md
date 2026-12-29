@@ -277,6 +277,18 @@ below was written before the port; the current state is in this block and in `vu
     multiply; not wired). Full `scripts/ci.sh` green after the pass: **568 s: 2,809 default tests passed (195 skipped
     in that run: 194 plus one temporary ignored probe removed afterwards), 1,051 device tests passed (8 skipped),
     760/780 requirements**.
+  - **HC combine+norm fusion, 2026-12-29 (`00d8b053`):** `hc_gate_q8` now also turns the raw `inject` projections
+    into the HC combine weights (`2 * sigmoid(inject * scale)`, same libm `exp` bits as `hc_combine`) when its `eps`
+    push word is set; the FFN gate writes the shared expert's Q8_0 activation directly (removing that quantise
+    dispatch); a GLSL `hc_combine_norm_q8.comp` fuses the residual combine update with `hc_norm_q8` using those
+    weights (bit-identical to `hc_combine` + `hc_norm_q8` in
+    `tests/qwen4_moe_rust.rs::hc_combine_norm_q8_glsl_matches_the_two_kernels_bit_for_bit`; PLE layers keep the
+    standalone combine before PLE). 5-token parity values are bit-identical to before (top-1 5/5, rel 2.213e-2,
+    8.357e-2, 4.450e-2, 4.653e-2, 4.921e-2). Steady 300-token decode: **14.4 ms/token (69.3-69.7 tok/s) at
+    9,216 MiB** (from 14.4-14.5 / 69.0-69.4) and **14.5-14.6 ms (68.6-68.7 tok/s) at 8,192 MiB** (from 14.7-14.8 /
+    67.6-68.1); hits/misses unchanged. Tried and reverted: 4-lane/row aligned `uvec2` coalesced Q8_0 (14.5-14.6 vs
+    14.4 ms at 9,216), compute-only pipeline barriers (neutral), and a rust-gpu `hc_combine_norm_q8` (slower,
+    14.8 ms, and ulp drift at production e=2048).
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
