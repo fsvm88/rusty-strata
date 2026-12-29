@@ -148,9 +148,9 @@ fn q8_coop_gemm_matches_f16_rounded_reference() {
                     *q = ((rng.next() % 255) as i32 - 127) as i8;
                     xq[t * cols + b * 32 + k] = *q;
                 }
-                for k in 0..32 {
+                for q in qs {
                     xf16.extend_from_slice(
-                        &strata_gguf::f32_to_f16(scale * f32::from(qs[k])).to_le_bytes(),
+                        &strata_gguf::f32_to_f16(scale * f32::from(q)).to_le_bytes(),
                     );
                 }
             }
