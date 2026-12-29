@@ -336,6 +336,7 @@ struct HostAttnW<'a> {
 struct AttnScratch {
     qa: Vec<f32>,
     vt: Vec<f32>,
+    vt_chunk: Vec<f32>,
     scores: Vec<f32>,
     lat: Vec<f32>,
 }
@@ -618,6 +619,125 @@ fn attend_local(
             lw.wv_b.get(h).matvec_seq(head_lat, out);
         });
     Ok(att)
+}
+
+/// The CPU-exact MLA attention core for a chunk of `t` tokens of one layer with a transposed latent cache built once
+/// for the chunk: existing cache rows are transposed once, each new token appends its latent row into the fixed-stride
+/// transposed buffer, and every token runs the same per-head score/softmax/latent/value arithmetic as
+/// [`attend_local`] (bit-identical).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the state, weights, scratch, hparams and chunk projections of one attention call are all in scope"
+)]
+fn attend_chunk_local(
+    state: &mut SeqState,
+    lw: &HostAttnW<'_>,
+    attn_scratch: &mut AttnScratch,
+    hp: &Deepseek2Hparams,
+    scale: f32,
+    rope_scaling: &RopeScaling,
+    il: usize,
+    base_pos: u32,
+    qs: &mut [Vec<f32>],
+    kvs: &mut [Vec<f32>],
+) -> Result<Vec<f32>, VkError> {
+    let t = qs.len();
+    let (nh, nope, rp, kl, vd) = (hp.n_head, hp.nope, hp.rope, hp.kv_lora, hp.v_dim);
+    let kd = nope + rp;
+    let w = kl + rp;
+    let LayerState::Attn(cache) = &mut state.layers[il] else {
+        return Err(err("deepseek2 layer state is not an attention cache"));
+    };
+    let pos0 = cache.k.len() / w;
+    let n_cap = pos0 + t;
+    let need = kl.saturating_mul(n_cap);
+    attn_scratch.vt_chunk.resize(need, 0.0);
+    // Transpose the existing cache rows once for the whole chunk.
+    if pos0 > 0 {
+        let kbuf_cow = cache.k.as_f32();
+        let kbuf: &[f32] = &kbuf_cow.as_ref()[..pos0 * w];
+        let vt = &mut attn_scratch.vt_chunk[..need];
+        const PT: usize = 8;
+        const DT: usize = 64;
+        let mut db = 0usize;
+        while db < kl {
+            let de = (db + DT).min(kl);
+            let mut pb = 0usize;
+            while pb < pos0 {
+                let pe = (pb + PT).min(pos0);
+                let mut d = db;
+                while d < de {
+                    let out = &mut vt[d * n_cap + pb..d * n_cap + pe];
+                    for (pi, p) in (pb..pe).enumerate() {
+                        out[pi] = kbuf[p * w + d];
+                    }
+                    d += 1;
+                }
+                pb += PT;
+            }
+            db += DT;
+        }
+    }
+    let AttnScratch {
+        qa,
+        vt_chunk,
+        scores,
+        lat,
+        ..
+    } = attn_scratch;
+    let vt_chunk = &mut vt_chunk[..need];
+    let mut att_all = Vec::with_capacity(t * nh * vd);
+    for i in 0..t {
+        let pos = base_pos + i as u32;
+        let kv = &mut kvs[i];
+        let (c_raw, k_pe) = kv.split_at_mut(kl);
+        rope_text_interleaved_scaling(k_pe, rp, rp, pos, rope_scaling);
+        let mut c = vec![0f32; kl];
+        rms_norm_weighted(c_raw, &lw.kv_a_norm, hp.eps, &mut c);
+        let mut krow = c;
+        krow.extend_from_slice(k_pe);
+        cache.k.push(&krow, w);
+        for (d, &v) in krow.iter().enumerate().take(kl) {
+            vt_chunk[d * n_cap + pos0 + i] = v;
+        }
+        let q = &mut qs[i];
+        let qa_len = nh * w;
+        qa.resize(qa_len, 0.0);
+        for h in 0..nh {
+            let qh = &mut q[h * kd..(h + 1) * kd];
+            rope_text_interleaved_scaling(&mut qh[nope..], rp, rp, pos, rope_scaling);
+            let out = &mut qa[h * w..(h + 1) * w];
+            lw.wk_b.apply(h, nope, kl, &qh[..nope], &mut out[..kl]);
+            out[kl..].copy_from_slice(&qh[nope..]);
+        }
+        let n = pos0 + i + 1;
+        let kbuf_cow = cache.k.as_f32();
+        let kbuf: &[f32] = &kbuf_cow.as_ref()[..n * w];
+        scores.resize(nh * n, 0.0);
+        lat.resize(nh * kl, 0.0);
+        let qa = &qa[..qa_len];
+        let scores_all = &mut scores[..nh * n];
+        let lat_all = &mut lat[..nh * kl];
+        let mut att = vec![0f32; nh * vd];
+        att.par_chunks_mut(vd)
+            .zip(scores_all.par_chunks_mut(n))
+            .zip(lat_all.par_chunks_mut(kl))
+            .enumerate()
+            .for_each(|(h, ((out, head_scores), head_lat))| {
+                let qh = &qa[h * w..(h + 1) * w];
+                for (p, sc) in head_scores.iter_mut().enumerate() {
+                    *sc = dot(qh, &kbuf[p * w..p * w + w]) * scale;
+                }
+                softmax(head_scores);
+                for (d, l) in head_lat.iter_mut().enumerate() {
+                    let at = d * n_cap;
+                    *l = dot(&vt_chunk[at..at + n], head_scores);
+                }
+                lw.wv_b.get(h).matvec_seq(head_lat, out);
+            });
+        att_all.extend_from_slice(&att);
+    }
+    Ok(att_all)
 }
 
 impl<'a> Deepseek2Vk<'a> {
@@ -1828,7 +1948,8 @@ impl<'a> Deepseek2Vk<'a> {
                 .host_attn
                 .as_ref()
                 .ok_or_else(|| err("host attention weights missing"))?;
-            let mut att_all = Vec::with_capacity(t * attdim);
+            let mut qs = Vec::with_capacity(t);
+            let mut kvs = Vec::with_capacity(t);
             for i in 0..t {
                 let qraw = self
                     .host_io
@@ -1838,20 +1959,21 @@ impl<'a> Deepseek2Vk<'a> {
                     .host_io
                     .rd
                     .read(self.host_io.kv_off + i * kvdim * 4, kvdim * 4)?;
-                let att = attend_local(
-                    &mut self.state,
-                    &weights[il],
-                    &mut self.attn_scratch,
-                    &hp,
-                    self.attn_scale,
-                    &self.rope_scaling,
-                    il,
-                    (pos + i) as u32,
-                    bytes_f32(&qraw),
-                    bytes_f32(&kvraw),
-                )?;
-                att_all.extend_from_slice(&att);
+                qs.push(bytes_f32(&qraw));
+                kvs.push(bytes_f32(&kvraw));
             }
+            let att_all = attend_chunk_local(
+                &mut self.state,
+                &weights[il],
+                &mut self.attn_scratch,
+                &hp,
+                self.attn_scale,
+                &self.rope_scaling,
+                il,
+                pos as u32,
+                &mut qs,
+                &mut kvs,
+            )?;
             self.host_io.att.write(0, &f32s(&att_all))?;
             let mut rec = self.vk.record()?;
             let res = (|| -> Result<(), VkError> {

@@ -316,3 +316,27 @@ Evidence (2026-12-29):
   no gain over the simpler per-token loop — and was reverted.
 - Remaining gap: HIP fast-mode device MLA attention over a device latent cache (~127 tok/s V2-Lite decode, 477-707 tok/s
   prefill), V3.2 quant kinds/store. Full `scripts/ci.sh` pending on the transpose commit.
+
+
+## Chunk-persistent transposed latent cache (2026-12-29)
+
+The chunked prefill attention still rebuilt the transposed latent cache (`vt`) from scratch for every token of every
+layer (O(kl * n) work per token, growing with context). `attend_chunk_local` now builds the transposed cache once per
+layer/chunk into a fixed-stride `vt_chunk` buffer: existing rows are transposed once with the tiled loop, each token's
+new cache row appends its `kv_lora` latent values at column `pos` in O(kl), and every token still runs the same
+per-head score/softmax/latent/value-expansion arithmetic as `attend_local` (bit-identical; synthetic chunk parity
+unchanged). `AttnScratch` gained `vt_chunk`; decode keeps the per-token path.
+
+Evidence (2026-12-29):
+- `cargo test -p strata-vulkan --lib deepseek2`: **6 passed** (chunked `wide_mla` V2/V3 parity unchanged
+  **3.885e-7 / 1.097e-7**); `cargo test -p strata-server --features vulkan --test vulkan_deepseek2`: **8 passed**;
+  clippy clean.
+- Real V2-Lite Q4_K_M prefill 512 tokens x3 (`STRATA_REAL_PREFILL_TOKENS=512`): **6.492 / 6.389 / 6.312 s = 12.68 /
+  12.48 / 12.33 ms/token = 78.86 / 80.13 / 81.11 tok/s**, from 7.538 / 7.265 / 7.290 s = 14.72 / 14.19 / 14.24
+  ms/token (67.92 / 70.47 / 70.23 tok/s). This is on par with HIP's 16-row chunked host-attention reference
+  (79.6 tok/s, S24-R012) and ~2x its token-by-token 39.9 tok/s; parity unchanged (**rel 1.482e-2**, top-1 `3883`,
+  4 greedy continuation tokens equal).
+- Longer prefill workload 1024 tokens x3 (~16 s per run): **16.296 / 16.811 / 16.581 s = 15.91 / 16.42 / 16.19
+  ms/token = 62.84 / 60.91 / 61.76 tok/s**.
+- Remaining gap: HIP fast-mode device MLA attention over a device latent cache (~127 tok/s decode, 477-707 tok/s
+  prefill on V2-Lite), decode still uses the host attention core, and DeepSeek-V3.2 quant kinds/store stay open.
