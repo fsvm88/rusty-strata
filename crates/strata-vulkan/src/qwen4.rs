@@ -3494,7 +3494,6 @@ impl<'a> Qwen4Vk<'a> {
                     // Overlap the host staging of this layer's missing experts with the device computing the shared expert
                     // and the already-resident routed experts: the staging and its copy run while that submission executes.
                     let mut rec1 = self.vk.record()?;
-                    self.moe_shared(&mut rec1, il, &hp)?;
                     if let Some(kinds) = indexed_kinds {
                         self.moe_routed_indexed(
                             &mut rec1,
@@ -3505,8 +3504,10 @@ impl<'a> Qwen4Vk<'a> {
                             Some(&resident_mask),
                             0,
                             kinds,
+                            true,
                         )?;
                     } else {
+                        self.moe_shared(&mut rec1, il, &hp)?;
                         self.moe_routed(
                             &mut rec1,
                             il,
@@ -3537,6 +3538,7 @@ impl<'a> Qwen4Vk<'a> {
                             Some(&miss_mask),
                             1,
                             kinds,
+                            false,
                         )?;
                     } else {
                         self.moe_routed(&mut rec, il, &hp, &ids, &cpu_slots, Some(&miss_mask))?;
@@ -3556,9 +3558,8 @@ impl<'a> Qwen4Vk<'a> {
                     self.ensure_experts_into(&mut rec, il, &device_ids, true)?;
                     if let Some(kinds) = indexed_kinds {
                         self.moe_routed_indexed(
-                            &mut rec, il, &hp, &ids, &cpu_slots, None, 0, kinds,
+                            &mut rec, il, &hp, &ids, &cpu_slots, None, 0, kinds, true,
                         )?;
-                        self.moe_shared(&mut rec, il, &hp)?;
                         self.moe_combine(&mut rec, il, &hp)?;
                     } else {
                         self.moe_experts(&mut rec, il, &hp, &ids, &cpu_slots)?;
@@ -6103,6 +6104,20 @@ impl<'a> Qwen4Vk<'a> {
         q: &Buffer,
         d: &Buffer,
     ) -> Result<Option<ActFmt>, VkError> {
+        self.quantize_act_b(rec, x, cols, kind, q, d, true)
+    }
+
+    /// [`Self::quantize_act`] with optional trailing barrier (for use beside other independent work).
+    fn quantize_act_b(
+        &self,
+        rec: &mut Recorder,
+        x: &Buffer,
+        cols: usize,
+        kind: WKind,
+        q: &Buffer,
+        d: &Buffer,
+        bar: bool,
+    ) -> Result<Option<ActFmt>, VkError> {
         let Some(fmt) = act_fmt(kind) else {
             return Ok(None);
         };
@@ -6120,13 +6135,14 @@ impl<'a> Qwen4Vk<'a> {
         for w in [nb as u32, 0, 0, 0] {
             push.extend_from_slice(&w.to_le_bytes());
         }
-        run(
+        run_b(
             &self.vk,
             rec,
             pipe,
             &[Bind::all(x), Bind::all(q), Bind::all(d)],
             &push,
             [(nb as u32).div_ceil(per_wg as u32), 1, 1],
+            bar,
         )?;
         Ok(Some(fmt))
     }
@@ -8466,6 +8482,7 @@ impl<'a> Qwen4Vk<'a> {
         mask: Option<&[bool]>,
         phase: usize,
         (gk, dk): (u32, u32),
+        with_shared: bool,
     ) -> Result<(), VkError> {
         let (e, ff) = (hp.n_embd, hp.n_ff_exp);
         let base = il * hp.n_expert;
@@ -8483,6 +8500,9 @@ impl<'a> Qwen4Vk<'a> {
             }
         }
         if active.is_empty() {
+            if with_shared {
+                self.moe_shared(rec, il, hp)?;
+            }
             return Ok(());
         }
         let (mut gate_tab, mut up_tab, mut down_tab) = (
@@ -8559,6 +8579,110 @@ impl<'a> Qwen4Vk<'a> {
         )?;
         let nblocks = (n_active as usize * (ff / 256)) as u32;
         let push = nblocks.to_le_bytes().to_vec();
+        let sm = &self.w.layers[il].moe;
+        let sh_gate_r = sm.sh_gate.as_ref();
+        let sh_up_r = sm.sh_up.as_ref();
+        let sh_down_r = sm.sh_down.as_ref();
+        let interleave = with_shared
+            && self.cpu.hp.n_embd >= 1024
+            && sh_gate_r.cols == e
+            && sh_up_r.cols == e
+            && act_fmt(sh_gate_r.kind).is_some()
+            && act_fmt(sh_gate_r.kind) == act_fmt(sh_up_r.kind)
+            && sh_down_r.kind == WKind::Q8_0
+            && hp.n_ff_shexp.is_multiple_of(32);
+        if interleave {
+            // Shared-expert quantisation rides with the routed SwiGLU+Q8_K, then the shared gate/up and gate-input
+            // projections ride with the routed down matvec; the two sides use disjoint scratch buffers at each step.
+            let sfmt = act_fmt(sh_gate_r.kind).unwrap_or(ActFmt::Q8_0);
+            self.quantize_act_b(
+                rec,
+                &self.sc.cur,
+                sh_gate_r.cols,
+                sh_gate_r.kind,
+                &self.sc.act_q2,
+                &self.sc.act_d2,
+                false,
+            )?;
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.swiglu_quant_k,
+                &[
+                    Bind::all(&self.sc.ff_gate),
+                    Bind::all(&self.sc.ff_up),
+                    Bind::all(&self.sc.ff_act),
+                    Bind::all(&self.sc.act_q),
+                    Bind::all(&self.sc.act_d),
+                ],
+                &push,
+                [nblocks.max(1), 1, 1],
+            )?;
+            self.mv_ref_preq(
+                rec,
+                &sh_gate_r,
+                Bind::all(&self.sc.ff_gate),
+                &self.sc.act_q2,
+                &self.sc.act_d2,
+                sfmt,
+                false,
+            )?;
+            self.mv_ref_preq(
+                rec,
+                &sh_up_r,
+                Bind::all(&self.sc.ff_up),
+                &self.sc.act_q2,
+                &self.sc.act_d2,
+                sfmt,
+                false,
+            )?;
+            self.mv_f32_nb(
+                rec,
+                &sm.sh_gate_inp,
+                &self.sc.cur,
+                Bind::all(&self.sc.shared_z),
+            )?;
+            run(
+                &self.vk,
+                rec,
+                pipe,
+                &[
+                    Bind::all(tabs[phase * 3 + 2].buffer()),
+                    Bind::all(&self.sc.act_q),
+                    Bind::all(&self.sc.act_d),
+                    Bind::all(&self.sc.down_out),
+                    Bind::all(&self.sc.kvt),
+                ],
+                &push_mat(e, ff, dk),
+                [(e as u32).div_ceil(8).max(1), n_active, 1],
+            )?;
+            let snblocks = (hp.n_ff_shexp / 32) as u32;
+            let spush = (hp.n_ff_shexp as u32).to_le_bytes().to_vec();
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.silu_mul_q8,
+                &[
+                    Bind::all(&self.sc.ff_gate),
+                    Bind::all(&self.sc.ff_up),
+                    Bind::all(&self.sc.ff_act),
+                    Bind::all(&self.sc.act_q),
+                    Bind::all(&self.sc.act_d),
+                ],
+                &spush,
+                [snblocks.div_ceil(8), 1, 1],
+            )?;
+            self.mv_ref_preq(
+                rec,
+                &sh_down_r,
+                Bind::all(&self.sc.shared_out),
+                &self.sc.act_q,
+                &self.sc.act_d,
+                ActFmt::Q8_0,
+                true,
+            )?;
+            return Ok(());
+        }
         run(
             &self.vk,
             rec,
@@ -8586,7 +8710,11 @@ impl<'a> Qwen4Vk<'a> {
             ],
             &push_mat(e, ff, dk),
             [(e as u32).div_ceil(8).max(1), n_active, 1],
-        )
+        )?;
+        if with_shared {
+            self.moe_shared(rec, il, hp)?;
+        }
+        Ok(())
     }
 
     /// The routed experts of a fully-resident decode layer on the device alone: the `route` kernel's ids feed the
