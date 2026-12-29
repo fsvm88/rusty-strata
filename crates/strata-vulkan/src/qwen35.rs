@@ -19,6 +19,8 @@ use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shad
 
 /// Maximum tokens in one batched prefill chunk.
 const CHUNK35: usize = 64;
+/// Rows allocated in chunk scratch: the cooperative GEMM tiles store 128 rows even for a partial chunk.
+const PAD_ROWS: usize = 128;
 
 fn err(s: impl Into<String>) -> VkError {
     VkError::new(s.into())
@@ -99,13 +101,24 @@ struct Pipes {
     rows: Option<Pipeline>,
     quant_q8_0: Pipeline,
     quant_q8_k: Pipeline,
+    quant_f16: Pipeline,
     matvec_q8_0: Pipeline,
     kquant: Pipeline,
+    gemm_q8_0_coop: Pipeline,
+    gemm_f32_coop: Pipeline,
+    /// Use the cooperative-matrix prompt GEMMs on production-width models.
+    coop: bool,
     kvt: Buffer,
 }
 
 impl Pipes {
-    fn load(vk: &Vulkan, delta: bool, attn: bool, moe: bool) -> Result<Self, VkError> {
+    fn load(
+        vk: &Vulkan,
+        delta: bool,
+        attn: bool,
+        moe: bool,
+        n_embd: usize,
+    ) -> Result<Self, VkError> {
         let kvt_words: Vec<u32> = strata_gguf::vecdot::kvalues_iq4nl()
             .iter()
             .map(|&b| u32::from(b as u8))
@@ -139,8 +152,12 @@ impl Pipes {
             rows: opt_rust(vk, moe, "rows::gather_scatter", 3, 16, None)?,
             quant_q8_0: mk_rust(vk, "q8k::quant_q8_0", 3, 16, None)?,
             quant_q8_k: mk_rust(vk, "q8k::quant_q8_k", 3, 16, None)?,
+            quant_f16: mk(vk, "quant_f16", 3, 16, None)?,
             matvec_q8_0: mk(vk, "matvec_q8_0_exact", 4, 8, None)?,
             kquant: mk(vk, "kquant_matvec_t", 5, 16, None)?,
+            gemm_q8_0_coop: mk(vk, "gemm_q8_0_coop", 3, 12, Some(32))?,
+            gemm_f32_coop: mk(vk, "gemm_f32_coop", 3, 12, Some(32))?,
+            coop: n_embd >= 1024,
             kvt,
         })
     }
@@ -158,6 +175,8 @@ struct ActScratch {
     rounded: Buffer,
     q: Buffer,
     d: Buffer,
+    /// f16 activation copy for the Q8_0 cooperative prompt GEMM, padded to [`PAD_ROWS`] rows.
+    f16: Buffer,
 }
 
 impl ActScratch {
@@ -167,6 +186,7 @@ impl ActScratch {
             rounded: vk.buffer((4 * values) as u64)?,
             q: vk.buffer((4 * values) as u64)?,
             d: vk.buffer((4 * rows * max_cols.div_ceil(32).max(1)) as u64)?,
+            f16: vk.buffer((2 * rows * max_cols) as u64)?,
         })
     }
 }
@@ -230,7 +250,7 @@ impl ChunkScratch {
         ne: usize,
         k: usize,
     ) -> Result<Self, VkError> {
-        let t = CHUNK35;
+        let t = CHUNK35.max(PAD_ROWS);
         let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer(4 * n.max(1) as u64) };
         Ok(Self {
             x: b(t * e)?,
@@ -648,6 +668,25 @@ fn matvec_rows(
             } else {
                 x
             };
+            if pipes.coop
+                && rows >= 32
+                && m.rows.is_multiple_of(64)
+                && m.cols.is_multiple_of(64)
+                && m.cols >= 512
+            {
+                return d(
+                    vk,
+                    rec,
+                    &pipes.gemm_f32_coop,
+                    &[Bind::all(&m.buf), input, y],
+                    &pc(&[t, m.rows as u32, m.cols as u32]),
+                    [
+                        (m.rows as u32).div_ceil(64).max(1),
+                        t.div_ceil(PAD_ROWS as u32).max(1),
+                        1,
+                    ],
+                );
+            }
             d(
                 vk,
                 rec,
@@ -660,6 +699,38 @@ fn matvec_rows(
         WKind::Q8_0 => {
             let nb = m.cols / 32;
             quantize_act_rows(dev, scratch, rec, x, m.cols, rows, ActFmt::Q8_0)?;
+            if pipes.coop
+                && rows >= 32
+                && m.rows.is_multiple_of(64)
+                && m.cols.is_multiple_of(64)
+                && m.cols >= 256
+            {
+                let nblocks = rows * nb;
+                d(
+                    vk,
+                    rec,
+                    &pipes.quant_f16,
+                    &[
+                        Bind::all(&scratch.q),
+                        Bind::all(&scratch.d),
+                        Bind::all(&scratch.f16),
+                    ],
+                    &pc(&[nblocks as u32, 0, 0, 0]),
+                    [(nblocks as u32).div_ceil(8).max(1), 1, 1],
+                )?;
+                return d(
+                    vk,
+                    rec,
+                    &pipes.gemm_q8_0_coop,
+                    &[Bind::all(&m.buf), Bind::all(&scratch.f16), y],
+                    &pc(&[t, m.rows as u32, m.cols as u32]),
+                    [
+                        (m.rows as u32).div_ceil(64).max(1),
+                        t.div_ceil(PAD_ROWS as u32).max(1),
+                        1,
+                    ],
+                );
+            }
             d(
                 vk,
                 rec,
@@ -919,7 +990,7 @@ impl<'a> Qwen35Layer<'a> {
             vk.fill_zero(&x)?;
             Ok(x)
         };
-        let scratch = ActScratch::new(vk, max_cols, CHUNK35)?;
+        let scratch = ActScratch::new(vk, max_cols, PAD_ROWS)?;
         let (cd, vd, nv) = (
             hp.linear.conv_dim(),
             hp.linear.value_dim(),
@@ -2229,8 +2300,8 @@ impl<'a> Qwen35Vk<'a> {
         let need_delta = (0..hp.n_layer).any(|il| !model.is_attention_layer(il));
         let need_attn = (0..hp.n_layer).any(|il| model.is_attention_layer(il));
         let moe = hp.n_expert != 0;
-        let pipes = Pipes::load(&vk, need_delta, need_attn, moe)?;
         let e = hp.n_embd;
+        let pipes = Pipes::load(&vk, need_delta, need_attn, moe, e)?;
         let output_norm = vec_f32(&vk, set, "output_norm.weight", e)?;
         let output = load_mat(&vk, set, "output.weight", e, hp.n_vocab, Q35Role::Matrix)?;
         let mut layers = Vec::with_capacity(hp.n_layer);
@@ -2263,6 +2334,11 @@ impl<'a> Qwen35Vk<'a> {
     #[must_use]
     pub fn positions(&self) -> usize {
         self.pos
+    }
+
+    #[cfg(test)]
+    fn set_coop(&mut self, on: bool) {
+        self.pipes.coop = on;
     }
 
     /// The model fingerprint stored in slot files.
@@ -2706,7 +2782,7 @@ mod tests {
             .collect();
         let vk = Vulkan::new().unwrap();
         let attn = model.is_attention_layer(il);
-        let pipes = Pipes::load(&vk, !attn, attn, model.hp.n_expert != 0).unwrap();
+        let pipes = Pipes::load(&vk, !attn, attn, model.hp.n_expert != 0, model.hp.n_embd).unwrap();
         let dev = Dev {
             vk: &vk,
             pipes: &pipes,
@@ -2737,7 +2813,7 @@ mod tests {
             .collect();
         let vk = Vulkan::new().unwrap();
         let attn = model.is_attention_layer(il);
-        let pipes = Pipes::load(&vk, !attn, attn, model.hp.n_expert != 0).unwrap();
+        let pipes = Pipes::load(&vk, !attn, attn, model.hp.n_expert != 0, model.hp.n_embd).unwrap();
         let dev = Dev {
             vk: &vk,
             pipes: &pipes,
@@ -3104,6 +3180,110 @@ mod tests {
         eprintln!(
             "qwen35 slot round-trip: restored {restored:e}, device-vs-CPU {cross:e}, CPU-slot {from_cpu:e}"
         );
+    }
+
+    #[test]
+    fn synthetic_qwen35_cooperative_q8_matvec_matches_exact() {
+        let mut cfg = config(true);
+        cfg.e = 1024;
+        cfg.kinds = Kinds4 {
+            mix: strata_gguf::GgmlType::Q8_0,
+            exp_gu: strata_gguf::GgmlType::Q8_0,
+            exp_down: strata_gguf::GgmlType::Q8_0,
+            sh_gu: strata_gguf::GgmlType::Q8_0,
+            sh_down: strata_gguf::GgmlType::Q8_0,
+        };
+        let set = set_of(&cfg);
+        let e = cfg.e;
+        let model = Qwen35Moe::load(&set).unwrap();
+        let rows = model.hp.linear.conv_dim();
+        let vk = Vulkan::new().unwrap();
+        let mat = load_mat(&vk, &set, "blk.0.attn_qkv.weight", e, rows, Q35Role::Matrix).unwrap();
+        let t = 32usize;
+        let xv: Vec<f32> = (0..t * e).map(|i| ((i % 17) as f32 - 8.0) * 0.05).collect();
+        let x = upload_f32(&vk, &xv).unwrap();
+        let y_exact = zero(&vk, (4 * PAD_ROWS * rows) as u64).unwrap();
+        let y_coop = zero(&vk, (4 * PAD_ROWS * rows) as u64).unwrap();
+        let scratch = ActScratch::new(&vk, e.max(rows), PAD_ROWS).unwrap();
+        let mut pipes = Pipes::load(&vk, true, true, true, e).unwrap();
+        let run = |pipes: &Pipes, y: &Buffer| -> Vec<f32> {
+            let dev = Dev { vk: &vk, pipes };
+            let mut rec = vk.record().unwrap();
+            matvec_rows(
+                &dev,
+                &scratch,
+                &mut rec,
+                &mat,
+                Bind::all(&x),
+                Bind::all(y),
+                t,
+            )
+            .unwrap();
+            vk.finish(&rec).unwrap();
+            vk.submit(&rec).unwrap();
+            vk.free_recorder(rec);
+            bytes_f32(&vk.download(y, (4 * t * rows) as u64).unwrap())
+        };
+        pipes.coop = false;
+        let exact = run(&pipes, &y_exact);
+        pipes.coop = true;
+        let coop = run(&pipes, &y_coop);
+        let err = worst(&coop, &exact);
+        eprintln!("qwen35 cooperative q8 matvec worst rel {err:e}");
+        assert!(err < 1e-2, "cooperative q8 matvec error {err:e}");
+    }
+
+    #[test]
+    fn synthetic_qwen35_wide_cooperative_prefill_matches_cpu() {
+        let mut cfg = config(true);
+        cfg.e = 1024;
+        cfg.interval = 1;
+        cfg.dense = true;
+        cfg.kinds = Kinds4 {
+            mix: strata_gguf::GgmlType::F32,
+            exp_gu: strata_gguf::GgmlType::F32,
+            exp_down: strata_gguf::GgmlType::F32,
+            sh_gu: strata_gguf::GgmlType::F32,
+            sh_down: strata_gguf::GgmlType::F32,
+        };
+        let set = set_of(&cfg);
+        let model = Qwen35Moe::load(&set).unwrap();
+        let tokens: Vec<u32> = (0..32).map(|i| ((i * 5 + 1) % cfg.vocab) as u32).collect();
+        let mut st = model.new_state();
+        let want = model.forward_batch(&mut st, &tokens).unwrap();
+        let mut dev = Qwen35Vk::open(&set, 64).unwrap();
+        assert_eq!(dev.chunk_rows(), CHUNK35);
+        let got = dev.prefill(&tokens).unwrap();
+        let mut exact = Qwen35Vk::open(&set, 64).unwrap();
+        exact.set_coop(false);
+        let want_exact = exact.prefill(&tokens).unwrap();
+        assert_eq!(argmax(&got), argmax(&want));
+        assert_eq!(argmax(&want_exact), argmax(&want));
+        let err = worst(&got, &want);
+        let coop_vs_exact = worst(&got, &want_exact);
+        eprintln!(
+            "qwen35 wide cooperative prefill: vs CPU {err:e}, cooperative vs exact {coop_vs_exact:e}"
+        );
+        assert!(
+            coop_vs_exact < 2e-2,
+            "cooperative prefill vs exact path {coop_vs_exact:e}"
+        );
+    }
+
+    #[test]
+    fn synthetic_qwen35_nextn_block_is_ignored_until_a_draft_head_is_built() {
+        let mut cfg = config(false);
+        cfg.nextn = true;
+        let set = set_of(&cfg);
+        let model = Qwen35Moe::load(&set).unwrap();
+        assert_eq!(model.hp.n_layer, 4);
+        let want = cpu_logits(&model, &[7, 19, 3]);
+        let mut dev = Qwen35Vk::open(&set, 16).unwrap();
+        assert_eq!(dev.n_layer(), 4);
+        let got = dev.prefill(&[7, 19, 3]).unwrap();
+        assert_eq!(argmax(&got), argmax(&want[2]));
+        let err = worst(&got, &want[2]);
+        assert!(err < 2e-4, "nextn trunk prefill error {err:e}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # `qwen35moe` on the native Vulkan engine (queue item 3)
 
-Status: **V0-V4 done 2026-12-29 (synthetic files; V4 slots and server wiring included); cooperative-matrix prompt GEMMs, V5 MTP and real-file parity remain open — no real-file run or expert cache yet.** This is the plan for item 3 of
+Status: **V0-V4 done 2026-12-29 (synthetic files; V4 slots and server wiring included) plus Q8_0/F32 cooperative prompt GEMMs; V5 MTP is documented open (no synthetic full nextn block or CPU draft reference), K-quant cooperative GEMMs, expert cache and real-file parity/speed remain open.** This is the plan for item 3 of
 `research/vulkan-port-queue.md`. V0 extracted the device-free matrix loader (`crates/strata-vulkan/src/weights.rs`:
 `round_mode`/`row_bytes`/`quant_kind_of`/`mat_geom`/`prep_rows`/`PreparedMat`/`WKind`, shared with `qwen4.rs`) and
 added unit tests over the synthetic `Cfg35` file (`weights::tests::synthetic_qwen35_*`) for Q8_0 aligned rows, F32
@@ -55,8 +55,21 @@ prefill test now exercises the chunk path (**1.61e-6** prefill, **2.86e-6** cont
 `forward_batch` **8.08e-6 prefill** (top-1 equal), and the device chunk path vs the device token path **1.07e-6** on
 prefill logits / **0e0** on the next token; the next token's CPU logit drift after 66 quantised tokens is 2.81e-2 with
 the greedy token still equal. `cargo test -p strata-vulkan --lib` **52 passed**; clippy lib (panic policy) and
-all-targets clean. Cooperative-matrix prompt GEMMs and a device-resident layer-to-layer chunk chain are not built
-(yet); layers still round-trip the residual chunk through the host, and all experts are resident.
+all-targets clean. Cooperative prompt GEMMs are now wired for Q8_0 and F32/BF16 matrices on production widths
+(`n_embd >= 1024`, `rows >= 32`, rows/cols multiples of 64): `quant_f16` converts the chunk Q8_0 activation once,
+`gemm_q8_0_coop` and `gemm_f32_coop` run the matrix-core tiles, and chunk scratch is padded to `PAD_ROWS = 128` rows for
+the partial-tile stores; K-quant dense and expert projections still use the exact `kquant_matvec_t`/`matvec_q8_0_exact`
+paths. Evidence: a direct 32x1024-by-64 Q8_0 cooperative matvec matches the exact device path to **2.11e-4** relative;
+a 32-token synthetic e=1024 dense F32 model prefill (all-Attention layers) gives cooperative vs exact **1.20e-2**
+relative with the same greedy top-1 (f16 rounding of weights/activations), while the exact path matches CPU. Speed is
+**not measured** (no real qwen35moe file here; the synthetic fixture is not a meaningful throughput benchmark, and the
+~10 s 3x rule will apply once a real file is available). A device-resident layer-to-layer chunk chain is not built
+(yet); layers still round-trip the residual chunk through the host, and all experts are resident. V5 MTP stays **open**:
+the synthetic `Cfg35 { nextn: true }` fixture carries only the `nextn.*` tensors (no full `blk.n_layer` attention/FFN
+block) and the CPU `Qwen35Moe` reference does not run the nextn block or expose a draft head, so there is no CPU parity
+target; a test `synthetic_qwen35_nextn_block_is_ignored_until_a_draft_head_is_built` checks the trunk still loads its 4
+layers and matches CPU with the block present. The HIP `model35/mtp.rs` head is the reference if a real file/full
+synthetic block is supplied later.
 V4 adds sequence state, slots and server wiring: `Qwen35Vk::{state, install_state, slot_bytes, load_slot}` encode the
 delta conv/recurrent states and first `pos` f32 KV cells through `Slot::encode_qwen35`/`Slot::into_qwen35` (a CPU slot
 in f16/int8/q4 is decoded to f32; foreign/damaged/wrong-shape states are refused). The server's `VulkanModel` has a
@@ -150,8 +163,9 @@ before the cleanup; it is not here now). Per `S04` the differences from `qwen4ex
    `attention_prompt`), dense SwiGLU, and MoE: `route_t` for all tokens, shared expert batched, routed experts grouped
    by expert id with `rows::gather_scatter` and batched multi-row gate/up/SwiGLU/down, then `moe_combine_t` (one
    route-id readback per layer per chunk). Tests: existing prefill + a 66-token multi-chunk synthetic prefill against
-   CPU `forward_batch`, continuation and reset. Cooperative-matrix prompt GEMMs and the device-resident layer-to-layer
-   chunk chain remain open (layers currently round-trip the residual chunk through the host).
+   CPU `forward_batch`, continuation and reset. Cooperative Q8_0/F32 prompt GEMMs were added after V4 (see the status
+   paragraph; measured on synthetic e=1024 only, K-quant coop and real-file speed unmeasured). The device-resident
+   layer-to-layer chunk chain remains open (layers currently round-trip the residual chunk through the host).
 5. **V4 — sequence state, slots, and server/CLI wiring.** Done for synthetic files 2026-12-29:
    `Qwen35Vk::state`/`install_state`/`slot_bytes`/`load_slot` use the CPU `SeqState` and `Slot::encode_qwen35` /
    `into_qwen35` layouts for delta conv/recurrent state and f32 KV cells; the server's `VulkanModel::Qwen35` arm runs
@@ -160,8 +174,10 @@ before the cleanup; it is not here now). Per `S04` the differences from `qwen4ex
    `tests/device_select.rs`). Expert placement/cache for a real file remains open (all experts are resident; the
    synthetic test files are small; a real file would need the Qwen4 store or a resident path once a file exists), as
    does device-mark rewind (lookup drafts use slot snapshots here).
-6. **V5 — MTP (if the file carries `nextn`).** Wire the `nextn.*` block through `engine/mtp.rs` only if a synthetic
-   `Cfg35 { nextn: true }` fixture and a parity test pass; otherwise document it open as the queue permits.
+6. **V5 — MTP (if the file carries `nextn`).** Open 2026-12-29: the synthetic `Cfg35 { nextn: true }` fixture carries
+   only `nextn.*` tensors and no full MTP block, and the CPU `Qwen35Moe` reference ignores nextn/no draft head, so there
+   is no CPU parity oracle; the trunk-with-nextn load/equal-logits test is present, and a real/full file plus the HIP
+   `model35/mtp.rs` reference are needed before wiring the head.
 
 ## Gate and open questions
 
