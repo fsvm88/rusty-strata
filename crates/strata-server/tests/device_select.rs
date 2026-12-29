@@ -88,7 +88,7 @@ fn device_kind_has_four_spellings_cpu_is_the_default() {
 #[test]
 fn vulkan_refuses_other_architectures_by_name() {
     let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "bailingmoe3");
+    let p = header_only(d.path(), "deepseek4");
     let hook: Vec<String> = Vec::new();
     let r = reason(choose(&request(DeviceKind::Vulkan, &p, &hook), Probe::Real));
     assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
@@ -260,6 +260,38 @@ fn vulkan_lfm2_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
 fn vulkan_granite_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "granitehybrid");
+    let hook: Vec<String> = Vec::new();
+    let r = reason(choose(
+        &request(DeviceKind::Vulkan, &p, &hook),
+        Probe::Absent,
+    ));
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter, "{r:?}");
+    } else {
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    }
+    for kv in [KvFormat::F16, KvFormat::Int8, KvFormat::Q4, KvFormat::K8V4] {
+        let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+        spec.kv = kv;
+        let r = reason(choose(&spec, Probe::Absent));
+        assert!(matches!(r, Refusal::Option(_)), "{kv:?}: {r:?}");
+        let text = r.to_string();
+        assert!(text.contains("--kv") && text.contains("f32"), "{text}");
+    }
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.expert_cache_mib = Some(64);
+    let r = reason(choose(&spec, Probe::Absent));
+    assert!(
+        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
+        "{r:?}"
+    );
+}
+
+// Queue item 16: bailingmoe3 has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
+#[test]
+fn vulkan_bailing_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "bailingmoe3");
     let hook: Vec<String> = Vec::new();
     let r = reason(choose(
         &request(DeviceKind::Vulkan, &p, &hook),

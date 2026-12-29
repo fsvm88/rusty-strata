@@ -46,4 +46,5 @@ One token at a time through the shared `Pipes`/`ActScratch`, reusing existing ke
 ## Open
 
 - Sequential one-token loop (no batched prefill), one host route-id readback per MoE layer, resident experts, f32 KV
-  only, no device mark; full CI is the combined item 14 + 15 run.
+  only, no device mark. Combined item 14 + 15 full `scripts/ci.sh` green on `ec210303`: **552 s, 2,897 default tests
+  passed (205 skipped), 1,110 device tests passed (8 skipped), 760/780 requirements**.

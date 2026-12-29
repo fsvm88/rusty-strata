@@ -16,6 +16,7 @@ pub mod offload;
 #[cfg(test)]
 mod offload_fault_tests;
 pub use offload::VkOffload;
+mod bailing;
 mod deepseek2;
 mod gemma4;
 mod gptoss;
@@ -29,6 +30,7 @@ mod qwen3;
 mod qwen35;
 pub mod qwen4;
 mod weights;
+pub use bailing::BailingVk;
 pub use deepseek2::Deepseek2Vk;
 pub use gemma4::Gemma4Vk;
 pub use gptoss::GptOssVk;

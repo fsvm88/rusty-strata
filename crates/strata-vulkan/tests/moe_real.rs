@@ -180,3 +180,10 @@ real_test!(
     strata_engine::granitehybrid::GraniteHybrid,
     strata_vulkan::GraniteVk
 );
+real_test!(
+    bailing_real_matches_cpu,
+    "STRATA_REAL_BAILING",
+    "bailing",
+    strata_engine::bailingmoe3::BailingMoe3,
+    strata_vulkan::BailingVk
+);

@@ -614,6 +614,7 @@ fn vulkan_attempt(
     let nemotronvk = arch == Arch::NemotronHMoe;
     let lfm2vk = arch == Arch::Lfm2Moe;
     let granitevk = arch == Arch::Granitehybrid;
+    let bailingvk = arch == Arch::Bailingmoe3;
     let engine_scope = if qwen4 {
         "qwen4exp on Vulkan supports --kv f32, f16, int8, q4_0 or k8v4, ADR 0061"
     } else if qwen35vk || qwen3vk || qwen2vk || mixtralvk || gptossvk || deepseek2vk || gemma4vk {
@@ -635,12 +636,13 @@ fn vulkan_attempt(
         || gemma4vk
         || nemotronvk
         || lfm2vk
-        || granitevk)
+        || granitevk
+        || bailingvk)
         && req.kv != KvFormat::F32
     {
         return Err(refuse(
             "--kv",
-            "qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, gemma4, nemotron_h_moe, lfm2moe and granitehybrid currently have an f32 KV cache only on Vulkan",
+            "qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, gemma4, nemotron_h_moe, lfm2moe, granitehybrid and bailingmoe3 currently have an f32 KV cache only on Vulkan",
         ));
     }
     if req.kv_resident.is_some() {
@@ -788,12 +790,13 @@ fn vulkan_attempt(
             | Arch::NemotronHMoe
             | Arch::Lfm2Moe
             | Arch::Granitehybrid
+            | Arch::Bailingmoe3
             | Arch::Qwen35Moe
             | Arch::Qwen35
             | Arch::Qwen4Exp
     ) {
         return Err(Refusal::Architecture(format!(
-            "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, gemma4, nemotron_h_moe, lfm2moe, granitehybrid and qwen4exp (ADR 0047, ADR 0061)",
+            "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, gemma4, nemotron_h_moe, lfm2moe, granitehybrid, bailingmoe3 and qwen4exp (ADR 0047, ADR 0061)",
             arch.name()
         )));
     }

@@ -53,4 +53,5 @@ Q4_K/Q6_K/F32, 24 layers, 32 experts top-4, `STRATA_REAL_CTX=4096`, f32 KV):
 ## Open
 
 - Sequential one-token loop (no batched chunk prefill), one host route-id readback per MoE layer, resident experts,
-  f32 KV only, no device mark; full CI pending the combined item 14 + 15 run.
+  f32 KV only, no device mark. Combined item 14 + 15 full `scripts/ci.sh` green on `ec210303`: **552 s, 2,897 default
+  tests passed (205 skipped), 1,110 device tests passed (8 skipped), 760/780 requirements**.

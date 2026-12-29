@@ -2,7 +2,7 @@
 //! Bonsai) on `strata_vulkan::VkBonsai`, `qwen4exp` on `Qwen4Vk`, `qwen35moe`/dense `qwen35` on `Qwen35Vk`, `qwen3moe`
 //! and dense `qwen3` on `Qwen3Vk`, `qwen2moe` on `Qwen2Vk`, `mixtral` on `MixtralVk`, `gpt-oss` on
 //! `GptOssVk`, `deepseek2`/`deepseek32` on `Deepseek2Vk`, `gemma4` on `Gemma4Vk`, `nemotron_h_moe` on `NemotronVk`,
-//! `lfm2moe` on `Lfm2Vk` and `granitehybrid` on `GraniteVk`, built only
+//! `lfm2moe` on `Lfm2Vk`, `granitehybrid` on `GraniteVk` and `bailingmoe3` on `BailingVk`, built only
 //! with the `vulkan` feature. Plain generation and prompt-lookup drafts through the shared request path (`device_seq.rs`);
 //! sessions are the CPU engine's own `qwen35` slot kind, so slots move between engines. The policy that chooses it is
 //! `device.rs`. The MTP draft head of a Bonsai file and a per-row rewind of verify windows (ADR 0047). Not built: `/v1/vram`
@@ -22,8 +22,8 @@ use strata_gguf::GgufSet;
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
 use strata_vulkan::{
-    Deepseek2Vk, Gemma4Vk, GptOssVk, GraniteVk, Lfm2Vk, MixtralVk, NemotronVk, Qwen2Vk, Qwen3Vk,
-    Qwen4Vk, Qwen35Vk, VkBonsai, VkError,
+    BailingVk, Deepseek2Vk, Gemma4Vk, GptOssVk, GraniteVk, Lfm2Vk, MixtralVk, NemotronVk, Qwen2Vk,
+    Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai, VkError,
 };
 
 use crate::device::Refusal;
@@ -88,6 +88,7 @@ enum VulkanModel {
     Nemotron(Box<NemotronVk<'static>>),
     Lfm2(Box<Lfm2Vk<'static>>),
     Granite(Box<GraniteVk<'static>>),
+    Bailing(Box<BailingVk<'static>>),
 }
 
 impl VulkanModel {
@@ -105,6 +106,7 @@ impl VulkanModel {
             Self::Nemotron(e) => e.step(token),
             Self::Lfm2(e) => e.step(token),
             Self::Granite(e) => e.step(token),
+            Self::Bailing(e) => e.step(token),
         }
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<(), VkError> {
@@ -154,6 +156,10 @@ impl VulkanModel {
                 e.prefill(tokens)?;
                 Ok(())
             }
+            Self::Bailing(e) => {
+                e.prefill(tokens)?;
+                Ok(())
+            }
         }
     }
     fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), VkError> {
@@ -169,7 +175,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => Err(VkError::new(
+            | Self::Granite(_)
+            | Self::Bailing(_) => Err(VkError::new(
                 "only qwen4exp has a residual stream for the MTP draft head".into(),
             )),
         }
@@ -187,7 +194,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => Err(VkError::new(
+            | Self::Granite(_)
+            | Self::Bailing(_) => Err(VkError::new(
                 "only qwen4exp has a residual stream for the MTP draft head".into(),
             )),
         }
@@ -272,6 +280,13 @@ impl VulkanModel {
                 }
                 Ok(rows)
             }
+            Self::Bailing(e) => {
+                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
+                for &t in tokens {
+                    rows.extend(e.step(t)?);
+                }
+                Ok(rows)
+            }
         }
     }
     fn prefill_piece(&self) -> usize {
@@ -288,6 +303,7 @@ impl VulkanModel {
             Self::Nemotron(e) => e.chunk_rows(),
             Self::Lfm2(e) => e.chunk_rows(),
             Self::Granite(e) => e.chunk_rows(),
+            Self::Bailing(e) => e.chunk_rows(),
         }
     }
     fn window_piece(&self) -> usize {
@@ -303,7 +319,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => usize::MAX,
+            | Self::Granite(_)
+            | Self::Bailing(_) => usize::MAX,
         }
     }
     fn reset(&mut self) -> Result<(), VkError> {
@@ -320,6 +337,7 @@ impl VulkanModel {
             Self::Nemotron(e) => e.reset(),
             Self::Lfm2(e) => e.reset(),
             Self::Granite(e) => e.reset(),
+            Self::Bailing(e) => e.reset(),
         }
     }
     fn mark(&self) -> bool {
@@ -335,7 +353,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => false,
+            | Self::Granite(_)
+            | Self::Bailing(_) => false,
         }
     }
     fn rollback(&mut self) -> Result<(), VkError> {
@@ -362,6 +381,9 @@ impl VulkanModel {
             Self::Granite(_) => Err(VkError::new(
                 "granitehybrid has no device rollback point".into(),
             )),
+            Self::Bailing(_) => Err(VkError::new(
+                "bailingmoe3 has no device rollback point".into(),
+            )),
         }
     }
     fn rewind_rows(&mut self, rows: usize) -> Result<bool, VkError> {
@@ -377,7 +399,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => Ok(false),
+            | Self::Granite(_)
+            | Self::Bailing(_) => Ok(false),
         }
     }
     fn mtp_len(&self) -> usize {
@@ -393,7 +416,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => 0,
+            | Self::Granite(_)
+            | Self::Bailing(_) => 0,
         }
     }
     fn mtp_ready(&self) -> bool {
@@ -409,7 +433,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => false,
+            | Self::Granite(_)
+            | Self::Bailing(_) => false,
         }
     }
     fn mtp_propose(&mut self, next: u32, max_draft: usize) -> Result<Vec<u32>, VkError> {
@@ -425,7 +450,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => Ok(Vec::new()),
+            | Self::Granite(_)
+            | Self::Bailing(_) => Ok(Vec::new()),
         }
     }
     fn slot_bytes(&self, history: &[u32], logits: &[f32]) -> Result<Vec<u8>, VkError> {
@@ -442,6 +468,7 @@ impl VulkanModel {
             Self::Nemotron(e) => e.slot_bytes(history, logits),
             Self::Lfm2(e) => e.slot_bytes(history, logits),
             Self::Granite(e) => e.slot_bytes(history, logits),
+            Self::Bailing(e) => e.slot_bytes(history, logits),
         }
     }
     fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), VkError> {
@@ -458,6 +485,7 @@ impl VulkanModel {
             Self::Nemotron(e) => e.load_slot(bytes),
             Self::Lfm2(e) => e.load_slot(bytes),
             Self::Granite(e) => e.load_slot(bytes),
+            Self::Bailing(e) => e.load_slot(bytes),
         }
     }
     fn slot_encoder(
@@ -569,6 +597,15 @@ impl VulkanModel {
                     Slot::encode_granitehybrid(&id, &ids, &state, &logits)
                 }))
             }
+            Self::Bailing(e) => {
+                let id = e.model_id();
+                let state = e.state()?;
+                let ids = history.to_vec();
+                let logits = logits.to_vec();
+                Ok(Box::new(move || {
+                    Slot::encode_bailingmoe3(&id, &ids, &state, &logits)
+                }))
+            }
         }
     }
     fn slot_bytes_estimate(&self) -> usize {
@@ -585,6 +622,7 @@ impl VulkanModel {
             Self::Nemotron(e) => e.slot_bytes_estimate(),
             Self::Lfm2(e) => e.slot_bytes_estimate(),
             Self::Granite(e) => e.slot_bytes_estimate(),
+            Self::Bailing(e) => e.slot_bytes_estimate(),
         }
     }
     fn kv_usage(&self) -> KvUsage {
@@ -637,6 +675,10 @@ impl VulkanModel {
                 device: Some(e.kv_bytes() as u64),
                 host: None,
             },
+            Self::Bailing(e) => KvUsage {
+                device: None,
+                host: Some(e.kv_bytes() as u64),
+            },
         }
     }
     fn vocab(&self) -> usize {
@@ -653,6 +695,7 @@ impl VulkanModel {
             Self::Nemotron(e) => e.vocab(),
             Self::Lfm2(e) => e.vocab(),
             Self::Granite(e) => e.vocab(),
+            Self::Bailing(e) => e.vocab(),
         }
     }
     fn layer_count(&self) -> usize {
@@ -669,6 +712,7 @@ impl VulkanModel {
             Self::Nemotron(e) => e.n_layer(),
             Self::Lfm2(e) => e.n_layer(),
             Self::Granite(e) => e.n_layer(),
+            Self::Bailing(e) => e.n_layer(),
         }
     }
     fn take_expert_stats(&self) -> Option<strata_engine::expert_plan::ExpertStats> {
@@ -683,7 +727,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => None,
+            | Self::Granite(_)
+            | Self::Bailing(_) => None,
             Self::Qwen4(e) => Some(e.take_expert_stats()),
         }
     }
@@ -699,7 +744,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => 0,
+            | Self::Granite(_)
+            | Self::Bailing(_) => 0,
             Self::Qwen4(e) => e.n_expert(),
         }
     }
@@ -715,7 +761,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => 0,
+            | Self::Granite(_)
+            | Self::Bailing(_) => 0,
             Self::Qwen4(e) => e.expert_slots(),
         }
     }
@@ -731,7 +778,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => None,
+            | Self::Granite(_)
+            | Self::Bailing(_) => None,
             Self::Qwen4(e) => Some(e.take_route_counts()),
         }
     }
@@ -747,7 +795,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => Ok(0),
+            | Self::Granite(_)
+            | Self::Bailing(_) => Ok(0),
             Self::Qwen4(e) => e.adapt_from_counts(counts, max_swaps),
         }
     }
@@ -763,7 +812,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => Ok(()),
+            | Self::Granite(_)
+            | Self::Bailing(_) => Ok(()),
             Self::Qwen4(e) => e.set_cpu_experts(k),
         }
     }
@@ -779,7 +829,8 @@ impl VulkanModel {
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
-            | Self::Granite(_) => strata_vulkan::CpuPoolCounts::default(),
+            | Self::Granite(_)
+            | Self::Bailing(_) => strata_vulkan::CpuPoolCounts::default(),
             Self::Qwen4(e) => e.cpu_pool_counts(),
         }
     }
@@ -878,7 +929,7 @@ impl VulkanBackedEngine {
     ///
     /// # Errors
     /// The [`Refusal`] that keeps the Vulkan engine from starting: a file outside the Vulkan architectures (dense folded
-    /// `qwen35`, `qwen35moe`/dense `qwen35`, `qwen3moe`/dense `qwen3`, `qwen2moe`, `mixtral`, `gpt-oss`, `deepseek2`/`deepseek32`, `gemma4`, `nemotron_h_moe`, `lfm2moe`, `granitehybrid`, `qwen4exp`), an unsupported
+    /// `qwen35`, `qwen35moe`/dense `qwen35`, `qwen3moe`/dense `qwen3`, `qwen2moe`, `mixtral`, `gpt-oss`, `deepseek2`/`deepseek32`, `gemma4`, `nemotron_h_moe`, `lfm2moe`, `granitehybrid`, `bailingmoe3`, `qwen4exp`), an unsupported
     /// option, no device, or a failed load.
     pub fn open(
         path: &Path,
@@ -934,6 +985,7 @@ impl VulkanBackedEngine {
         let nemotronvk = arch == Arch::NemotronHMoe;
         let lfm2vk = arch == Arch::Lfm2Moe;
         let granitevk = arch == Arch::Granitehybrid;
+        let bailingvk = arch == Arch::Bailingmoe3;
         let ok = arch == Arch::Qwen4Exp
             || (arch == Arch::Qwen35 && folded)
             || qwen35vk
@@ -945,10 +997,11 @@ impl VulkanBackedEngine {
             || gemma4vk
             || nemotronvk
             || lfm2vk
-            || granitevk;
+            || granitevk
+            || bailingvk;
         if !ok {
             return Err(Refusal::Architecture(format!(
-                "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, gemma4, nemotron_h_moe, lfm2moe, granitehybrid and qwen4exp (ADR 0047, ADR 0061)",
+                "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, gemma4, nemotron_h_moe, lfm2moe, granitehybrid, bailingmoe3 and qwen4exp (ADR 0047, ADR 0061)",
                 arch.name()
             )));
         }
@@ -961,11 +1014,12 @@ impl VulkanBackedEngine {
             || gemma4vk
             || nemotronvk
             || lfm2vk
-            || granitevk)
+            || granitevk
+            || bailingvk)
             && !matches!(options.kv, strata_vulkan::KvKind::F32)
         {
             return Err(Refusal::Option(
-                "--kv on the Vulkan engine (qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, gemma4, nemotron_h_moe, lfm2moe and granitehybrid currently support an f32 KV cache only)"
+                "--kv on the Vulkan engine (qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, gemma4, nemotron_h_moe, lfm2moe, granitehybrid and bailingmoe3 currently support an f32 KV cache only)"
                     .into(),
             ));
         }
@@ -1195,6 +1249,8 @@ impl VulkanBackedEngine {
             self.build_lfm2()?
         } else if self.arch == Arch::Granitehybrid {
             self.build_granite()?
+        } else if self.arch == Arch::Bailingmoe3 {
+            self.build_bailing()?
         } else {
             self.build_bonsai()?
         };
@@ -1434,6 +1490,12 @@ impl VulkanBackedEngine {
     fn build_granite(&self) -> Result<VulkanModel, Refusal> {
         let eng = GraniteVk::open(self.set, self.context).map_err(refusal)?;
         Ok(VulkanModel::Granite(Box::new(eng)))
+    }
+
+    #[inline(never)]
+    fn build_bailing(&self) -> Result<VulkanModel, Refusal> {
+        let eng = BailingVk::open(self.set, self.context).map_err(refusal)?;
+        Ok(VulkanModel::Bailing(Box::new(eng)))
     }
 
     #[inline(never)]
