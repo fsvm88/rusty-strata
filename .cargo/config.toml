@@ -1,0 +1,5 @@
+# Link with wild (ld.wild) through clang on Linux x86_64 hosts where it is installed.
+# clang's `-fuse-ld=wild` invokes ld.wild; remove this section on hosts without wild/clang.
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=wild"]
