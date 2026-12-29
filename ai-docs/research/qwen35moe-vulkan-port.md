@@ -1,12 +1,26 @@
 # `qwen35moe` on the native Vulkan engine (queue item 3)
 
-Status: **V0 done 2026-12-29; V1-V5 not started — no engine code yet.** This is the plan for item 3 of
+Status: **V0 and V1 done 2026-12-29 (test-only module); V2-V5 not started — no engine/FFN yet.** This is the plan for item 3 of
 `research/vulkan-port-queue.md`. V0 extracted the device-free matrix loader (`crates/strata-vulkan/src/weights.rs`:
 `round_mode`/`row_bytes`/`quant_kind_of`/`mat_geom`/`prep_rows`/`PreparedMat`/`WKind`, shared with `qwen4.rs`) and
 added unit tests over the synthetic `Cfg35` file (`weights::tests::synthetic_qwen35_*`) for Q8_0 aligned rows, F32
 router, BF16 `ssm_alpha` dequantisation, Q5_K/Q6_K expert rows with the word pad, shared IQ4_XS/IQ4_NL kinds, and
 refusals (missing tensor, wrong first dim, non-whole block columns, wrong expert count, an expert index outside the
-count, rows past the tensor, and F16 router retained with round mode for the V1 policy refusal). Real `qwen35moe` files are gone from this machine (see the queue's model note), so
+count, rows past the tensor, and F16 router retained with round mode for the V1 policy refusal). V1 added the
+`Q35Role::{Matrix,Half,Router}` type policy (`q35_prep_rows`: supported matrix kinds, 16-bit only `ssm_alpha`/`ssm_beta`,
+F32-only router; tests pass/refuse F16/BF16/Q8_0 routers, F32 half, IQ2_S projections naming tensor and type) and the
+first mixer layer `src/qwen35.rs` (`#[cfg(test)]` module for now): `Qwen35MixerLayer` loads `attn_norm`, the gated
+delta-net (`attn_qkv`, `attn_gate`, `ssm_alpha/beta`, `ssm_out`, `ssm_conv1d`, `ssm_dt.bias`, `ssm_a`, `ssm_norm`,
+conv/recurrent state) or gated attention (`attn_q/k/v/output`, Q/K norms, IMRoPE sections, f32 KV), runs
+`rmsnorm -> projections/convolution/gdn_gate -> output projection -> residual add` on Vulkan (`matvec_f32_t` with
+`round_act` for BF16/F16 weights, `delta_gates`, `delta_conv`, `gdn_gate`, `attn_split`, `rope_neox`, `copy_rows`,
+`attention_prompt`, `sigmoid_gate`, `add`), resets state, and compares against the CPU `Qwen35Moe::forward_layers`
+trace `attn_residual-{il}` over three tokens on `Cfg35` (`mix=F32`, `state=128`, `groups=2`, `nv=2`, BF16 half; attention
+with `sections=[8,4,4,0]`): worst relative error **2.62e-6** (delta, layer 0) and **1.55e-6** (attention, layer 1),
+and reset reproduces token 0. V1 supports F32/F16/BF16 projections only (a quantised projection is refused with the
+tensor name and `V1`), and the delta kernel requires `ssm.state_size` 128; quantised projections/`ssm_*` and FFN are
+V2+. Module and type policy are `#[cfg(test)]` until the engine wiring in V2/V3. Scoped `cargo test -p strata-vulkan --lib`
+(42 passed) and clippy lib/all-targets pass; full `scripts/ci.sh` after V1 is pending. Real `qwen35moe` files are gone from this machine (see the queue's model note), so
 the gate is synthetic fixtures against the CPU engine (`strata_engine::model::Qwen35Moe`) plus the existing
 fixture builders in `strata_testkit::device::qwen35`; a real-file speed/reply run is open until a file is supplied.
 

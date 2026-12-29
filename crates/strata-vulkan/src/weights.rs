@@ -122,6 +122,70 @@ pub(crate) struct PreparedMat {
     pub(crate) bytes: Vec<u8>,
 }
 
+/// What a `qwen35moe` weight tensor is used for, for the device type policy (queue item 3, V1): projections and
+/// experts take the kernels the Vulkan path implements, `ssm_alpha`/`ssm_beta` are 16-bit, the router is F32.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Q35Role {
+    Matrix,
+    Half,
+    Router,
+}
+
+#[cfg(test)]
+impl Q35Role {
+    fn allowed(self, ty: GgmlType) -> bool {
+        match self {
+            Self::Matrix => matches!(
+                ty,
+                GgmlType::F32
+                    | GgmlType::F16
+                    | GgmlType::Bf16
+                    | GgmlType::Q8_0
+                    | GgmlType::Q4K
+                    | GgmlType::Q5K
+                    | GgmlType::Q6K
+                    | GgmlType::Iq4Xs
+                    | GgmlType::Iq4Nl
+            ),
+            Self::Half => matches!(ty, GgmlType::F16 | GgmlType::Bf16),
+            Self::Router => ty == GgmlType::F32,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Matrix => "matrix",
+            Self::Half => "16-bit ssm gate",
+            Self::Router => "F32 router",
+        }
+    }
+}
+
+/// [`prep_rows`] with the qwen35 weight-role type policy checked first, naming the tensor and type on refusal.
+#[cfg(test)]
+pub(crate) fn q35_prep_rows(
+    set: &GgufSet,
+    name: &str,
+    cols: usize,
+    rows: usize,
+    base_row: usize,
+    expert: Option<(usize, usize)>,
+    role: Q35Role,
+) -> Result<PreparedMat, VkError> {
+    let info = set
+        .tensor_info(name)
+        .ok_or_else(|| VkError::new(format!("missing tensor {name}")))?;
+    if !role.allowed(info.ty) {
+        return Err(VkError::new(format!(
+            "{name}: {:?} is not supported as a {} weight for qwen35moe on Vulkan",
+            info.ty,
+            role.name()
+        )));
+    }
+    prep_rows(set, name, cols, rows, base_row, expert)
+}
+
 /// Reads rows `[base_row .. base_row + rows]` of a 2-D tensor (or of expert `expert` in a 3-D `[cols, rows, nexp]`
 /// tensor) into host bytes in the device form.
 pub(crate) fn prep_rows(
@@ -403,5 +467,117 @@ mod tests {
         let router = prep_rows(&set, "blk.0.ffn_gate_inp.weight", e, ne, 0, None).unwrap();
         assert_eq!(router.round, Some(0));
         assert!(matches!(router.kind, PreparedKind::F32));
+    }
+
+    #[test]
+    fn qwen35_role_policy_accepts_the_supported_types_and_refuses_the_rest() {
+        let (cfg, set) = fixture();
+        let (e, ne, nv) = (cfg.e, cfg.ne, cfg.nv);
+        // Matrix (Q8_0), Half (BF16), Router (F32) pass.
+        assert!(matches!(
+            q35_prep_rows(
+                &set,
+                "blk.0.attn_qkv.weight",
+                e,
+                384,
+                0,
+                None,
+                Q35Role::Matrix
+            )
+            .unwrap()
+            .kind,
+            PreparedKind::Q8_0
+        ));
+        assert!(matches!(
+            q35_prep_rows(
+                &set,
+                "blk.0.ssm_alpha.weight",
+                e,
+                nv,
+                0,
+                None,
+                Q35Role::Half
+            )
+            .unwrap()
+            .kind,
+            PreparedKind::F32
+        ));
+        assert!(matches!(
+            q35_prep_rows(
+                &set,
+                "blk.0.ffn_gate_inp.weight",
+                e,
+                ne,
+                0,
+                None,
+                Q35Role::Router
+            )
+            .unwrap()
+            .kind,
+            PreparedKind::F32
+        ));
+
+        // Router must be F32; F16/BF16/quantised are refused naming the tensor and type.
+        for ty in [GgmlType::F16, GgmlType::Bf16, GgmlType::Q8_0] {
+            let mut c = cfg.clone();
+            c.router = ty;
+            let s = set_of(&c);
+            let err = q35_prep_rows(
+                &s,
+                "blk.0.ffn_gate_inp.weight",
+                e,
+                ne,
+                0,
+                None,
+                Q35Role::Router,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("blk.0.ffn_gate_inp.weight")
+                    && err.contains("F32 router")
+                    && err.contains(&format!("{ty:?}")),
+                "{err}"
+            );
+        }
+        // ssm_alpha/ssm_beta are 16-bit only.
+        let mut c = cfg.clone();
+        c.half = GgmlType::F32;
+        let s = set_of(&c);
+        let err = q35_prep_rows(&s, "blk.0.ssm_beta.weight", e, nv, 0, None, Q35Role::Half)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("blk.0.ssm_beta.weight")
+                && err.contains("16-bit ssm gate")
+                && err.contains("F32"),
+            "{err}"
+        );
+        // Projections refuse a type the Vulkan kernels do not implement.
+        let mut c = cfg.clone();
+        c.proj_type = Some(GgmlType::Iq2S);
+        let s = set_of(&c);
+        let err = q35_prep_rows(
+            &s,
+            "blk.0.attn_qkv.weight",
+            e,
+            384,
+            0,
+            None,
+            Q35Role::Matrix,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("blk.0.attn_qkv.weight") && err.contains("matrix") && err.contains("Iq2S"),
+            "{err}"
+        );
+        let missing = q35_prep_rows(&set, "blk.0.nope.weight", e, 1, 0, None, Q35Role::Matrix)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.contains("missing tensor blk.0.nope.weight"),
+            "{missing}"
+        );
     }
 }
