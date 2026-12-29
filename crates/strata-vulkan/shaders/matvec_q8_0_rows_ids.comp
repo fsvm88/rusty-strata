@@ -9,7 +9,8 @@
 // `g = token * k + slot`, reads the expert id `ids[g]` and the matrix address from the per-(layer,expert) address
 // table (`addr[base + id * 3]`), and reads the activation blocks of token `g / k` (per_slot = 0, gate/up) or of row g
 // (per_slot = 1, down). Same item arithmetic/reduction as `matvec_q8_0_ids` (bit-identical per row). Grid
-// [ceil(rows / 8), tokens * k, 1]; bindings: ids, addresses, qa, da, y; push { rows, nb, base, per_slot, k }.
+// [tokens * k, ceil(rows / 8), 1] so all pairs for a row group execute together and share active experts' weight
+// rows in L2; bindings: ids, addresses, qa, da, y; push { rows, nb, base, per_slot, k }.
 layout(local_size_x = 64) in;
 const uint AHEAD = 8u;
 layout(push_constant) uniform Pc { uint rows; uint nb; uint base; uint per_slot; uint k; } pc;
@@ -25,8 +26,8 @@ void main() {
     const uint tin = gl_LocalInvocationID.x;
     const uint row_in_wg = tin >> 3u;
     const uint l = tin & 7u;
-    const uint r = gl_WorkGroupID.x * 8u + row_in_wg;
-    const uint g = gl_WorkGroupID.y;
+    const uint r = gl_WorkGroupID.y * 8u + row_in_wg;
+    const uint g = gl_WorkGroupID.x;
     const uint k = max(pc.k, 1u);
     const uint token = (pc.per_slot != 0u) ? g : g / k;
     const bool in_row = r < pc.rows;

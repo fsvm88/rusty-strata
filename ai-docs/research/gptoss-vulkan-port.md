@@ -222,3 +222,37 @@ device inside the two layer submissions:
 - Remaining prefill gap: host routing/grouping per chunk and per-expert `mx_mv` calls; HIP fast mode's device attention +
   routing + 256-row chunks reaches ~1000 tok/s (`S24-R015`), the exact host-attention reference in `S24-R011` is 78 tok/s.
   Full `scripts/ci.sh` pending on this commit.
+
+
+## Device-routed MXFP4 chunk prefill (2026-12-29)
+
+For all-MXFP4 models `GptOssVk::prefill` now records an entire 64-token chunk (all layers and the hidden state
+propagation) in **one command buffer**, removing the per-layer host routing readback/grouping loop:
+
+- `record_moe_prep` already runs `route_t` on the device; its token-major `route_ids`/`wts` stay in device memory.
+  `record_moe_routed_mx_rows_dev` quantises `norm2` for `t` rows once, runs the new
+  `expert_mxfp4_rows_ids.comp` for gate/up/down across all `t * k` (token, slot) pairs (4 rows per 256-thread
+  workgroup, 64 lanes per row, exact block-order lane-0 sum with the expert bias fused, same bits as the separate
+  matvec+bias kernels), `swiglu_oai` over `t * k * n_ff_exp`, quantises the activations for all pairs, and runs
+  `moe_combine_t` with the residual over all `t` tokens.
+- The rows kernel is dispatched as `[tokens * k, ceil(rows / 4), 1]` (pair axis outer in the workgroup
+  linearization) so all token/slot pairs for a row group run together and reuse the active experts' weight rows in L2;
+  the earlier `[rows, pairs]` order streamed each expert's full matrix per pair and measured ~1.6x slower prefill.
+- Each layer's `final_out` is copied to `chunk_hidden` device-to-device and into the next layer's `cs.x` inside the same
+  command buffer; the host only provides the chunk's embedding rows/RoPE table in mapped buffers and receives the last
+  hidden row of the last chunk for the head. `prefill_chunk_mx` handles this path; the old host-grouped `forward_chunk`
+  stays for F32/mixed models. `GptOssLayer::scratch` rows were raised to `CHUNKG * n_expert_used` so down activations
+  of all pairs can be quantised in one dispatch, and `ChunkGptScratch` `g`/`u`/`act` were sized for `t * k` rows.
+
+Evidence (2026-12-29):
+- `cargo test -p strata-vulkan --lib gptoss`: **7 passed** (F32/MXFP4 decode, MXFP4 chunk prefill, multi-chunk, slots,
+  refusals unchanged); `cargo test -p strata-server --features vulkan --test vulkan_gptoss`: **6 passed**; clippy clean.
+- Real `gpt-oss-20b-MXFP4.gguf` 5-token prefill parity unchanged (**rel 2.820e-2**, top-1 `13`, 4 greedy tokens
+  equal), **40.6 ms** vs CPU 272.8 ms (host-mapped I/O path: 49.3 ms).
+- Real prefill 512 tokens x3: **1.563 / 1.302 / 1.298 s = 3.05 / 2.54 / 2.54 ms/token = 327.6 / 393.2 / 394.4 tok/s**
+  (host-mapped I/O path: 1.790 / 1.466 / 1.473 s = 286.0 / 349.2 / 347.5 tok/s; coalesced chunk before: 260.4 / 332.0
+  / 332.5 tok/s).
+- Longer workload, 4096 tokens x3 (cold/warm, ~16 s per run): **16.091 / 15.772 / 15.811 s = 3.93 / 3.85 / 3.86
+  ms/token = 254.6 / 259.7 / 259.1 tok/s** (full-attention layers dominate as context grows). Remaining gap to HIP fast
+  (~1000 tok/s with grouped 256-row chunks and device attention) is the lack of cross-token weight reuse inside one
+  expert matvec and the host attention core's quadratic context growth.

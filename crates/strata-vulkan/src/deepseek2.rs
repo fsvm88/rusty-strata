@@ -1418,7 +1418,7 @@ impl<'a> Deepseek2Vk<'a> {
             *qfmt = Some(f);
         }
         let gy = (t * k) as u32;
-        let grid = [(mat.rows as u32).div_ceil(8).max(1), gy, 1];
+        let grid = [gy, (mat.rows as u32).div_ceil(8).max(1), 1];
         match mat.kind {
             WKind::Q8_0 => {
                 let pipe = dev

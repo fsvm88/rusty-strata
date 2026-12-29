@@ -1,0 +1,72 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+// Row-batched MXFP4 expert matvec for prompt chunks with device expert ids and per-expert biases: workgroup y is the
+// (token, slot) pair `g = token * k + slot`, reading `id = ids[g]` and the expert's packed MXFP4 slot in `W`. For
+// gate/up (`per_slot = 0`) the activation blocks are token `g / k`'s; for down (`per_slot = 1`) they are row g's own
+// blocks. Each 256-thread workgroup computes four rows (64 lanes per row), spreading blocks over the lanes for
+// coalesced reads; lane 0 adds the exact per-block terms in block order and then the expert bias, matching the CPU
+// order bit for bit. Dispatched [tokens * k, ceil(rows / 4), 1] so all pairs for a row group execute together and
+// share the active experts' weight rows in L2; bindings: W, Q, D, bias, ids, Y; push
+// { rows, nb, slot_words, per_slot, k }.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint rows; uint nb; uint slot_words; uint per_slot; uint k; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufQ { int xq[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufD { float xd[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufB { float bias[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufI { uint ids[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer BufY { float y[]; };
+
+shared float terms[1024];
+
+int values(uint n) {
+    const uint m = n & 0x07070707u;
+    const uint mag = m + (m & (((m >> 2u) & 0x01010101u) * 3u)) + (((m + 0x01010101u) >> 3u) & 0x01010101u) * 2u;
+    const uint neg = ((n >> 3u) & 0x01010101u) & (((mag + 0x7F7F7F7Fu) >> 7u) & 0x01010101u);
+    return int((mag ^ (neg * 0xFFu)) + neg);
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint ri = lid >> 6u;
+    const uint lane = lid & 63u;
+    const uint r = gl_WorkGroupID.y * 4u + ri;
+    const uint g = gl_WorkGroupID.x;
+    const bool valid = r < pc.rows;
+    const uint k = max(pc.k, 1u);
+    const uint token = (pc.per_slot != 0u) ? g : g / k;
+    const uint id = ids[g];
+    const uint first = ((pc.per_slot != 0u) ? g : token) * pc.nb;
+    const uint row_base = id * pc.slot_words + r * pc.nb * 5u;
+    precise float sum = 0.0;
+    for (uint base = 0u; base < pc.nb; base += 256u) {
+        const uint end = min(base + 256u, pc.nb);
+        if (valid) {
+            for (uint b = base + lane; b < end; b += 64u) {
+                const uint at = row_base + b * 5u;
+                const uint q = (first + b) * 8u;
+                int s = 0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint word = w[at + 1u + j];
+                    s += dotPacked4x8EXT(xq[q + j], values(word & 0x0F0F0F0Fu));
+                    s += dotPacked4x8EXT(xq[q + 4u + j], values((word >> 4u) & 0x0F0F0F0Fu));
+                }
+                precise float d = xd[first + b] * uintBitsToFloat(w[at]);
+                precise float term = d * float(s);
+                terms[ri * 256u + (b - base)] = term;
+            }
+        }
+        barrier();
+        if (valid && lane == 0u) {
+            for (uint b = base; b < end; ++b) {
+                precise float term = terms[ri * 256u + (b - base)];
+                sum += term;
+            }
+        }
+        barrier();
+    }
+    if (valid && lane == 0u) {
+        precise float bv = bias[id * pc.rows + r];
+        y[g * pc.rows + r] = sum + bv;
+    }
+}

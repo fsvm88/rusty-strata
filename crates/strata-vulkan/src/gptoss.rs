@@ -196,6 +196,50 @@ fn load_mx(
 
 #[allow(
     clippy::too_many_arguments,
+    reason = "device, scratch, ids, matrix, slot count, per-slot mode, bias, output and token count are in scope"
+)]
+fn mx_mv_rows_ids(
+    dev: &Dev,
+    rec: &mut Recorder,
+    scratch: &ActScratch,
+    ids: &Buffer,
+    m: &MxMat,
+    k: usize,
+    per_slot: u32,
+    bias: &Buffer,
+    y: &Buffer,
+    t: usize,
+) -> Result<(), VkError> {
+    let pipe = dev
+        .pipes
+        .mxfp4_rows_ids
+        .as_ref()
+        .ok_or_else(|| err("expert_mxfp4_rows_ids pipeline missing"))?;
+    d(
+        dev.vk,
+        rec,
+        pipe,
+        &[
+            Bind::all(&m.buf),
+            Bind::all(&scratch.q),
+            Bind::all(&scratch.d),
+            Bind::all(bias),
+            Bind::all(ids),
+            Bind::all(y),
+        ],
+        &pc(&[
+            m.rows as u32,
+            m.nb as u32,
+            m.slot_words as u32,
+            per_slot,
+            k as u32,
+        ]),
+        [(t * k) as u32, (m.rows as u32).div_ceil(4).max(1), 1],
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
     reason = "device, activation scratch, item buffer, matrix, expert id, row count and buffers are in scope"
 )]
 fn mx_mv(
@@ -354,6 +398,7 @@ impl ChunkGptScratch {
         k: usize,
     ) -> Result<Self, VkError> {
         let t = CHUNKG.max(PAD_ROWS);
+        let ff_rows = t.max(CHUNKG * k.max(1));
         let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer(4 * n.max(1) as u64) };
         Ok(Self {
             x: b(t * e)?,
@@ -366,9 +411,9 @@ impl ChunkGptScratch {
             mixed: b(t * e)?,
             residual: b(t * e)?,
             norm2: b(t * e)?,
-            g: b(t * ff)?,
-            u: b(t * ff)?,
-            act: b(t * ff)?,
+            g: b(ff_rows * ff)?,
+            u: b(ff_rows * ff)?,
+            act: b(ff_rows * ff)?,
             final_out: b(t * e)?,
             router_logits: b(t * ne)?,
             route_probs: b(t * ne)?,
@@ -552,7 +597,7 @@ impl<'a> GptOssLayer<'a> {
             (experts, None)
         };
         let max_cols = e.max(qdim).max(kvdim).max(ff);
-        let scratch = ActScratch::new(vk, max_cols, PAD_ROWS)?;
+        let scratch = ActScratch::new(vk, max_cols, PAD_ROWS.max(CHUNKG * hp.n_expert_used))?;
         let cs = ChunkGptScratch::new(vk, max_ctx, e, qdim, kvdim, ff, ne, hp.n_expert_used)?;
         let window = if hp.swa[il] { hp.n_swa } else { 0 };
         Ok(Self {
@@ -986,6 +1031,120 @@ impl<'a> GptOssLayer<'a> {
             )?;
             cursor += n_rows;
         }
+        let combine = dev
+            .pipes
+            .moe_combine_t
+            .as_ref()
+            .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+        d(
+            dev.vk,
+            rec,
+            combine,
+            &[
+                Bind::all(&cs.residual),
+                Bind::all(&cs.down_all),
+                Bind::all(&cs.wts),
+                Bind::all(&cs.zero),
+                Bind::all(&cs.zero),
+                Bind::all(&cs.final_out),
+            ],
+            &pc(&[e as u32, k as u32, 0, 1, t as u32, 0, 0, 0]),
+            [(e as u32).div_ceil(64).max(1), t as u32, 1],
+        )
+    }
+
+    /// Records the device-routed MXFP4 MoE for a prompt chunk of `t` tokens: router and route_t already wrote
+    /// token-major route ids/weights in `cs`; three row-batched expert dispatches run all `(token, slot)` pairs with
+    /// coalesced 4-row workgroups, biases fused, then `moe_combine_t` over all tokens in one submission.
+    fn record_moe_routed_mx_rows_dev(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
+    ) -> Result<(), VkError> {
+        let cs = &self.cs;
+        let (e, k, ff) = (self.e, self.n_expert_used, self.n_ff_exp);
+        let mx = self
+            .mx
+            .as_ref()
+            .ok_or_else(|| err("MXFP4 chunk path without MXFP4 experts"))?;
+        let nb_e = e / 32;
+        let blocks = (t * nb_e) as u32;
+        d(
+            dev.vk,
+            rec,
+            &dev.pipes.quant_q8_0,
+            &[
+                Bind::all(&cs.norm2),
+                Bind::all(&self.scratch.q),
+                Bind::all(&self.scratch.d),
+            ],
+            &pc(&[blocks, 0, 0, 0]),
+            [blocks, 1, 1],
+        )?;
+        mx_mv_rows_ids(
+            dev,
+            rec,
+            &self.scratch,
+            &cs.route_ids,
+            &mx.gate,
+            k,
+            0,
+            &self.gate_b,
+            &cs.g,
+            t,
+        )?;
+        mx_mv_rows_ids(
+            dev,
+            rec,
+            &self.scratch,
+            &cs.route_ids,
+            &mx.up,
+            k,
+            0,
+            &self.up_b,
+            &cs.u,
+            t,
+        )?;
+        let swi = dev
+            .pipes
+            .swiglu_oai
+            .as_ref()
+            .ok_or_else(|| err("swiglu_oai pipeline missing"))?;
+        let n_act = t * k * ff;
+        d(
+            dev.vk,
+            rec,
+            swi,
+            &[Bind::all(&cs.g), Bind::all(&cs.u), Bind::all(&cs.act)],
+            &pc(&[n_act as u32, 0, 0, 0]),
+            [(n_act as u32).div_ceil(64).max(1), 1, 1],
+        )?;
+        let nb_act = (t * k * (ff / 32)) as u32;
+        d(
+            dev.vk,
+            rec,
+            &dev.pipes.quant_q8_0,
+            &[
+                Bind::all(&cs.act),
+                Bind::all(&self.scratch.q),
+                Bind::all(&self.scratch.d),
+            ],
+            &pc(&[nb_act, 0, 0, 0]),
+            [nb_act, 1, 1],
+        )?;
+        mx_mv_rows_ids(
+            dev,
+            rec,
+            &self.scratch,
+            &cs.route_ids,
+            &mx.down,
+            k,
+            1,
+            &self.down_b,
+            &cs.down_all,
+            t,
+        )?;
         let combine = dev
             .pipes
             .moe_combine_t
@@ -1639,12 +1798,127 @@ impl<'a> GptOssVk<'a> {
         self.head(&dev, &x)
     }
 
+    /// Device-routed MXFP4 prefill of one chunk (at most `CHUNKG` tokens) in a single command buffer for all layers:
+    /// the router's `route_t` ids/weights stay on the device, each layer runs the row-batched MXFP4 experts and
+    /// `moe_combine_t`, and the hidden row moves between layers through `chunk_hidden`. Only the last chunk copies the
+    /// last hidden row to the mapped readback buffer for the head.
+    fn prefill_chunk_mx(
+        &mut self,
+        part: &[u32],
+        is_last: bool,
+    ) -> Result<Option<Vec<f32>>, VkError> {
+        let e = self.model.hp.n_embd;
+        let hd = self.model.hp.head_dim;
+        let rope_scaling = self.model.rope_scaling();
+        let t = part.len();
+        let mut x = Vec::with_capacity(t * e);
+        for &token in part {
+            let row = self
+                .model
+                .embed(token)
+                .map_err(|e| err(format!("embed: {e}")))?;
+            x.extend_from_slice(&row);
+        }
+        self.chunk_io.x.write(0, &f32s(&x))?;
+        let mut table = Vec::with_capacity(t * hd);
+        for i in 0..t {
+            for (c, s) in rope_pair_cos_sin(hd, (self.pos + i) as u32, &rope_scaling, None) {
+                table.extend_from_slice(&[c, s]);
+            }
+        }
+        self.chunk_io.cs.write(0, &f32s(&table))?;
+        let n_layer = self.layers.len();
+        let mut rec = self.vk.record()?;
+        let res = (|| -> Result<(), VkError> {
+            let dev = Dev {
+                vk: &self.vk,
+                pipes: &self.pipes,
+            };
+            self.vk.barrier(&mut rec);
+            self.vk.copy_range(
+                &mut rec,
+                Bind::all(self.chunk_io.cs.buffer()),
+                Bind::all(&self.chunk_cs_dev),
+                (4 * t * hd) as u64,
+            );
+            self.vk.barrier(&mut rec);
+            self.vk.copy_range(
+                &mut rec,
+                Bind::all(self.chunk_io.x.buffer()),
+                Bind::all(&self.layers[0].cs.x),
+                (4 * t * e) as u64,
+            );
+            self.vk.barrier(&mut rec);
+            for il in 0..n_layer {
+                let layer = &self.layers[il];
+                if il > 0 {
+                    self.vk.copy_range(
+                        &mut rec,
+                        Bind::all(&self.chunk_hidden),
+                        Bind::all(&layer.cs.x),
+                        (4 * t * e) as u64,
+                    );
+                    self.vk.barrier(&mut rec);
+                }
+                layer.record_attn(&dev, &mut rec, t, &self.chunk_cs_dev)?;
+                layer.record_moe_prep(&dev, &mut rec, t)?;
+                layer.record_moe_routed_mx_rows_dev(&dev, &mut rec, t)?;
+                self.vk.barrier(&mut rec);
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::all(&layer.cs.final_out),
+                    Bind::all(&self.chunk_hidden),
+                    (4 * t * e) as u64,
+                );
+                if is_last && il + 1 == n_layer {
+                    let n = (4 * e) as u64;
+                    self.vk.copy_range(
+                        &mut rec,
+                        Bind::range(&layer.cs.final_out, ((t - 1) * e * 4) as u64, n),
+                        Bind::range(self.chunk_io.out.buffer(), 0, n),
+                        n,
+                    );
+                }
+                self.vk.barrier(&mut rec);
+            }
+            Ok(())
+        })();
+        let submit = res
+            .and_then(|()| self.vk.finish(&rec))
+            .and_then(|()| self.vk.submit(&rec));
+        self.vk.free_recorder(rec);
+        submit?;
+        for layer in &mut self.layers {
+            layer.pos += t;
+        }
+        self.pos += t;
+        if is_last {
+            Ok(Some(self.chunk_io.out.read_f32(e)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Feeds a prompt chunk and returns the logits after its last token.
     ///
     /// # Errors
     /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
+        if !self.layers.is_empty() && self.layers.iter().all(|l| l.mx.is_some()) {
+            let chunks = tokens.chunks(CHUNKG).count();
+            let mut last_hidden: Option<Vec<f32>> = None;
+            for (ci, part) in tokens.chunks(CHUNKG).enumerate() {
+                if let Some(hidden) = self.prefill_chunk_mx(part, ci + 1 == chunks)? {
+                    last_hidden = Some(hidden);
+                }
+            }
+            let dev = Dev {
+                vk: &self.vk,
+                pipes: &self.pipes,
+            };
+            return self.head(&dev, &last_hidden.unwrap_or_default());
+        }
         let e = self.model.hp.n_embd;
         let hd = self.model.hp.head_dim;
         let rope_scaling = self.model.rope_scaling();

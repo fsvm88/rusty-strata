@@ -2,7 +2,8 @@
 // (token, slot) pair `g = token * k + slot`, reads the expert id `ids[g]` and the matrix address from the address table
 // (`addr[base + id * 3]`), reads token `g / k`'s activation blocks (per_slot = 0) or row g's blocks (per_slot = 1) and
 // writes `y[g * rows + row]`. Same item arithmetic and reduction as `kquant_matvec_ids`. Grid
-// [ceil(rows / 8), tokens * k, 1]; bindings: ids, addresses, qa, da, y, kvt; push { rows, cols, kind | flags, base, k }.
+// [tokens * k, ceil(rows / 8), 1] so all pairs for a row group execute together and share active experts' weight
+// rows in L2; bindings: ids, addresses, qa, da, y, kvt; push { rows, cols, kind | flags, base, k }.
 
 #version 450
 #extension GL_EXT_integer_dot_product : require
@@ -28,8 +29,8 @@ void main() {
     const uint t = gl_LocalInvocationID.x;
     const uint lane = t & 31u;
     const uint row_local = t >> 5u;
-    const uint row = gl_WorkGroupID.x * 8u + row_local;
-    const uint g = gl_WorkGroupID.y;
+    const uint row = gl_WorkGroupID.y * 8u + row_local;
+    const uint g = gl_WorkGroupID.x;
     const uint kind = pc.kind & 0xFFu;
     const bool per_slot = (pc.kind & 0x100u) != 0u;
     const uint kk = max(pc.k, 1u);
