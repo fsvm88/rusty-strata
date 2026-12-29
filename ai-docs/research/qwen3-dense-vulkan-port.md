@@ -37,9 +37,18 @@ with `ffn_gate/up/down.weight` and width `n_ff`); the Vulkan engine follows it:
 - full `scripts/ci.sh` green after the item-7 commit (`a3db3f0e`): **558 s, 2,860 default tests passed (194 skipped),
   1,065 device tests passed (8 skipped), 760/780 requirements**.
 
+## Real-file evidence (`Qwen3-4B-Instruct-2507-Q4_K_M.gguf`, 2,497,281,120 bytes, seed prompt `[760, 6511, 314, 9338, 369]`)
+
+- `crates/strata-vulkan/tests/moe_real.rs` (`qwen3_dense_real_matches_cpu`, `--ignored --release`):
+  - 5-token prefill vs CPU last logits rel **2.957e-2** of row max, top-1 equal (`320`), 4 greedy continuation tokens
+    equal between CPU and Vulkan
+  - `STRATA_REAL_SPEED=1` calibrated 441 steps/run at ~22.65 ms/token (context 2048, f32 KV): **10.14 / 10.49 /
+    12.21 s = 43.49 / 42.04 / 36.13 tok/s** (run 2 slower while background model downloads were active; spread noted)
+- Full `scripts/ci.sh` green after the item-7 commit (`a3db3f0e`): **558 s, 2,860 default tests passed (194 skipped),
+  1,065 device tests passed (8 skipped), 760/780 requirements**.
+
 ## Open
 
-- Real-file dense `qwen3` parity/speed (file was absent when item 7 was tested; a real file is now being fetched for
-  the later real-file gate; no ~10 s 3x benchmark run yet).
-- f32 KV only; cooperative prompt GEMMs are inherited from the shared helper and not separately benchmarked on a real
-  `qwen3` file.
+- f32 KV only; cooperative prompt GEMMs are inherited from the shared helper and not separately benchmarked on the
+  real `qwen3` file; real-file parity is approximate (`2.96e-2` of row max; top-1 and 4 greedy tokens equal), not
+  CPU bit identity.

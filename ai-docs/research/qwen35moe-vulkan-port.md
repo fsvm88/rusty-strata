@@ -187,8 +187,14 @@ Queue item 8's scope (non-folded dense `qwen35`) was implemented by V4 through `
 (`synthetic_qwen35_whole_model_dense_f32_decode_matches_cpu` **5.543e-6**, `synthetic_qwen35_dense_prefill_matches_cpu`
 **4.44e-6**, `synthetic_qwen35_dense_ffn_matches_cpu` **2.62e-6**), server
 `dense_qwen35_vulkan_engine_matches_the_cpu_engine_tokens` (greedy tokens equal CPU, arch `qwen35`) in
-`tests/vulkan_qwen35.rs` (7 passed), and `device_select` accepting non-folded dense `qwen35` with f32 KV only. Open:
-real-file dense `qwen35` parity/speed (Qwen3.5-9B Q4_K_M download in progress).
+`tests/vulkan_qwen35.rs` (7 passed), and `device_select` accepting non-folded dense `qwen35` with f32 KV only.
+Real-file dense `qwen35` evidence (`Qwen3.5-9B-Q4_K_M.gguf`, 5,680,522,464 bytes; its `ssm_alpha`/`ssm_beta` are
+Q8_0, so `Q35Role::Half` was extended to accept Q8_0): `tests/moe_real.rs` (`qwen35_dense_real_matches_cpu`,
+5-token prompt `[760, 6511, 314, 9338, 369]`): Vulkan vs CPU rel **2.713e-2** of row max, top-1 equal (`11751`),
+4 greedy continuation tokens equal; calibrated 422 steps/run at ~23.65 ms/token (context 2048, f32 KV):
+**9.08 / 9.20 / 9.33 s = 46.46 / 45.86 / 45.21 tok/s**. Item 8 is closed with this real-file engine run. The
+`qwen35moe` real file `Qwen3.6-35B-A3B-UD-IQ2_M.gguf` is fetched but still blocked by unsupported IQ2_XXS/IQ3_XXS
+expert kinds (needs kernels; resident size fits the card).
 
 ## Gate and open questions
 

@@ -146,7 +146,7 @@ impl Q35Role {
                     | GgmlType::Iq4Xs
                     | GgmlType::Iq4Nl
             ),
-            Self::Half => matches!(ty, GgmlType::F16 | GgmlType::Bf16),
+            Self::Half => matches!(ty, GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0),
             Self::Router => ty == GgmlType::F32,
         }
     }
@@ -154,7 +154,7 @@ impl Q35Role {
     fn name(self) -> &'static str {
         match self {
             Self::Matrix => "matrix",
-            Self::Half => "16-bit ssm gate",
+            Self::Half => "16-bit or Q8_0 ssm gate",
             Self::Router => "F32 router",
         }
     }
@@ -537,7 +537,7 @@ mod tests {
                 "{err}"
             );
         }
-        // ssm_alpha/ssm_beta are 16-bit only.
+        // ssm_alpha/ssm_beta are 16-bit or Q8_0 only.
         let mut c = cfg.clone();
         c.half = GgmlType::F32;
         let s = set_of(&c);
@@ -546,7 +546,7 @@ mod tests {
             .to_string();
         assert!(
             err.contains("blk.0.ssm_beta.weight")
-                && err.contains("16-bit ssm gate")
+                && err.contains("16-bit or Q8_0 ssm gate")
                 && err.contains("F32"),
             "{err}"
         );
