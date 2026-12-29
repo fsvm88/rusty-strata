@@ -31,7 +31,7 @@ layout(set = 0, binding = 4, std430) readonly buffer BufKv { uint kvt[]; };
 
 const uint SA_STRIDE = 72u;
 const uint SB_STRIDE = 72u;
-shared float16_t sa[16u * SA_STRIDE];
+shared float16_t sa[128u * SA_STRIDE];
 shared float16_t sb[64u * SB_STRIDE];
 shared float sC[4u][16u * 16u];
 
@@ -136,7 +136,7 @@ void main() {
             if (gactive) {
                 const uvec4 aent = info[base + g * 16u + ap];
                 const bool a_active = (aent.z & 0x80000000u) == 0u;
-                const uint sa_base = ap * SA_STRIDE + aw * 8u;
+                const uint sa_base = (g * 16u + ap) * SA_STRIDE + aw * 8u;
                 if (a_active) {
                     const uint ab = aent.w + blk;
                     const float xs = da[ab];
@@ -157,20 +157,26 @@ void main() {
                     }
                 }
             }
-            barrier();
-            if (gactive) {
-                [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
-                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
-                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
-                    coopMatLoad(ma, sa, kk * 16u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-                    coopMatLoad(
-                        mb, sb, (sg * 16u) * SB_STRIDE + kk * 16u, SB_STRIDE,
-                        gl_CooperativeMatrixLayoutColumnMajor);
-                    acc[g] = coopMatMulAdd(ma, mb, acc[g]);
-                }
-            }
-            barrier();
         }
+        barrier();
+        [[unroll]] for (uint g = 0u; g < 8u; ++g) {
+            const uvec4 gent = info[base + g * 16u];
+            if ((gent.z & 0x80000000u) != 0u) {
+                continue;
+            }
+            [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+                coopMatLoad(
+                    ma, sa, (g * 16u) * SA_STRIDE + kk * 16u, SA_STRIDE,
+                    gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(
+                    mb, sb, (sg * 16u) * SB_STRIDE + kk * 16u, SB_STRIDE,
+                    gl_CooperativeMatrixLayoutColumnMajor);
+                acc[g] = coopMatMulAdd(ma, mb, acc[g]);
+            }
+        }
+        barrier();
     }
     [[unroll]] for (uint g = 0u; g < 8u; ++g) {
         const uvec4 gent = info[base + g * 16u];
