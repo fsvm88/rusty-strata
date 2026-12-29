@@ -409,6 +409,19 @@ impl HostBuffer {
     }
 }
 
+/// A binary semaphore for ordering two queue submissions; dropped with its device.
+pub struct Semaphore {
+    raw: vk::Semaphore,
+    dev: ash::Device,
+}
+
+impl Drop for Semaphore {
+    fn drop(&mut self) {
+        // SAFETY: the queue operations that use the semaphore have completed, and the device is alive.
+        unsafe { self.dev.destroy_semaphore(self.raw, None) };
+    }
+}
+
 /// A submission not waited for yet ([`Vulkan::start`]).
 #[must_use = "a submission must be waited for before its buffers are used again"]
 pub struct Pending(vk::Fence);
@@ -1853,17 +1866,58 @@ impl Vulkan {
         self.wait(pending)
     }
 
+    /// A binary semaphore for [`Vulkan::start_sem`] chaining.
+    ///
+    /// # Errors
+    /// [`VkError`] when the semaphore cannot be created.
+    pub fn new_semaphore(&self) -> Result<Semaphore, VkError> {
+        // SAFETY: a live device and a default create info.
+        let raw = unsafe {
+            self.device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+        }
+        .map_err(|e| vk_err("create_semaphore", e))?;
+        Ok(Semaphore {
+            raw,
+            dev: self.device.clone(),
+        })
+    }
+
     /// Submits a finished command buffer without waiting. The caller must [`Vulkan::wait`] for it before touching what it
     /// uses, submitting it again or dropping anything it reads or writes.
     ///
     /// # Errors
     /// [`VkError`] when the submission fails.
     pub fn start(&self, rec: &Recorder) -> Result<Pending, VkError> {
+        self.start_sem(rec, None, None)
+    }
+
+    /// [`Vulkan::start`] with an optional semaphore wait before and signal after the submission: the queue orders the
+    /// waited submission before this one and makes its writes visible.
+    ///
+    /// # Errors
+    /// [`VkError`] when the submission fails.
+    pub fn start_sem(
+        &self,
+        rec: &Recorder,
+        wait: Option<&Semaphore>,
+        signal: Option<&Semaphore>,
+    ) -> Result<Pending, VkError> {
         if let Some(e) = &rec.error {
             return Err(VkError::new(e.clone()));
         }
         let cbs = [rec.cb];
-        let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
+        let wait_sem = wait.map(|w| [w.raw]);
+        let wait_stage = wait.map(|_| [vk::PipelineStageFlags::COMPUTE_SHADER]);
+        let signal_sem = signal.map(|s| [s.raw]);
+        let mut submit = vk::SubmitInfo::default().command_buffers(&cbs);
+        if let (Some(sem), Some(stages)) = (&wait_sem, &wait_stage) {
+            submit = submit.wait_semaphores(sem).wait_dst_stage_mask(stages);
+        }
+        if let Some(sem) = &signal_sem {
+            submit = submit.signal_semaphores(sem);
+        }
+        let submit = [submit];
         // SAFETY: the command buffer is complete and the queue belongs to this device; `wait` ends the use of the fence.
         unsafe {
             let fence = match self.fence_pool.borrow_mut().pop() {

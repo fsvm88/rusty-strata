@@ -25,7 +25,8 @@ use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::{
-    Bind, Buffer, HostBuffer, KvKind, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader,
+    Bind, Buffer, HostBuffer, KvKind, Pipeline, Recorder, Semaphore, VkError, Vulkan, rust_shader,
+    shader,
 };
 
 /// The most prompt rows one prefill chunk carries; scratch is sized for it.
@@ -1102,6 +1103,10 @@ pub struct Qwen4Vk<'a> {
     /// submission, so the host reads them without a second submission).
     logits_host: HostBuffer,
     residual_host: HostBuffer,
+    /// Host-visible source for the QSA key rope table copied into `sc.qsa_cs_key` inside the layer recorder.
+    qsa_key_host: RefCell<HostBuffer>,
+    /// Semaphore chaining each layer's expert submission into the next layer's prefix submission.
+    chain_sem: Semaphore,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
     vk: Vulkan,
 }
@@ -2185,6 +2190,8 @@ impl<'a> Qwen4Vk<'a> {
         let he_out = hp.n_embd * hp.hc;
         let logits_host = vk.host_readback_mapped((n_vocab_out * 4).max(4) as u64)?;
         let residual_host = vk.host_readback_mapped((he_out * 4).max(4) as u64)?;
+        let qsa_key_host = RefCell::new(vk.host_buffer_mapped((hp.n_rot.max(1) * 4) as u64)?);
+        let chain_sem = vk.new_semaphore()?;
         let engine = Self {
             cpu,
             set,
@@ -2216,6 +2223,8 @@ impl<'a> Qwen4Vk<'a> {
             qsa_selections: AtomicU64::new(0),
             logits_host,
             residual_host,
+            qsa_key_host,
+            chain_sem,
             vk,
         };
         if let Some(prof) = profile {
@@ -3387,16 +3396,18 @@ impl<'a> Qwen4Vk<'a> {
                 )?;
             }
         } else {
+            self.layer_prefix(&mut rec, 0, &hp, pos, ple_emb.as_deref())?;
+            self.vk.finish(&rec)?;
+            self.vk.submit(&rec)?;
+            self.vk.free_recorder(rec);
+            let mut route_raw = self.sc.route_ids.read(0, hp.n_expert_used * 4)?;
+            let mut last: Option<Recorder> = None;
             for il in 0..hp.n_layer {
-                self.layer_prefix(&mut rec, il, &hp, pos, ple_emb.as_deref())?;
-                self.vk.finish(&rec)?;
-                self.vk.submit(&rec)?;
-                self.vk.free_recorder(rec);
                 // The router decision ran on the device (`route`) in the layer prefix; read the selected expert ids
                 // (and the weights only for the CPU pool) instead of the logit row.
                 let cpu_k = self.cpu_experts.min(hp.n_expert_used);
                 let pool_here = cpu_k > 0 && self.cpu_layers[il].is_some();
-                let route_ids_raw = self.sc.route_ids.read(0, hp.n_expert_used * 4)?;
+                let route_ids_raw = std::mem::take(&mut route_raw);
                 let ids: Vec<usize> = route_ids_raw
                     .as_chunks::<4>()
                     .0
@@ -3516,6 +3527,7 @@ impl<'a> Qwen4Vk<'a> {
                         }
                     }
                 }
+                let mut rec_e: Recorder;
                 if miss_count > 0 && resident_count > 0 {
                     // Overlap the host staging of this layer's missing experts with the device computing the shared expert
                     // and the already-resident routed experts: the staging and its copy run while that submission executes.
@@ -3545,18 +3557,18 @@ impl<'a> Qwen4Vk<'a> {
                     }
                     self.vk.finish(&rec1)?;
                     let pending1 = self.vk.start(&rec1)?;
-                    rec = self.vk.record()?;
-                    if let Err(e) = self.ensure_experts_into(&mut rec, il, &device_ids, true) {
+                    rec_e = self.vk.record()?;
+                    if let Err(e) = self.ensure_experts_into(&mut rec_e, il, &device_ids, true) {
                         let _ = self.vk.wait(pending1);
                         self.vk.free_recorder(rec1);
-                        self.vk.free_recorder(rec);
+                        self.vk.free_recorder(rec_e);
                         return Err(e);
                     }
                     self.vk.wait(pending1)?;
                     self.vk.free_recorder(rec1);
                     if let Some(kinds) = indexed_kinds {
                         self.moe_routed_indexed(
-                            &mut rec,
+                            &mut rec_e,
                             il,
                             &hp,
                             &ids,
@@ -3567,11 +3579,11 @@ impl<'a> Qwen4Vk<'a> {
                             false,
                         )?;
                     } else {
-                        self.moe_routed(&mut rec, il, &hp, &ids, &cpu_slots, Some(&miss_mask))?;
+                        self.moe_routed(&mut rec_e, il, &hp, &ids, &cpu_slots, Some(&miss_mask))?;
                     }
-                    self.moe_combine(&mut rec, il, &hp)?;
+                    self.moe_combine(&mut rec_e, il, &hp)?;
                     self.hc_combine(
-                        &mut rec,
+                        &mut rec_e,
                         &self.sc.ffn,
                         &self.sc.inject_f,
                         e,
@@ -3580,18 +3592,18 @@ impl<'a> Qwen4Vk<'a> {
                         1.0 / hc as f32,
                     )?;
                 } else {
-                    rec = self.vk.record()?;
-                    self.ensure_experts_into(&mut rec, il, &device_ids, true)?;
+                    rec_e = self.vk.record()?;
+                    self.ensure_experts_into(&mut rec_e, il, &device_ids, true)?;
                     if let Some(kinds) = indexed_kinds {
                         self.moe_routed_indexed(
-                            &mut rec, il, &hp, &ids, &cpu_slots, None, 0, kinds, true,
+                            &mut rec_e, il, &hp, &ids, &cpu_slots, None, 0, kinds, true,
                         )?;
-                        self.moe_combine(&mut rec, il, &hp)?;
+                        self.moe_combine(&mut rec_e, il, &hp)?;
                     } else {
-                        self.moe_experts(&mut rec, il, &hp, &ids, &cpu_slots)?;
+                        self.moe_experts(&mut rec_e, il, &hp, &ids, &cpu_slots)?;
                     }
                     self.hc_combine(
-                        &mut rec,
+                        &mut rec_e,
                         &self.sc.ffn,
                         &self.sc.inject_f,
                         e,
@@ -3600,7 +3612,58 @@ impl<'a> Qwen4Vk<'a> {
                         1.0 / hc as f32,
                     )?;
                 }
+                if il + 1 < hp.n_layer {
+                    self.vk.finish(&rec_e)?;
+                    let pending_e = self.vk.start_sem(&rec_e, None, Some(&self.chain_sem));
+                    let pending_e = match pending_e {
+                        Ok(p) => p,
+                        Err(err) => {
+                            self.vk.free_recorder(rec_e);
+                            return Err(err);
+                        }
+                    };
+                    let mut rec_p = self.vk.record()?;
+                    self.vk.barrier(&mut rec_p);
+                    let prefix =
+                        self.layer_prefix(&mut rec_p, il + 1, &hp, pos, ple_emb.as_deref());
+                    if let Err(err) = prefix {
+                        let _ = self.vk.wait(pending_e);
+                        self.vk.free_recorder(rec_e);
+                        self.vk.free_recorder(rec_p);
+                        self.chain_sem = self.vk.new_semaphore()?;
+                        return Err(err);
+                    }
+                    let fin = self.vk.finish(&rec_p);
+                    if let Err(err) = fin {
+                        let _ = self.vk.wait(pending_e);
+                        self.vk.free_recorder(rec_e);
+                        self.vk.free_recorder(rec_p);
+                        self.chain_sem = self.vk.new_semaphore()?;
+                        return Err(err);
+                    }
+                    let pending_p = self.vk.start_sem(&rec_p, Some(&self.chain_sem), None);
+                    let pending_p = match pending_p {
+                        Ok(p) => p,
+                        Err(err) => {
+                            let _ = self.vk.wait(pending_e);
+                            self.vk.free_recorder(rec_e);
+                            self.vk.free_recorder(rec_p);
+                            self.chain_sem = self.vk.new_semaphore()?;
+                            return Err(err);
+                        }
+                    };
+                    let waited_p = self.vk.wait(pending_p);
+                    self.vk.free_recorder(rec_p);
+                    let waited_e = self.vk.wait(pending_e);
+                    self.vk.free_recorder(rec_e);
+                    waited_p?;
+                    waited_e?;
+                    route_raw = self.sc.route_ids.read(0, hp.n_expert_used * 4)?;
+                } else {
+                    last = Some(rec_e);
+                }
             }
+            rec = last.ok_or_else(|| VkError::new("no layers to run".into()))?;
         }
         if want_logits {
             let inv = 1.0f32 / hc as f32;
@@ -6993,7 +7056,17 @@ impl<'a> Qwen4Vk<'a> {
             let mut data = vec![0f32; len];
             let n = cs.len().min(len);
             data[..n].copy_from_slice(&cs[..n]);
-            self.vk.upload(&self.sc.qsa_cs_key, &f32s(&data))?;
+            let bytes = f32s(&data);
+            let mut host = self.qsa_key_host.borrow_mut();
+            host.write(0, &bytes)?;
+            self.vk.copy_range(
+                rec,
+                Bind::all(host.buffer()),
+                Bind::all(&self.sc.qsa_cs_key),
+                bytes.len() as u64,
+            );
+            drop(host);
+            self.vk.barrier(rec);
         }
         self.qsa_step_with(
             rec,
