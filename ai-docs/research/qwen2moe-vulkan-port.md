@@ -44,8 +44,19 @@ width 64, 8 routed experts top-2 unnormalised)
 - full `scripts/ci.sh` green after the item-5 commit (`5db139b8`): **567 s, 2,850 default tests passed (194 skipped),
   1,056 device tests passed (8 skipped), 760/780 requirements**.
 
+## Real-file evidence (`Qwen1.5-MoE-A2.7B-Chat-Q4_K_M.gguf`, 9,496,236,768 bytes, seed prompt `[760, 6511, 314, 9338, 369]`)
+
+- The file carries Q4_K/Q6_K/Q8_0/F32 and 12 layers of Q5_0 expert-down tensors. `weights.rs` now repacks Q5_0
+  blocks (22 bytes: f16 scale + 32 high bits + 16 nibbles) to the aligned signed-int8 Q8_0 device layout (values are
+  5-bit minus 16) so the existing exact Q8_0 matvec kernels compute them; all matrix-role policies accept Q5_0.
+- `tests/moe_real.rs` `qwen2moe_real_matches_cpu` (`--ignored --release`): 5-token prefill vs CPU rel **5.501e-2**
+  of row max, top-1 equal (`600`), 4 greedy continuation tokens equal; `STRATA_REAL_SPEED=1` calibrated 329
+  steps/run at ~30.3 ms/token (context 2048, f32 KV): **10.33 / 11.37 / 12.63 s = 31.84 / 28.95 / 26.05 tok/s**
+  (runs slowed while other downloads/load were active; spread noted).
+- The older `Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf` file is also on disk but uses Q2_K/Q3_K, which Vulkan still refuses.
+
 ## Open
 
-- Real-file `qwen2moe` parity/speed (file absent; no ~10 s 3x benchmark possible here).
 - Resident experts, no placement/cache or device mark/rewind; f32 KV only; cooperative prompt GEMMs are inherited from
-  the shared helper and not separately benchmarked on a real `qwen2moe` file.
+  the shared helper and not separately benchmarked on the real `qwen2moe` file; Q2_K/Q3_K kinds remain unsupported.
+- Real-file parity is approximate (5.50e-2 of row max; top-1 and 4 greedy tokens equal), not CPU bit identity.

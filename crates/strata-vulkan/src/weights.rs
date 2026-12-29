@@ -143,6 +143,7 @@ impl Q35Role {
                     | GgmlType::Q4K
                     | GgmlType::Q5K
                     | GgmlType::Q6K
+                    | GgmlType::Q5_0
                     | GgmlType::Iq4Xs
                     | GgmlType::Iq4Nl
             ),
@@ -267,6 +268,50 @@ pub(crate) fn prep_rows(
                         blk[3 + w * 4],
                         blk[4 + w * 4],
                         blk[5 + w * 4],
+                    ]));
+                }
+            }
+        }
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        return Ok(PreparedMat {
+            rows,
+            cols,
+            round: None,
+            kind: PreparedKind::Q8_0,
+            bytes,
+        });
+    }
+    if ty == GgmlType::Q5_0 {
+        // Q5_0 blocks (22 bytes: f16 scale, 32 high bits, 16 nibble bytes) repacked to the aligned Q8_0 device layout:
+        // its values are 5-bit minus 16, i.e. signed int8 (-16..15), so `matvec_q8_0_exact` computes the dot directly.
+        let nb = cols / 32;
+        let mut words = Vec::with_capacity(rows * nb * 9);
+        for r in 0..rows {
+            let from = start_bytes + r * rb;
+            if from + rb > data.len() {
+                return Err(VkError::new(format!("{name}: data ends before row {r}")));
+            }
+            for b in 0..nb {
+                let blk = &data[from + b * 22..from + b * 22 + 2];
+                let d = strata_gguf::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                words.push(d.to_bits());
+            }
+            for b in 0..nb {
+                let blk = &data[from + b * 22..from + b * 22 + 22];
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                let mut vals = [0i8; 32];
+                for j in 0..16 {
+                    let lo = u32::from(blk[6 + j] & 0xF) | (((qh >> j) & 1) << 4);
+                    let hi = u32::from(blk[6 + j] >> 4) | (((qh >> (j + 16)) & 1) << 4);
+                    vals[j] = (lo as i8).wrapping_sub(16);
+                    vals[j + 16] = (hi as i8).wrapping_sub(16);
+                }
+                for w in 0..8 {
+                    words.push(u32::from_le_bytes([
+                        vals[w * 4] as u8,
+                        vals[w * 4 + 1] as u8,
+                        vals[w * 4 + 2] as u8,
+                        vals[w * 4 + 3] as u8,
                     ]));
                 }
             }

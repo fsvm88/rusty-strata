@@ -41,6 +41,7 @@ impl Q2Role {
                     | GgmlType::Q4K
                     | GgmlType::Q5K
                     | GgmlType::Q6K
+                    | GgmlType::Q5_0
                     | GgmlType::Iq4Xs
                     | GgmlType::Iq4Nl
             ),
