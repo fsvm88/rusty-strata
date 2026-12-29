@@ -93,23 +93,36 @@ float q6_k_item(W wbuf, uint blk, uint ab, uint j) {
     const uint rem = j & 7u;
     const uint s = rem >> 1u;
     const uint l0 = (rem & 1u) * 16u;
-    int sc = int(kbyte(wbuf, blk + 192u + j));
+    const uint sc_off = blk + 192u + j;
+    int sc = int((uint(wbuf.w[sc_off >> 2u]) >> ((sc_off & 3u) * 8u)) & 0xFFu);
     if (sc >= 128) {
         sc -= 256;
     }
     int tdot = 0;
     int sq = 0;
+    const uint qlb = blk + n * 64u + (s & 1u) * 32u + l0;
+    const uint qhb = blk + 128u + n * 32u + l0;
     for (uint q = 0u; q < 4u; q++) {
-        const uint l = l0 + 4u * q;
-        const uint qlw = byte_word(wbuf, blk + n * 64u + (s & 1u) * 32u + l);
+        const uint qo = qlb + 4u * q;
+        const uint qlo = uint(wbuf.w[qo >> 2u]);
+        const uint qlw = (qo & 3u) == 0u
+            ? qlo
+            : (qlo >> 16u) | (uint(wbuf.w[(qo >> 2u) + 1u]) << 16u);
         const uint nib = nibbles(qlw, s >= 2u);
-        const uint qhw = byte_word(wbuf, blk + 128u + n * 32u + l);
+        const uint ho = qhb + 4u * q;
+        const uint hlo = uint(wbuf.w[ho >> 2u]);
+        const uint qhw = (ho & 3u) == 0u
+            ? hlo
+            : (hlo >> 16u) | (uint(wbuf.w[(ho >> 2u) + 1u]) << 16u);
         const uint au = nib | (((qhw >> (2u * s)) & 0x03030303u) << 4u);
         const uint aw = qa[ab * 64u + j * 4u + q];
         tdot += dotPacked4x8EXT(int(au), int(aw));
         sq += dotPacked4x8EXT(int(0x01010101u), int(aw));
     }
-    return f16_low(byte_word(wbuf, blk + 208u)) * da[ab] * float(sc * (tdot - 32 * sq));
+    const uint dwi = (blk + 208u) >> 2u;
+    const uint dw = uint(wbuf.w[dwi]);
+    const float d6 = (blk & 3u) == 0u ? f16_low(dw) : unpackHalf2x16(dw).y;
+    return d6 * da[ab] * float(sc * (tdot - 32 * sq));
 }
 
 // Four 4-bit codebook indices (bytes 0..3 of `v`, low nibble) to the packed signed values of the codebook.
