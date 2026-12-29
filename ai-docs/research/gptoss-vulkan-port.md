@@ -196,3 +196,29 @@ Evidence:
 - Full `scripts/ci.sh` on `94666dda`: **584 s, 2,904 default passed (1 slow, 207 skipped), 1,117 device passed (8 skipped),
   760/780 requirements**. The new coalesced chunk kernel lives in `expert_mxfp4_chunk.comp` (the original `expert_mxfp4.comp`
   stays for `VkOffload`, whose fault-injection tests caught the shared-kernel break in the previous commit).
+
+
+## Host-mapped chunk prefill I/O (2026-12-29)
+
+`GptOssLayer::forward_chunk` previously used staging `vk.upload`/`vk.download` calls per layer for the chunk input, RoPE
+table, route ids, grouped-expert index/item tables and the chunk output — several extra blocking submissions per layer —
+and round-tripped the hidden state through the host between layers. The chunked prefill path now keeps all of it on the
+device inside the two layer submissions:
+
+- `ChunkIo` holds persistent mapped host buffers for the chunk input/RoPE table (CPU write), route ids and final hidden
+  row readback, and the expert index/item tables (CPU write after the host routing step). `chunk_hidden` and
+  `chunk_cs_dev` are shared device buffers: the first layer of a chunk copies `x` and the RoPE table from the mapped host
+  buffers into device memory, and each layer copies its `final_out` into `chunk_hidden` for the next layer's `cs.x`
+  (all inside its own command buffer, no extra submit). The second layer submission copies the mapped index/item tables
+  into the layer's `cs.expert_idx`/`cs.items` before the grouped kernels.
+- Route ids are copied from the device into the mapped readback buffer at the end of the first submission; host routing
+  still groups experts by id (device routing for prefill is a separate open item). `run_layers` (the non-MXFP4 step
+  path) uses the same chunk machinery with `t = 1`.
+- Evidence: synthetic gptoss lib **7 passed** (F32/MXFP4 decode, MXFP4 chunk prefill, 66-token multi-chunk, slots,
+  refusals unchanged); server `vulkan_gptoss` **6 passed**; real `gpt-oss-20b-MXFP4.gguf` 5-token prefill parity
+  unchanged (**rel 2.820e-2**, top-1 `13`, 4 greedy tokens equal), **49.3 ms** vs CPU 340.7 ms (was 63.4 ms).
+  `gptoss_real_prefill_speed` 512 tokens x3: **1.790 / 1.466 / 1.473 s = 3.50 / 2.86 / 2.88 ms/token = 286.0 / 349.2
+  / 347.5 tok/s**, from 260.4 / 332.0 / 332.5 tok/s (1.966 / 1.542 / 1.540 s) after the coalesced chunk kernel.
+- Remaining prefill gap: host routing/grouping per chunk and per-expert `mx_mv` calls; HIP fast mode's device attention +
+  routing + 256-row chunks reaches ~1000 tok/s (`S24-R015`), the exact host-attention reference in `S24-R011` is 78 tok/s.
+  Full `scripts/ci.sh` pending on this commit.

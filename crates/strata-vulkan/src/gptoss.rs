@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::gptoss::{GptOss, GptOssHparams};
 use strata_engine::model::{LayerState, SeqState};
-use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
+use strata_engine::rope::rope_pair_cos_sin;
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
@@ -336,7 +336,6 @@ struct ChunkGptScratch {
     expert_idx: Buffer,
     kc: Buffer,
     vc: Buffer,
-    cs: Buffer,
 }
 
 impl ChunkGptScratch {
@@ -353,7 +352,6 @@ impl ChunkGptScratch {
         ff: usize,
         ne: usize,
         k: usize,
-        n_rot: usize,
     ) -> Result<Self, VkError> {
         let t = CHUNKG.max(PAD_ROWS);
         let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer(4 * n.max(1) as u64) };
@@ -384,7 +382,6 @@ impl ChunkGptScratch {
             expert_idx: b(2 * t * k)?,
             kc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
             vc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
-            cs: b(t * n_rot.max(1))?,
         })
     }
 }
@@ -420,7 +417,6 @@ struct GptOssLayer<'a> {
     n_head: usize,
     n_head_kv: usize,
     head_dim: usize,
-    rope_scaling: RopeScaling,
     max_ctx: usize,
     pos: usize,
     _set: PhantomData<&'a GgufSet>,
@@ -483,7 +479,6 @@ impl<'a> GptOssLayer<'a> {
         vk: &Vulkan,
         set: &'a GgufSet,
         hp: &GptOssHparams,
-        rope_scaling: RopeScaling,
         il: usize,
         max_ctx: usize,
     ) -> Result<Self, VkError> {
@@ -558,7 +553,7 @@ impl<'a> GptOssLayer<'a> {
         };
         let max_cols = e.max(qdim).max(kvdim).max(ff);
         let scratch = ActScratch::new(vk, max_cols, PAD_ROWS)?;
-        let cs = ChunkGptScratch::new(vk, max_ctx, e, qdim, kvdim, ff, ne, hp.n_expert_used, hd)?;
+        let cs = ChunkGptScratch::new(vk, max_ctx, e, qdim, kvdim, ff, ne, hp.n_expert_used)?;
         let window = if hp.swa[il] { hp.n_swa } else { 0 };
         Ok(Self {
             attn_norm,
@@ -590,7 +585,6 @@ impl<'a> GptOssLayer<'a> {
             n_head: nh,
             n_head_kv: nkv,
             head_dim: hd,
-            rope_scaling,
             max_ctx,
             pos: 0,
             _set: PhantomData,
@@ -816,6 +810,7 @@ impl<'a> GptOssLayer<'a> {
         dev: &Dev,
         rec: &mut Recorder,
         ids_rows: &[Vec<usize>],
+        io: &mut ChunkIo,
     ) -> Result<(), VkError> {
         let cs = &self.cs;
         let t = ids_rows.len();
@@ -857,7 +852,8 @@ impl<'a> GptOssLayer<'a> {
                 idx.extend_from_slice(&((ti * k + slot) as u32).to_le_bytes());
             }
         }
-        dev.vk.upload(&cs.expert_idx, &idx)?;
+        io.idx.write(0, &idx)?;
+        let mut items_len = 0usize;
         if self.mx.is_some() {
             let mut items = Vec::with_capacity(total_uses * 8);
             for (id, uses) in &groups {
@@ -866,8 +862,26 @@ impl<'a> GptOssLayer<'a> {
                     items.extend_from_slice(&(ti as u32).to_le_bytes());
                 }
             }
-            dev.vk.upload(&cs.items, &items)?;
+            io.items.write(0, &items)?;
+            items_len = items.len();
         }
+        dev.vk.barrier(rec);
+        let idx_len = idx.len() as u64;
+        dev.vk.copy_range(
+            rec,
+            Bind::all(io.idx.buffer()),
+            Bind::all(&cs.expert_idx),
+            idx_len,
+        );
+        if items_len > 0 {
+            dev.vk.copy_range(
+                rec,
+                Bind::all(io.items.buffer()),
+                Bind::all(&cs.items),
+                items_len as u64,
+            );
+        }
+        dev.vk.barrier(rec);
         let rows = dev
             .pipes
             .rows
@@ -1112,21 +1126,22 @@ impl<'a> GptOssLayer<'a> {
         self.record_moe_routed_mx_dev(dev, rec)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "layer, device, chunk rows, input source and shared prefill buffers are all in scope"
+    )]
     pub(crate) fn forward_chunk(
         &mut self,
         dev: &Dev,
-        x: &[f32],
         t: usize,
-    ) -> Result<Vec<f32>, VkError> {
+        first: bool,
+        io: &mut ChunkIo,
+        hidden: &Buffer,
+        cs_dev: &Buffer,
+        read_hidden: bool,
+    ) -> Result<(), VkError> {
         if t == 0 || t > CHUNKG {
             return Err(err(format!("a chunk holds 1..={CHUNKG} tokens, not {t}")));
-        }
-        if x.len() != t * self.e {
-            return Err(err(format!(
-                "input has {} values, expected {}",
-                x.len(),
-                t * self.e
-            )));
         }
         if self.pos + t > self.max_ctx {
             return Err(err(format!(
@@ -1134,29 +1149,51 @@ impl<'a> GptOssLayer<'a> {
                 self.pos, t, self.max_ctx
             )));
         }
-        dev.vk.upload(&self.cs.x, &f32s(x))?;
-        let mut table = Vec::with_capacity(t * self.head_dim);
-        for i in 0..t {
-            for (c, s) in rope_pair_cos_sin(
-                self.head_dim,
-                (self.pos + i) as u32,
-                &self.rope_scaling,
-                None,
-            ) {
-                table.extend_from_slice(&[c, s]);
-            }
-        }
-        dev.vk.upload(&self.cs.cs, &f32s(&table))?;
+        let e = self.e;
+        let k = self.n_expert_used;
         let mut rec = dev.vk.record()?;
-        let res = self
-            .record_attn(dev, &mut rec, t, &self.cs.cs)
-            .and_then(|()| self.record_moe_prep(dev, &mut rec, t))
+        let res = (|| -> Result<(), VkError> {
+            dev.vk.barrier(&mut rec);
+            if first {
+                dev.vk.copy_range(
+                    &mut rec,
+                    Bind::all(io.cs.buffer()),
+                    Bind::all(cs_dev),
+                    (4 * t * self.head_dim) as u64,
+                );
+                dev.vk.barrier(&mut rec);
+                dev.vk.copy_range(
+                    &mut rec,
+                    Bind::all(io.x.buffer()),
+                    Bind::all(&self.cs.x),
+                    (4 * t * e) as u64,
+                );
+            } else {
+                dev.vk.copy_range(
+                    &mut rec,
+                    Bind::all(hidden),
+                    Bind::all(&self.cs.x),
+                    (4 * t * e) as u64,
+                );
+            }
+            dev.vk.barrier(&mut rec);
+            self.record_attn(dev, &mut rec, t, cs_dev)?;
+            self.record_moe_prep(dev, &mut rec, t)?;
+            dev.vk.barrier(&mut rec);
+            dev.vk.copy_range(
+                &mut rec,
+                Bind::all(&self.cs.route_ids),
+                Bind::all(io.ids.buffer()),
+                (4 * t * k) as u64,
+            );
+            Ok(())
+        })();
+        let submit = res
             .and_then(|()| dev.vk.finish(&rec))
             .and_then(|()| dev.vk.submit(&rec));
         dev.vk.free_recorder(rec);
-        res?;
-        let k = self.n_expert_used;
-        let raw = dev.vk.download(&self.cs.route_ids, (4 * t * k) as u64)?;
+        submit?;
+        let raw = io.ids.read(0, 4 * t * k)?;
         let vals: Vec<usize> = raw
             .as_chunks::<4>()
             .0
@@ -1165,18 +1202,59 @@ impl<'a> GptOssLayer<'a> {
             .collect();
         let ids_rows: Vec<Vec<usize>> = vals.chunks(k).map(<[usize]>::to_vec).collect();
         let mut rec = dev.vk.record()?;
-        let res = self
-            .record_moe_routed(dev, &mut rec, &ids_rows)
+        let res = (|| -> Result<(), VkError> {
+            self.record_moe_routed(dev, &mut rec, &ids_rows, io)?;
+            dev.vk.barrier(&mut rec);
+            dev.vk.copy_range(
+                &mut rec,
+                Bind::all(&self.cs.final_out),
+                Bind::all(hidden),
+                (4 * t * e) as u64,
+            );
+            if read_hidden {
+                let n = (4 * e) as u64;
+                dev.vk.copy_range(
+                    &mut rec,
+                    Bind::range(&self.cs.final_out, ((t - 1) * e * 4) as u64, n),
+                    Bind::range(io.out.buffer(), 0, n),
+                    n,
+                );
+            }
+            Ok(())
+        })();
+        let submit = res
             .and_then(|()| dev.vk.finish(&rec))
             .and_then(|()| dev.vk.submit(&rec));
         dev.vk.free_recorder(rec);
-        res?;
-        let raw = dev
-            .vk
-            .download(&self.cs.final_out, (4 * t * self.e) as u64)?;
-        let out = bytes_f32(&raw);
+        submit?;
         self.pos += t;
-        Ok(out)
+        Ok(())
+    }
+}
+
+/// Persistent host-mapped buffers for the chunked prefill path: the chunk input and RoPE table the CPU writes, the
+/// route ids the device writes for the host grouping, the gathered-expert index/item tables the CPU builds, and the
+/// last hidden row readback.
+struct ChunkIo {
+    x: HostBuffer,
+    cs: HostBuffer,
+    ids: HostBuffer,
+    idx: HostBuffer,
+    items: HostBuffer,
+    out: HostBuffer,
+}
+
+impl ChunkIo {
+    fn new(vk: &Vulkan, e: usize, hd: usize, k: usize) -> Result<Self, VkError> {
+        let uses = CHUNKG * k.max(1);
+        Ok(Self {
+            x: vk.host_buffer_mapped((4 * CHUNKG * e) as u64)?,
+            cs: vk.host_buffer_mapped((4 * CHUNKG * hd.max(1)) as u64)?,
+            ids: vk.host_readback_mapped((4 * uses) as u64)?,
+            idx: vk.host_buffer_mapped((8 * uses) as u64)?,
+            items: vk.host_buffer_mapped((8 * uses) as u64)?,
+            out: vk.host_readback_mapped((4 * e.max(1)) as u64)?,
+        })
     }
 }
 
@@ -1197,6 +1275,9 @@ pub struct GptOssVk<'a> {
     cs_host: HostBuffer,
     fast_cs: Buffer,
     logits_host: HostBuffer,
+    chunk_io: ChunkIo,
+    chunk_hidden: Buffer,
+    chunk_cs_dev: Buffer,
     max_ctx: usize,
     pos: usize,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
@@ -1226,7 +1307,6 @@ impl<'a> GptOssVk<'a> {
                 hp.expert_weights_scale
             )));
         }
-        let rope_scaling = model.rope_scaling();
         let vk = Vulkan::new()?;
         let e = hp.n_embd;
         let pipes = Pipes::load(&vk, false, true, true, e)?;
@@ -1234,7 +1314,7 @@ impl<'a> GptOssVk<'a> {
         let output = load_mat(&vk, set, "output.weight", e, hp.n_vocab, GptRole::Matrix)?;
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
-            layers.push(GptOssLayer::load(&vk, set, &hp, rope_scaling, il, max_ctx)?);
+            layers.push(GptOssLayer::load(&vk, set, &hp, il, max_ctx)?);
         }
         let head_x = zero(&vk, 4 * e as u64)?;
         let head_normed = zero(&vk, 4 * e as u64)?;
@@ -1244,6 +1324,9 @@ impl<'a> GptOssVk<'a> {
         let cs_host = vk.host_buffer_mapped(4 * hp.head_dim.max(1) as u64)?;
         let fast_cs = zero(&vk, 4 * hp.head_dim.max(1) as u64)?;
         let logits_host = vk.host_buffer_mapped(4 * hp.n_vocab as u64)?;
+        let chunk_io = ChunkIo::new(&vk, e, hp.head_dim, hp.n_expert_used)?;
+        let chunk_hidden = zero(&vk, (4 * CHUNKG * e) as u64)?;
+        let chunk_cs_dev = zero(&vk, (4 * CHUNKG * hp.head_dim) as u64)?;
         let id = set.model_id().to_string();
         Ok(Self {
             model,
@@ -1260,6 +1343,9 @@ impl<'a> GptOssVk<'a> {
             cs_host,
             fast_cs,
             logits_host,
+            chunk_io,
+            chunk_hidden,
+            chunk_cs_dev,
             max_ctx,
             pos: 0,
             vk,
@@ -1349,19 +1435,45 @@ impl<'a> GptOssVk<'a> {
     }
 
     fn run_layers(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
-        let mut x = self
+        let e = self.model.hp.n_embd;
+        let hd = self.model.hp.head_dim;
+        let x = self
             .model
             .embed(token)
             .map_err(|e| err(format!("embed: {e}")))?;
-        let dev = Dev {
-            vk: &self.vk,
-            pipes: &self.pipes,
-        };
-        for layer in &mut self.layers {
-            x = layer.forward_chunk(&dev, &x, 1)?;
+        let rope_scaling = self.model.rope_scaling();
+        let table: Vec<f32> = rope_pair_cos_sin(hd, self.pos as u32, &rope_scaling, None)
+            .iter()
+            .flat_map(|&(c, s)| [c, s])
+            .collect();
+        self.chunk_io.x.write(0, &f32s(&x))?;
+        self.chunk_io.cs.write(0, &f32s(&table))?;
+        let n_layer = self.layers.len();
+        {
+            let Self {
+                layers,
+                pipes,
+                vk,
+                chunk_io,
+                chunk_hidden,
+                chunk_cs_dev,
+                ..
+            } = self;
+            let dev = Dev { vk, pipes };
+            for (il, layer) in layers.iter_mut().enumerate() {
+                layer.forward_chunk(
+                    &dev,
+                    1,
+                    il == 0,
+                    chunk_io,
+                    chunk_hidden,
+                    chunk_cs_dev,
+                    il + 1 == n_layer,
+                )?;
+            }
         }
         self.pos += 1;
-        Ok(x)
+        self.chunk_io.out.read_f32(e)
     }
 
     fn head(&self, dev: &Dev, x: &[f32]) -> Result<Vec<f32>, VkError> {
@@ -1534,9 +1646,13 @@ impl<'a> GptOssVk<'a> {
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
         let e = self.model.hp.n_embd;
-        let mut last = Vec::new();
-        for part in tokens.chunks(CHUNKG) {
+        let hd = self.model.hp.head_dim;
+        let rope_scaling = self.model.rope_scaling();
+        let n_layer = self.layers.len();
+        let chunks = tokens.chunks(CHUNKG).count();
+        for (ci, part) in tokens.chunks(CHUNKG).enumerate() {
             let t = part.len();
+            let is_last = ci + 1 == chunks;
             let mut x = Vec::with_capacity(t * e);
             for &token in part {
                 let row = self
@@ -1545,23 +1661,50 @@ impl<'a> GptOssVk<'a> {
                     .map_err(|e| err(format!("embed: {e}")))?;
                 x.extend_from_slice(&row);
             }
+            self.chunk_io.x.write(0, &f32s(&x))?;
+            let mut table = Vec::with_capacity(t * hd);
+            for i in 0..t {
+                for (c, s) in rope_pair_cos_sin(hd, (self.pos + i) as u32, &rope_scaling, None) {
+                    table.extend_from_slice(&[c, s]);
+                }
+            }
+            self.chunk_io.cs.write(0, &f32s(&table))?;
             {
+                let Self {
+                    layers,
+                    pipes,
+                    vk,
+                    chunk_io,
+                    chunk_hidden,
+                    chunk_cs_dev,
+                    ..
+                } = self;
+                let dev = Dev { vk, pipes };
+                for (il, layer) in layers.iter_mut().enumerate() {
+                    let first = il == 0;
+                    let read_hidden = is_last && il + 1 == n_layer;
+                    layer.forward_chunk(
+                        &dev,
+                        t,
+                        first,
+                        chunk_io,
+                        chunk_hidden,
+                        chunk_cs_dev,
+                        read_hidden,
+                    )?;
+                }
+            }
+            self.pos += t;
+            if is_last {
+                let last = self.chunk_io.out.read_f32(e)?;
                 let dev = Dev {
                     vk: &self.vk,
                     pipes: &self.pipes,
                 };
-                for layer in &mut self.layers {
-                    x = layer.forward_chunk(&dev, &x, t)?;
-                }
+                return self.head(&dev, &last);
             }
-            last = x[(t - 1) * e..t * e].to_vec();
-            self.pos += t;
         }
-        let dev = Dev {
-            vk: &self.vk,
-            pipes: &self.pipes,
-        };
-        self.head(&dev, &last)
+        Ok(Vec::new())
     }
 
     /// The sequence as the CPU engine's state: one f32 KV cache per layer.
