@@ -832,6 +832,7 @@ struct Pipes {
     hc_norm_fast: Pipeline,
     hc_norm_rows: Pipeline,
     hc_silu: Pipeline,
+    hc_silu_q8: Pipeline,
     hc_gate: Pipeline,
     hc_gate_rows: Pipeline,
     hc_combine: Pipeline,
@@ -887,6 +888,7 @@ struct Pipes {
     quant_f16: Pipeline,
     sgate: Pipeline,
     silu_mul: Pipeline,
+    silu_mul_q8: Pipeline,
     swiglu_quant_k: Pipeline,
     rows: Pipeline,
     moe_combine: Pipeline,
@@ -1710,6 +1712,7 @@ impl<'a> Qwen4Vk<'a> {
             hc_norm_fast: glsl(&vk, "hc_norm_fast", 3, 16, Some(32))?,
             hc_norm_rows: rust(&vk, "hc::hc_norm_rows", 3, 20, None)?,
             hc_silu: rust(&vk, "hc::hc_silu", 1, 16, None)?,
+            hc_silu_q8: glsl(&vk, "hc_silu_q8", 3, 16, Some(32))?,
             hc_gate: rust(&vk, "hc::hc_gate", 3, 16, None)?,
             hc_gate_rows: rust(&vk, "hc::hc_gate_rows", 3, 20, None)?,
             hc_combine: rust(&vk, "hc::hc_combine", 3, 16, None)?,
@@ -1771,6 +1774,7 @@ impl<'a> Qwen4Vk<'a> {
             quant_f16: glsl(&vk, "quant_f16", 3, 16, None)?,
             sgate: glsl(&vk, "sigmoid_gate", 2, 4, None)?,
             silu_mul: rust(&vk, "silu_mul", 3, 4, None)?,
+            silu_mul_q8: glsl(&vk, "silu_mul_q8", 5, 4, Some(32))?,
             swiglu_quant_k: rust(&vk, "q8k::swiglu_quant_k_exp", 5, 16, None)?,
             rows: rust(&vk, "rows::gather_scatter", 3, 16, None)?,
             moe_combine: rust(&vk, "moe::moe_combine", 6, 16, None)?,
@@ -7658,15 +7662,39 @@ impl<'a> Qwen4Vk<'a> {
         push.extend_from_slice(&0u32.to_le_bytes());
         push.extend_from_slice(&0f32.to_bits().to_le_bytes());
         push.extend_from_slice(&inv.to_le_bytes());
-        run(
-            &self.vk,
-            rec,
-            &self.pipes.hc_silu,
-            &[Bind::all(&self.sc.lo)],
-            &push,
-            [(rank as u32).div_ceil(64).max(1), 1, 1],
-        )?;
-        self.mv(rec, up, &self.sc.lo, Bind::all(&self.sc.hcgate))?;
+        let up_ref = up.as_ref();
+        if self.cpu.hp.n_embd >= 1024 && rank == 256 && up_ref.kind == WKind::Q8_0 {
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.hc_silu_q8,
+                &[
+                    Bind::all(&self.sc.lo),
+                    Bind::all(&self.sc.act_q),
+                    Bind::all(&self.sc.act_d),
+                ],
+                &push,
+                [1, 1, 1],
+            )?;
+            self.mv_ref_preq(
+                rec,
+                &up_ref,
+                Bind::all(&self.sc.hcgate),
+                &self.sc.act_q,
+                &self.sc.act_d,
+                ActFmt::Q8_0,
+            )?;
+        } else {
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.hc_silu,
+                &[Bind::all(&self.sc.lo)],
+                &push,
+                [(rank as u32).div_ceil(64).max(1), 1, 1],
+            )?;
+            self.mv(rec, up, &self.sc.lo, Bind::all(&self.sc.hcgate))?;
+        }
         let mut push = Vec::new();
         push.extend_from_slice(&(he as u32).to_le_bytes());
         push.extend_from_slice(&(e as u32).to_le_bytes());
@@ -8555,24 +8583,54 @@ impl<'a> Qwen4Vk<'a> {
             self.mv_ref(rec, &up_r, &self.sc.cur, Bind::all(&self.sc.ff_up))?;
         }
         let push = (hp.n_ff_shexp as u32).to_le_bytes().to_vec();
-        run(
-            &self.vk,
-            rec,
-            &self.pipes.silu_mul,
-            &[
-                Bind::all(&self.sc.ff_gate),
-                Bind::all(&self.sc.ff_up),
-                Bind::all(&self.sc.ff_act),
-            ],
-            &push,
-            [(hp.n_ff_shexp as u32).div_ceil(64).max(1), 1, 1],
-        )?;
-        self.mv(
-            rec,
-            &m.sh_down,
-            &self.sc.ff_act,
-            Bind::all(&self.sc.shared_out),
-        )?;
+        let sh_down_r = m.sh_down.as_ref();
+        if self.cpu.hp.n_embd >= 1024
+            && sh_down_r.kind == WKind::Q8_0
+            && hp.n_ff_shexp.is_multiple_of(32)
+        {
+            let nblocks = (hp.n_ff_shexp / 32) as u32;
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.silu_mul_q8,
+                &[
+                    Bind::all(&self.sc.ff_gate),
+                    Bind::all(&self.sc.ff_up),
+                    Bind::all(&self.sc.ff_act),
+                    Bind::all(&self.sc.act_q),
+                    Bind::all(&self.sc.act_d),
+                ],
+                &push,
+                [nblocks.div_ceil(8), 1, 1],
+            )?;
+            self.mv_ref_preq(
+                rec,
+                &sh_down_r,
+                Bind::all(&self.sc.shared_out),
+                &self.sc.act_q,
+                &self.sc.act_d,
+                ActFmt::Q8_0,
+            )?;
+        } else {
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.silu_mul,
+                &[
+                    Bind::all(&self.sc.ff_gate),
+                    Bind::all(&self.sc.ff_up),
+                    Bind::all(&self.sc.ff_act),
+                ],
+                &push,
+                [(hp.n_ff_shexp as u32).div_ceil(64).max(1), 1, 1],
+            )?;
+            self.mv(
+                rec,
+                &m.sh_down,
+                &self.sc.ff_act,
+                Bind::all(&self.sc.shared_out),
+            )?;
+        }
         self.mv(
             rec,
             &m.sh_gate_inp,

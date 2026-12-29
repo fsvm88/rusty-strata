@@ -1,0 +1,104 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// Fused HC bottleneck silu and Q8_0 activation quantisation for the rank=256 projection input: one warp per 32-value
+// block (8 warps, one 256-thread workgroup). Writes the silu values back to `y` and the bit-identical Q8_0 blocks
+// (same f16-rounded scale and nearest-even rounding as `quant_q8_0_fast`) to qa/da, so the following Q8_0 matvec
+// skips its own quantisation dispatch. Push { n, 0, 0, scale } (the hc_silu Params layout); bindings y, qa, da.
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n; uint _p0; uint _p1; float scale; } pc;
+layout(set = 0, binding = 0, std430) buffer BufY { float y[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufQa { uint qa[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufDa { float da[]; };
+shared int qs[256];
+
+float round_even(float x) {
+    const float f = floor(x);
+    const float d = x - f;
+    if (d > 0.5) {
+        return f + 1.0;
+    } else if (d < 0.5) {
+        return f;
+    } else if ((int(f) & 1) == 0) {
+        return f;
+    }
+    return f + 1.0;
+}
+
+float f16_round(float v) {
+    const uint bits = floatBitsToUint(v);
+    const uint sign = bits & 0x80000000u;
+    const uint abs = bits & 0x7FFFFFFFu;
+    const int exp = int((abs >> 23u) & 0xFFu);
+    const uint man = abs & 0x007FFFFFu;
+    if (exp == 0xFF) {
+        if (man != 0u) {
+            return v;
+        }
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    const int e = exp - 127 + 15;
+    if (e >= 0x1F) {
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    if (e <= 0) {
+        if (e < -10) {
+            return uintBitsToFloat(sign);
+        }
+        const uint m = man | 0x00800000u;
+        const uint shift = uint(14 - e);
+        const uint half_ = m >> shift;
+        const uint rem = m & ((1u << shift) - 1u);
+        const uint halfway = 1u << (shift - 1u);
+        const bool up = rem > halfway || (rem == halfway && (half_ & 1u) == 1u);
+        const uint h = half_ + (up ? 1u : 0u);
+        const float val = float(h) * 5.9604645e-08;
+        return uintBitsToFloat(sign | floatBitsToUint(val));
+    }
+    const uint half_ = (uint(e) << 10u) | (man >> 13u);
+    const uint rem = man & 0x1FFFu;
+    const bool up = rem > 0x1000u || (rem == 0x1000u && (half_ & 1u) == 1u);
+    const uint h = half_ + (up ? 1u : 0u);
+    if (h >= 0x7C00u) {
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    const uint obits = (((h >> 10u) + 127u - 15u) << 23u) | ((h & 0x3FFu) << 13u);
+    return uintBitsToFloat(sign | obits);
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint sub = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint idx = sub * 32u + lane;
+    const float v = y[idx] * pc.scale;
+    const float sv = v / (1.0 + exp(-v));
+    y[idx] = sv;
+    float amax = abs(sv);
+    amax = max(amax, subgroupShuffleXor(amax, 16u));
+    amax = max(amax, subgroupShuffleXor(amax, 8u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    const float scaleq = amax / 127.0;
+    const float d = f16_round(scaleq);
+    const float inv = scaleq != 0.0 ? 1.0 / scaleq : 0.0;
+    const float qf = inv != 0.0 ? round_even(sv * inv) : 0.0;
+    const int qi = int(clamp(qf, -127.0, 127.0));
+    qs[t] = qi;
+    barrier();
+    if (lane == 0u) {
+        da[sub] = d;
+    }
+    if (lane < 8u) {
+        uint word = 0u;
+        const uint base = sub * 32u + lane * 4u;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            word |= ((uint(qs[base + j])) & 0xFFu) << (8u * j);
+        }
+        qa[sub * 8u + lane] = word;
+    }
+}
