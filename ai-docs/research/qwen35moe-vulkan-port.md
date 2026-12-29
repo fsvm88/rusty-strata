@@ -69,7 +69,8 @@ the synthetic `Cfg35 { nextn: true }` fixture carries only the `nextn.*` tensors
 block) and the CPU `Qwen35Moe` reference does not run the nextn block or expose a draft head, so there is no CPU parity
 target; a test `synthetic_qwen35_nextn_block_is_ignored_until_a_draft_head_is_built` checks the trunk still loads its 4
 layers and matches CPU with the block present. The HIP `model35/mtp.rs` head is the reference if a real file/full
-synthetic block is supplied later.
+synthetic block is supplied later. Full `scripts/ci.sh` after the cooperative GEMM pass is green (**535 s, 2,836 default
+passed (194 skipped), 1,042 device passed (8 skipped), 760/780 requirements**; qwen35 lib 56 passed).
 V4 adds sequence state, slots and server wiring: `Qwen35Vk::{state, install_state, slot_bytes, load_slot}` encode the
 delta conv/recurrent states and first `pos` f32 KV cells through `Slot::encode_qwen35`/`Slot::into_qwen35` (a CPU slot
 in f16/int8/q4 is decoded to f32; foreign/damaged/wrong-shape states are refused). The server's `VulkanModel` has a
