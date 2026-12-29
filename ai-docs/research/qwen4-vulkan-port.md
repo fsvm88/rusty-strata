@@ -268,19 +268,18 @@ below was written before the port; the current state is in this block and in `vu
   f32 KV, context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`): 1,116.9 s = 58.7 tok/s, 1,228,001 expert misses
   (2.77 TB read), 634,850 QSA cell selections (10 sparse layers x tokens past the 2,051-cell dense width), KV
   2,960 MiB, peak device bytes 12,637,865,792 (12.64 GB, under the 13.5 GB cap), finite logits.
-- **Open before item 1 can close (honest list):** speed is still below HIP (decode ~38 tok/s at 8 GiB on 10 tokens
-  against 83-86 in the parity harness; cold prefill 65.8 tok/s on 8 tokens / warm ~193-207 tok/s, 2,060 tokens 241.1
-  tok/s and the full 64k run 178.0 tok/s (368.2 s; earlier 472.6 s and 528.5 s runs) against ~2,000; the 64k run reads
-  1.11 TB of experts). The HIP diff above lists the open mechanisms: per-layer id readback and HIP-style next-layer
-  staging prefetch (the current chunk overlap hides the staging of a mixed-resident layer behind its phase-0 compute;
-  a side queue or next-layer prefetch is still absent), K-quant/cooperative prompt GEMM (only Q8_0 has the f32 tiled
-  GEMM), grouped/bucketed expert tile kernels (the chunk path has the four-pair tile; 8/16-pair tiles and precomputed
-  Q8_K activation sums were tried and not kept), Q8_1 mmvq/Q6_K wave/row16, fused HC/shared epilogues and pair/triple
-  launches, and the unoverlapped CPU pool (slower than off); batched prompt attention/QSA rows and split-KV f32 decode
-  attention are built (f16/quant KV keep their per-token / single-workgroup kernels; long-context decode speed with
-  split-KV was not benchmarked separately). Wide Q8_0 matrices (rows >= 32, cols >= 2048) use the f32 tiled GEMM, so
-  chunk-vs-step is exact on the synthetic fixtures but not bit-identical on those production-width matrices; the real
-  long-prompt check stays top-1 equal within its drift floor. Full `scripts/ci.sh` passed after chunk 512, chunk
+- **Open before item 1 can close (honest list):** prefill is at HIP parity on the 8k prompt (1,805-1,814 tok/s against
+  HIP's 1,740-1,768, after the 2026-12-29 prompt pass; 2,060 tokens 1,347 tok/s; the 64k run was not repeated after
+  that pass), while **decode** is still below HIP (about 38 tok/s at 8 GiB on 10 tokens against 83-86 in the parity
+  harness; the 2026-12-29 changes touched prefill kernels only, so decode is unchanged). The HIP diff above lists the
+  open mechanisms: per-layer id readback and HIP-style next-layer staging prefetch (the current chunk overlap hides the
+  staging of a mixed-resident layer behind its phase-0 compute; a side queue or next-layer prefetch is still absent),
+  Q8_1 mmvq/Q6_K wave/row16, fused HC/shared epilogues and pair/triple launches, and the unoverlapped CPU pool (slower
+  than off); batched prompt attention/QSA rows and split-KV f32 decode attention are built (f16/quant KV keep their
+  per-token / single-workgroup kernels; long-context decode speed with split-KV was not benchmarked separately). The
+  production-width prompt projections are f16-approximate (Q8_0 cooperative GEMM, BF16/indexer and F32 router GEMMs,
+  K-quant cooperative expert tiles), so chunk-vs-step is exact on the synthetic fixtures but not bit-identical on those
+  production-width matrices; the real long-prompt check stays top-1 equal within its drift floor. Full `scripts/ci.sh` passed after chunk 512, chunk
   activation reuse, Q8_0 f32 GEMM and the governor transpose on 2026-12-28 (522 s: 2,792 default + 1,051 device tests,
   760 of 780 requirements covered), then after device routing and slot-indexed kernels (577 s: 2,793 default + 1,051
   device tests, 760/780 requirements), then after batched prompt attention/QSA rows and split-KV f32 decode attention
