@@ -34,7 +34,8 @@ with `ffn_gate/up/down.weight` and width `n_ff`); the Vulkan engine follows it:
 - `device_select`: **33 passed** with the Vulkan feature, including dense `qwen3` acceptance with f32 KV and
   f16/int8/q4_0/k8v4 refusals
 - clippy lib (panic policy) and all-targets clean for both crates; fmt clean
-- full `scripts/ci.sh` after the item-7 commit: record in the queue/session state.
+- full `scripts/ci.sh` green after the item-7 commit (`a3db3f0e`): **558 s, 2,860 default tests passed (194 skipped),
+  1,065 device tests passed (8 skipped), 760/780 requirements**.
 
 ## Open
 

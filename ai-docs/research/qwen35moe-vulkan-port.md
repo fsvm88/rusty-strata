@@ -180,6 +180,16 @@ before the cleanup; it is not here now). Per `S04` the differences from `qwen4ex
    is no CPU parity oracle; the trunk-with-nextn load/equal-logits test is present, and a real/full file plus the HIP
    `model35/mtp.rs` reference are needed before wiring the head.
 
+## Queue item 8 (`Vulkan-Qwen35Dense`) closure
+
+Queue item 8's scope (non-folded dense `qwen35`) was implemented by V4 through `Qwen35Vk` instead of generalising
+`VkBonsai`; folded Bonsai stays on `VkBonsai`. Dense synthetic evidence in the tree: qwen35 lib dense tests
+(`synthetic_qwen35_whole_model_dense_f32_decode_matches_cpu` **5.543e-6**, `synthetic_qwen35_dense_prefill_matches_cpu`
+**4.44e-6**, `synthetic_qwen35_dense_ffn_matches_cpu` **2.62e-6**), server
+`dense_qwen35_vulkan_engine_matches_the_cpu_engine_tokens` (greedy tokens equal CPU, arch `qwen35`) in
+`tests/vulkan_qwen35.rs` (7 passed), and `device_select` accepting non-folded dense `qwen35` with f32 KV only. Open:
+real-file dense `qwen35` parity/speed (Qwen3.5-9B Q4_K_M download in progress).
+
 ## Gate and open questions
 
 - Gate for closing item 3 in this checkout: `scripts/ci.sh` green; new synthetic tests for V0-V4 (bit-exact where the
