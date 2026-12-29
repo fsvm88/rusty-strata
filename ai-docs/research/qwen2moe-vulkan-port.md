@@ -41,7 +41,8 @@ width 64, 8 routed experts top-2 unnormalised)
 - `device_select`: **31 passed** with the Vulkan feature, including `qwen2moe` acceptance with f32 KV and
   f16/int8/q4_0/k8v4 refusals
 - clippy lib (panic policy) and all-targets clean for both crates
-- full `scripts/ci.sh` after the item-5 commit: record in the queue/session state.
+- full `scripts/ci.sh` green after the item-5 commit (`5db139b8`): **567 s, 2,850 default tests passed (194 skipped),
+  1,056 device tests passed (8 skipped), 760/780 requirements**.
 
 ## Open
 
