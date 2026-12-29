@@ -1350,6 +1350,7 @@ fn the_hip_step_refuses_the_deepseek4_family_before_the_configured_program_runs(
     let mark = d.path().join("hook-ran");
     let hook = vec!["touch".to_owned(), mark.display().to_string()];
     for name in ["deepseek4", "deepseek41"] {
+        let _ = std::fs::remove_file(&mark);
         let p = header_only(d.path(), name);
         let named = |r: &Refusal| {
             if hip_backend_built() {
@@ -1365,7 +1366,7 @@ fn the_hip_step_refuses_the_deepseek4_family_before_the_configured_program_runs(
             "{name}: before_load ran for a refused HIP file"
         );
         // `auto` still lists the HIP refusal first; Vulkan now has a deepseek4 family path and may run the hook
-        let (_, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Absent));
+        let (_, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
         assert_eq!(skipped[0].backend, "hip");
         assert!(named(&skipped[0].reason), "{name}: {:?}", skipped[0]);
     }
