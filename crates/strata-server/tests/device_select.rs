@@ -95,6 +95,39 @@ fn vulkan_refuses_other_architectures_by_name() {
     assert!(r.to_string().contains("Vulkan"), "{r}");
 }
 
+// Queue item 6: mixtral has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
+#[test]
+fn vulkan_mixtral_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("mixtral.gguf");
+    std::fs::write(&p, engine_common::tiny_mixtral_bytes(11)).unwrap();
+    let hook: Vec<String> = Vec::new();
+    let r = reason(choose(
+        &request(DeviceKind::Vulkan, &p, &hook),
+        Probe::Absent,
+    ));
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter, "{r:?}");
+    } else {
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    }
+    for kv in [KvFormat::F16, KvFormat::Int8, KvFormat::Q4, KvFormat::K8V4] {
+        let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+        spec.kv = kv;
+        let r = reason(choose(&spec, Probe::Absent));
+        assert!(matches!(r, Refusal::Option(_)), "{kv:?}: {r:?}");
+        let text = r.to_string();
+        assert!(text.contains("--kv") && text.contains("f32"), "{text}");
+    }
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.expert_cache_mib = Some(64);
+    let r = reason(choose(&spec, Probe::Absent));
+    assert!(
+        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
+        "{r:?}"
+    );
+}
+
 // Queue item 5: qwen2moe has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
 #[test]
 fn vulkan_qwen2moe_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
