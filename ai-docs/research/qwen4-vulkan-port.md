@@ -344,8 +344,9 @@ below was written before the port; the current state is in this block and in `vu
     Tried and reverted: 32-thread `moe_combine` grid (neutral), 8-way unrolled `moe_combine` (neutral/slower and 19
     changed hits from contraction), batch fence resets (neutral), warp-shuffle `matvec_q8_0_coalesced` reduction
     (neutral), rank-scan top-k in `route_fast` (much slower 13.5 ms), `delta_head_gate_q8` one-barrier shuffle
-    reduction (neutral), and a 2048-column slot-kernel specialization (neutral). Full `scripts/ci.sh` pending after
-    this pass.
+    reduction (neutral), and a 2048-column slot-kernel specialization (neutral). Full `scripts/ci.sh` green after this
+    pass: **532 s: 2,815 default tests passed (194 skipped), 1,051 device tests passed (8 skipped), 760/780
+    requirements**.
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
