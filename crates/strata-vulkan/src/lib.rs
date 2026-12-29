@@ -1892,6 +1892,28 @@ impl Vulkan {
         self.start_sem(rec, None, None)
     }
 
+    /// Submits a finished command buffer without a fence, signalling `signal` when it completes. Used to chain into a
+    /// later submission whose fence then also proves this one finished.
+    ///
+    /// # Errors
+    /// [`VkError`] when the submission fails.
+    pub fn submit_signal(&self, rec: &Recorder, signal: &Semaphore) -> Result<(), VkError> {
+        if let Some(e) = &rec.error {
+            return Err(VkError::new(e.clone()));
+        }
+        let cbs = [rec.cb];
+        let signal_sem = [signal.raw];
+        let submit = [vk::SubmitInfo::default()
+            .command_buffers(&cbs)
+            .signal_semaphores(&signal_sem)];
+        // SAFETY: the command buffer is complete, the semaphore is live, and the queue belongs to this device.
+        unsafe {
+            self.device
+                .queue_submit(self.queue, &submit, vk::Fence::null())
+        }
+        .map_err(|e| vk_err("queue_submit", e))
+    }
+
     /// [`Vulkan::start`] with an optional semaphore wait before and signal after the submission: the queue orders the
     /// waited submission before this one and makes its writes visible.
     ///

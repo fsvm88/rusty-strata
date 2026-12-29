@@ -3617,20 +3617,18 @@ impl<'a> Qwen4Vk<'a> {
                 }
                 if il + 1 < hp.n_layer {
                     self.vk.finish(&rec_e)?;
-                    let pending_e = self.vk.start_sem(&rec_e, None, Some(&self.chain_sem));
-                    let pending_e = match pending_e {
-                        Ok(p) => p,
-                        Err(err) => {
-                            self.vk.free_recorder(rec_e);
-                            return Err(err);
-                        }
-                    };
+                    if let Err(err) = self.vk.submit_signal(&rec_e, &self.chain_sem) {
+                        let _ = self.vk.settle();
+                        self.vk.free_recorder(rec_e);
+                        self.chain_sem = self.vk.new_semaphore()?;
+                        return Err(err);
+                    }
                     let mut rec_p = self.vk.record()?;
                     self.vk.barrier(&mut rec_p);
                     let prefix =
                         self.layer_prefix(&mut rec_p, il + 1, &hp, pos, ple_emb.as_deref());
                     if let Err(err) = prefix {
-                        let _ = self.vk.wait(pending_e);
+                        let _ = self.vk.settle();
                         self.vk.free_recorder(rec_e);
                         self.vk.free_recorder(rec_p);
                         self.chain_sem = self.vk.new_semaphore()?;
@@ -3638,7 +3636,7 @@ impl<'a> Qwen4Vk<'a> {
                     }
                     let fin = self.vk.finish(&rec_p);
                     if let Err(err) = fin {
-                        let _ = self.vk.wait(pending_e);
+                        let _ = self.vk.settle();
                         self.vk.free_recorder(rec_e);
                         self.vk.free_recorder(rec_p);
                         self.chain_sem = self.vk.new_semaphore()?;
@@ -3648,7 +3646,7 @@ impl<'a> Qwen4Vk<'a> {
                     let pending_p = match pending_p {
                         Ok(p) => p,
                         Err(err) => {
-                            let _ = self.vk.wait(pending_e);
+                            let _ = self.vk.settle();
                             self.vk.free_recorder(rec_e);
                             self.vk.free_recorder(rec_p);
                             self.chain_sem = self.vk.new_semaphore()?;
@@ -3657,10 +3655,8 @@ impl<'a> Qwen4Vk<'a> {
                     };
                     let waited_p = self.vk.wait(pending_p);
                     self.vk.free_recorder(rec_p);
-                    let waited_e = self.vk.wait(pending_e);
                     self.vk.free_recorder(rec_e);
                     waited_p?;
-                    waited_e?;
                     route_raw = self.sc.route_ids.read(0, hp.n_expert_used * 4)?;
                 } else {
                     last = Some(rec_e);
@@ -3670,6 +3666,11 @@ impl<'a> Qwen4Vk<'a> {
         }
         if want_logits {
             let inv = 1.0f32 / hc as f32;
+            let out_ref = self.w.output.as_ref();
+            let head_q8 = self.cpu.hp.n_embd >= 1024
+                && e.is_multiple_of(64)
+                && out_ref.kind == WKind::Q8_0
+                && out_ref.cols == e;
             self.hc_norm_read(
                 &mut rec,
                 &self.w.head.norm,
@@ -3682,14 +3683,26 @@ impl<'a> Qwen4Vk<'a> {
                 rank,
                 eps,
                 inv,
-                false,
+                head_q8,
             )?;
-            self.mv(
-                &mut rec,
-                &self.w.output,
-                &self.sc.cur,
-                Bind::all(&self.sc.logits),
-            )?;
+            if head_q8 {
+                self.mv_ref_preq(
+                    &mut rec,
+                    &out_ref,
+                    Bind::all(&self.sc.logits),
+                    &self.sc.act_q2,
+                    &self.sc.act_d2,
+                    ActFmt::Q8_0,
+                    true,
+                )?;
+            } else {
+                self.mv(
+                    &mut rec,
+                    &self.w.output,
+                    &self.sc.cur,
+                    Bind::all(&self.sc.logits),
+                )?;
+            }
         }
         if want_logits {
             self.vk.copy_range(
