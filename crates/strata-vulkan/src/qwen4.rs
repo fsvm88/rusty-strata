@@ -854,6 +854,7 @@ struct Pipes {
     kv_store_i8: Pipeline,
     kv_store_q4: Pipeline,
     attention: Pipeline,
+    attention_decode_fast: Pipeline,
     attention_rows: Pipeline,
     attention_part: Pipeline,
     attention_merge: Pipeline,
@@ -1674,7 +1675,7 @@ impl<'a> Qwen4Vk<'a> {
         let pipes = Box::new(Pipes {
             matvec: glsl(&vk, "matvec_f32_t", 3, 12, None)?,
             matvec_q8_0: glsl(&vk, "matvec_q8_0_exact", 4, 8, None)?,
-            matvec_q8_0_split: glsl(&vk, "matvec_q8_0_splitk", 4, 8, Some(32))?,
+            matvec_q8_0_split: glsl(&vk, "matvec_q8_0_splitk", 4, 8, None)?,
             matvec_q8_0_coalesced: glsl(&vk, "matvec_q8_0_coalesced", 4, 8, None)?,
             kquant: glsl(&vk, "kquant_matvec", 5, 16, None)?,
             kquant_t: glsl(&vk, "kquant_matvec_t", 5, 16, None)?,
@@ -1729,6 +1730,7 @@ impl<'a> Qwen4Vk<'a> {
             kv_store_i8: glsl(&vk, "qwen4_kv_store_i8", 3, 16, None)?,
             kv_store_q4: glsl(&vk, "qwen4_kv_store_q4", 3, 16, None)?,
             attention: rust(&vk, "attention::attention_decode", 6, 48, None)?,
+            attention_decode_fast: glsl(&vk, "attention_decode_fast", 6, 48, Some(32))?,
             attention_rows: rust(&vk, "attention::attention_rows", 6, 48, None)?,
             attention_coop: glsl(&vk, "attention_coop", 4, 32, Some(32))?,
             attention_coop_part: glsl(&vk, "attention_coop_part", 5, 32, Some(32))?,
@@ -5911,6 +5913,12 @@ impl<'a> Qwen4Vk<'a> {
                     } else {
                         let decode_pipe = if self.kv == KvKind::F16 {
                             &self.pipes.attention_f16
+                        } else if self.kv == KvKind::F32
+                            && self.cpu.hp.n_embd >= 1024
+                            && hd == 256
+                            && nh == nkv * 8
+                        {
+                            &self.pipes.attention_decode_fast
                         } else {
                             &self.pipes.attention
                         };

@@ -26,7 +26,7 @@ fn splitk_q8_matvec_matches_exact_within_rounding() {
     ) else {
         return;
     };
-    let split = vk.pipeline(ps, 4, 8, Some(32)).unwrap();
+    let split = vk.pipeline(ps, 4, 8, None).unwrap();
     let exact = vk.pipeline(pe, 4, 8, None).unwrap();
     let coalesced = vk.pipeline(pc, 4, 8, None).unwrap();
     let quant = vk
