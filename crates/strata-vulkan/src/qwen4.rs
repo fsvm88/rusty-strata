@@ -761,9 +761,9 @@ impl ChunkScratch {
             qsa_key_cs: f(hp.n_layer * t * hp.n_rot.max(1))?,
             qsa_q_cs: f(t * hp.n_rot.max(1))?,
             qsa_kraw: f(t * idx_dim)?,
-            qsa_qraw: f(t * idx_qdim)?,
-            qsa_qn0: f(t * idx_qdim)?,
-            qsa_qn: f(t * idx_qdim)?,
+            qsa_qraw: f((t + 128) * idx_qdim)?,
+            qsa_qn0: f((t + 128) * idx_qdim)?,
+            qsa_qn: f((t + 128) * idx_qdim)?,
             qsa_scores: f(t * qsa_score_stride)?,
             qsa_cells: f(t * qsa_cells_stride)?,
             dense_scores: f(dense_score_floats)?,
@@ -820,6 +820,7 @@ struct Pipes {
     gemm_q8_0: Pipeline,
     gemm_q8_0_coop: Pipeline,
     gemm_f32: Pipeline,
+    gemm_f32_coop: Pipeline,
     route: Pipeline,
     route_t: Pipeline,
     rmsnorm: Pipeline,
@@ -1693,6 +1694,7 @@ impl<'a> Qwen4Vk<'a> {
             gemm_q8_0: glsl(&vk, "gemm_q8_0_f32", 3, 12, None)?,
             gemm_q8_0_coop: glsl(&vk, "gemm_q8_0_coop", 4, 12, Some(32))?,
             gemm_f32: glsl(&vk, "gemm_f32_tile", 3, 12, None)?,
+            gemm_f32_coop: glsl(&vk, "gemm_f32_coop", 3, 12, Some(32))?,
             route: rust(&vk, "route::route", 4, 16, None)?,
             route_t: rust(&vk, "route::route_t", 4, 16, None)?,
             rmsnorm: glsl(&vk, "rmsnorm", 3, 12, None)?,
@@ -6417,6 +6419,20 @@ impl<'a> Qwen4Vk<'a> {
                         push.extend_from_slice(&v.to_le_bytes());
                     }
                     let w = Bind::range(m.buffer, m.offset, m.len);
+                    if m.round.is_some() && m.rows % 64 == 0 && m.cols % 64 == 0 && rows >= 128 {
+                        return run(
+                            &self.vk,
+                            rec,
+                            &self.pipes.gemm_f32_coop,
+                            &[w, input, Bind::all(y)],
+                            &push,
+                            [
+                                (m.rows as u32).div_ceil(64).max(1),
+                                rows.div_ceil(128).max(1),
+                                1,
+                            ],
+                        );
+                    }
                     return run(
                         &self.vk,
                         rec,
@@ -7024,6 +7040,21 @@ impl<'a> Qwen4Vk<'a> {
             let mut push = Vec::new();
             for v in [rows, m.rows as u32, cols as u32] {
                 push.extend_from_slice(&v.to_le_bytes());
+            }
+            if m.round.is_some() && m.rows % 64 == 0 && cols % 64 == 0 && rows >= 128 {
+                let y_off = (y_row0 * m.rows * 4) as u64;
+                return run(
+                    &self.vk,
+                    rec,
+                    &self.pipes.gemm_f32_coop,
+                    &[w, input, Bind::range(y, y_off, y.size() - y_off)],
+                    &push,
+                    [
+                        (m.rows as u32).div_ceil(64).max(1),
+                        rows.div_ceil(128).max(1),
+                        1,
+                    ],
+                );
             }
             return run(
                 &self.vk,

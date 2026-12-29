@@ -1,0 +1,102 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// Prompt GEMM for f32 (BF16-rounded) weights and activations on the matrix cores:
+//   Y[t][r] (f32) = sum_k X[t][k] * W[r][k]
+// W is row-major [nrows][cols] f32, X is [rows][cols] f32. Both operands are converted to f16 once into shared memory
+// (the weights and the chunk activations are BF16-rounded, so f16 keeps their value while the 16x16x16 cooperative
+// matrices accumulate in f32). A workgroup of 256 threads (8 subgroups) computes a 128-token x 64-row tile; M may
+// be any count up to the padded store rows (chunk scratch is padded to 128 rows), N and K must be multiples of 64.
+// Push { M, N, K }.
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint M; uint N; uint K; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufY { float y[]; };
+
+const uint BM = 128u;
+const uint BN = 64u;
+const uint BK = 64u;
+const uint STRIDE = BK + 8u;
+shared float16_t sa[BM * STRIDE];
+shared float16_t sb[BN * STRIDE];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID;
+    const uint sgRow = sg >> 1u;
+    const uint sgCol = sg & 1u;
+    const uint tok_tile = gl_WorkGroupID.y * BM;
+    const uint row_tile = gl_WorkGroupID.x * BN;
+    const uint wr = row_tile + (t >> 2u);
+    const uint wsub = t & 3u;
+    const uint tok = tok_tile + (t >> 1u);
+    const uint th = t & 1u;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][2];
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+    for (uint ks = 0u; ks < pc.K / BK; ++ks) {
+        const uint sb_at = (t >> 2u) * STRIDE + wsub * 16u;
+        if (wr < pc.N) {
+            const uint base = wr * pc.K + ks * BK + wsub * 16u;
+            [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+                sb[sb_at + i] = float16_t(w[base + i]);
+            }
+        } else {
+            [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+                sb[sb_at + i] = float16_t(0.0);
+            }
+        }
+        const uint sa_at = (t >> 1u) * STRIDE + th * 32u;
+        if (tok < pc.M) {
+            const uint base = tok * pc.K + ks * BK + th * 32u;
+            [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+                sa[sa_at + i] = float16_t(x[base + i]);
+            }
+        } else {
+            [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+                sa[sa_at + i] = float16_t(0.0);
+            }
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[2];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb[2];
+            [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+                coopMatLoad(
+                    ma[i], sa, (sgRow * 32u + i * 16u) * STRIDE + kk * 16u, STRIDE,
+                    gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                coopMatLoad(
+                    mb[j], sb, (sgCol * 32u + j * 16u) * STRIDE + kk * 16u, STRIDE,
+                    gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+                [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                    acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+    const uint tok0 = tok_tile + sgRow * 32u;
+    const uint row0 = row_tile + sgCol * 32u;
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+            coopMatStore(
+                acc[i][j], y, (tok0 + i * 16u) * pc.N + row0 + j * 16u, pc.N,
+                gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}
