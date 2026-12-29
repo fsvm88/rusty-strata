@@ -375,7 +375,11 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
             #[cfg(feature = "vulkan")]
             {
                 // the native Vulkan engine runs the dense Ternary Bonsai family faster than the wgpu one (ADR 0047)
-                match vulkan_attempt(req, probe) {
+                let vulkan_req = DeviceRequest {
+                    before_load: if hook_ran.get() { &[] } else { req.before_load },
+                    ..*req
+                };
+                match vulkan_attempt(&vulkan_req, probe) {
                     Ok((engine, summary)) => {
                         return Ok(Choice::Device {
                             engine,

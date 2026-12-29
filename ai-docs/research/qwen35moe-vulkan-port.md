@@ -68,7 +68,7 @@ refused for qwen35. Evidence: `qwen35` lib test slot round trip restores next-to
 next token **2.86e-6**, CPU slot installed on device next token **2.86e-6**; server tests `tests/vulkan_qwen35.rs`
 **7 passed** (synthetic `qwen35moe` and dense `qwen35` greedy tokens equal CPU, typed context overflow, lazy load, slot
 save/restore/resave, repeated-prompt reuse, lookup drafts keep text), `device_select` 29 passed, qwen35 lib **53
-passed**, clippy lib panic-policy clean; full `scripts/ci.sh` pending after V4. Earlier full `scripts/ci.sh` was green
+passed**, clippy lib panic-policy clean; full `scripts/ci.sh` green after V4 (**517 s, 2,833 default passed (194 skipped), 1,042 device passed (8 skipped), 760/780 requirements**). Earlier full `scripts/ci.sh` was green
 after V3a (538 s, 2,829 default tests passed, 194 skipped, 1,034 device tests passed, 8 skipped, 760/780 requirements)
 and after V3b (541 s, 2,831 default tests passed, 194 skipped, 1,034 device tests passed, 8 skipped, 760/780
 requirements). Real `qwen35moe` files are gone from
