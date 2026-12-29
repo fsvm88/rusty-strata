@@ -1,9 +1,10 @@
 # `deepseek2` / `deepseek32` on the native Vulkan engine (queue items 10 and 11)
 
-Status: **item 10 (`deepseek2`) done 2026-12-29 on synthetic and real-file engine runs; item 11 (`deepseek32`) queued.**
-CPU engine `strata-engine/src/deepseek2.rs` (S17f/S17g) is the oracle; HIP `deepseek2.rs`/`mla.rs` is the arithmetic
-reference; real files fetched: `DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf` (10.36 GB, legacy `attn_kv_b` layout)
-and `DeepSeek-V3.2-UD-TQ1_0.gguf` (161.28 GB, `deepseek2` arch key with IQ1_S etc., no indexer tensors per S17f-U4).
+Status: **item 10 (`deepseek2`) done 2026-12-29 on synthetic and real-file engine runs; item 11 (`deepseek32`) done
+2026-12-29 on synthetic files (no real `deepseek32` indexer file on disk).** CPU engine
+`strata-engine/src/deepseek2.rs` (S17f/S17g) is the oracle; HIP `deepseek2.rs`/`mla.rs` is the arithmetic reference;
+real files fetched: `DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf` (10.36 GB, legacy `attn_kv_b` layout) and
+`DeepSeek-V3.2-UD-TQ1_0.gguf` (161.28 GB, `deepseek2` arch key with IQ1_S etc., no indexer tensors per S17f-U4).
 
 ## Graph differences from the earlier MoE engines
 
@@ -92,3 +93,30 @@ Real-file engine run (`STRATA_REAL_DEEPSEEK2=.../dsv2-lite/DeepSeek-Coder-V2-Lit
 Open for item 10: batched piece prefill and device MLA/route kernels to cut the ~47-74 ms/token host round trips
 (HIP real V2-Lite measured ~34 tok/s decode, ~80 tok/s prefill); DeepSeek-V3.2 quant kernels and expert store;
 f32 KV only; no device mark. Next: item 11 `Vulkan-Deepseek32` (lightning indexer on the same engine).
+
+
+## Item 11 (`deepseek32`) implemented (2026-12-29)
+
+The same `Deepseek2Vk` engine now accepts `deepseek32` files: each layer loads the three lightning-indexer matrices
+(`indexer.attn_q_b.weight` on the RMS-normed `q_a` output, `indexer.attn_k.weight` and `indexer.proj.weight` on the
+attention-normed input) and computes them in the same device projection submission as the query/latent matrices. The
+indexer key is part of the host `SeqState` cache rows (`cache_row_width = kv_lora + rope + indexer.head_dim`), and the
+CPU engine's `attend_projected` still does the indexer LayerNorm, NEOX rotation on the first `rope` elements, head-weight
+scaling and `top_k` selection, so sparse attention is exact by construction. `kv_bytes`/`slot_bytes_estimate` include the
+wider cache row; slots use the same CPU `Slot::encode_deepseek2` kind and carry the indexer keys. The server
+`VulkanModel::Deepseek2` now serves `Arch::Deepseek32` as well (f32 KV only, lazy load, slots/sessions/lookup snapshots,
+typed context overflow); `device_select` accepts `deepseek32` with f32 KV only. `KvUsage` for both architectures reports
+the latent/indexer cache as host memory (`device: None, host: Some(kv_bytes)`).
+
+Evidence (synthetic `tiny_deepseek2_opts { dsa: true }`, 4 layers, 2 indexer heads x 64, top-k 3):
+- `cargo test -p strata-vulkan --lib deepseek2`: **4 passed**; `dsa` decode worst rel **8.05e-7** vs CPU (greedy equal);
+  `synthetic_deepseek32_sparse_selection_and_slots_match_cpu` runs 6 prompt tokens (three times top-k) + continuation,
+  passes prefill, slot decode/restore/resave identity and next-token parity <2e-4.
+- `cargo test -p strata-server --features vulkan --test vulkan_deepseek2 --test device_select`: **8 passed** server
+  tests (including `deepseek32_vulkan_engine_matches_the_cpu_engine_tokens` with 4 device layers and
+  `deepseek32_vulkan_slots_save_restore_and_resave_identically`) and **36 passed** `device_select` tests
+  (`vulkan_deepseek32_accepts_f32_and_refuses_other_kv_or_qwen4_options`).
+- Real-file `deepseek32`: **none available/run.** `README` S17g notes no real indexer file; the fetched
+  `DeepSeek-V3.2-UD-TQ1_0.gguf` is arch key `deepseek2` without indexer tensors, and its IQ1_S/IQ2_XXS/IQ3_XXS/IQ4_NL/
+  Q2_K mix plus 161 GB size are blocked by missing Vulkan quant kernels and an expert store. This real-file gap and the
+  sequential decode/prefill host round trips remain open.

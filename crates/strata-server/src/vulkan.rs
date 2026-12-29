@@ -1,7 +1,7 @@
 //! The native Vulkan engine as a server engine (ADR 0047, queue item 3): the dense Hadamard-folded `qwen35` family (Ternary
 //! Bonsai) on `strata_vulkan::VkBonsai`, `qwen4exp` on `Qwen4Vk`, `qwen35moe`/dense `qwen35` on `Qwen35Vk`, `qwen3moe`
 //! and dense `qwen3` on `Qwen3Vk`, `qwen2moe` on `Qwen2Vk`, `mixtral` on `MixtralVk` and `gpt-oss` on
-//! `GptOssVk` and `deepseek2` on `Deepseek2Vk`, built only
+//! `GptOssVk` and `deepseek2`/`deepseek32` on `Deepseek2Vk`, built only
 //! with the `vulkan` feature. Plain generation and prompt-lookup drafts through the shared request path (`device_seq.rs`);
 //! sessions are the CPU engine's own `qwen35` slot kind, so slots move between engines. The policy that chooses it is
 //! `device.rs`. The MTP draft head of a Bonsai file and a per-row rewind of verify windows (ADR 0047). Not built: `/v1/vram`
@@ -468,8 +468,8 @@ impl VulkanModel {
                 host: None,
             },
             Self::Deepseek2(e) => KvUsage {
-                device: Some(e.kv_bytes() as u64),
-                host: None,
+                device: None,
+                host: Some(e.kv_bytes() as u64),
             },
         }
     }
@@ -676,7 +676,7 @@ impl VulkanBackedEngine {
     ///
     /// # Errors
     /// The [`Refusal`] that keeps the Vulkan engine from starting: a file outside the Vulkan architectures (dense folded
-    /// `qwen35`, `qwen35moe`/dense `qwen35`, `qwen3moe`/dense `qwen3`, `qwen2moe`, `mixtral`, `gpt-oss`, `deepseek2`, `qwen4exp`), an unsupported
+    /// `qwen35`, `qwen35moe`/dense `qwen35`, `qwen3moe`/dense `qwen3`, `qwen2moe`, `mixtral`, `gpt-oss`, `deepseek2`/`deepseek32`, `qwen4exp`), an unsupported
     /// option, no device, or a failed load.
     pub fn open(
         path: &Path,
@@ -727,7 +727,7 @@ impl VulkanBackedEngine {
         let qwen2vk = arch == Arch::Qwen2Moe;
         let mixtralvk = arch == Arch::Mixtral;
         let gptossvk = arch == Arch::GptOss;
-        let deepseek2vk = arch == Arch::Deepseek2;
+        let deepseek2vk = matches!(arch, Arch::Deepseek2 | Arch::Deepseek32);
         let ok = arch == Arch::Qwen4Exp
             || (arch == Arch::Qwen35 && folded)
             || qwen35vk
@@ -738,7 +738,7 @@ impl VulkanBackedEngine {
             || deepseek2vk;
         if !ok {
             return Err(Refusal::Architecture(format!(
-                "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2 and qwen4exp (ADR 0047, ADR 0061)",
+                "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32 and qwen4exp (ADR 0047, ADR 0061)",
                 arch.name()
             )));
         }
@@ -746,7 +746,7 @@ impl VulkanBackedEngine {
             && !matches!(options.kv, strata_vulkan::KvKind::F32)
         {
             return Err(Refusal::Option(
-                "--kv on the Vulkan engine (qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss and deepseek2 currently support an f32 KV cache only)"
+                "--kv on the Vulkan engine (qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss and deepseek2/deepseek32 currently support an f32 KV cache only)"
                     .into(),
             ));
         }
@@ -1139,7 +1139,7 @@ impl VulkanBackedEngine {
         } else if self.arch == Arch::GptOss {
             let eng = GptOssVk::open(self.set, self.context).map_err(refusal)?;
             VulkanModel::GptOss(Box::new(eng))
-        } else if self.arch == Arch::Deepseek2 {
+        } else if matches!(self.arch, Arch::Deepseek2 | Arch::Deepseek32) {
             let eng = Deepseek2Vk::open(self.set, self.context).map_err(refusal)?;
             VulkanModel::Deepseek2(Box::new(eng))
         } else {

@@ -127,6 +127,38 @@ fn vulkan_deepseek2_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     );
 }
 
+// Queue item 11: deepseek32 has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
+#[test]
+fn vulkan_deepseek32_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "deepseek32");
+    let hook: Vec<String> = Vec::new();
+    let r = reason(choose(
+        &request(DeviceKind::Vulkan, &p, &hook),
+        Probe::Absent,
+    ));
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter, "{r:?}");
+    } else {
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    }
+    for kv in [KvFormat::F16, KvFormat::Int8, KvFormat::Q4, KvFormat::K8V4] {
+        let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+        spec.kv = kv;
+        let r = reason(choose(&spec, Probe::Absent));
+        assert!(matches!(r, Refusal::Option(_)), "{kv:?}: {r:?}");
+        let text = r.to_string();
+        assert!(text.contains("--kv") && text.contains("f32"), "{text}");
+    }
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.expert_cache_mib = Some(64);
+    let r = reason(choose(&spec, Probe::Absent));
+    assert!(
+        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
+        "{r:?}"
+    );
+}
+
 // Queue item 9: gpt-oss has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
 #[test]
 fn vulkan_gptoss_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
@@ -667,14 +699,35 @@ fn deepseek32_has_no_device_path() {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "deepseek32");
     let hook: Vec<String> = Vec::new();
-    for kind in [DeviceKind::Auto, DeviceKind::Gpu] {
-        let r = reason(choose(&request(kind, &p, &hook), Probe::Real));
-        assert!(matches!(r, Refusal::Architecture(_)), "{kind:?}: {r:?}");
-        assert!(
-            r.to_string().contains("deepseek32 has no device path"),
-            "{r}"
-        );
+    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Real));
+    assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
+    assert!(
+        r.to_string().contains("deepseek32 has no device path"),
+        "{r}"
+    );
+    let choice = choose(&request(DeviceKind::Auto, &p, &hook), Probe::Absent).unwrap();
+    let Choice::Cpu {
+        reason: Some(last),
+        skipped,
+        ..
+    } = choice
+    else {
+        panic!("expected a CPU fallback");
+    };
+    if cfg!(feature = "vulkan") {
+        let v = skipped
+            .iter()
+            .find(|s| s.backend == "vulkan")
+            .expect("vulkan skipped");
+        assert_eq!(v.reason, Refusal::NoAdapter);
+    } else {
+        assert!(skipped.iter().all(|s| s.backend != "vulkan"));
     }
+    assert!(matches!(last, Refusal::Architecture(_)), "{last:?}");
+    assert!(
+        last.to_string().contains("deepseek32 has no device path"),
+        "{last}"
+    );
 }
 
 // covers S17h-R011

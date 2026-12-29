@@ -23,7 +23,7 @@ verification. The pre-existing files were `bonsai25/` (21 GB), `nemochonk-nano-q
 | `granite-4-tiny/granite-4.0-h-tiny-Q4_K_M.gguf` | 4,254,815,392 | Q4_K/Q5_K/Q6_K/F32 | item 15 real file |
 | `ling-3-tiny/Ling-3.0-tiny-Q4_K_M.gguf` | 4,823,894,944 | Q4_K/Q6_K/Q5_0/F32 | item 16 real file; Q5_0 now repacked by `weights.rs` |
 | `deepseek4/UD-Q4_K_XL/` (5 shards) | 155,101,631,104 | per S17h spec (mixed; to inventory when item 17 starts) | item 17 real file, verified |
-| `deepseek32/DeepSeek-V3.2-UD-TQ1_0.gguf` | 161,280,830,528 | per S17f-U4 spec (IQ1_S/IQ2_XXS/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS/Q2_K/Q4_K/Q5_K/Q6_K/Q8_0/F16/F32; arch key `deepseek2` with no indexer tensors) | item 11 real file, verified GGUF and exact size (curl resume after HF xet CAS error) |
+| `deepseek32/DeepSeek-V3.2-UD-TQ1_0.gguf` | 161,280,830,528 | per S17f-U4 spec (IQ1_S/IQ2_XXS/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS/Q2_K/Q4_K/Q5_K/Q6_K/Q8_0/F16/F32; arch key `deepseek2` with no indexer tensors) | V3.2 file verified GGUF and exact size (curl resume after HF xet CAS error); does not exercise the deepseek32 indexer, blocked by unsupported IQ/ternary kinds and size > 16 GB resident |
 | `deepseek41/UD-IQ1_S/` (5 shards) | 232,979,608,420 | per S17i spec (mixed IQ1_S etc.; shard 1 header ~5.8 MB) | item 18 real file, verified via curl shard 5 after HF xet CAS error; all 5 shards GGUF and exact sizes |
 
 Pre-existing: `qwen4-35b-a3b/` has Qwen4-35B-A3B UD-Q4_K_M, UD-Q5_K_XL and UD-Q6_K (121 GB), used for item 1

@@ -1,9 +1,10 @@
-//! `deepseek2` on the native Vulkan layer (queue item 10): the matrix projections, `wo` and the dense/shared/routed
-//! FFN run on the device over the shared `Pipes`; the stateful MLA attention core and the router stay on the host and
+//! `deepseek2` / `deepseek32` on the native Vulkan layer (queue items 10 and 11): the matrix projections (including
+//! the V3.2 lightning indexer's), `wo` and the dense/shared/routed FFN run on the device over the shared `Pipes`; the
+//! stateful MLA attention core, the indexer normalisation/rotation/top-k selection and the router stay on the host and
 //! are the CPU engine's own `Deepseek2::attend_projected` / `Deepseek2::route_logits`, so the latent cache, NORM RoPE
-//! with YaRN scaling, absorbed per-head products, grouped/bias/normalised routing and weight scale are bit-exact by
-//! construction (the exact-mode split of the HIP reference). One token at a time in `prefill` for now; slots use the
-//! CPU `Slot::encode_deepseek2` kind. `deepseek32`'s lightning indexer is queue item 11 and refused here.
+//! with YaRN scaling, absorbed per-head products, indexer selection, grouped/bias/normalised routing and weight scale
+//! are bit-exact by construction (the exact-mode split of the HIP reference). One token at a time in `prefill` for
+//! now; slots use the CPU `Slot::encode_deepseek2` kind.
 
 use strata_engine::deepseek2::{AttnProjections, Deepseek2};
 use strata_engine::model::SeqState;
@@ -125,11 +126,18 @@ enum FfnW {
     },
 }
 
+struct DIndexerW {
+    q_b: Mat,
+    k: Mat,
+    proj: Mat,
+}
+
 struct DsLayer {
     attn_norm: Buffer,
     query: QueryW,
     wkv_a: Mat,
     wo: Mat,
+    indexer: Option<DIndexerW>,
     ffn_norm: Buffer,
     ffn: FfnW,
 }
@@ -155,6 +163,9 @@ struct Work {
     wts: Buffer,
     zero: Buffer,
     router_logits: Buffer,
+    iq: Buffer,
+    ik_raw: Buffer,
+    iw: Buffer,
 }
 
 impl Work {
@@ -172,6 +183,9 @@ impl Work {
         max_ff: usize,
         ne: usize,
         k: usize,
+        iq: usize,
+        ik: usize,
+        iw: usize,
     ) -> Result<Self, VkError> {
         let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer(4 * n.max(1) as u64) };
         Ok(Self {
@@ -195,6 +209,9 @@ impl Work {
             wts: b(k.max(1))?,
             zero: zero(vk, 4 * e as u64)?,
             router_logits: b(ne.max(1))?,
+            iq: b(iq)?,
+            ik_raw: b(ik)?,
+            iw: b(iw)?,
         })
     }
 }
@@ -221,19 +238,19 @@ pub struct Deepseek2Vk<'a> {
 }
 
 impl<'a> Deepseek2Vk<'a> {
-    /// Loads a `deepseek2` file for at most `max_ctx` tokens.
+    /// Loads a `deepseek2` or `deepseek32` file for at most `max_ctx` tokens.
     ///
     /// # Errors
-    /// [`VkError`] for `deepseek32` (its indexer is queue item 11), an unsupported weight kind, or device allocation.
+    /// [`VkError`] for a `deepseek32` file without a low-rank query, an unsupported weight kind, or device allocation.
     pub fn open(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
         if max_ctx == 0 {
             return Err(err("context must be at least one cell"));
         }
         let model = Deepseek2::load(set).map_err(|e| err(format!("model: {e}")))?;
         let hp = model.hp.clone();
-        if hp.indexer.is_some() {
+        if hp.indexer.is_some() && hp.q_lora == 0 {
             return Err(err(
-                "deepseek32's lightning indexer is queue item 11; Deepseek2Vk runs deepseek2 only",
+                "deepseek32's lightning indexer needs the low-rank query projection",
             ));
         }
         let vk = Vulkan::new()?;
@@ -242,6 +259,9 @@ impl<'a> Deepseek2Vk<'a> {
         let qdim = hp.n_head * kd;
         let kvdim = hp.kv_lora + hp.rope;
         let attdim = hp.n_head * hp.v_dim;
+        let (ix_qdim, ix_dim, ix_heads) = hp.indexer.map_or((0, 0, 0), |ix| {
+            (ix.n_head * ix.head_dim, ix.head_dim, ix.n_head)
+        });
         let (ff, ne, k) = if hp.n_dense_lead >= hp.n_layer {
             (hp.n_ff, 1usize, 1usize)
         } else {
@@ -253,8 +273,17 @@ impl<'a> Deepseek2Vk<'a> {
             )
         };
         let pipes = Pipes::load(&vk, false, false, true, e)?;
-        let scratch = ActScratch::new(&vk, e.max(qdim).max(kvdim).max(ff).max(attdim), 1)?;
-        let work = Work::new(&vk, e, hp.q_lora, qdim, kvdim, attdim, ff, ne, k)?;
+        let max_cols = e
+            .max(qdim)
+            .max(kvdim)
+            .max(ff)
+            .max(attdim)
+            .max(ix_qdim)
+            .max(ix_dim);
+        let scratch = ActScratch::new(&vk, max_cols, 1)?;
+        let work = Work::new(
+            &vk, e, hp.q_lora, qdim, kvdim, attdim, ff, ne, k, ix_qdim, ix_dim, ix_heads,
+        )?;
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
             let t = |s: &str| format!("blk.{il}.{s}");
@@ -270,6 +299,24 @@ impl<'a> Deepseek2Vk<'a> {
             };
             let wkv_a = load_mat(&vk, set, &t("attn_kv_a_mqa.weight"), e, kvdim)?;
             let wo = load_mat(&vk, set, &t("attn_output.weight"), attdim, e)?;
+            let indexer = hp.indexer.map(|ix| -> Result<DIndexerW, VkError> {
+                Ok(DIndexerW {
+                    q_b: load_mat(
+                        &vk,
+                        set,
+                        &t("indexer.attn_q_b.weight"),
+                        hp.q_lora,
+                        ix.n_head * ix.head_dim,
+                    )?,
+                    k: load_mat(&vk, set, &t("indexer.attn_k.weight"), e, ix.head_dim)?,
+                    proj: load_mat(&vk, set, &t("indexer.proj.weight"), e, ix.n_head)?,
+                })
+            });
+            let indexer = match indexer {
+                Some(Ok(ix)) => Some(ix),
+                Some(Err(e)) => return Err(e),
+                None => None,
+            };
             let ffn_norm = vec_f32(&vk, set, &t("ffn_norm.weight"), e)?;
             let ffn = if il < hp.n_dense_lead {
                 FfnW::Dense(DenseW {
@@ -326,6 +373,7 @@ impl<'a> Deepseek2Vk<'a> {
                 query,
                 wkv_a,
                 wo,
+                indexer,
                 ffn_norm,
                 ffn,
             });
@@ -399,17 +447,17 @@ impl<'a> Deepseek2Vk<'a> {
         1
     }
 
-    /// KV bytes the sequence holds at its current position (f32 latent rows).
+    /// KV bytes the sequence holds at its current position (f32 host latent rows, including any indexer key).
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
-        let width = self.model.hp.kv_lora + self.model.hp.rope;
+        let width = self.model.cache_row_width();
         self.pos * width * 4 * self.layers.len()
     }
 
     /// A lower bound of the slot-file size at the current position (without ids or logits).
     #[must_use]
     pub fn slot_bytes_estimate(&self) -> usize {
-        let width = self.model.hp.kv_lora + self.model.hp.rope;
+        let width = self.model.cache_row_width();
         1024 + self.pos * 4 + 8 * self.pos * width * self.layers.len()
     }
 
@@ -490,9 +538,10 @@ impl<'a> Deepseek2Vk<'a> {
         let kd = hp.nope + hp.rope;
         let qdim = hp.n_head * kd;
         let kvdim = hp.kv_lora + hp.rope;
+        let ix = hp.indexer;
         let eps = hp.eps;
 
-        // 1. norms and query/latent projections
+        // 1. norms and query/latent/indexer projections
         let mut rec = self.vk.record()?;
         let dev = Dev {
             vk: &self.vk,
@@ -529,7 +578,32 @@ impl<'a> Deepseek2Vk<'a> {
                         eps,
                     )?;
                     self.mv(&dev, &mut rec, b, &self.work.an, Bind::all(&self.work.q))?;
+                    if let Some(ixl) = &layer.indexer {
+                        self.mv(
+                            &dev,
+                            &mut rec,
+                            &ixl.q_b,
+                            &self.work.an,
+                            Bind::all(&self.work.iq),
+                        )?;
+                    }
                 }
+            }
+            if let Some(ixl) = &layer.indexer {
+                self.mv(
+                    &dev,
+                    &mut rec,
+                    &ixl.k,
+                    &self.work.norm,
+                    Bind::all(&self.work.ik_raw),
+                )?;
+                self.mv(
+                    &dev,
+                    &mut rec,
+                    &ixl.proj,
+                    &self.work.norm,
+                    Bind::all(&self.work.iw),
+                )?;
             }
             self.mv(
                 &dev,
@@ -544,9 +618,27 @@ impl<'a> Deepseek2Vk<'a> {
         self.vk.free_recorder(rec);
         sub?;
 
-        // 2. host stateful MLA attention (rope, cache, absorption, softmax, value expansion)
+        // 2. host stateful MLA attention and lightning-indexer selection (rope, cache, absorption, softmax, value expansion)
         let q = bytes_f32(&self.vk.download(&self.work.q, 4 * qdim as u64)?);
         let kv = bytes_f32(&self.vk.download(&self.work.kv, 4 * kvdim as u64)?);
+        let (idx_q, idx_k_raw, idx_wts) =
+            if let Some(ixh) = ix.filter(|_| self.layers[il].indexer.is_some()) {
+                (
+                    bytes_f32(
+                        &self
+                            .vk
+                            .download(&self.work.iq, 4 * (ixh.n_head * ixh.head_dim) as u64)?,
+                    ),
+                    bytes_f32(
+                        &self
+                            .vk
+                            .download(&self.work.ik_raw, 4 * ixh.head_dim as u64)?,
+                    ),
+                    bytes_f32(&self.vk.download(&self.work.iw, 4 * ixh.n_head as u64)?),
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
         let att = self.model.attend_projected(
             il,
             &mut self.state,
@@ -554,9 +646,9 @@ impl<'a> Deepseek2Vk<'a> {
             AttnProjections {
                 q,
                 kv,
-                idx_q: Vec::new(),
-                idx_k_raw: Vec::new(),
-                idx_wts: Vec::new(),
+                idx_q,
+                idx_k_raw,
+                idx_wts,
             },
         );
         self.vk.upload(&self.work.att, &f32s(&att))?;
@@ -963,6 +1055,13 @@ mod tests {
                     ..testkit::Deepseek2Opts::default()
                 },
             ),
+            (
+                "dsa",
+                testkit::Deepseek2Opts {
+                    dsa: true,
+                    ..testkit::Deepseek2Opts::default()
+                },
+            ),
         ] {
             let bytes = model_bytes(&opts);
             let set = set_of(&bytes);
@@ -1023,7 +1122,44 @@ mod tests {
     }
 
     #[test]
-    fn deepseek2_engine_refuses_bad_tokens_context_and_indexer() {
+    fn synthetic_deepseek32_sparse_selection_and_slots_match_cpu() {
+        let bytes = model_bytes(&testkit::Deepseek2Opts {
+            dsa: true,
+            ..testkit::Deepseek2Opts::default()
+        });
+        let set = set_of(&bytes);
+        let model = Deepseek2::load(&set).unwrap();
+        let id = set.model_id().to_string();
+        let tokens = [7u32, 19, 3, 42, 11, 5];
+        let mut st = model.new_state();
+        let want = model.forward_batch(&mut st, &tokens).unwrap();
+        let want_next = model.forward(&mut st, 18).unwrap();
+        let mut dev = Deepseek2Vk::open(&set, 16).unwrap();
+        let got = dev.prefill(&tokens).unwrap();
+        assert_eq!(argmax(&got), argmax(&want));
+        assert!(
+            worst(&got, &want) < 2e-4,
+            "deepseek32 prefill {}",
+            worst(&got, &want)
+        );
+        let slot = dev.slot_bytes(&tokens, &got).unwrap();
+        let decoded = Slot::decode(&slot, &id)
+            .unwrap()
+            .into_deepseek2(&model)
+            .unwrap();
+        assert_eq!(decoded.pos, tokens.len() as u32);
+        let mut b = Deepseek2Vk::open(&set, 16).unwrap();
+        let (ids, logits) = b.load_slot(&slot).unwrap();
+        assert_eq!(ids, tokens);
+        assert_eq!(logits, got);
+        assert_eq!(b.slot_bytes(&tokens, &got).unwrap(), slot);
+        let next = b.step(18).unwrap();
+        assert_eq!(argmax(&next), argmax(&want_next));
+        assert!(worst(&next, &want_next) < 2e-4);
+    }
+
+    #[test]
+    fn deepseek2_engine_refuses_bad_tokens_and_context() {
         let bytes = model_bytes(&testkit::Deepseek2Opts::default());
         let set = set_of(&bytes);
         let mut dev = Deepseek2Vk::open(&set, 2).unwrap();
@@ -1042,11 +1178,5 @@ mod tests {
         dev.step(7).unwrap();
         dev.step(19).unwrap();
         assert!(dev.step(3).unwrap_err().to_string().contains("context"));
-        let dsa = set_of(&model_bytes(&testkit::Deepseek2Opts {
-            dsa: true,
-            ..testkit::Deepseek2Opts::default()
-        }));
-        let e = Deepseek2Vk::open(&dsa, 16).err().unwrap().to_string();
-        assert!(e.contains("deepseek32") && e.contains("indexer"), "{e}");
     }
 }
