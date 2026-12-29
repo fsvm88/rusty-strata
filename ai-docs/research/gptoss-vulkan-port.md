@@ -256,3 +256,30 @@ Evidence (2026-12-29):
   ms/token = 254.6 / 259.7 / 259.1 tok/s** (full-attention layers dominate as context grows). Remaining gap to HIP fast
   (~1000 tok/s with grouped 256-row chunks and device attention) is the lack of cross-token weight reuse inside one
   expert matvec and the host attention core's quadratic context growth.
+
+
+## Device-grouped weight-reuse MXFP4 expert prefill (2026-12-29)
+
+The row-batched MXFP4 kernel read each expert weight block once per `(token, slot)` pair and dispatched one workgroup
+per four rows and pair. `moe_group.comp` (count, prefix, atomic scatter on device) buckets the chunk's `t * k` pairs
+by expert once per layer, and `expert_mxfp4_grouped_rows.comp` (32-thread single-wave workgroup, one output row,
+grid `[rows, experts]`) loops over the expert's buckets eight pairs at a time. Each weight block is decoded once and
+dotted against all eight pairs' quantised activations (`K = power of two`, `nb <= 90`, 2,880-wide production shape;
+other shapes keep the old kernel); the 32 lanes then sum up to eight pairs' stored block terms in parallel, each in
+block order plus the bias, bit-identical to `expert_mxfp4_rows_ids`. A 256-thread/4-row variant and 16-pair batch
+were measured slower (342 / 480 vs 806 tok/s at 512) from lower lane use / shared-memory occupancy; the 4-pair batch
+was neutral (795 tok/s). The final kernel uses shared `terms[8 * 90]` (2.8 KB) and the `k_shift` instead of integer
+division.
+
+Evidence (2026-12-29):
+- `cargo test -p strata-vulkan --lib gptoss`: **8 passed** (added
+  `synthetic_gptoss_mxfp4_multi_chunk_prefill_matches_cpu`, 66 tokens over two chunks with >8 pairs per expert);
+  `cargo test -p strata-server --features vulkan --test vulkan_gptoss`: **6 passed**; clippy clean.
+- Real `gpt-oss-20b-MXFP4.gguf` 64-token prefill parity (multiple chunks, several experts over the 8-pair batch):
+  **rel 1.872e-2**, top-1 `220` equal, 4 greedy continuation tokens equal; 123.9 ms vs CPU 1.93 s.
+- Real prefill 512 tokens x3: **0.906 / 0.643 / 0.635 s = 1.77 / 1.25 / 1.24 ms/token = 565.1 / 796.9 / 806.5
+  tok/s** (from 327.6 / 393.2 / 394.4 tok/s; cold first run includes load/first-touch).
+- Longer workload, 4096 tokens x3 (~11 s per run, ~38 s total): **11.184 / 10.950 / 10.945 s = 2.73 / 2.67 / 2.67
+  ms/token = 366.2 / 374.1 / 374.3 tok/s** (from 254.6 / 259.7 / 259.1 tok/s). Remaining gap at long context is the
+  full-attention `attention_sink_window` kernel's quadratic per-token work (one workgroup per head/token with
+  repeated 256-thread barriers); HIP fast targets ~1000 tok/s with its device attention.

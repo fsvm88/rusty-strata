@@ -1,0 +1,44 @@
+#version 450
+// Small device grouping helper for chunk MoE experts (4 ops selected by push[0]):
+//   0: clear counts[0..ne] and cursor[0..ne]
+//   1: atomic count of ids[0..np] into counts
+//   2: one thread computes exclusive prefix starts[0..ne], starts[ne]=np, and cursor=starts
+//   3: atomic scatter: perm[atomicAdd(cursor[id],1)] = pair index
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint op; uint np; uint ne; uint _p; } pc;
+layout(set = 0, binding = 0, std430) buffer BufCounts { uint counts[]; };
+layout(set = 0, binding = 1, std430) buffer BufStarts { uint starts[]; };
+layout(set = 0, binding = 2, std430) buffer BufCursor { uint cursor[]; };
+layout(set = 0, binding = 3, std430) buffer BufPerm { uint perm[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufIds { uint ids[]; };
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (pc.op == 0u) {
+        if (i < pc.ne) {
+            counts[i] = 0u;
+            cursor[i] = 0u;
+        }
+    } else if (pc.op == 1u) {
+        if (i < pc.np) {
+            atomicAdd(counts[ids[i]], 1u);
+        }
+    } else if (pc.op == 2u) {
+        if (i == 0u) {
+            uint acc = 0u;
+            for (uint e = 0u; e < pc.ne; ++e) {
+                const uint c = counts[e];
+                starts[e] = acc;
+                cursor[e] = acc;
+                acc += c;
+            }
+            starts[pc.ne] = acc;
+        }
+    } else if (pc.op == 3u) {
+        if (i < pc.np) {
+            const uint id = ids[i];
+            const uint dst = atomicAdd(cursor[id], 1u);
+            perm[dst] = i;
+        }
+    }
+}

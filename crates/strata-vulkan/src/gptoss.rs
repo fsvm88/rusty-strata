@@ -196,6 +196,52 @@ fn load_mx(
 
 #[allow(
     clippy::too_many_arguments,
+    reason = "device, scratch, group starts/perm, matrix, slot count, per-slot mode, bias, output and experts are in scope"
+)]
+fn mx_mv_grouped_rows(
+    dev: &Dev,
+    rec: &mut Recorder,
+    scratch: &ActScratch,
+    starts: &Buffer,
+    perm: &Buffer,
+    m: &MxMat,
+    k: usize,
+    per_slot: u32,
+    bias: &Buffer,
+    y: &Buffer,
+    ne: usize,
+) -> Result<(), VkError> {
+    let pipe = dev
+        .pipes
+        .mxfp4_grouped_rows
+        .as_ref()
+        .ok_or_else(|| err("expert_mxfp4_grouped_rows pipeline missing"))?;
+    d(
+        dev.vk,
+        rec,
+        pipe,
+        &[
+            Bind::all(&m.buf),
+            Bind::all(&scratch.q),
+            Bind::all(&scratch.d),
+            Bind::all(bias),
+            Bind::all(starts),
+            Bind::all(perm),
+            Bind::all(y),
+        ],
+        &pc(&[
+            m.rows as u32,
+            m.nb as u32,
+            m.slot_words as u32,
+            per_slot,
+            k.trailing_zeros(),
+        ]),
+        [m.rows as u32, ne as u32, 1],
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
     reason = "device, scratch, ids, matrix, slot count, per-slot mode, bias, output and token count are in scope"
 )]
 fn mx_mv_rows_ids(
@@ -378,6 +424,10 @@ struct ChunkGptScratch {
     expert_x: Buffer,
     expert_out: Buffer,
     expert_idx: Buffer,
+    grp_counts: Buffer,
+    grp_starts: Buffer,
+    grp_cursor: Buffer,
+    grp_perm: Buffer,
     kc: Buffer,
     vc: Buffer,
 }
@@ -425,6 +475,10 @@ impl ChunkGptScratch {
             expert_x: b(t * e)?,
             expert_out: b(t * e)?,
             expert_idx: b(2 * t * k)?,
+            grp_counts: b(ne + 1)?,
+            grp_starts: b(ne + 1)?,
+            grp_cursor: b(ne + 1)?,
+            grp_perm: b(t * k)?,
             kc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
             vc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
         })
@@ -1054,8 +1108,9 @@ impl<'a> GptOssLayer<'a> {
     }
 
     /// Records the device-routed MXFP4 MoE for a prompt chunk of `t` tokens: router and route_t already wrote
-    /// token-major route ids/weights in `cs`; three row-batched expert dispatches run all `(token, slot)` pairs with
-    /// coalesced 4-row workgroups, biases fused, then `moe_combine_t` over all tokens in one submission.
+    /// token-major route ids/weights in `cs`; device grouping buckets all `(token, slot)` pairs by expert, then
+    /// grouped row-batched expert dispatches reuse each expert weight block across up to eight pairs, fuse the bias,
+    /// and `moe_combine_t` combines all tokens in one submission.
     fn record_moe_routed_mx_rows_dev(
         &self,
         dev: &Dev,
@@ -1082,30 +1137,112 @@ impl<'a> GptOssLayer<'a> {
             &pc(&[blocks, 0, 0, 0]),
             [blocks, 1, 1],
         )?;
-        mx_mv_rows_ids(
-            dev,
-            rec,
-            &self.scratch,
-            &cs.route_ids,
-            &mx.gate,
-            k,
-            0,
-            &self.gate_b,
-            &cs.g,
-            t,
-        )?;
-        mx_mv_rows_ids(
-            dev,
-            rec,
-            &self.scratch,
-            &cs.route_ids,
-            &mx.up,
-            k,
-            0,
-            &self.up_b,
-            &cs.u,
-            t,
-        )?;
+        let ne = self.n_expert;
+        let np = t * k;
+        let grouped =
+            k.is_power_of_two() && mx.gate.nb <= 128 && mx.up.nb <= 128 && mx.down.nb <= 128;
+        if grouped {
+            let group = dev
+                .pipes
+                .moe_group
+                .as_ref()
+                .ok_or_else(|| err("moe_group pipeline missing"))?;
+            let group_binds = [
+                Bind::all(&cs.grp_counts),
+                Bind::all(&cs.grp_starts),
+                Bind::all(&cs.grp_cursor),
+                Bind::all(&cs.grp_perm),
+                Bind::all(&cs.route_ids),
+            ];
+            d(
+                dev.vk,
+                rec,
+                group,
+                &group_binds,
+                &pc(&[0, np as u32, ne as u32, 0]),
+                [(ne as u32).div_ceil(64).max(1), 1, 1],
+            )?;
+            d(
+                dev.vk,
+                rec,
+                group,
+                &group_binds,
+                &pc(&[1, np as u32, ne as u32, 0]),
+                [(np as u32).div_ceil(64).max(1), 1, 1],
+            )?;
+            d(
+                dev.vk,
+                rec,
+                group,
+                &group_binds,
+                &pc(&[2, np as u32, ne as u32, 0]),
+                [1, 1, 1],
+            )?;
+            d(
+                dev.vk,
+                rec,
+                group,
+                &group_binds,
+                &pc(&[3, np as u32, ne as u32, 0]),
+                [(np as u32).div_ceil(64).max(1), 1, 1],
+            )?;
+        }
+        if grouped {
+            mx_mv_grouped_rows(
+                dev,
+                rec,
+                &self.scratch,
+                &cs.grp_starts,
+                &cs.grp_perm,
+                &mx.gate,
+                k,
+                0,
+                &self.gate_b,
+                &cs.g,
+                ne,
+            )?;
+        } else {
+            mx_mv_rows_ids(
+                dev,
+                rec,
+                &self.scratch,
+                &cs.route_ids,
+                &mx.gate,
+                k,
+                0,
+                &self.gate_b,
+                &cs.g,
+                t,
+            )?;
+        }
+        if grouped {
+            mx_mv_grouped_rows(
+                dev,
+                rec,
+                &self.scratch,
+                &cs.grp_starts,
+                &cs.grp_perm,
+                &mx.up,
+                k,
+                0,
+                &self.up_b,
+                &cs.u,
+                ne,
+            )?;
+        } else {
+            mx_mv_rows_ids(
+                dev,
+                rec,
+                &self.scratch,
+                &cs.route_ids,
+                &mx.up,
+                k,
+                0,
+                &self.up_b,
+                &cs.u,
+                t,
+            )?;
+        }
         let swi = dev
             .pipes
             .swiglu_oai
@@ -1133,18 +1270,34 @@ impl<'a> GptOssLayer<'a> {
             &pc(&[nb_act, 0, 0, 0]),
             [nb_act, 1, 1],
         )?;
-        mx_mv_rows_ids(
-            dev,
-            rec,
-            &self.scratch,
-            &cs.route_ids,
-            &mx.down,
-            k,
-            1,
-            &self.down_b,
-            &cs.down_all,
-            t,
-        )?;
+        if grouped {
+            mx_mv_grouped_rows(
+                dev,
+                rec,
+                &self.scratch,
+                &cs.grp_starts,
+                &cs.grp_perm,
+                &mx.down,
+                k,
+                1,
+                &self.down_b,
+                &cs.down_all,
+                ne,
+            )?;
+        } else {
+            mx_mv_rows_ids(
+                dev,
+                rec,
+                &self.scratch,
+                &cs.route_ids,
+                &mx.down,
+                k,
+                1,
+                &self.down_b,
+                &cs.down_all,
+                t,
+            )?;
+        }
         let combine = dev
             .pipes
             .moe_combine_t
@@ -2261,6 +2414,28 @@ mod tests {
         let got_cpu = c.step(42).unwrap();
         assert_eq!(argmax(&got_cpu), argmax(&cpu_next));
         assert!(worst(&got_cpu, &cpu_next) < 2e-4);
+    }
+
+    #[test]
+    fn synthetic_gptoss_mxfp4_multi_chunk_prefill_matches_cpu() {
+        let bytes = testkit::tiny_gptoss_opts(
+            11,
+            &testkit::GptOssOpts {
+                mxfp4: true,
+                ..testkit::GptOssOpts::default()
+            },
+        );
+        let set = set_of(&bytes);
+        let model = GptOss::load(&set).unwrap();
+        let tokens: Vec<u32> = (0..CHUNKG + 2).map(|i| ((i * 7 + 3) % 96) as u32).collect();
+        let mut st = model.new_state();
+        let want = model.forward_batch(&mut st, &tokens).unwrap();
+        let mut dev = GptOssVk::open(&set, 128).unwrap();
+        let got = dev.prefill(&tokens).unwrap();
+        assert_eq!(argmax(&got), argmax(&want));
+        let err = worst(&got, &want);
+        assert!(err < 2e-4, "MXFP4 multi-chunk prefill error {err:e}");
+        assert_eq!(dev.positions(), tokens.len());
     }
 
     #[test]

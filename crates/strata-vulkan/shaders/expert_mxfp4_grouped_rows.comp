@@ -1,0 +1,76 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+// Device-grouped MXFP4 expert matvec for prompt chunks: one 32-lane workgroup (single wave) handles one output row
+// of one expert, and loops over the expert's pairs `starts[e]..starts[e+1]` in `perm` eight at a time. Each 32-weight
+// block is decoded once and dotted against all eight pairs' quantised activations, so the expert matrix is read once
+// per eight (token, slot) pairs; the 32 lanes then sum the stored per-block terms for up to eight pairs in parallel,
+// each in block order, and add the expert bias, bit-identical to `expert_mxfp4_rows_ids`. Grid [rows, experts, 1];
+// bindings W, Q, D, bias, starts, perm, Y; push { rows, nb, slot_words, per_slot, k }; nb <= 128.
+layout(local_size_x = 32) in;
+layout(push_constant) uniform Pc { uint rows; uint nb; uint slot_words; uint per_slot; uint k_shift; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { uint w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufQ { int xq[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufD { float xd[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufB { float bias[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufS { uint starts[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufP { uint perm[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer BufY { float y[]; };
+
+shared float terms[8 * 90];
+
+int values(uint n) {
+    const uint m = n & 0x07070707u;
+    const uint mag = m + (m & (((m >> 2u) & 0x01010101u) * 3u)) + (((m + 0x01010101u) >> 3u) & 0x01010101u) * 2u;
+    const uint neg = ((n >> 3u) & 0x01010101u) & (((mag + 0x7F7F7F7Fu) >> 7u) & 0x01010101u);
+    return int((mag ^ (neg * 0xFFu)) + neg);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint r = gl_WorkGroupID.x;
+    const uint expert = gl_WorkGroupID.y;
+    const uint row_base = expert * pc.slot_words + r * pc.nb * 5u;
+    const uint start = starts[expert];
+    const uint end = starts[expert + 1u];
+    if (start == end) {
+        return;
+    }
+    const precise float bv = bias[expert * pc.rows + r];
+    for (uint j0 = start; j0 < end; j0 += 8u) {
+        const uint cnt = min(8u, end - j0);
+        for (uint b = lane; b < pc.nb; b += 32u) {
+            const uint at = row_base + b * 5u;
+            int wv[8];
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint word = w[at + 1u + j];
+                wv[j] = values(word & 0x0F0F0F0Fu);
+                wv[4u + j] = values((word >> 4u) & 0x0F0F0F0Fu);
+            }
+            const uint scale = w[at];
+            for (uint p = 0u; p < cnt; ++p) {
+                const uint g = perm[j0 + p];
+                const uint first = ((pc.per_slot != 0u) ? g : (g >> pc.k_shift)) * pc.nb;
+                const uint q = (first + b) * 8u;
+                int s = 0;
+                for (uint j = 0u; j < 4u; ++j) {
+                    s += dotPacked4x8EXT(xq[q + j], wv[j]);
+                    s += dotPacked4x8EXT(xq[q + 4u + j], wv[4u + j]);
+                }
+                precise float d = xd[first + b] * uintBitsToFloat(scale);
+                precise float term = d * float(s);
+                terms[p * 90u + b] = term;
+            }
+        }
+        barrier();
+        if (lane < cnt) {
+            precise float sum = 0.0;
+            for (uint b = 0u; b < pc.nb; ++b) {
+                precise float term = terms[lane * 90u + b];
+                sum += term;
+            }
+            const uint g = perm[j0 + lane];
+            y[g * pc.rows + r] = sum + bv;
+        }
+        barrier();
+    }
+}
