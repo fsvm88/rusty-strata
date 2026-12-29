@@ -242,7 +242,9 @@ below was written before the port; the current state is in this block and in `vu
     `matvec_f32_t` in isolation), and a fused GLSL `moe_combine_hc` (exp rounding changed token 0 top-1; reverted).
     Decode remains below HIP's ~69.5 tok/s server / 81.9-86 parity harness; the remaining gap is the dense Q8_0
     circulation (coalesced ~4.5 ms, split-K ~2.1 ms), slot experts (~2.9 ms), per-layer host recording/staging
-    (~2 ms), PLE f32 matvec (~0.8) and small-kernel launch floors. The synthetic fixtures keep the exact kernels.
+    (~2 ms), PLE f32 matvec (~0.8) and small-kernel launch floors. The synthetic fixtures keep the exact kernels. Full
+    `scripts/ci.sh` green after this decode pass: **511 s: 2,807 default tests passed (194 skipped) + 1,051 device tests
+    passed (8 skipped), 760/780 requirements**.
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
