@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use strata_engine::deepseek2::{AttnProjections, Deepseek2, Deepseek2Hparams, Gating};
 use strata_engine::model::{LayerState, SeqState};
 use strata_engine::moe::ExpertSet;
-use strata_engine::ops::{axpy, axpy4, dot, rms_norm_weighted, softmax};
+use strata_engine::ops::{dot, rms_norm_weighted, softmax};
 use strata_engine::rope::{RopeScaling, rope_text_interleaved_scaling};
 use strata_engine::slotfile::Slot;
 use strata_gguf::{Dims, GgmlType, GgufSet};
@@ -314,20 +314,10 @@ impl HostKeyB<'_> {
         match self {
             Self::Split(set) => set.get(h).matvec_seq(x, out),
             Self::Legacy(w) => {
-                out.fill(0.0);
-                let mut c = 0usize;
-                while c + 4 <= nope {
-                    let r0 = &w[(h * nope + c) * kl..][..kl];
-                    let r1 = &w[(h * nope + c + 1) * kl..][..kl];
-                    let r2 = &w[(h * nope + c + 2) * kl..][..kl];
-                    let r3 = &w[(h * nope + c + 3) * kl..][..kl];
-                    axpy4(out, [r0, r1, r2, r3], [x[c], x[c + 1], x[c + 2], x[c + 3]]);
-                    c += 4;
-                }
-                while c < nope {
-                    let row = &w[(h * nope + c) * kl..][..kl];
-                    axpy(out, row, x[c]);
-                    c += 1;
+                let base = h * kl * nope;
+                for (o, out_o) in out.iter_mut().enumerate().take(kl) {
+                    let row = &w[base + o * nope..base + (o + 1) * nope];
+                    *out_o = dot(row, &x[..nope]);
                 }
             }
         }
@@ -375,11 +365,16 @@ fn load_host_attn<'a>(
             .map_err(|e| err(format!("blk.{il}.attn_kv_b.weight: {e}")))?;
         let all = ExpertSet::new(view.data, view.ty, per, hp.kv_lora, hp.n_head)
             .map_err(|e| err(format!("blk.{il}.attn_kv_b.weight: {e}")))?;
+        // Transposed per head: `[head][kv_lora][nope]` rows so the absorbed query is a row dot per output value.
         let mut w = vec![0f32; hp.n_head * hp.nope * hp.kv_lora];
+        let mut tmp = vec![0f32; hp.kv_lora];
         for h in 0..hp.n_head {
             let m = all.rows_view(0, hp.nope).get(h);
             for c in 0..hp.nope {
-                m.row_into(c, &mut w[(h * hp.nope + c) * hp.kv_lora..][..hp.kv_lora]);
+                m.row_into(c, &mut tmp);
+                for (o, &v) in tmp.iter().enumerate() {
+                    w[(h * hp.kv_lora + o) * hp.nope + c] = v;
+                }
             }
         }
         let wv_b = all.rows_view(hp.nope, hp.v_dim);
@@ -2655,6 +2650,13 @@ mod tests {
                 "lite",
                 testkit::Deepseek2Opts {
                     lite: true,
+                    ..testkit::Deepseek2Opts::default()
+                },
+            ),
+            (
+                "legacy",
+                testkit::Deepseek2Opts {
+                    legacy_kv_b: true,
                     ..testkit::Deepseek2Opts::default()
                 },
             ),

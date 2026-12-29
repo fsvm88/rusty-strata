@@ -294,3 +294,25 @@ Evidence (2026-12-29):
   760/780 requirements**. (The previous commit `066e3469` failed three `strata-vulkan offload_fault_tests` because the
   rewritten `expert_mxfp4.comp` is also used by `VkOffload`; fixed in `94666dda` by keeping the original shader and moving
   the coalesced gpt-oss chunk kernel to `expert_mxfp4_chunk.comp`.)
+
+
+## Legacy key transpose and row-dot absorption (2026-12-29)
+
+For files with the legacy unsplit `attn_kv_b` tensor, the host attention core had kept the dequantised key half as
+`[head][nope][kv_lora]` f32 and applied it with per-column `axpy` passes (writing each output vector 128 times). It now
+stores the host key matrix transposed as `[head][kv_lora][nope]`, so each output value is one contiguous `dot_f32` row
+dot (the same `ops::dot` vector kernel the CPU engine uses for other products), and the load-time transpose is done once.
+A synthetic `legacy_kv_b` fixture was added to `synthetic_deepseek2_decodes_match_cpu_v2_v3_lite` (worst rel
+**1.0467e-6**).
+
+Evidence (2026-12-29):
+- Real V2-Lite Q4_K_M: prefill rel **1.482e-2** (was 2.676e-2; top-1 `3883`, 4 greedy continuation tokens equal).
+  Prefill 512 tokens x3 `STRATA_REAL_PREFILL_TOKENS=512`: **7.538 / 7.265 / 7.290 s = 14.72 / 14.19 / 14.24 ms/token =
+  67.92 / 70.47 / 70.23 tok/s** (essentially unchanged). Decode reset 536 steps x3: **11.457 / 11.343 / 11.451 s =
+  21.38 / 21.16 / 21.36 ms/token = 46.78 / 47.25 / 46.81 tok/s**, from 22.41 / 22.51 / 22.04 ms/token
+  (44.62 / 44.42 / 45.36 tok/s), ~5% faster.
+- A chunk-batched key-absorption variant (position-major `qa_batch` across the 16 prompt tokens with the transposed
+  matrix, still one read per head per chunk) measured **14.17 / 14.23 / 15.04 ms/token (70.58 / 70.26 / 66.51 tok/s)** —
+  no gain over the simpler per-token loop — and was reverted.
+- Remaining gap: HIP fast-mode device MLA attention over a device latent cache (~127 tok/s V2-Lite decode, 477-707 tok/s
+  prefill), V3.2 quant kinds/store. Full `scripts/ci.sh` pending on the transpose commit.
