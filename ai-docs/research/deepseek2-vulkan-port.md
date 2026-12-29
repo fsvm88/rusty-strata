@@ -128,3 +128,42 @@ Evidence (synthetic `tiny_deepseek2_opts { dsa: true }`, 4 layers, 2 indexer hea
   `DeepSeek-V3.2-UD-TQ1_0.gguf` is arch key `deepseek2` without indexer tensors, and its IQ1_S/IQ2_XXS/IQ3_XXS/IQ4_NL/
   Q2_K mix plus 161 GB size are blocked by missing Vulkan quant kernels and an expert store. This real-file gap and the
   sequential decode/prefill host round trips remain open.
+
+
+## Decode transport/fusion pass (2026-12-29)
+
+The first engine submitted four command buffers per layer and made a separate staging-buffer upload/download submission for
+each host readback/write (projections, attention values, router logits, route weights, residual for the head), i.e. about 230
+submissions per token on V2-Lite.
+
+- **Persistent mapped host I/O:** `HostIo` holds the embedding, the attention output and routing-weight writer buffers plus one
+  readback region (projections, indexer projections, router logits, final logits) in host-visible coherent memory. They are
+  written directly by the CPU and filled by `copy_range` inside the layer command buffers, so no per-token staging buffer is
+  allocated and no extra copy submission is issued.
+- **Fused submissions:** the token embedding copy and layer 0's projections are submission 0. Each dense layer then takes one
+  submission (`wo`, residual, post-attention norm, dense FFN, residual, and the next layer's projections or the head); each MoE
+  layer takes two (projection/attention is already done, `wo`/norm/router + logits readback, then experts + shared + combine +
+  residual + next layer's projections/head). The head now runs in the last layer's submission and the final logits are read
+  from the mapped buffer, so the residual download/upload and head submission are gone (~53 submissions per token on V2-Lite).
+  The host MLA attention and routing are unchanged CPU-exact `attend_projected`/`route_logits` calls.
+- **Quantised activation reuse:** new `qwen35::{act_fmt_code, quantize_act_for, matvec_rows_prepared}` let `Deepseek2Vk::mv_pre`
+  cache the quantised input per activation scratch and format. The norm-fed attention projections share one quantisation; the
+  low-rank query norm gets its own cache; MoE gate/up of every selected expert and the shared expert share one quantisation of
+  `norm2` in the first scratch while the down projections use the second scratch for their per-slot activation. F32 matrices
+  bypass the cache, and a format change re-quantises.
+
+Evidence (2026-12-29):
+- `cargo test -p strata-vulkan --lib deepseek2`: **4 passed**; synthetic worst rel unchanged (V2 `1.0467e-6`, V3 `7.5553e-7`,
+  lite `3.0975e-6`, dsa `8.0544e-7`), greedy equal, slot round trips and refusals pass.
+- Real `dsv2-lite/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf` (`STRATA_REAL_TOKENS=760,6511,314,9338`, ctx 2048): prefill
+  rel **1.851e-2**, top-1 `3883` equal, 4 greedy continuation tokens equal (unchanged). Calibrated low-context decode
+  **46.84 -> 19.54 ms/token**. Fixed 213-step A/B at the same context trajectory: old **10.780 / 12.507 / 15.852 s =
+  50.61 / 58.72 / 74.42 ms/token (19.76 / 17.03 / 13.44 tok/s)** -> new **5.276 / 6.853 / 8.796 s = 24.77 / 32.18 /
+  41.29 ms/token (40.37 / 31.08 / 24.22 tok/s)**, 1.80-2.04x faster.
+- Reset-per-run ~10 s workload (511 steps x3, `STRATA_REAL_RESET=1`): **14.380 / 14.837 / 14.490 s = 28.14 / 29.04 /
+  28.36 ms/token (35.54 / 34.44 / 35.27 tok/s)**. Without reset the auto-calibrated run still slows sharply as context grows
+  (154 / 264 ms/token by contexts ~1000-1500) because the host MLA attention is O(context) per layer; device MLA attention and
+  device routing/expert launches (the HIP fast-mode gap, S24-R014/R022/R026) remain open, as do batched prompt chunks and
+  DeepSeek-V3.2 quant kinds/store.
+- `crates/strata-vulkan/tests/moe_real.rs` gained optional `STRATA_REAL_RESET=1` (reset before each of the three runs, same
+  workload) and `STRATA_REAL_STEPS=N` (fixed token count instead of calibrating).

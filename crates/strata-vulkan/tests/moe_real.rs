@@ -1,6 +1,8 @@
 //! Hand-run real-file checks of the Vulkan attention/MoE engines against the CPU engine:
 //! `STRATA_REAL_QWEN3MOE=... STRATA_REAL_QWEN2MOE=... cargo test -p strata-vulkan --release --test moe_real -- --ignored --nocapture --test-threads=1`
-//! Optional `STRATA_REAL_SPEED=1` runs a calibrated ~10 s decode workload three times after the parity check.
+//! Optional `STRATA_REAL_SPEED=1` runs a calibrated ~10 s decode workload three times after the parity check;
+//! `STRATA_REAL_RESET=1` resets the engine before each of the three runs (the same low-context workload each time),
+//! and `STRATA_REAL_STEPS=N` fixes the tokens per run instead of calibrating.
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::Path;
@@ -33,29 +35,36 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
     })
 }
 
-fn speed<V: FnMut(u32) -> Vec<f32>>(name: &str, mut step: V, vocab: usize) {
+fn speed<V: FnMut(Option<u32>)>(name: &str, mut step: V, vocab: usize) {
     if std::env::var_os("STRATA_REAL_SPEED").is_none() {
         return;
     }
     for i in 0..8u32 {
-        step(i % vocab as u32);
+        step(Some(i % vocab as u32));
     }
     let t = std::time::Instant::now();
     let cal = 20usize;
     for i in 0..cal {
-        step((i * 17 + 5) as u32 % vocab as u32);
+        step(Some((i * 17 + 5) as u32 % vocab as u32));
     }
     let per = t.elapsed().as_secs_f64() / cal as f64;
-    let steps = (10.0 / per).clamp(20.0, 2000.0) as usize;
+    let steps = std::env::var("STRATA_REAL_STEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| (10.0 / per).clamp(20.0, 2000.0) as usize);
     eprintln!(
         "{name}: calibrated {:.2} ms/token -> {} steps per run",
         per * 1000.0,
         steps
     );
+    let reset_each = std::env::var_os("STRATA_REAL_RESET").is_some();
     for run in 0..3 {
+        if reset_each {
+            step(None);
+        }
         let t = std::time::Instant::now();
         for i in 0..steps {
-            step(((i * 17 + 5) % vocab) as u32);
+            step(Some(((i * 17 + 5) % vocab) as u32));
         }
         let dt = t.elapsed().as_secs_f64();
         eprintln!(
@@ -112,7 +121,16 @@ macro_rules! real_test {
             }
             eprintln!("{}: 4 greedy continuation tokens equal", $label);
             let vocab = vk.vocab();
-            speed($label, |t| vk.step(t).expect("vk step"), vocab);
+            speed(
+                $label,
+                |cmd| match cmd {
+                    Some(t) => {
+                        let _ = vk.step(t).expect("vk step");
+                    }
+                    None => vk.reset().expect("vk reset"),
+                },
+                vocab,
+            );
         }
     };
 }

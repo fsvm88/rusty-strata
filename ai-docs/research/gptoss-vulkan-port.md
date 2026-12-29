@@ -117,4 +117,6 @@ Evidence (2026-12-29):
   **5.558 / 5.649 / 5.524 s = 53.98 / 53.11 / 54.31 tok/s (18.53 / 18.83 / 18.41 ms/token)**, from
   **29.93 / 31.21 / 30.26 tok/s (33.4 / 32.0 / 33.0 ms/token)**, a **1.75-1.77x** decode speedup. HIP's fast-mode
   reference (~77-124 tok/s) is still higher; the remaining gap is unprofiled (attention kernel, per-layer dispatch
-  count/record overhead, resident-weight reads). Prefill speed on long prompts is unchanged.
+  count/record overhead, resident-weight reads). Prefill speed on long prompts is unchanged. Full `scripts/ci.sh`
+  green on `77420e0a`: **536 s, 2,902 default passed (1 slow, 206 skipped), 1,117 device passed (8 skipped),
+  760/780 requirements**.

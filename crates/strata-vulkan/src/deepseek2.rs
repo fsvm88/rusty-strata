@@ -12,11 +12,11 @@ use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::qwen35::{
-    ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm, silu_mul_flat,
-    vec_f32, zero,
+    ActScratch, Dev, Mat, Pipes, act_fmt_code, bytes_f32, d, err, f32s, matvec_rows,
+    matvec_rows_prepared, pc, quantize_act_for, rmsnorm, silu_mul_flat, vec_f32, zero,
 };
 use crate::weights::{PreparedKind, WKind, prep_rows};
-use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
+use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 #[derive(Clone, Copy)]
 enum DsRole {
@@ -216,6 +216,69 @@ impl Work {
     }
 }
 
+/// Host-mapped buffers for the fused decode path: the token embedding, the host-computed attention output and routing
+/// weights written by the CPU, and one readback buffer for the projections, router logits and final logits.
+struct HostIo {
+    x: HostBuffer,
+    att: HostBuffer,
+    wts: HostBuffer,
+    rd: HostBuffer,
+    q_off: usize,
+    kv_off: usize,
+    iq_off: usize,
+    ik_off: usize,
+    iw_off: usize,
+    router_off: usize,
+    log_off: usize,
+}
+
+impl HostIo {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the readback regions are laid out from the model's dimensions in one place"
+    )]
+    fn new(
+        vk: &Vulkan,
+        e: usize,
+        qdim: usize,
+        kvdim: usize,
+        iq: usize,
+        ik: usize,
+        iw: usize,
+        ne: usize,
+        k: usize,
+        attdim: usize,
+        vocab: usize,
+    ) -> Result<Self, VkError> {
+        let mut off = 0usize;
+        let mut take = |n: usize| -> usize {
+            let at = off;
+            off += (n.max(1) * 4).next_multiple_of(16);
+            at
+        };
+        let q_off = take(qdim);
+        let kv_off = take(kvdim);
+        let iq_off = take(iq);
+        let ik_off = take(ik);
+        let iw_off = take(iw);
+        let router_off = take(ne);
+        let log_off = take(vocab);
+        Ok(Self {
+            x: vk.host_buffer_mapped(4 * e as u64)?,
+            att: vk.host_buffer_mapped(4 * attdim as u64)?,
+            wts: vk.host_buffer_mapped(4 * k as u64)?,
+            rd: vk.host_readback_mapped(off as u64)?,
+            q_off,
+            kv_off,
+            iq_off,
+            ik_off,
+            iw_off,
+            router_off,
+            log_off,
+        })
+    }
+}
+
 /// A `deepseek2` model on one native Vulkan device (queue item 10; exact host attention/routing split).
 pub struct Deepseek2Vk<'a> {
     model: Deepseek2<'a>,
@@ -225,9 +288,12 @@ pub struct Deepseek2Vk<'a> {
     pipes: Pipes,
     work: Work,
     scratch: ActScratch,
+    /// Second activation scratch for the MoE down projections, so the normed input's quantised copy stays reusable
+    /// for every expert's gate/up matvec across the layer.
+    scratch2: ActScratch,
     output_norm: Buffer,
     output: Mat,
-    head_x: Buffer,
+    host_io: HostIo,
     head_normed: Buffer,
     head_scratch: ActScratch,
     logits: Buffer,
@@ -281,6 +347,7 @@ impl<'a> Deepseek2Vk<'a> {
             .max(ix_qdim)
             .max(ix_dim);
         let scratch = ActScratch::new(&vk, max_cols, 1)?;
+        let scratch2 = ActScratch::new(&vk, max_cols, 1)?;
         let work = Work::new(
             &vk, e, hp.q_lora, qdim, kvdim, attdim, ff, ne, k, ix_qdim, ix_dim, ix_heads,
         )?;
@@ -385,7 +452,19 @@ impl<'a> Deepseek2Vk<'a> {
             "token_embd.weight"
         };
         let output = load_mat(&vk, set, out_name, e, hp.n_vocab)?;
-        let head_x = zero(&vk, 4 * e as u64)?;
+        let host_io = HostIo::new(
+            &vk,
+            e,
+            qdim,
+            kvdim,
+            ix_qdim,
+            ix_dim,
+            ix_heads,
+            ne.max(1),
+            k,
+            attdim,
+            hp.n_vocab,
+        )?;
         let head_normed = zero(&vk, 4 * e as u64)?;
         let head_scratch = ActScratch::new(&vk, e, 1)?;
         let logits = zero(&vk, 4 * hp.n_vocab as u64)?;
@@ -399,9 +478,10 @@ impl<'a> Deepseek2Vk<'a> {
             pipes,
             work,
             scratch,
+            scratch2,
             output_norm,
             output,
-            head_x,
+            host_io,
             head_normed,
             head_scratch,
             logits,
@@ -503,6 +583,38 @@ impl<'a> Deepseek2Vk<'a> {
         matvec_rows(dev, &self.scratch, rec, m, Bind::all(x), y, 1)
     }
 
+    /// A single-row matvec that reuses the quantised activation in `scratch` (or `scratch2`) while the input buffer and
+    /// format stay the same as the previous call recorded in `qfmt`; F32 matrices bypass the cache.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, matrix, input, output, format cache and scratch slot are all in scope"
+    )]
+    fn mv_pre(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        m: &Mat,
+        x: &Buffer,
+        y: Bind<'_>,
+        qfmt: &mut Option<u8>,
+        second: bool,
+    ) -> Result<(), VkError> {
+        let scratch = if second {
+            &self.scratch2
+        } else {
+            &self.scratch
+        };
+        if let Some(f) = act_fmt_code(m) {
+            if *qfmt != Some(f) {
+                quantize_act_for(dev, scratch, rec, Bind::all(x), m.cols, 1, f)?;
+                *qfmt = Some(f);
+            }
+            matvec_rows_prepared(dev, scratch, rec, m, y)
+        } else {
+            matvec_rows(dev, scratch, rec, m, Bind::all(x), y, 1)
+        }
+    }
+
     fn add(
         &self,
         dev: &Dev,
@@ -526,185 +638,525 @@ impl<'a> Deepseek2Vk<'a> {
         self.vk.finish(rec).and_then(|()| self.vk.submit(rec))
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "layer, position, input/output buffers and the shared scratch are in scope"
-    )]
-    fn layer_forward(&mut self, il: usize, pos: usize, use_x: bool) -> Result<(), VkError> {
-        let x_in: &Buffer = if use_x { &self.work.x } else { &self.work.next };
-        let x_out: &Buffer = if use_x { &self.work.next } else { &self.work.x };
+    fn read_rd(&self, off: usize, n: usize) -> Result<Vec<f32>, VkError> {
+        let raw = self.host_io.rd.read(off, 4 * n)?;
+        Ok(bytes_f32(&raw))
+    }
+
+    /// Records the norm, query (low-rank or plain), indexer and latent projections of layer `il` from `x_in`.
+    fn record_projections(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        il: usize,
+        x_in: &Buffer,
+    ) -> Result<(), VkError> {
+        let hp = &self.model.hp;
+        let e = hp.n_embd;
+        let layer = &self.layers[il];
+        rmsnorm(
+            dev.vk,
+            rec,
+            &dev.pipes.rmsnorm,
+            x_in,
+            &layer.attn_norm,
+            &self.work.norm,
+            e,
+            1,
+            hp.eps,
+        )?;
+        // The norm-fed projections share one quantised copy of `norm`; the low-rank query's normed intermediate uses
+        // its own cache once the norm consumers are done.
+        let mut qn = None;
+        match &layer.query {
+            QueryW::Plain(wq) => self.mv_pre(
+                dev,
+                rec,
+                wq,
+                &self.work.norm,
+                Bind::all(&self.work.q),
+                &mut qn,
+                false,
+            )?,
+            QueryW::Lora { a, .. } => self.mv_pre(
+                dev,
+                rec,
+                a,
+                &self.work.norm,
+                Bind::all(&self.work.a),
+                &mut qn,
+                false,
+            )?,
+        }
+        if let Some(ixl) = &layer.indexer {
+            self.mv_pre(
+                dev,
+                rec,
+                &ixl.k,
+                &self.work.norm,
+                Bind::all(&self.work.ik_raw),
+                &mut qn,
+                false,
+            )?;
+            self.mv_pre(
+                dev,
+                rec,
+                &ixl.proj,
+                &self.work.norm,
+                Bind::all(&self.work.iw),
+                &mut qn,
+                false,
+            )?;
+        }
+        self.mv_pre(
+            dev,
+            rec,
+            &layer.wkv_a,
+            &self.work.norm,
+            Bind::all(&self.work.kv),
+            &mut qn,
+            false,
+        )?;
+        if let QueryW::Lora { norm, b, .. } = &layer.query {
+            rmsnorm(
+                dev.vk,
+                rec,
+                &dev.pipes.rmsnorm,
+                &self.work.a,
+                norm,
+                &self.work.an,
+                hp.q_lora,
+                1,
+                hp.eps,
+            )?;
+            let mut qa = None;
+            self.mv_pre(
+                dev,
+                rec,
+                b,
+                &self.work.an,
+                Bind::all(&self.work.q),
+                &mut qa,
+                false,
+            )?;
+            if let Some(ixl) = &layer.indexer {
+                self.mv_pre(
+                    dev,
+                    rec,
+                    &ixl.q_b,
+                    &self.work.an,
+                    Bind::all(&self.work.iq),
+                    &mut qa,
+                    false,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies layer `il`'s projections into the mapped readback buffer at the end of the command buffer.
+    fn record_proj_readback(&self, dev: &Dev, rec: &mut Recorder, il: usize) {
+        let hp = &self.model.hp;
+        let qdim = hp.n_head * (hp.nope + hp.rope);
+        let kvdim = hp.kv_lora + hp.rope;
+        let io = &self.host_io;
+        let rd = io.rd.buffer();
+        dev.vk.barrier(rec);
+        let n = (4 * qdim) as u64;
+        dev.vk.copy_range(
+            rec,
+            Bind::all(&self.work.q),
+            Bind::range(rd, io.q_off as u64, n),
+            n,
+        );
+        let n = (4 * kvdim) as u64;
+        dev.vk.copy_range(
+            rec,
+            Bind::all(&self.work.kv),
+            Bind::range(rd, io.kv_off as u64, n),
+            n,
+        );
+        if let (Some(ixh), Some(_)) = (hp.indexer, &self.layers[il].indexer) {
+            let n = (4 * ixh.n_head * ixh.head_dim) as u64;
+            dev.vk.copy_range(
+                rec,
+                Bind::all(&self.work.iq),
+                Bind::range(rd, io.iq_off as u64, n),
+                n,
+            );
+            let n = (4 * ixh.head_dim) as u64;
+            dev.vk.copy_range(
+                rec,
+                Bind::all(&self.work.ik_raw),
+                Bind::range(rd, io.ik_off as u64, n),
+                n,
+            );
+            let n = (4 * ixh.n_head) as u64;
+            dev.vk.copy_range(
+                rec,
+                Bind::all(&self.work.iw),
+                Bind::range(rd, io.iw_off as u64, n),
+                n,
+            );
+        }
+    }
+
+    /// Records the output norm and vocab head on `x_in`, copying the logits into the mapped readback buffer.
+    fn record_head(&self, dev: &Dev, rec: &mut Recorder, x_in: &Buffer) -> Result<(), VkError> {
+        let hp = &self.model.hp;
+        rmsnorm(
+            dev.vk,
+            rec,
+            &dev.pipes.rmsnorm,
+            x_in,
+            &self.output_norm,
+            &self.head_normed,
+            hp.n_embd,
+            1,
+            hp.eps,
+        )?;
+        matvec_rows(
+            dev,
+            &self.head_scratch,
+            rec,
+            &self.output,
+            Bind::all(&self.head_normed),
+            Bind::all(&self.logits),
+            1,
+        )?;
+        let n = (4 * hp.n_vocab) as u64;
+        dev.vk.barrier(rec);
+        dev.vk.copy_range(
+            rec,
+            Bind::all(&self.logits),
+            Bind::range(self.host_io.rd.buffer(), self.host_io.log_off as u64, n),
+            n,
+        );
+        Ok(())
+    }
+
+    /// Records, at the end of the current command buffer, the next layer's projections (or the head after the last
+    /// layer) on the freshly produced residual `x_out`.
+    fn record_tail(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        il: usize,
+        x_out: &Buffer,
+        want_logits: bool,
+    ) -> Result<(), VkError> {
+        if il + 1 < self.layers.len() {
+            dev.vk.barrier(rec);
+            self.record_projections(dev, rec, il + 1, x_out)?;
+            self.record_proj_readback(dev, rec, il + 1);
+        } else if want_logits {
+            dev.vk.barrier(rec);
+            self.record_head(dev, rec, x_out)?;
+        }
+        Ok(())
+    }
+
+    fn submit_failed(&self, rec: Recorder, res: Result<(), VkError>) -> Result<(), VkError> {
+        self.vk.free_recorder(rec);
+        res
+    }
+
+    /// One decode token in as few submissions as the host MLA core and router allow: one for the layer's projections,
+    /// one for `wo`/norm/router (plus the next layer's projections or the head), and one for the routed experts (plus the
+    /// next layer's projections or the head). The host-side buffers are persistent mapped buffers, so no per-readback
+    /// staging buffer or extra copy submission is created.
+    fn run_token(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, VkError> {
         let hp = self.model.hp.clone();
         let e = hp.n_embd;
         let kd = hp.nope + hp.rope;
         let qdim = hp.n_head * kd;
         let kvdim = hp.kv_lora + hp.rope;
-        let ix = hp.indexer;
-        let eps = hp.eps;
-
-        // 1. norms and query/latent/indexer projections
-        let mut rec = self.vk.record()?;
+        let attdim = hp.n_head * hp.v_dim;
+        let x = self
+            .model
+            .embed(token)
+            .map_err(|e| err(format!("embed: {e}")))?;
+        self.host_io.x.write(0, &f32s(&x))?;
+        let pos = self.pos;
         let dev = Dev {
             vk: &self.vk,
             pipes: &self.pipes,
         };
+
+        if self.layers.is_empty() {
+            let mut rec = self.vk.record()?;
+            let res = (|| -> Result<(), VkError> {
+                self.vk.barrier(&mut rec);
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::all(self.host_io.x.buffer()),
+                    Bind::all(&self.work.x),
+                    (4 * e) as u64,
+                );
+                if want_logits {
+                    self.vk.barrier(&mut rec);
+                    self.record_head(&dev, &mut rec, &self.work.x)?;
+                }
+                Ok(())
+            })();
+            let sub = res.and_then(|()| self.submit(&mut rec));
+            self.vk.free_recorder(rec);
+            sub?;
+            self.pos += 1;
+            self.state.pos = self.pos as u32;
+            return if want_logits {
+                self.read_rd(self.host_io.log_off, hp.n_vocab)
+            } else {
+                Ok(Vec::new())
+            };
+        }
+
+        // Submission 0: copy the embedding into the device residual and run layer 0's projections.
+        let mut rec = self.vk.record()?;
         let res = (|| -> Result<(), VkError> {
-            let layer = &self.layers[il];
-            rmsnorm(
-                dev.vk,
+            self.vk.barrier(&mut rec);
+            self.vk.copy_range(
                 &mut rec,
-                &dev.pipes.rmsnorm,
-                x_in,
-                &layer.attn_norm,
-                &self.work.norm,
-                e,
-                1,
-                eps,
-            )?;
-            match &layer.query {
-                QueryW::Plain(wq) => {
-                    self.mv(&dev, &mut rec, wq, &self.work.norm, Bind::all(&self.work.q))?
-                }
-                QueryW::Lora { a, norm, b } => {
-                    self.mv(&dev, &mut rec, a, &self.work.norm, Bind::all(&self.work.a))?;
-                    rmsnorm(
-                        dev.vk,
-                        &mut rec,
-                        &dev.pipes.rmsnorm,
-                        &self.work.a,
-                        norm,
-                        &self.work.an,
-                        hp.q_lora,
-                        1,
-                        eps,
-                    )?;
-                    self.mv(&dev, &mut rec, b, &self.work.an, Bind::all(&self.work.q))?;
-                    if let Some(ixl) = &layer.indexer {
-                        self.mv(
-                            &dev,
-                            &mut rec,
-                            &ixl.q_b,
-                            &self.work.an,
-                            Bind::all(&self.work.iq),
-                        )?;
-                    }
-                }
-            }
-            if let Some(ixl) = &layer.indexer {
-                self.mv(
-                    &dev,
-                    &mut rec,
-                    &ixl.k,
-                    &self.work.norm,
-                    Bind::all(&self.work.ik_raw),
-                )?;
-                self.mv(
-                    &dev,
-                    &mut rec,
-                    &ixl.proj,
-                    &self.work.norm,
-                    Bind::all(&self.work.iw),
-                )?;
-            }
-            self.mv(
-                &dev,
-                &mut rec,
-                &layer.wkv_a,
-                &self.work.norm,
-                Bind::all(&self.work.kv),
-            )?;
+                Bind::all(self.host_io.x.buffer()),
+                Bind::all(&self.work.x),
+                (4 * e) as u64,
+            );
+            self.vk.barrier(&mut rec);
+            self.record_projections(&dev, &mut rec, 0, &self.work.x)?;
+            self.record_proj_readback(&dev, &mut rec, 0);
             Ok(())
         })();
         let sub = res.and_then(|()| self.submit(&mut rec));
-        self.vk.free_recorder(rec);
-        sub?;
+        self.submit_failed(rec, sub)?;
 
-        // 2. host stateful MLA attention and lightning-indexer selection (rope, cache, absorption, softmax, value expansion)
-        let q = bytes_f32(&self.vk.download(&self.work.q, 4 * qdim as u64)?);
-        let kv = bytes_f32(&self.vk.download(&self.work.kv, 4 * kvdim as u64)?);
-        let (idx_q, idx_k_raw, idx_wts) =
-            if let Some(ixh) = ix.filter(|_| self.layers[il].indexer.is_some()) {
-                (
-                    bytes_f32(
-                        &self
-                            .vk
-                            .download(&self.work.iq, 4 * (ixh.n_head * ixh.head_dim) as u64)?,
-                    ),
-                    bytes_f32(
-                        &self
-                            .vk
-                            .download(&self.work.ik_raw, 4 * ixh.head_dim as u64)?,
-                    ),
-                    bytes_f32(&self.vk.download(&self.work.iw, 4 * ixh.n_head as u64)?),
-                )
-            } else {
-                (Vec::new(), Vec::new(), Vec::new())
+        let mut use_x = true;
+        for il in 0..self.layers.len() {
+            let x_in: &Buffer = if use_x { &self.work.x } else { &self.work.next };
+            let x_out: &Buffer = if use_x { &self.work.next } else { &self.work.x };
+            let is_moe = matches!(self.layers[il].ffn, FfnW::Moe { .. });
+
+            // Host MLA attention and indexer selection from the projections copied at the end of the last submission.
+            let q = self.read_rd(self.host_io.q_off, qdim)?;
+            let kv = self.read_rd(self.host_io.kv_off, kvdim)?;
+            let (idx_q, idx_k_raw, idx_wts) = match hp.indexer {
+                Some(ixh) if self.layers[il].indexer.is_some() => (
+                    self.read_rd(self.host_io.iq_off, ixh.n_head * ixh.head_dim)?,
+                    self.read_rd(self.host_io.ik_off, ixh.head_dim)?,
+                    self.read_rd(self.host_io.iw_off, ixh.n_head)?,
+                ),
+                _ => (Vec::new(), Vec::new(), Vec::new()),
             };
-        let att = self.model.attend_projected(
-            il,
-            &mut self.state,
-            pos as u32,
-            AttnProjections {
-                q,
-                kv,
-                idx_q,
-                idx_k_raw,
-                idx_wts,
-            },
-        );
-        self.vk.upload(&self.work.att, &f32s(&att))?;
+            let att = self.model.attend_projected(
+                il,
+                &mut self.state,
+                pos as u32,
+                AttnProjections {
+                    q,
+                    kv,
+                    idx_q,
+                    idx_k_raw,
+                    idx_wts,
+                },
+            );
+            self.host_io.att.write(0, &f32s(&att))?;
 
-        // 3. output projection, residual, post-attention norm
-        let mut rec = self.vk.record()?;
-        let res = (|| -> Result<(), VkError> {
-            let layer = &self.layers[il];
-            self.mv(
-                &dev,
-                &mut rec,
-                &layer.wo,
-                &self.work.att,
-                Bind::all(&self.work.mixed),
-            )?;
-            self.add(&dev, &mut rec, x_in, &self.work.mixed, &self.work.residual)?;
-            rmsnorm(
-                dev.vk,
-                &mut rec,
-                &dev.pipes.rmsnorm,
-                &self.work.residual,
-                &layer.ffn_norm,
-                &self.work.norm2,
-                e,
-                1,
-                eps,
-            )?;
-            Ok(())
-        })();
-        if let Err(err) = res {
-            self.vk.free_recorder(rec);
-            return Err(err);
-        }
-        let subm = self.submit(&mut rec);
-        self.vk.free_recorder(rec);
-        subm?;
+            // Submission B: wo, residual, post-attention norm, then either the dense FFN or the router.
+            let mut rec = self.vk.record()?;
+            let res = (|| -> Result<(), VkError> {
+                self.vk.barrier(&mut rec);
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::all(self.host_io.att.buffer()),
+                    Bind::all(&self.work.att),
+                    (4 * attdim) as u64,
+                );
+                self.vk.barrier(&mut rec);
+                let layer = &self.layers[il];
+                self.mv(
+                    &dev,
+                    &mut rec,
+                    &layer.wo,
+                    &self.work.att,
+                    Bind::all(&self.work.mixed),
+                )?;
+                self.add(&dev, &mut rec, x_in, &self.work.mixed, &self.work.residual)?;
+                rmsnorm(
+                    &self.vk,
+                    &mut rec,
+                    &dev.pipes.rmsnorm,
+                    &self.work.residual,
+                    &layer.ffn_norm,
+                    &self.work.norm2,
+                    e,
+                    1,
+                    hp.eps,
+                )?;
+                match &layer.ffn {
+                    FfnW::Dense(dw) => {
+                        let mut qn = None;
+                        self.mv_pre(
+                            &dev,
+                            &mut rec,
+                            &dw.gate,
+                            &self.work.norm2,
+                            Bind::all(&self.work.g),
+                            &mut qn,
+                            false,
+                        )?;
+                        self.mv_pre(
+                            &dev,
+                            &mut rec,
+                            &dw.up,
+                            &self.work.norm2,
+                            Bind::all(&self.work.u),
+                            &mut qn,
+                            false,
+                        )?;
+                        silu_mul_flat(
+                            &dev,
+                            &mut rec,
+                            &self.work.g,
+                            &self.work.u,
+                            &self.work.act,
+                            hp.n_ff,
+                        )?;
+                        let mut qa = None;
+                        self.mv_pre(
+                            &dev,
+                            &mut rec,
+                            &dw.down,
+                            &self.work.act,
+                            Bind::all(&self.work.ffn),
+                            &mut qa,
+                            true,
+                        )?;
+                        self.add(&dev, &mut rec, &self.work.residual, &self.work.ffn, x_out)?;
+                        self.record_tail(&dev, &mut rec, il, x_out, want_logits)?;
+                    }
+                    FfnW::Moe { router, .. } => {
+                        let mut qn = None;
+                        self.mv_pre(
+                            &dev,
+                            &mut rec,
+                            router,
+                            &self.work.norm2,
+                            Bind::all(&self.work.router_logits),
+                            &mut qn,
+                            false,
+                        )?;
+                        let n = (4 * hp.n_expert.max(1)) as u64;
+                        self.vk.barrier(&mut rec);
+                        self.vk.copy_range(
+                            &mut rec,
+                            Bind::all(&self.work.router_logits),
+                            Bind::range(
+                                self.host_io.rd.buffer(),
+                                self.host_io.router_off as u64,
+                                n,
+                            ),
+                            n,
+                        );
+                    }
+                }
+                Ok(())
+            })();
+            let sub = res.and_then(|()| self.submit(&mut rec));
+            self.submit_failed(rec, sub)?;
 
-        // 4. FFN: dense on the device; MoE routes on the host then runs experts + shared expert on the device
-        let mut rec = self.vk.record()?;
-        let res = (|| -> Result<(), VkError> {
-            let layer = &self.layers[il];
-            match &layer.ffn {
-                FfnW::Dense(dw) => {
-                    self.mv(
+            if is_moe {
+                let lg = self.read_rd(self.host_io.router_off, hp.n_expert)?;
+                let (ids, weights) = self
+                    .model
+                    .route_logits(il, &lg)
+                    .ok_or_else(|| err("MoE layer has no router decision"))?;
+                let k = ids.len();
+                let ne = hp.n_expert;
+                self.host_io.wts.write(0, &f32s(&weights))?;
+
+                // Submission C: the routed experts, the shared expert, combine and residual (plus the next layer's
+                // projections or the head).
+                let mut rec = self.vk.record()?;
+                let res = (|| -> Result<(), VkError> {
+                    self.vk.barrier(&mut rec);
+                    self.vk.copy_range(
+                        &mut rec,
+                        Bind::all(self.host_io.wts.buffer()),
+                        Bind::all(&self.work.wts),
+                        (4 * k.max(1)) as u64,
+                    );
+                    self.vk.barrier(&mut rec);
+                    let layer = &self.layers[il];
+                    let FfnW::Moe {
+                        router: _,
+                        experts,
+                        shared,
+                    } = &layer.ffn
+                    else {
+                        return Ok(());
+                    };
+                    let nff = hp.n_ff_exp;
+                    // The normed input's quantised copy stays in the first scratch across every expert; down
+                    // projections use the second scratch for their per-slot activation.
+                    let mut qn = None;
+                    for (slot, &id) in ids.iter().enumerate() {
+                        let ex = experts
+                            .get(id)
+                            .ok_or_else(|| err(format!("expert {id} outside {ne}")))?;
+                        self.mv_pre(
+                            &dev,
+                            &mut rec,
+                            &ex.gate,
+                            &self.work.norm2,
+                            Bind::all(&self.work.g),
+                            &mut qn,
+                            false,
+                        )?;
+                        self.mv_pre(
+                            &dev,
+                            &mut rec,
+                            &ex.up,
+                            &self.work.norm2,
+                            Bind::all(&self.work.u),
+                            &mut qn,
+                            false,
+                        )?;
+                        silu_mul_flat(
+                            &dev,
+                            &mut rec,
+                            &self.work.g,
+                            &self.work.u,
+                            &self.work.act,
+                            nff,
+                        )?;
+                        let mut qa = None;
+                        self.mv_pre(
+                            &dev,
+                            &mut rec,
+                            &ex.down,
+                            &self.work.act,
+                            Bind::range(&self.work.down_all, (slot * e * 4) as u64, (e * 4) as u64),
+                            &mut qa,
+                            true,
+                        )?;
+                    }
+                    let shared_w = nff * hp.n_expert_shared;
+                    self.mv_pre(
                         &dev,
                         &mut rec,
-                        &dw.gate,
+                        &shared.gate,
                         &self.work.norm2,
                         Bind::all(&self.work.g),
+                        &mut qn,
+                        false,
                     )?;
-                    self.mv(
+                    self.mv_pre(
                         &dev,
                         &mut rec,
-                        &dw.up,
+                        &shared.up,
                         &self.work.norm2,
                         Bind::all(&self.work.u),
+                        &mut qn,
+                        false,
                     )?;
                     silu_mul_flat(
                         &dev,
@@ -712,223 +1164,62 @@ impl<'a> Deepseek2Vk<'a> {
                         &self.work.g,
                         &self.work.u,
                         &self.work.act,
-                        hp.n_ff,
+                        shared_w,
                     )?;
-                    self.mv(
+                    let mut qa = None;
+                    self.mv_pre(
                         &dev,
                         &mut rec,
-                        &dw.down,
+                        &shared.down,
                         &self.work.act,
-                        Bind::all(&self.work.ffn),
+                        Bind::all(&self.work.sh),
+                        &mut qa,
+                        true,
                     )?;
-                    self.add(&dev, &mut rec, &self.work.residual, &self.work.ffn, x_out)?;
-                }
-                FfnW::Moe {
-                    router,
-                    experts: _,
-                    shared: _,
-                } => {
-                    self.mv(
+                    let combine = dev
+                        .pipes
+                        .moe_combine_t
+                        .as_ref()
+                        .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+                    d(
+                        &self.vk,
+                        &mut rec,
+                        combine,
+                        &[
+                            Bind::all(&self.work.zero),
+                            Bind::all(&self.work.down_all),
+                            Bind::all(&self.work.wts),
+                            Bind::all(&self.work.zero),
+                            Bind::all(&self.work.zero),
+                            Bind::all(&self.work.ffn),
+                        ],
+                        &pc(&[e as u32, k as u32, 0, 0, 1, 0, 0, 0]),
+                        [(e as u32).div_ceil(64).max(1), 1, 1],
+                    )?;
+                    self.add(
                         &dev,
                         &mut rec,
-                        router,
-                        &self.work.norm2,
-                        Bind::all(&self.work.router_logits),
+                        &self.work.ffn,
+                        &self.work.sh,
+                        &self.work.mixed,
                     )?;
-                }
+                    self.add(&dev, &mut rec, &self.work.residual, &self.work.mixed, x_out)?;
+                    self.record_tail(&dev, &mut rec, il, x_out, want_logits)?;
+                    Ok(())
+                })();
+                let sub = res.and_then(|()| self.submit(&mut rec));
+                self.submit_failed(rec, sub)?;
             }
-            Ok(())
-        })();
-        if let Err(err) = res {
-            self.vk.free_recorder(rec);
-            return Err(err);
-        }
-        // dense done in the first submission; MoE needs the host routing wait
-        let is_moe = matches!(self.layers[il].ffn, FfnW::Moe { .. });
-        if !is_moe {
-            let sub = self.submit(&mut rec);
-            self.vk.free_recorder(rec);
-            return sub;
-        }
-        let sub = self.submit(&mut rec);
-        self.vk.free_recorder(rec);
-        sub?;
-        let ne = hp.n_expert;
-        let lg = bytes_f32(&self.vk.download(&self.work.router_logits, 4 * ne as u64)?);
-        let (ids, weights) = self
-            .model
-            .route_logits(il, &lg)
-            .ok_or_else(|| err("MoE layer has no router decision"))?;
-        let k = ids.len();
-        let wts_bytes = f32s(&weights);
-        self.vk.upload(&self.work.wts, &wts_bytes)?;
-        let mut rec = self.vk.record()?;
-        let res = (|| -> Result<(), VkError> {
-            let layer = &self.layers[il];
-            let FfnW::Moe {
-                router: _,
-                experts,
-                shared,
-            } = &layer.ffn
-            else {
-                return Ok(());
-            };
-            let nff = hp.n_ff_exp;
-            for (slot, &id) in ids.iter().enumerate() {
-                let ex = experts
-                    .get(id)
-                    .ok_or_else(|| err(format!("expert {id} outside {ne}")))?;
-                self.mv(
-                    &dev,
-                    &mut rec,
-                    &ex.gate,
-                    &self.work.norm2,
-                    Bind::all(&self.work.g),
-                )?;
-                self.mv(
-                    &dev,
-                    &mut rec,
-                    &ex.up,
-                    &self.work.norm2,
-                    Bind::all(&self.work.u),
-                )?;
-                silu_mul_flat(
-                    &dev,
-                    &mut rec,
-                    &self.work.g,
-                    &self.work.u,
-                    &self.work.act,
-                    nff,
-                )?;
-                self.mv(
-                    &dev,
-                    &mut rec,
-                    &ex.down,
-                    &self.work.act,
-                    Bind::range(&self.work.down_all, (slot * e * 4) as u64, (e * 4) as u64),
-                )?;
-            }
-            let shared_w = nff * hp.n_expert_shared;
-            self.mv(
-                &dev,
-                &mut rec,
-                &shared.gate,
-                &self.work.norm2,
-                Bind::all(&self.work.g),
-            )?;
-            self.mv(
-                &dev,
-                &mut rec,
-                &shared.up,
-                &self.work.norm2,
-                Bind::all(&self.work.u),
-            )?;
-            silu_mul_flat(
-                &dev,
-                &mut rec,
-                &self.work.g,
-                &self.work.u,
-                &self.work.act,
-                shared_w,
-            )?;
-            self.mv(
-                &dev,
-                &mut rec,
-                &shared.down,
-                &self.work.act,
-                Bind::all(&self.work.sh),
-            )?;
-            let combine = dev
-                .pipes
-                .moe_combine_t
-                .as_ref()
-                .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
-            d(
-                dev.vk,
-                &mut rec,
-                combine,
-                &[
-                    Bind::all(&self.work.zero),
-                    Bind::all(&self.work.down_all),
-                    Bind::all(&self.work.wts),
-                    Bind::all(&self.work.zero),
-                    Bind::all(&self.work.zero),
-                    Bind::all(&self.work.ffn),
-                ],
-                &pc(&[e as u32, k as u32, 0, 0, 1, 0, 0, 0]),
-                [(e as u32).div_ceil(64).max(1), 1, 1],
-            )?;
-            self.add(
-                &dev,
-                &mut rec,
-                &self.work.ffn,
-                &self.work.sh,
-                &self.work.mixed,
-            )?;
-            self.add(&dev, &mut rec, &self.work.residual, &self.work.mixed, x_out)?;
-            Ok(())
-        })();
-        let sub = res.and_then(|()| self.submit(&mut rec));
-        self.vk.free_recorder(rec);
-        sub
-    }
-
-    fn run_token(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, VkError> {
-        let hp = self.model.hp.clone();
-        let x = self
-            .model
-            .embed(token)
-            .map_err(|e| err(format!("embed: {e}")))?;
-        self.vk.upload(&self.work.x, &f32s(&x))?;
-        let pos = self.pos;
-        let mut use_x = true;
-        for il in 0..self.layers.len() {
-            self.layer_forward(il, pos, use_x)?;
             use_x = !use_x;
         }
-        let out_buf = if use_x { &self.work.x } else { &self.work.next };
-        let mut out = vec![0f32; hp.n_embd];
-        let raw = self.vk.download(out_buf, 4 * hp.n_embd as u64)?;
-        out.copy_from_slice(&bytes_f32(&raw));
+
         self.pos += 1;
         self.state.pos = self.pos as u32;
-        if !want_logits {
-            return Ok(Vec::new());
+        if want_logits {
+            self.read_rd(self.host_io.log_off, hp.n_vocab)
+        } else {
+            Ok(Vec::new())
         }
-        let dev = Dev {
-            vk: &self.vk,
-            pipes: &self.pipes,
-        };
-        self.vk.upload(&self.head_x, &f32s(&out))?;
-        let mut rec = self.vk.record()?;
-        let res = rmsnorm(
-            dev.vk,
-            &mut rec,
-            &dev.pipes.rmsnorm,
-            &self.head_x,
-            &self.output_norm,
-            &self.head_normed,
-            hp.n_embd,
-            1,
-            hp.eps,
-        )
-        .and_then(|()| {
-            matvec_rows(
-                &dev,
-                &self.head_scratch,
-                &mut rec,
-                &self.output,
-                Bind::all(&self.head_normed),
-                Bind::all(&self.logits),
-                1,
-            )
-        })
-        .and_then(|()| self.vk.finish(&rec))
-        .and_then(|()| self.vk.submit(&rec));
-        self.vk.free_recorder(rec);
-        res?;
-        let raw = self.vk.download(&self.logits, 4 * hp.n_vocab as u64)?;
-        Ok(bytes_f32(&raw))
     }
 
     /// Feeds one token and returns its logits (`n_vocab` values).

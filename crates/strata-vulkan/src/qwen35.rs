@@ -811,6 +811,73 @@ pub(crate) fn matvec_rows(
     }
 }
 
+/// The quantised activation format a matrix's matvec consumes (`0` = Q8_0, `1` = Q8K), or `None` for F32 matrices.
+pub(crate) fn act_fmt_code(m: &Mat) -> Option<u8> {
+    act_fmt(m.kind).map(|f| match f {
+        ActFmt::Q8_0 => 0,
+        ActFmt::Q8K => 1,
+    })
+}
+
+/// Quantises `x` into `scratch.q`/`scratch.d` for matrices of activation format `fmt` (see [`act_fmt_code`]).
+pub(crate) fn quantize_act_for(
+    dev: &Dev,
+    scratch: &ActScratch,
+    rec: &mut Recorder,
+    x: Bind<'_>,
+    cols: usize,
+    rows: usize,
+    fmt: u8,
+) -> Result<(), VkError> {
+    let f = if fmt == 0 { ActFmt::Q8_0 } else { ActFmt::Q8K };
+    quantize_act_rows(dev, scratch, rec, x, cols, rows, f)
+}
+
+/// Single-token matvec for a quantised matrix whose input is already in `scratch.q`/`scratch.d` (one row).
+pub(crate) fn matvec_rows_prepared(
+    dev: &Dev,
+    scratch: &ActScratch,
+    rec: &mut Recorder,
+    m: &Mat,
+    y: Bind<'_>,
+) -> Result<(), VkError> {
+    let vk = dev.vk;
+    let pipes = dev.pipes;
+    match m.kind {
+        WKind::Q8_0 => {
+            let nb = m.cols / 32;
+            d(
+                vk,
+                rec,
+                &pipes.matvec_q8_0,
+                &[
+                    Bind::all(&m.buf),
+                    Bind::all(&scratch.q),
+                    Bind::all(&scratch.d),
+                    y,
+                ],
+                &pc(&[m.rows as u32, nb as u32]),
+                [(m.rows as u32).div_ceil(64).max(1), 1, 1],
+            )
+        }
+        WKind::Quant(kind) => d(
+            vk,
+            rec,
+            &pipes.kquant,
+            &[
+                Bind::all(&m.buf),
+                Bind::all(&scratch.q),
+                Bind::all(&scratch.d),
+                y,
+                Bind::all(&pipes.kvt),
+            ],
+            &pc(&[m.rows as u32, m.cols as u32, kind, 1]),
+            [(m.rows as u32).div_ceil(8).max(1), 1, 1],
+        ),
+        WKind::F32 => Err(err("F32 matrix has no pre-quantised activation")),
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "device, activation scratch, recorder, matrix, input and output are all in scope"
