@@ -46,4 +46,5 @@ core):
   step 2 diverges (`351` CPU vs `198` Vulkan) on quant noise; interactive prompt alternatives also diverge at step 2.
   The slow speed is expected from the first unoptimized host-stateful split (one upload/submit/download per matrix).
 - Combined item 14 + 15 full `scripts/ci.sh` green on `ec210303`: **552 s, 2,897 default passed (205 skipped), 1,110
-  device passed (8 skipped), 760/780 requirements**.
+  device passed (8 skipped), 760/780 requirements**. Item 16 full `scripts/ci.sh` green on `67cbaf9e`: **550 s, 2,902
+  default passed (2 slow, 206 skipped), 1,117 device passed (8 skipped), 760/780 requirements**.

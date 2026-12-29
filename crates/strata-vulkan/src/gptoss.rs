@@ -17,7 +17,7 @@ use crate::qwen35::{
     vec_f32, zero,
 };
 use crate::weights::{PreparedKind, WKind, prep_rows};
-use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
+use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 const CHUNKG: usize = 64;
 
@@ -239,6 +239,73 @@ fn mx_mv(
         ],
         &pc(&[m.rows as u32, m.nb as u32, m.slot_words as u32, 1]),
         [((m.rows as u32).div_ceil(64)).max(1), n_rows as u32, 1],
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device, scratch, ids buffer, matrix, slot count, modes and output buffer are in scope"
+)]
+fn mx_mv_ids(
+    dev: &Dev,
+    rec: &mut Recorder,
+    scratch: &ActScratch,
+    ids: &Buffer,
+    m: &MxMat,
+    k: usize,
+    x_first: u32,
+    per_slot: u32,
+    y: &Buffer,
+) -> Result<(), VkError> {
+    let pipe = dev
+        .pipes
+        .mxfp4_ids
+        .as_ref()
+        .ok_or_else(|| err("expert_mxfp4_ids pipeline missing"))?;
+    d(
+        dev.vk,
+        rec,
+        pipe,
+        &[
+            Bind::all(&m.buf),
+            Bind::all(&scratch.q),
+            Bind::all(&scratch.d),
+            Bind::all(y),
+            Bind::all(ids),
+        ],
+        &pc(&[
+            m.rows as u32,
+            m.nb as u32,
+            m.slot_words as u32,
+            x_first,
+            per_slot,
+        ]),
+        [((m.rows as u32).div_ceil(64)).max(1), k as u32, 1],
+    )
+}
+
+fn bias_ids(
+    dev: &Dev,
+    rec: &mut Recorder,
+    x: &Buffer,
+    bias: &Buffer,
+    ids: &Buffer,
+    rows: usize,
+    k: usize,
+) -> Result<(), VkError> {
+    let pipe = dev
+        .pipes
+        .expert_bias_ids
+        .as_ref()
+        .ok_or_else(|| err("gptoss expert_bias_ids pipeline missing"))?;
+    let total = rows * k;
+    d(
+        dev.vk,
+        rec,
+        pipe,
+        &[Bind::all(x), Bind::all(bias), Bind::all(ids)],
+        &pc(&[rows as u32, k as u32, 0, 0]),
+        [(total as u32).div_ceil(64).max(1), 1, 1],
     )
 }
 
@@ -553,7 +620,13 @@ impl<'a> GptOssLayer<'a> {
         matvec_rows(dev, &self.scratch, rec, m, Bind::all(x), Bind::all(y), t)
     }
 
-    fn record_attn(&self, dev: &Dev, rec: &mut Recorder, t: usize) -> Result<(), VkError> {
+    fn record_attn(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
+        cs_buf: &Buffer,
+    ) -> Result<(), VkError> {
         let cs = &self.cs;
         let (e, nh, nkv, hd) = (self.e, self.n_head, self.n_head_kv, self.head_dim);
         let (qdim, kvdim) = (nh * hd, nkv * hd);
@@ -590,7 +663,7 @@ impl<'a> GptOssLayer<'a> {
             dev.vk,
             rec,
             rope,
-            &[Bind::all(&cs.qraw), Bind::all(&cs.cs), Bind::all(&cs.qrot)],
+            &[Bind::all(&cs.qraw), Bind::all(cs_buf), Bind::all(&cs.qrot)],
             &pc(&[nh as u32, hd as u32, hd as u32, qdim as u32, 0, tu]),
             [(t * qdim).div_ceil(64).max(1) as u32, 1, 1],
         )?;
@@ -598,7 +671,7 @@ impl<'a> GptOssLayer<'a> {
             dev.vk,
             rec,
             rope,
-            &[Bind::all(&cs.kraw), Bind::all(&cs.cs), Bind::all(&cs.kc)],
+            &[Bind::all(&cs.kraw), Bind::all(cs_buf), Bind::all(&cs.kc)],
             &pc(&[
                 nkv as u32,
                 hd as u32,
@@ -921,6 +994,124 @@ impl<'a> GptOssLayer<'a> {
         )
     }
 
+    fn record_moe_routed_mx_dev(&self, dev: &Dev, rec: &mut Recorder) -> Result<(), VkError> {
+        let cs = &self.cs;
+        let (e, k, ff) = (self.e, self.n_expert_used, self.n_ff_exp);
+        let mx = self
+            .mx
+            .as_ref()
+            .ok_or_else(|| err("fast MXFP4 decode path without MXFP4 experts"))?;
+        let nb_e = e / 32;
+        d(
+            dev.vk,
+            rec,
+            &dev.pipes.quant_q8_0,
+            &[
+                Bind::all(&cs.norm2),
+                Bind::all(&self.scratch.q),
+                Bind::all(&self.scratch.d),
+            ],
+            &pc(&[nb_e as u32, 0, 0, 0]),
+            [nb_e as u32, 1, 1],
+        )?;
+        mx_mv_ids(
+            dev,
+            rec,
+            &self.scratch,
+            &cs.route_ids,
+            &mx.gate,
+            k,
+            0,
+            0,
+            &cs.g,
+        )?;
+        bias_ids(dev, rec, &cs.g, &self.gate_b, &cs.route_ids, ff, k)?;
+        mx_mv_ids(
+            dev,
+            rec,
+            &self.scratch,
+            &cs.route_ids,
+            &mx.up,
+            k,
+            0,
+            0,
+            &cs.u,
+        )?;
+        bias_ids(dev, rec, &cs.u, &self.up_b, &cs.route_ids, ff, k)?;
+        let swi = dev
+            .pipes
+            .swiglu_oai
+            .as_ref()
+            .ok_or_else(|| err("swiglu_oai pipeline missing"))?;
+        let n_act = k * ff;
+        d(
+            dev.vk,
+            rec,
+            swi,
+            &[Bind::all(&cs.g), Bind::all(&cs.u), Bind::all(&cs.act)],
+            &pc(&[n_act as u32, 0, 0, 0]),
+            [(n_act as u32).div_ceil(64).max(1), 1, 1],
+        )?;
+        let nb_act = k * (ff / 32);
+        d(
+            dev.vk,
+            rec,
+            &dev.pipes.quant_q8_0,
+            &[
+                Bind::all(&cs.act),
+                Bind::all(&self.scratch.q),
+                Bind::all(&self.scratch.d),
+            ],
+            &pc(&[nb_act as u32, 0, 0, 0]),
+            [nb_act as u32, 1, 1],
+        )?;
+        mx_mv_ids(
+            dev,
+            rec,
+            &self.scratch,
+            &cs.route_ids,
+            &mx.down,
+            k,
+            0,
+            1,
+            &cs.down_all,
+        )?;
+        bias_ids(dev, rec, &cs.down_all, &self.down_b, &cs.route_ids, e, k)?;
+        let combine = dev
+            .pipes
+            .moe_combine_t
+            .as_ref()
+            .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+        d(
+            dev.vk,
+            rec,
+            combine,
+            &[
+                Bind::all(&cs.residual),
+                Bind::all(&cs.down_all),
+                Bind::all(&cs.wts),
+                Bind::all(&cs.zero),
+                Bind::all(&cs.zero),
+                Bind::all(&cs.final_out),
+            ],
+            &pc(&[e as u32, k as u32, 0, 1, 1, 0, 0, 0]),
+            [(e as u32).div_ceil(64).max(1), 1, 1],
+        )
+    }
+
+    /// One decode token through this layer on the device without a host round trip: attention, router, then the
+    /// MXFP4 experts reading the device route ids directly (the input must already be in `cs.x`).
+    pub(crate) fn forward_token_dev(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        cs_buf: &Buffer,
+    ) -> Result<(), VkError> {
+        self.record_attn(dev, rec, 1, cs_buf)?;
+        self.record_moe_prep(dev, rec, 1)?;
+        self.record_moe_routed_mx_dev(dev, rec)
+    }
+
     pub(crate) fn forward_chunk(
         &mut self,
         dev: &Dev,
@@ -958,7 +1149,7 @@ impl<'a> GptOssLayer<'a> {
         dev.vk.upload(&self.cs.cs, &f32s(&table))?;
         let mut rec = dev.vk.record()?;
         let res = self
-            .record_attn(dev, &mut rec, t)
+            .record_attn(dev, &mut rec, t, &self.cs.cs)
             .and_then(|()| self.record_moe_prep(dev, &mut rec, t))
             .and_then(|()| dev.vk.finish(&rec))
             .and_then(|()| dev.vk.submit(&rec));
@@ -1001,6 +1192,11 @@ pub struct GptOssVk<'a> {
     head_normed: Buffer,
     head_scratch: ActScratch,
     logits: Buffer,
+    /// Host-mapped embedding upload, RoPE table and logits readback for the one-submission MXFP4 decode path.
+    embed_host: HostBuffer,
+    cs_host: HostBuffer,
+    fast_cs: Buffer,
+    logits_host: HostBuffer,
     max_ctx: usize,
     pos: usize,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
@@ -1044,6 +1240,10 @@ impl<'a> GptOssVk<'a> {
         let head_normed = zero(&vk, 4 * e as u64)?;
         let head_scratch = ActScratch::new(&vk, e, 1)?;
         let logits = zero(&vk, 4 * hp.n_vocab as u64)?;
+        let embed_host = vk.host_buffer_mapped(4 * e as u64)?;
+        let cs_host = vk.host_buffer_mapped(4 * hp.head_dim.max(1) as u64)?;
+        let fast_cs = zero(&vk, 4 * hp.head_dim.max(1) as u64)?;
+        let logits_host = vk.host_buffer_mapped(4 * hp.n_vocab as u64)?;
         let id = set.model_id().to_string();
         Ok(Self {
             model,
@@ -1056,6 +1256,10 @@ impl<'a> GptOssVk<'a> {
             head_normed,
             head_scratch,
             logits,
+            embed_host,
+            cs_host,
+            fast_cs,
+            logits_host,
             max_ctx,
             pos: 0,
             vk,
@@ -1194,12 +1398,127 @@ impl<'a> GptOssVk<'a> {
         Ok(bytes_f32(&raw))
     }
 
+    /// Fast decode path for an all-MXFP4 model: the whole token (every layer and the head) is recorded in one command
+    /// buffer; route ids and expert ids never leave the device, and the hidden vector is copied device-to-device between
+    /// layers, so only the embedding upload and the logits readback cross the bus.
+    fn step_fast_mx(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
+        let hp = self.model.hp.clone();
+        let e = hp.n_embd;
+        let vocab = hp.n_vocab;
+        let x = self
+            .model
+            .embed(token)
+            .map_err(|e| err(format!("embed: {e}")))?;
+        self.embed_host.write(0, &f32s(&x))?;
+        let rope_scaling = self.model.rope_scaling();
+        let table: Vec<f32> = rope_pair_cos_sin(hp.head_dim, self.pos as u32, &rope_scaling, None)
+            .iter()
+            .flat_map(|&(c, s)| [c, s])
+            .collect();
+        self.cs_host.write(0, &f32s(&table))?;
+        let logits = {
+            let dev = Dev {
+                vk: &self.vk,
+                pipes: &self.pipes,
+            };
+            let mut rec = self.vk.record()?;
+            let res = (|| -> Result<(), VkError> {
+                let first = self
+                    .layers
+                    .first()
+                    .ok_or_else(|| err("gpt-oss model without layers"))?;
+                dev.vk.barrier(&mut rec);
+                dev.vk.copy_range(
+                    &mut rec,
+                    Bind::all(self.embed_host.buffer()),
+                    Bind::all(&first.cs.x),
+                    (4 * e) as u64,
+                );
+                dev.vk.copy_range(
+                    &mut rec,
+                    Bind::all(self.cs_host.buffer()),
+                    Bind::all(&self.fast_cs),
+                    (4 * hp.head_dim) as u64,
+                );
+                dev.vk.barrier(&mut rec);
+                for (i, layer) in self.layers.iter().enumerate() {
+                    if i > 0 {
+                        let prev = &self.layers[i - 1];
+                        dev.vk.copy_range(
+                            &mut rec,
+                            Bind::all(&prev.cs.final_out),
+                            Bind::all(&layer.cs.x),
+                            (4 * e) as u64,
+                        );
+                        dev.vk.barrier(&mut rec);
+                    }
+                    layer.forward_token_dev(&dev, &mut rec, &self.fast_cs)?;
+                }
+                let last = self
+                    .layers
+                    .last()
+                    .ok_or_else(|| err("gpt-oss model without layers"))?;
+                dev.vk.copy_range(
+                    &mut rec,
+                    Bind::all(&last.cs.final_out),
+                    Bind::all(&self.head_x),
+                    (4 * e) as u64,
+                );
+                dev.vk.barrier(&mut rec);
+                rmsnorm(
+                    dev.vk,
+                    &mut rec,
+                    &dev.pipes.rmsnorm,
+                    &self.head_x,
+                    &self.output_norm,
+                    &self.head_normed,
+                    e,
+                    1,
+                    hp.eps,
+                )?;
+                matvec_rows(
+                    &dev,
+                    &self.head_scratch,
+                    &mut rec,
+                    &self.output,
+                    Bind::all(&self.head_normed),
+                    Bind::all(&self.logits),
+                    1,
+                )?;
+                dev.vk.barrier(&mut rec);
+                dev.vk.copy_range(
+                    &mut rec,
+                    Bind::all(&self.logits),
+                    Bind::all(self.logits_host.buffer()),
+                    (4 * vocab) as u64,
+                );
+                dev.vk.finish(&rec)
+            })();
+            if let Err(err) = res {
+                self.vk.free_recorder(rec);
+                return Err(err);
+            }
+            let sub = self.vk.submit(&rec);
+            self.vk.free_recorder(rec);
+            sub?;
+            self.logits_host.read_f32(vocab)?
+        };
+        self.pos += 1;
+        for layer in &mut self.layers {
+            layer.pos += 1;
+        }
+        Ok(logits)
+    }
+
     /// Feeds one token and returns its logits (`n_vocab` values).
     ///
     /// # Errors
     /// [`VkError`] for an out-of-vocabulary token, a full context, or a device failure.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(&[token])?;
+        if self.layers.iter().all(|l| l.mx.is_some()) {
+            return self.step_fast_mx(token);
+        }
         let x = self.run_layers(token)?;
         let dev = Dev {
             vk: &self.vk,

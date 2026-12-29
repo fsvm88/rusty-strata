@@ -83,8 +83,38 @@ GGUF blocks: one E8M0 scale byte + 16 nibble bytes per 32 values).
 
 ## Open
 
-- Vulkan real-file decode speed (~30 tok/s vs HIP ~77-124 tok/s) and prefill speed on long prompts; resident
+- Vulkan real-file decode speed (~54 tok/s after the MXFP4 fast path vs HIP ~77-124 tok/s) and prefill speed on long prompts; resident
   experts with no cache; server real-file requests need the gpt-4o pre-tokenizer (S17e-R012).
 - f32 KV only; no device mark/rewind (lookup drafts use slot snapshots).
 - Router uses the shared `route_fast`/`route_t` softmax-all + top-k + renormalise order; the real-file logits are
   within 2.82e-2 of the CPU row max with equal top-1/greedy tokens, not a CPU bit-identity check.
+
+
+## MXFP4 decode fast path (2026-12-29, perf pass)
+
+The old `step` called `forward_chunk(..., 1)` per layer: each layer uploaded the hidden vector, recorded attention and
+the router, submitted and downloaded the route ids, recorded the grouped MXFP4 experts, submitted again, and downloaded
+the output for the next layer (two submissions plus uploads/downloads per layer, ~100 host-device fences per token).
+
+The new all-MXFP4 decode path (`GptOssVk::step_fast_mx`, used when every layer has MXFP4 experts; prefill and dense
+models keep the existing chunk path) records the whole token (all layers and the head) in one command buffer:
+
+- `expert_mxfp4_ids.comp` (new GLSL integer-dot kernel) reads each slot's expert id from the device `route_ids` buffer
+  (instead of a host-built item table); gate/up share the token's quantised activation, down reads the per-slot
+  quantised activation. `gptoss::expert_bias_ids` (new rust-gpu kernel) adds the per-slot gate/up/down biases from the
+  same device ids. One dispatch computes all `k` slots of each projection.
+- The hidden vector moves between layers with `copy_range` device-to-device (with barriers), route ids never leave the
+  device, and the embedding upload / logits readback use persistent mapped `HostBuffer`s. One submit and one host
+  readback per token (plus the mapped host writes).
+
+Evidence (2026-12-29):
+
+- `cargo test -p strata-vulkan --lib gptoss`: **7 passed** after the change (MXFP4 synthetic decode now runs the fast
+  path; CPU worst rel 1.01e-6 seed 11 / <2e-5 all seeds, prefill/slots/F32/refusals unchanged). The fast path's
+  first-layer output was checked bit-identical to the old per-layer path (`rel 0e0`) before removing the debug probe.
+- Real `gpt-oss-20b-MXFP4.gguf`: parity unchanged (**rel 2.820e-2**, top-1 `13`, 4 greedy continuation tokens equal;
+  prefill 85.5 ms vs CPU 265.2 ms). `gptoss_real_decode_speed` at 300 tokens x3 (context 916, f32 KV):
+  **5.558 / 5.649 / 5.524 s = 53.98 / 53.11 / 54.31 tok/s (18.53 / 18.83 / 18.41 ms/token)**, from
+  **29.93 / 31.21 / 30.26 tok/s (33.4 / 32.0 / 33.0 ms/token)**, a **1.75-1.77x** decode speedup. HIP's fast-mode
+  reference (~77-124 tok/s) is still higher; the remaining gap is unprofiled (attention kernel, per-layer dispatch
+  count/record overhead, resident-weight reads). Prefill speed on long prompts is unchanged.

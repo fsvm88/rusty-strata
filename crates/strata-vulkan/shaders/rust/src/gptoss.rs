@@ -174,3 +174,37 @@ pub fn swiglu_oai(
     let glu = x / (1.0 + (1.702f32 * (-x)).exp());
     out[i as usize] = glu * (y + 1.0);
 }
+
+/// `expert_bias_ids` parameters (4 words).
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct BiasIdsPc {
+    /// Row width of one slot.
+    pub rows: u32,
+    /// Slots (`k`).
+    pub k: u32,
+    /// Padding.
+    pub _p0: u32,
+    /// Padding.
+    pub _p1: u32,
+}
+
+/// Adds one expert's bias to every slot row: `x[s*rows + r] += bias[ids[s] * rows + r]`.
+#[spirv(compute(threads(64)))]
+pub fn expert_bias_ids(
+    #[spirv(global_invocation_id)] id: UVec3,
+    #[spirv(push_constant)] pc: &BiasIdsPc,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] x: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] bias: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] ids: &[u32],
+) {
+    let i = id.x;
+    let total = pc.rows * pc.k;
+    if i >= total {
+        return;
+    }
+    let s = (i / pc.rows) as usize;
+    let r = i % pc.rows;
+    let e = ids[s];
+    x[i as usize] += bias[(e * pc.rows + r) as usize];
+}
