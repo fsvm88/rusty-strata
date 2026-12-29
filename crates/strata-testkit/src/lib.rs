@@ -1421,6 +1421,9 @@ pub struct Deepseek2Opts {
     /// expert stacks stored as Q8_0, so a device engine can run them through its quantised and grouped kernels (ADR 0033, 0034). With
     /// `legacy_kv_b` the unsplit `attn_kv_b.weight` is Q8_0 random blocks (not derived from the split values).
     pub wide_mla: bool,
+    /// Keep `attn_k_b` / `attn_v_b` F32 even with `wide_mla` (the routed experts stay Q8_0), to test device MLA
+    /// attention without activation-quantisation differences against the CPU host core.
+    pub mla_f32: bool,
 }
 
 /// A tiny random DeepSeek V2/V3 model (spec S17f): width 64, 4 query heads with `nope` 16 + `rope` 8 and value width 16, a latent
@@ -1584,8 +1587,8 @@ pub fn tiny_deepseek2_opts(seed: u64, o: &Deepseek2Opts) -> Vec<u8> {
         // `wide_mla` writes the per-head key and value matrices and the routed expert stacks as Q8_0 (random blocks, as the other quantised
         // fixtures)
         if o.wide_mla
-            && (name.ends_with("attn_k_b.weight")
-                || name.ends_with("attn_v_b.weight")
+            && ((!o.mla_f32
+                && (name.ends_with("attn_k_b.weight") || name.ends_with("attn_v_b.weight")))
                 || name.ends_with("ffn_gate_exps.weight")
                 || name.ends_with("ffn_up_exps.weight")
                 || name.ends_with("ffn_down_exps.weight"))

@@ -340,3 +340,44 @@ Evidence (2026-12-29):
   ms/token = 62.84 / 60.91 / 61.76 tok/s**.
 - Remaining gap: HIP fast-mode device MLA attention over a device latent cache (~127 tok/s decode, 477-707 tok/s
   prefill on V2-Lite), decode still uses the host attention core, and DeepSeek-V3.2 quant kinds/store stay open.
+
+
+## Device MLA attention and 128-row chunks (2026-12-29)
+
+The chunked prefill now runs MLA attention on the device for non-indexer models that fit the device gate (head width
+<= 64 for rope, `nope <= 128`, `kl <= 512`, `rp <= 64`, `w <= 576`, total cache+weights+scratch <= 1 GiB; the
+host exact core stays the fallback for the indexer/other shapes and for decode `step`).
+
+- New rust-gpu kernels in `shaders/rust/src/ds2.rs`: `cache_rows` (RMS-norm + interleaved rope into the f32 latent
+  cache), `prepare_q` (split query nope + rotated rope), `absorb` and `expand` (per-head f32 weight products with
+  weight reuse across chunk tokens), `attention_score` (8 subgroups split cells), `attention_softmax` (in-place
+  stable max/exp/sum over visible cells), `attention_value` (coalesced dim-map latent weighted sum).
+- New `DeviceMla` owns per-layer f32 dequantised `att_k_b` / `att_v_b` weights and `[max_ctx][kl + rope]` f32 caches
+  plus chunk scratch; the device cache is synced back to the host `SeqState` after a prefill (so `state()`, slots,
+  and the host-attention decode path stay valid), invalidated on host steps, and uploaded again before a device
+  prefill after host steps or `install_state`.
+- Non-indexer chunk prefill records the whole chunk (all layers, MLA attention, FFN/experts, next projections and
+  final logits copy) in **one command buffer**, removing the per-layer host readbacks and syncs; chunks are 128 rows.
+  The host path keeps its exact CPU attention and per-layer submission.
+- Accuracy: f32-MLA synthetic (`wide_mla` with F32 `k_b`/`v_b`, Q8_0 experts, 144 tokens across two device chunks):
+  worst **1.14e-6** vs CPU, next-token and slot/restore next-token <2e-4. With Q8_0 `k_b`/`v_b` the CPU one-row
+  matvec quantises its activation while these kernels multiply dequantised f32 weights by f32 activations: synthetic
+  Q8_0 fixture worst **9.42e-2** (top-1 equal; documented tolerance test) and real V2-Lite 4-token parity **rel
+  2.395e-2** (was 1.482e-2; top-1 `3883`, 4 greedy continuation tokens equal). This is not bit-identity; a quantised
+  activation path for absorb/expand is still open.
+- `strata-testkit::Deepseek2Opts` gained `mla_f32` for the F32 per-head MLA fixture.
+
+Evidence (2026-12-29):
+- `cargo test -p strata-vulkan --lib deepseek2`: **8 passed**; `cargo test -p strata-server --features vulkan --test
+  vulkan_deepseek2`: **8 passed**; clippy clean.
+- Real `DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf` prefill with the device path:
+  - 64 tokens x3: **0.136 / 0.132 / 0.132 s = 2.13 / 2.06 / 2.06 ms/token = 469.6 / 486.6 / 486.1 tok/s**
+    (HIP fast reference 477 tok/s at 64-token prompt).
+  - 512 tokens x3: **0.978 / 0.704 / 0.708 s = 1.91 / 1.38 / 1.38 ms/token = 523.6 / 726.9 / 723.6 tok/s**
+    (from 80.8 tok/s; HIP fast reference 707 tok/s at 512-token prompt).
+  - 2048 tokens x3 (~4.1-4.5 s per run): **4.482 / 4.124 / 4.135 s = 2.19 / 2.01 / 2.02 ms/token = 456.9 / 496.6 /
+    495.3 tok/s**.
+- Open: decode still uses the host attention core (device MLA kernels exist for t=1 but `step` is not wired to them),
+  the 1 GiB gate disables device MLA for large max_ctx/indexer models, f32 per-head weights add ~226 MB VRAM on
+  V2-Lite and differ from the CPU quantised-activation path on quantised `k_b`/`v_b`, and DeepSeek-V3.2 quant
+  kinds/store stay open.

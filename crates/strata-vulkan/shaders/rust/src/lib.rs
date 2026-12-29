@@ -12,6 +12,7 @@
 
 pub mod attention;
 pub mod attention_cells;
+pub mod ds2;
 pub mod bias;
 pub mod attention_f16;
 pub mod attention_quant;

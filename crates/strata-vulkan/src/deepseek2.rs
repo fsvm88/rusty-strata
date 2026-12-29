@@ -7,11 +7,12 @@
 //! now; slots use the CPU `Slot::encode_deepseek2` kind.
 
 use rayon::prelude::*;
+use strata_engine::attention::KvStore;
 use strata_engine::deepseek2::{AttnProjections, Deepseek2, Deepseek2Hparams, Gating};
 use strata_engine::model::{LayerState, SeqState};
 use strata_engine::moe::ExpertSet;
 use strata_engine::ops::{dot, rms_norm_weighted, softmax};
-use strata_engine::rope::{RopeScaling, rope_text_interleaved_scaling};
+use strata_engine::rope::{RopeScaling, rope_pair_cos_sin, rope_text_interleaved_scaling};
 use strata_engine::slotfile::Slot;
 use strata_gguf::{Dims, GgmlType, GgufSet};
 
@@ -20,11 +21,11 @@ use crate::qwen35::{
     matvec_rows_prepared, pc, quantize_act_for, rmsnorm, silu_mul_flat, vec_f32, zero,
 };
 use crate::weights::{PreparedKind, WKind, prep_rows};
-use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
+use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, rust_shader};
 
 /// Prompt chunk rows of the batched prefill path (below 32 so the shared matvec kernels stay on their exact single-row
 /// arithmetic instead of the cooperative prompt GEMMs).
-const CHUNK: usize = 16;
+const CHUNK: usize = 128;
 
 #[derive(Clone, Copy)]
 enum DsRole {
@@ -413,6 +414,61 @@ fn load_host_attn<'a>(
     }
 }
 
+/// Per-head f32 device attention weights of one layer (absorbed key and value matrices and the latent RMS gain).
+struct MlaDevW {
+    kv_a_norm: Buffer,
+    /// `[head][kl][nope]` f32.
+    wk_b: Buffer,
+    /// `[head][vd][kl]` f32.
+    wv_b: Buffer,
+}
+
+struct MlaPipes {
+    cache_rows: Pipeline,
+    prepare_q: Pipeline,
+    absorb: Pipeline,
+    expand: Pipeline,
+    score: Pipeline,
+    softmax: Pipeline,
+    value: Pipeline,
+}
+
+/// Device MLA attention state for non-indexer models: per-layer weights and f32 latent caches plus the chunk scratch
+/// shared by all layers.
+struct DeviceMla {
+    pipes: MlaPipes,
+    weights: Vec<MlaDevW>,
+    caches: Vec<Buffer>,
+    qn: Buffer,
+    qpe: Buffer,
+    qa: Buffer,
+    lat: Buffer,
+    scores: Buffer,
+    rope_dev: Buffer,
+    rope_host: HostBuffer,
+    max_ctx: usize,
+    nh: usize,
+    nope: usize,
+    rp: usize,
+    kd: usize,
+    kl: usize,
+    vd: usize,
+    w: usize,
+}
+
+fn mla_pipe(
+    vk: &Vulkan,
+    key: &str,
+    nb: u32,
+    push: u32,
+    sg: Option<u32>,
+) -> Result<Pipeline, VkError> {
+    let spv = rust_shader(key).ok_or_else(|| err(format!("rust shader {key} was not built")))?;
+    let mut p = vk.pipeline_named(key, spv, nb, push, sg)?;
+    p.set_label(key);
+    Ok(p)
+}
+
 /// Device buffers of the batched prefill chunks (up to `CHUNK` token rows).
 struct ChunkWork {
     x: Buffer,
@@ -506,6 +562,9 @@ pub struct Deepseek2Vk<'a> {
     expert_ids: Option<ExpertIds>,
     chunk_prefill: bool,
     chunk_work: Option<ChunkWork>,
+    device_mla: Option<DeviceMla>,
+    /// Number of latent cache cells currently valid in the device caches (aligned with `state` after a sync/upload).
+    dev_cache_pos: usize,
     output_norm: Buffer,
     output: Mat,
     host_io: HostIo,
@@ -1039,6 +1098,127 @@ impl<'a> Deepseek2Vk<'a> {
         } else {
             None
         };
+        let device_mla = if chunk_prefill
+            && hp.indexer.is_none()
+            && hp.n_head > 0
+            && hp.nope > 0
+            && hp.nope <= 128
+            && hp.kv_lora > 0
+            && hp.kv_lora <= 512
+            && hp.rope > 0
+            && hp.rope <= 64
+            && hp.rope.is_multiple_of(2)
+            && hp.kv_lora + hp.rope <= 576
+            && hp.v_dim > 0
+        {
+            let w = hp.kv_lora + hp.rope;
+            let cache_elems = max_ctx.saturating_mul(w).saturating_mul(hp.n_layer);
+            let weight_elems = hp
+                .n_head
+                .saturating_mul(hp.kv_lora)
+                .saturating_mul(hp.nope)
+                .saturating_add(
+                    hp.n_head
+                        .saturating_mul(hp.v_dim)
+                        .saturating_mul(hp.kv_lora),
+                )
+                .saturating_mul(hp.n_layer);
+            let scratch_elems = CHUNK.saturating_mul(hp.n_head).saturating_mul(
+                hp.kv_lora
+                    .saturating_mul(2)
+                    .saturating_add(hp.nope)
+                    .saturating_add(hp.rope)
+                    .saturating_add(max_ctx),
+            );
+            let total_bytes = cache_elems
+                .saturating_add(weight_elems)
+                .saturating_add(scratch_elems)
+                .saturating_mul(4);
+            if total_bytes <= (1usize << 30) {
+                let pipes = MlaPipes {
+                    cache_rows: mla_pipe(&vk, "ds2::cache_rows", 4, 24, None)?,
+                    prepare_q: mla_pipe(&vk, "ds2::prepare_q", 4, 16, None)?,
+                    absorb: mla_pipe(&vk, "ds2::absorb", 3, 16, Some(32))?,
+                    expand: mla_pipe(&vk, "ds2::expand", 3, 16, Some(32))?,
+                    score: mla_pipe(&vk, "ds2::attention_score", 4, 32, Some(32))?,
+                    softmax: mla_pipe(&vk, "ds2::attention_softmax", 1, 12, Some(32))?,
+                    value: mla_pipe(&vk, "ds2::attention_value", 3, 20, None)?,
+                };
+                let lw_all = host_attn
+                    .as_ref()
+                    .ok_or_else(|| err("host attention weights missing for device MLA"))?;
+                let mut weights = Vec::with_capacity(hp.n_layer);
+                for lw in lw_all {
+                    let norm = vk.buffer((4 * hp.kv_lora) as u64)?;
+                    vk.upload(&norm, &f32s(&lw.kv_a_norm))?;
+                    let mut wk_vals = Vec::with_capacity(hp.n_head * hp.kv_lora * hp.nope);
+                    let mut tmpn = vec![0f32; hp.nope];
+                    for h in 0..hp.n_head {
+                        match &lw.wk_b {
+                            HostKeyB::Split(set) => {
+                                let m = set.get(h);
+                                for o in 0..hp.kv_lora {
+                                    m.row_into(o, &mut tmpn);
+                                    wk_vals.extend_from_slice(&tmpn);
+                                }
+                            }
+                            HostKeyB::Legacy(v) => {
+                                let at = h * hp.kv_lora * hp.nope;
+                                wk_vals.extend_from_slice(&v[at..at + hp.kv_lora * hp.nope]);
+                            }
+                        }
+                    }
+                    let wk_b = vk.buffer((4 * wk_vals.len()) as u64)?;
+                    vk.upload(&wk_b, &f32s(&wk_vals))?;
+                    let mut wv_vals = Vec::with_capacity(hp.n_head * hp.v_dim * hp.kv_lora);
+                    let mut tmpk = vec![0f32; hp.kv_lora];
+                    for h in 0..hp.n_head {
+                        let m = lw.wv_b.get(h);
+                        for o in 0..hp.v_dim {
+                            m.row_into(o, &mut tmpk);
+                            wv_vals.extend_from_slice(&tmpk);
+                        }
+                    }
+                    let wv_b = vk.buffer((4 * wv_vals.len()) as u64)?;
+                    vk.upload(&wv_b, &f32s(&wv_vals))?;
+                    weights.push(MlaDevW {
+                        kv_a_norm: norm,
+                        wk_b,
+                        wv_b,
+                    });
+                }
+                let mut caches = Vec::with_capacity(hp.n_layer);
+                for _ in 0..hp.n_layer {
+                    caches.push(vk.buffer((4 * max_ctx * w) as u64)?);
+                }
+                let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer((4 * n.max(1)) as u64) };
+                let pairs = CHUNK * hp.n_head;
+                Some(DeviceMla {
+                    pipes,
+                    weights,
+                    caches,
+                    qn: b(pairs * hp.nope)?,
+                    qpe: b(pairs * hp.rope)?,
+                    qa: b(pairs * hp.kv_lora)?,
+                    lat: b(pairs * hp.kv_lora)?,
+                    scores: b(pairs * max_ctx)?,
+                    rope_dev: b(CHUNK * hp.rope)?,
+                    rope_host: vk.host_buffer_mapped((4 * CHUNK * hp.rope) as u64)?,
+                    max_ctx,
+                    nh: hp.n_head,
+                    nope: hp.nope,
+                    rp: hp.rope,
+                    kd: hp.nope + hp.rope,
+                    kl: hp.kv_lora,
+                    vd: hp.v_dim,
+                    w,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let state = model.new_state();
         Ok(Self {
             model,
@@ -1056,6 +1236,8 @@ impl<'a> Deepseek2Vk<'a> {
             expert_ids,
             chunk_prefill,
             chunk_work,
+            device_mla,
+            dev_cache_pos: 0,
             output_norm,
             output,
             host_io,
@@ -1125,6 +1307,7 @@ impl<'a> Deepseek2Vk<'a> {
     /// [`VkError`] when the device is unavailable.
     pub fn reset(&mut self) -> Result<(), VkError> {
         self.state = self.model.new_state();
+        self.dev_cache_pos = 0;
         self.pos = 0;
         Ok(())
     }
@@ -1767,8 +1950,12 @@ impl<'a> Deepseek2Vk<'a> {
         self.record_tail(dev, rec, il, x_out, want_logits)
     }
 
-    /// Records the batched projections (query, latent key/value) of layer `il` for `t` token rows and copies them to the
-    /// mapped readback region.
+    /// Records the batched projections (query, latent key/value) of layer `il` for `t` token rows; copies them to the
+    /// mapped readback region when `readback` is set.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, layer, input/rows/chunk buffers and readback flag are in scope"
+    )]
     fn record_projections_batch(
         &self,
         dev: &Dev,
@@ -1777,6 +1964,7 @@ impl<'a> Deepseek2Vk<'a> {
         x_in: &Buffer,
         t: usize,
         cw: &ChunkWork,
+        readback: bool,
     ) -> Result<(), VkError> {
         let hp = &self.model.hp;
         let e = hp.n_embd;
@@ -1843,26 +2031,149 @@ impl<'a> Deepseek2Vk<'a> {
             Bind::all(&cw.kv),
             t,
         )?;
-        let io = &self.host_io;
-        let rd = io.rd.buffer();
-        dev.vk.barrier(rec);
-        let qdim = hp.n_head * (hp.nope + hp.rope);
-        let n = (4 * qdim * t) as u64;
-        dev.vk.copy_range(
-            rec,
-            Bind::all(&cw.q),
-            Bind::range(rd, io.q_off as u64, n),
-            n,
-        );
-        let kvdim = hp.kv_lora + hp.rope;
-        let n = (4 * kvdim * t) as u64;
-        dev.vk.copy_range(
-            rec,
-            Bind::all(&cw.kv),
-            Bind::range(rd, io.kv_off as u64, n),
-            n,
-        );
+        if readback {
+            let io = &self.host_io;
+            let rd = io.rd.buffer();
+            dev.vk.barrier(rec);
+            let qdim = hp.n_head * (hp.nope + hp.rope);
+            let n = (4 * qdim * t) as u64;
+            dev.vk.copy_range(
+                rec,
+                Bind::all(&cw.q),
+                Bind::range(rd, io.q_off as u64, n),
+                n,
+            );
+            let kvdim = hp.kv_lora + hp.rope;
+            let n = (4 * kvdim * t) as u64;
+            dev.vk.copy_range(
+                rec,
+                Bind::all(&cw.kv),
+                Bind::range(rd, io.kv_off as u64, n),
+                n,
+            );
+        }
         Ok(())
+    }
+
+    /// Records the device MLA attention of one layer for a prompt chunk of `t` tokens at `pos0`: cache rows, query
+    /// preparation, per-head absorption, score/softmax/latent-value attention and per-head value expansion into
+    /// `cw.att` (`[t][n_head * v_dim]`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, layer, chunk size/position and chunk buffers are all in scope"
+    )]
+    fn record_mla_attention(
+        &self,
+        _dev: &Dev,
+        rec: &mut Recorder,
+        il: usize,
+        t: usize,
+        pos0: usize,
+        cw: &ChunkWork,
+    ) -> Result<(), VkError> {
+        let hp = &self.model.hp;
+        let ml = self
+            .device_mla
+            .as_ref()
+            .ok_or_else(|| err("device MLA state missing"))?;
+        let wgt = &ml.weights[il];
+        let cache = &ml.caches[il];
+        let w = ml.w as u32;
+        let pairs = (t * ml.nh) as u32;
+        let eps = hp.eps.to_bits();
+        d(
+            &self.vk,
+            rec,
+            &ml.pipes.cache_rows,
+            &[
+                Bind::all(&cw.kv),
+                Bind::all(&wgt.kv_a_norm),
+                Bind::all(&ml.rope_dev),
+                Bind::all(cache),
+            ],
+            &pc(&[
+                ml.kl as u32,
+                ml.rp as u32,
+                (ml.kl + ml.rp) as u32,
+                w,
+                pos0 as u32,
+                eps,
+            ]),
+            [t as u32, 1, 1],
+        )?;
+        d(
+            &self.vk,
+            rec,
+            &ml.pipes.prepare_q,
+            &[
+                Bind::all(&cw.q),
+                Bind::all(&ml.rope_dev),
+                Bind::all(&ml.qn),
+                Bind::all(&ml.qpe),
+            ],
+            &pc(&[ml.nh as u32, ml.nope as u32, ml.rp as u32, ml.kd as u32]),
+            [pairs, 1, 1],
+        )?;
+        d(
+            &self.vk,
+            rec,
+            &ml.pipes.absorb,
+            &[Bind::all(&ml.qn), Bind::all(&wgt.wk_b), Bind::all(&ml.qa)],
+            &pc(&[ml.nh as u32, ml.nope as u32, ml.kl as u32, t as u32]),
+            [(ml.kl as u32).div_ceil(8).max(1), ml.nh as u32, 1],
+        )?;
+        d(
+            &self.vk,
+            rec,
+            &ml.pipes.score,
+            &[
+                Bind::all(&ml.qa),
+                Bind::all(&ml.qpe),
+                Bind::all(cache),
+                Bind::all(&ml.scores),
+            ],
+            &pc(&[
+                ml.nh as u32,
+                ml.kl as u32,
+                ml.rp as u32,
+                w,
+                t as u32,
+                pos0 as u32,
+                ml.max_ctx as u32,
+                self.attn_scale.to_bits(),
+            ]),
+            [pairs, 1, 1],
+        )?;
+        d(
+            &self.vk,
+            rec,
+            &ml.pipes.softmax,
+            &[Bind::all(&ml.scores)],
+            &pc(&[ml.nh as u32, pos0 as u32, ml.max_ctx as u32]),
+            [pairs, 1, 1],
+        )?;
+        d(
+            &self.vk,
+            rec,
+            &ml.pipes.value,
+            &[Bind::all(&ml.scores), Bind::all(cache), Bind::all(&ml.lat)],
+            &pc(&[
+                ml.nh as u32,
+                ml.kl as u32,
+                w,
+                pos0 as u32,
+                ml.max_ctx as u32,
+            ]),
+            [(ml.kl as u32).div_ceil(256).max(1), pairs, 1],
+        )?;
+        d(
+            &self.vk,
+            rec,
+            &ml.pipes.expand,
+            &[Bind::all(&ml.lat), Bind::all(&wgt.wv_b), Bind::all(&cw.att)],
+            &pc(&[ml.nh as u32, ml.kl as u32, ml.vd as u32, t as u32]),
+            [(ml.vd as u32).div_ceil(8).max(1), ml.nh as u32, 1],
+        )
     }
 
     /// Records the next layer's batched projections (or the head on the last row) after a chunk tail.
@@ -1879,10 +2190,11 @@ impl<'a> Deepseek2Vk<'a> {
         t: usize,
         cw: &ChunkWork,
         want_logits: bool,
+        readback: bool,
     ) -> Result<(), VkError> {
         if il + 1 < self.layers.len() {
             dev.vk.barrier(rec);
-            self.record_projections_batch(dev, rec, il + 1, x_out, t, cw)?;
+            self.record_projections_batch(dev, rec, il + 1, x_out, t, cw, readback)?;
         } else if want_logits {
             let e = self.model.hp.n_embd;
             let off = ((t - 1) * e * 4) as u64;
@@ -1896,9 +2208,248 @@ impl<'a> Deepseek2Vk<'a> {
         Ok(())
     }
 
-    /// Runs a prompt chunk of at most [`CHUNK`] tokens: batched device projections, the sequential CPU-exact attention
-    /// core over the host readback, then one submission per layer with batched `wo`/dense/shared FFN and the
-    /// device-routed experts per token (or the head on the last row when `want_logits`).
+    /// Records the post-attention half of one chunk layer: `wo`, residual/norm, dense or routed/shared FFN, residual,
+    /// then the next layer's batched projections (or the head/logits copy when `want_logits`). `readback` controls
+    /// whether the next layer's projections are also copied to the host readback buffer (host-attention fallback).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, layer, input/output scratch, chunk buffers, logits and readback flags are in scope"
+    )]
+    fn record_ffn_chunk(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        il: usize,
+        x_in: &Buffer,
+        x_out: &Buffer,
+        t: usize,
+        cw: &ChunkWork,
+        want_logits: bool,
+        readback: bool,
+    ) -> Result<(), VkError> {
+        let hp = &self.model.hp;
+        let e = hp.n_embd;
+        let layer = &self.layers[il];
+        matvec_rows(
+            dev,
+            &self.scratch,
+            rec,
+            &layer.wo,
+            Bind::all(&cw.att),
+            Bind::all(&cw.mixed),
+            t,
+        )?;
+        self.add_n(dev, rec, e * t, x_in, &cw.mixed, &cw.residual)?;
+        rmsnorm(
+            &self.vk,
+            rec,
+            &dev.pipes.rmsnorm,
+            &cw.residual,
+            &layer.ffn_norm,
+            &cw.norm2,
+            e,
+            t,
+            hp.eps,
+        )?;
+        match &layer.ffn {
+            FfnW::Dense(dw) => {
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &dw.gate,
+                    Bind::all(&cw.norm2),
+                    Bind::all(&cw.g),
+                    t,
+                )?;
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &dw.up,
+                    Bind::all(&cw.norm2),
+                    Bind::all(&cw.u),
+                    t,
+                )?;
+                silu_mul_flat(dev, rec, &cw.g, &cw.u, &cw.act, t * hp.n_ff)?;
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &dw.down,
+                    Bind::all(&cw.act),
+                    Bind::all(&cw.ffn),
+                    t,
+                )?;
+                self.add_n(dev, rec, e * t, &cw.residual, &cw.ffn, x_out)?;
+                self.record_tail_chunk(dev, rec, il, x_out, t, cw, want_logits, readback)?;
+            }
+            FfnW::Moe {
+                router,
+                experts,
+                shared,
+            } => {
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    router,
+                    Bind::all(&cw.norm2),
+                    Bind::all(&cw.router_logits),
+                    t,
+                )?;
+                let route = dev
+                    .pipes
+                    .route_ds2
+                    .as_ref()
+                    .ok_or_else(|| err("route_ds2 pipeline missing"))?;
+                let sigmoid = u32::from(matches!(hp.gating, Gating::Sigmoid));
+                d(
+                    &self.vk,
+                    rec,
+                    route,
+                    &[
+                        Bind::all(&cw.router_logits),
+                        Bind::all(&layer.select_bias),
+                        Bind::all(&cw.route_probs),
+                        Bind::all(&cw.route_scores),
+                        Bind::all(&cw.route_ids),
+                        Bind::all(&cw.route_wts),
+                    ],
+                    &pc(&[
+                        hp.n_expert as u32,
+                        hp.n_expert_used as u32,
+                        sigmoid,
+                        hp.n_expert_groups as u32,
+                        hp.n_group_used as u32,
+                        u32::from(hp.expert_weights_norm),
+                        hp.expert_weights_scale.to_bits(),
+                        0,
+                    ]),
+                    [t as u32, 1, 1],
+                )?;
+                let k = hp.n_expert_used;
+                let ff = hp.n_ff_exp;
+                let shared_w = ff * hp.n_expert_shared;
+                let first = experts
+                    .first()
+                    .ok_or_else(|| err("MoE layer without experts"))?;
+                let eid = self
+                    .expert_ids
+                    .as_ref()
+                    .ok_or_else(|| err("device expert address table missing"))?;
+                let base = il * hp.n_expert * 3;
+                let mut qn = None;
+                self.expert_ids_rows_mv(
+                    dev,
+                    rec,
+                    &first.gate,
+                    base,
+                    false,
+                    &cw.norm2,
+                    e,
+                    t,
+                    &cw.route_ids,
+                    &eid.table,
+                    Bind::all(&cw.g),
+                    t,
+                    k,
+                    &mut qn,
+                )?;
+                self.expert_ids_rows_mv(
+                    dev,
+                    rec,
+                    &first.up,
+                    base + 1,
+                    false,
+                    &cw.norm2,
+                    e,
+                    t,
+                    &cw.route_ids,
+                    &eid.table,
+                    Bind::all(&cw.u),
+                    t,
+                    k,
+                    &mut qn,
+                )?;
+                silu_mul_flat(dev, rec, &cw.g, &cw.u, &cw.act, t * k * ff)?;
+                let mut qd = None;
+                self.expert_ids_rows_mv(
+                    dev,
+                    rec,
+                    &first.down,
+                    base + 2,
+                    true,
+                    &cw.act,
+                    ff,
+                    t * k,
+                    &cw.route_ids,
+                    &eid.table,
+                    Bind::all(&cw.down_all),
+                    t,
+                    k,
+                    &mut qd,
+                )?;
+                let combine = dev
+                    .pipes
+                    .moe_combine_t
+                    .as_ref()
+                    .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+                d(
+                    &self.vk,
+                    rec,
+                    combine,
+                    &[
+                        Bind::all(&self.work.zero),
+                        Bind::all(&cw.down_all),
+                        Bind::all(&cw.route_wts),
+                        Bind::all(&self.work.zero),
+                        Bind::all(&self.work.zero),
+                        Bind::all(&cw.ffn),
+                    ],
+                    &pc(&[e as u32, k as u32, 0, 0, t as u32, 0, 0, 0]),
+                    [(e as u32).div_ceil(64).max(1), t as u32, 1],
+                )?;
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &shared.gate,
+                    Bind::all(&cw.norm2),
+                    Bind::all(&cw.g),
+                    t,
+                )?;
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &shared.up,
+                    Bind::all(&cw.norm2),
+                    Bind::all(&cw.u),
+                    t,
+                )?;
+                silu_mul_flat(dev, rec, &cw.g, &cw.u, &cw.act, t * shared_w)?;
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &shared.down,
+                    Bind::all(&cw.act),
+                    Bind::all(&cw.sh),
+                    t,
+                )?;
+                self.add_n(dev, rec, e * t, &cw.ffn, &cw.sh, &cw.mixed)?;
+                self.add_n(dev, rec, e * t, &cw.residual, &cw.mixed, x_out)?;
+                self.record_tail_chunk(dev, rec, il, x_out, t, cw, want_logits, readback)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs a prompt chunk of at most [`CHUNK`] tokens. The device-MLA path records the whole chunk (all layers plus the
+    /// final logits copy) in one command buffer and keeps query/latent facts on the device; the host-attention fallback
+    /// reads the projections back after the initial submission, runs the exact CPU core per layer, and records each
+    /// layer's FFN/next projections in its own submission.
     fn prefill_chunk(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, VkError> {
         let hp = self.model.hp.clone();
         let e = hp.n_embd;
@@ -1920,61 +2471,24 @@ impl<'a> Deepseek2Vk<'a> {
         let qdim = hp.n_head * (hp.nope + hp.rope);
         let kvdim = hp.kv_lora + hp.rope;
         let attdim = hp.n_head * hp.v_dim;
-        // Initial submission: embedding copy and layer 0's batched projections.
-        let mut rec = self.vk.record()?;
-        let res = (|| -> Result<(), VkError> {
-            let dev = Dev {
-                vk: &self.vk,
-                pipes: &self.pipes,
-            };
-            self.vk.barrier(&mut rec);
-            self.vk.copy_range(
-                &mut rec,
-                Bind::all(self.host_io.x.buffer()),
-                Bind::all(&cw.x),
-                (4 * e * t) as u64,
-            );
-            self.vk.barrier(&mut rec);
-            self.record_projections_batch(&dev, &mut rec, 0, &cw.x, t, cw)?;
-            Ok(())
-        })();
-        let sub = res.and_then(|()| self.submit(&mut rec));
-        self.submit_failed(rec, sub)?;
-        let mut use_x = true;
-        for il in 0..self.layers.len() {
-            let x_in: &Buffer = if use_x { &cw.x } else { &cw.next };
-            let x_out: &Buffer = if use_x { &cw.next } else { &cw.x };
-            let weights = self
-                .host_attn
-                .as_ref()
-                .ok_or_else(|| err("host attention weights missing"))?;
-            let mut qs = Vec::with_capacity(t);
-            let mut kvs = Vec::with_capacity(t);
+        let use_dev = self.device_mla.is_some();
+        if use_dev {
+            let mut table = Vec::with_capacity(t * hp.rope / 2 * 2);
             for i in 0..t {
-                let qraw = self
-                    .host_io
-                    .rd
-                    .read(self.host_io.q_off + i * qdim * 4, qdim * 4)?;
-                let kvraw = self
-                    .host_io
-                    .rd
-                    .read(self.host_io.kv_off + i * kvdim * 4, kvdim * 4)?;
-                qs.push(bytes_f32(&qraw));
-                kvs.push(bytes_f32(&kvraw));
+                for (c, s) in rope_pair_cos_sin(hp.rope, (pos + i) as u32, &self.rope_scaling, None)
+                {
+                    table.extend_from_slice(&[c, s]);
+                }
             }
-            let att_all = attend_chunk_local(
-                &mut self.state,
-                &weights[il],
-                &mut self.attn_scratch,
-                &hp,
-                self.attn_scale,
-                &self.rope_scaling,
-                il,
-                pos as u32,
-                &mut qs,
-                &mut kvs,
-            )?;
-            self.host_io.att.write(0, &f32s(&att_all))?;
+            let ml = self
+                .device_mla
+                .as_mut()
+                .ok_or_else(|| err("device MLA state missing"))?;
+            ml.rope_host.write(0, &f32s(&table))?;
+        }
+        if use_dev {
+            // Single command buffer for the whole chunk: copy input/rope table, layer 0 projections, then per layer
+            // device MLA attention + FFN + next layer's projections (head/logits copy on the last layer).
             let mut rec = self.vk.record()?;
             let res = (|| -> Result<(), VkError> {
                 let dev = Dev {
@@ -1984,233 +2498,139 @@ impl<'a> Deepseek2Vk<'a> {
                 self.vk.barrier(&mut rec);
                 self.vk.copy_range(
                     &mut rec,
-                    Bind::all(self.host_io.att.buffer()),
-                    Bind::all(&cw.att),
-                    (4 * attdim * t) as u64,
+                    Bind::all(self.host_io.x.buffer()),
+                    Bind::all(&cw.x),
+                    (4 * e * t) as u64,
+                );
+                let ml = self
+                    .device_mla
+                    .as_ref()
+                    .ok_or_else(|| err("device MLA state missing"))?;
+                self.vk.barrier(&mut rec);
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::all(ml.rope_host.buffer()),
+                    Bind::all(&ml.rope_dev),
+                    (4 * t * hp.rope) as u64,
                 );
                 self.vk.barrier(&mut rec);
-                let layer = &self.layers[il];
-                matvec_rows(
-                    &dev,
-                    &self.scratch,
-                    &mut rec,
-                    &layer.wo,
-                    Bind::all(&cw.att),
-                    Bind::all(&cw.mixed),
-                    t,
-                )?;
-                self.add_n(&dev, &mut rec, e * t, x_in, &cw.mixed, &cw.residual)?;
-                rmsnorm(
-                    &self.vk,
-                    &mut rec,
-                    &dev.pipes.rmsnorm,
-                    &cw.residual,
-                    &layer.ffn_norm,
-                    &cw.norm2,
-                    e,
-                    t,
-                    hp.eps,
-                )?;
-                match &layer.ffn {
-                    FfnW::Dense(dw) => {
-                        matvec_rows(
-                            &dev,
-                            &self.scratch,
-                            &mut rec,
-                            &dw.gate,
-                            Bind::all(&cw.norm2),
-                            Bind::all(&cw.g),
-                            t,
-                        )?;
-                        matvec_rows(
-                            &dev,
-                            &self.scratch,
-                            &mut rec,
-                            &dw.up,
-                            Bind::all(&cw.norm2),
-                            Bind::all(&cw.u),
-                            t,
-                        )?;
-                        silu_mul_flat(&dev, &mut rec, &cw.g, &cw.u, &cw.act, t * hp.n_ff)?;
-                        matvec_rows(
-                            &dev,
-                            &self.scratch,
-                            &mut rec,
-                            &dw.down,
-                            Bind::all(&cw.act),
-                            Bind::all(&cw.ffn),
-                            t,
-                        )?;
-                        self.add_n(&dev, &mut rec, e * t, &cw.residual, &cw.ffn, x_out)?;
-                        self.record_tail_chunk(&dev, &mut rec, il, x_out, t, cw, want_logits)?;
-                    }
-                    FfnW::Moe {
-                        router,
-                        experts,
-                        shared,
-                    } => {
-                        matvec_rows(
-                            &dev,
-                            &self.scratch,
-                            &mut rec,
-                            router,
-                            Bind::all(&cw.norm2),
-                            Bind::all(&cw.router_logits),
-                            t,
-                        )?;
-                        let route = dev
-                            .pipes
-                            .route_ds2
-                            .as_ref()
-                            .ok_or_else(|| err("route_ds2 pipeline missing"))?;
-                        let sigmoid = u32::from(matches!(hp.gating, Gating::Sigmoid));
-                        d(
-                            &self.vk,
-                            &mut rec,
-                            route,
-                            &[
-                                Bind::all(&cw.router_logits),
-                                Bind::all(&layer.select_bias),
-                                Bind::all(&cw.route_probs),
-                                Bind::all(&cw.route_scores),
-                                Bind::all(&cw.route_ids),
-                                Bind::all(&cw.route_wts),
-                            ],
-                            &pc(&[
-                                hp.n_expert as u32,
-                                hp.n_expert_used as u32,
-                                sigmoid,
-                                hp.n_expert_groups as u32,
-                                hp.n_group_used as u32,
-                                u32::from(hp.expert_weights_norm),
-                                hp.expert_weights_scale.to_bits(),
-                                0,
-                            ]),
-                            [t as u32, 1, 1],
-                        )?;
-                        let k = hp.n_expert_used;
-                        let ff = hp.n_ff_exp;
-                        let shared_w = ff * hp.n_expert_shared;
-                        let first = experts
-                            .first()
-                            .ok_or_else(|| err("MoE layer without experts"))?;
-                        let eid = self
-                            .expert_ids
-                            .as_ref()
-                            .ok_or_else(|| err("device expert address table missing"))?;
-                        let base = il * hp.n_expert * 3;
-                        let mut qn = None;
-                        self.expert_ids_rows_mv(
-                            &dev,
-                            &mut rec,
-                            &first.gate,
-                            base,
-                            false,
-                            &cw.norm2,
-                            e,
-                            t,
-                            &cw.route_ids,
-                            &eid.table,
-                            Bind::all(&cw.g),
-                            t,
-                            k,
-                            &mut qn,
-                        )?;
-                        self.expert_ids_rows_mv(
-                            &dev,
-                            &mut rec,
-                            &first.up,
-                            base + 1,
-                            false,
-                            &cw.norm2,
-                            e,
-                            t,
-                            &cw.route_ids,
-                            &eid.table,
-                            Bind::all(&cw.u),
-                            t,
-                            k,
-                            &mut qn,
-                        )?;
-                        silu_mul_flat(&dev, &mut rec, &cw.g, &cw.u, &cw.act, t * k * ff)?;
-                        let mut qd = None;
-                        self.expert_ids_rows_mv(
-                            &dev,
-                            &mut rec,
-                            &first.down,
-                            base + 2,
-                            true,
-                            &cw.act,
-                            ff,
-                            t * k,
-                            &cw.route_ids,
-                            &eid.table,
-                            Bind::all(&cw.down_all),
-                            t,
-                            k,
-                            &mut qd,
-                        )?;
-                        let combine = dev
-                            .pipes
-                            .moe_combine_t
-                            .as_ref()
-                            .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
-                        d(
-                            &self.vk,
-                            &mut rec,
-                            combine,
-                            &[
-                                Bind::all(&self.work.zero),
-                                Bind::all(&cw.down_all),
-                                Bind::all(&cw.route_wts),
-                                Bind::all(&self.work.zero),
-                                Bind::all(&self.work.zero),
-                                Bind::all(&cw.ffn),
-                            ],
-                            &pc(&[e as u32, k as u32, 0, 0, t as u32, 0, 0, 0]),
-                            [(e as u32).div_ceil(64).max(1), t as u32, 1],
-                        )?;
-                        matvec_rows(
-                            &dev,
-                            &self.scratch,
-                            &mut rec,
-                            &shared.gate,
-                            Bind::all(&cw.norm2),
-                            Bind::all(&cw.g),
-                            t,
-                        )?;
-                        matvec_rows(
-                            &dev,
-                            &self.scratch,
-                            &mut rec,
-                            &shared.up,
-                            Bind::all(&cw.norm2),
-                            Bind::all(&cw.u),
-                            t,
-                        )?;
-                        silu_mul_flat(&dev, &mut rec, &cw.g, &cw.u, &cw.act, t * shared_w)?;
-                        matvec_rows(
-                            &dev,
-                            &self.scratch,
-                            &mut rec,
-                            &shared.down,
-                            Bind::all(&cw.act),
-                            Bind::all(&cw.sh),
-                            t,
-                        )?;
-                        self.add_n(&dev, &mut rec, e * t, &cw.ffn, &cw.sh, &cw.mixed)?;
-                        self.add_n(&dev, &mut rec, e * t, &cw.residual, &cw.mixed, x_out)?;
-                        self.record_tail_chunk(&dev, &mut rec, il, x_out, t, cw, want_logits)?;
-                    }
+                self.record_projections_batch(&dev, &mut rec, 0, &cw.x, t, cw, false)?;
+                let mut use_x = true;
+                for il in 0..self.layers.len() {
+                    let x_in: &Buffer = if use_x { &cw.x } else { &cw.next };
+                    let x_out: &Buffer = if use_x { &cw.next } else { &cw.x };
+                    self.record_mla_attention(&dev, &mut rec, il, t, pos, cw)?;
+                    self.record_ffn_chunk(
+                        &dev,
+                        &mut rec,
+                        il,
+                        x_in,
+                        x_out,
+                        t,
+                        cw,
+                        want_logits,
+                        false,
+                    )?;
+                    use_x = !use_x;
                 }
                 Ok(())
             })();
             let sub = res.and_then(|()| self.submit(&mut rec));
             self.submit_failed(rec, sub)?;
-            use_x = !use_x;
+        } else {
+            // Initial submission: embedding copy and layer 0's batched projections.
+            let mut rec = self.vk.record()?;
+            let res = (|| -> Result<(), VkError> {
+                let dev = Dev {
+                    vk: &self.vk,
+                    pipes: &self.pipes,
+                };
+                self.vk.barrier(&mut rec);
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::all(self.host_io.x.buffer()),
+                    Bind::all(&cw.x),
+                    (4 * e * t) as u64,
+                );
+                self.vk.barrier(&mut rec);
+                self.record_projections_batch(&dev, &mut rec, 0, &cw.x, t, cw, true)?;
+                Ok(())
+            })();
+            let sub = res.and_then(|()| self.submit(&mut rec));
+            self.submit_failed(rec, sub)?;
+            let mut use_x = true;
+            for il in 0..self.layers.len() {
+                let x_in: &Buffer = if use_x { &cw.x } else { &cw.next };
+                let x_out: &Buffer = if use_x { &cw.next } else { &cw.x };
+                let weights = self
+                    .host_attn
+                    .as_ref()
+                    .ok_or_else(|| err("host attention weights missing"))?;
+                let mut qs = Vec::with_capacity(t);
+                let mut kvs = Vec::with_capacity(t);
+                for i in 0..t {
+                    let qraw = self
+                        .host_io
+                        .rd
+                        .read(self.host_io.q_off + i * qdim * 4, qdim * 4)?;
+                    let kvraw = self
+                        .host_io
+                        .rd
+                        .read(self.host_io.kv_off + i * kvdim * 4, kvdim * 4)?;
+                    qs.push(bytes_f32(&qraw));
+                    kvs.push(bytes_f32(&kvraw));
+                }
+                let att_all = attend_chunk_local(
+                    &mut self.state,
+                    &weights[il],
+                    &mut self.attn_scratch,
+                    &hp,
+                    self.attn_scale,
+                    &self.rope_scaling,
+                    il,
+                    pos as u32,
+                    &mut qs,
+                    &mut kvs,
+                )?;
+                self.host_io.att.write(0, &f32s(&att_all))?;
+                let mut rec = self.vk.record()?;
+                let res = (|| -> Result<(), VkError> {
+                    let dev = Dev {
+                        vk: &self.vk,
+                        pipes: &self.pipes,
+                    };
+                    self.vk.barrier(&mut rec);
+                    self.vk.copy_range(
+                        &mut rec,
+                        Bind::all(self.host_io.att.buffer()),
+                        Bind::all(&cw.att),
+                        (4 * attdim * t) as u64,
+                    );
+                    self.vk.barrier(&mut rec);
+                    self.record_ffn_chunk(
+                        &dev,
+                        &mut rec,
+                        il,
+                        x_in,
+                        x_out,
+                        t,
+                        cw,
+                        want_logits,
+                        true,
+                    )?;
+                    Ok(())
+                })();
+                let sub = res.and_then(|()| self.submit(&mut rec));
+                self.submit_failed(rec, sub)?;
+                use_x = !use_x;
+            }
         }
         self.pos += t;
-        self.state.pos = self.pos as u32;
+        if use_dev {
+            self.dev_cache_pos = self.pos;
+        } else {
+            self.state.pos = self.pos as u32;
+        }
         if want_logits {
             self.read_rd(self.host_io.log_off, hp.n_vocab)
         } else {
@@ -2242,6 +2662,73 @@ impl<'a> Deepseek2Vk<'a> {
     fn submit_failed(&self, rec: Recorder, res: Result<(), VkError>) -> Result<(), VkError> {
         self.vk.free_recorder(rec);
         res
+    }
+
+    /// Ensures the device latent caches hold the host state's first `pos` rows before a device prefill (uploads when a
+    /// host-loss step or a restored state left them behind).
+    fn ensure_device_cache(&mut self) -> Result<(), VkError> {
+        if self.device_mla.is_none() || self.dev_cache_pos == self.pos {
+            return Ok(());
+        }
+        let pos = self.pos;
+        let w = self
+            .device_mla
+            .as_ref()
+            .ok_or_else(|| err("device MLA state missing"))?
+            .w;
+        for il in 0..self.layers.len() {
+            let LayerState::Attn(cache) = self
+                .state
+                .layers
+                .get(il)
+                .ok_or_else(|| err("host state layer missing"))?
+            else {
+                return Err(err("host state layer is not an attention cache"));
+            };
+            let kbuf = cache.k.as_f32();
+            if kbuf.len() < pos * w {
+                return Err(err(format!(
+                    "host latent cache has {} values, need {} for position {pos}",
+                    kbuf.len(),
+                    pos * w
+                )));
+            }
+            let bytes = f32s(&kbuf[..pos * w]);
+            let cache_buf = &self
+                .device_mla
+                .as_ref()
+                .ok_or_else(|| err("device MLA state missing"))?
+                .caches[il];
+            self.vk.upload(cache_buf, &bytes)?;
+        }
+        self.dev_cache_pos = pos;
+        Ok(())
+    }
+
+    /// Copies the device latent caches' `pos` written rows back into the host `SeqState` after a device prefill.
+    fn sync_host_from_device(&mut self) -> Result<(), VkError> {
+        let Some(ml) = self.device_mla.as_ref() else {
+            return Ok(());
+        };
+        if self.dev_cache_pos != self.pos {
+            return Err(err(
+                "device latent cache and position disagree after prefill",
+            ));
+        }
+        let pos = self.pos;
+        let bytes = (4 * pos * ml.w) as u64;
+        let parts: Vec<(&Buffer, u64)> = ml.caches.iter().map(|b| (b, bytes)).collect();
+        let all = self.vk.download_many(&parts)?;
+        self.state = self.model.new_state();
+        for (il, raw) in all.into_iter().enumerate() {
+            let LayerState::Attn(cache) = &mut self.state.layers[il] else {
+                return Err(err("host state layer is not an attention cache"));
+            };
+            cache.k = KvStore::F32(bytes_f32(&raw));
+        }
+        self.state.pos = pos as u32;
+        self.dev_cache_pos = pos;
+        Ok(())
     }
 
     /// One decode token in as few submissions as the host MLA core and router allow: one for the layer's projections,
@@ -2287,6 +2774,9 @@ impl<'a> Deepseek2Vk<'a> {
             sub?;
             self.pos += 1;
             self.state.pos = self.pos as u32;
+            if self.device_mla.is_some() {
+                self.dev_cache_pos = self.dev_cache_pos.min(self.pos.saturating_sub(1));
+            }
             return if want_logits {
                 self.read_rd(self.host_io.log_off, hp.n_vocab)
             } else {
@@ -2633,6 +3123,9 @@ impl<'a> Deepseek2Vk<'a> {
 
         self.pos += 1;
         self.state.pos = self.pos as u32;
+        if self.device_mla.is_some() {
+            self.dev_cache_pos = self.dev_cache_pos.min(self.pos.saturating_sub(1));
+        }
         if want_logits {
             self.read_rd(self.host_io.log_off, hp.n_vocab)
         } else {
@@ -2656,6 +3149,10 @@ impl<'a> Deepseek2Vk<'a> {
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
         if self.chunk_prefill && tokens.len() > 1 {
+            let use_dev = self.device_mla.is_some();
+            if use_dev {
+                self.ensure_device_cache()?;
+            }
             let mut last: Vec<f32> = Vec::new();
             let total = tokens.len();
             let mut start = 0usize;
@@ -2663,6 +3160,9 @@ impl<'a> Deepseek2Vk<'a> {
                 let end = (start + CHUNK).min(total);
                 last = self.prefill_chunk(&tokens[start..end], end == total)?;
                 start = end;
+            }
+            if use_dev {
+                self.sync_host_from_device()?;
             }
             return Ok(last);
         }
@@ -2694,6 +3194,7 @@ impl<'a> Deepseek2Vk<'a> {
         }
         self.state = st.clone();
         self.pos = st.pos as usize;
+        self.dev_cache_pos = 0;
         Ok(())
     }
 
@@ -2855,6 +3356,7 @@ mod tests {
                 "v2-wide",
                 testkit::Deepseek2Opts {
                     wide_mla: true,
+                    mla_f32: true,
                     ..testkit::Deepseek2Opts::default()
                 },
             ),
@@ -2862,6 +3364,7 @@ mod tests {
                 "v3-wide",
                 testkit::Deepseek2Opts {
                     wide_mla: true,
+                    mla_f32: true,
                     v3: true,
                     ..testkit::Deepseek2Opts::default()
                 },
@@ -2906,6 +3409,62 @@ mod tests {
                 worst(&got_long, &want_long)
             );
         }
+    }
+
+    #[test]
+    fn synthetic_deepseek2_device_mla_f32_matches_cpu() {
+        let bytes = model_bytes(&testkit::Deepseek2Opts {
+            wide_mla: true,
+            mla_f32: true,
+            ..testkit::Deepseek2Opts::default()
+        });
+        let set = set_of(&bytes);
+        let model = Deepseek2::load(&set).unwrap();
+        // 144 tokens crosses a full device chunk, so multi-chunk cache positions and host sync are covered.
+        let long: Vec<u32> = [7u32, 19, 3, 42, 11, 5].repeat(24);
+        let mut st = model.new_state();
+        let want = model.forward_batch(&mut st, &long).unwrap();
+        let mut dev = Deepseek2Vk::open(&set, 256).unwrap();
+        assert!(dev.device_mla.is_some(), "device MLA not enabled");
+        let got = dev.prefill(&long).unwrap();
+        assert_eq!(argmax(&got), argmax(&want));
+        let err = worst(&got, &want);
+        assert!(err < 2e-4, "device MLA f32 prefill error {err:e}");
+        eprintln!("deepseek2 device MLA f32 prefill worst rel {err:e}");
+        let slot = dev.slot_bytes(&long, &got).unwrap();
+        let mut b = Deepseek2Vk::open(&set, 256).unwrap();
+        let (ids, logits) = b.load_slot(&slot).unwrap();
+        assert_eq!(ids, long);
+        assert_eq!(logits, got);
+        let want_next = model.forward(&mut st, 13).unwrap();
+        let got_next = dev.step(13).unwrap();
+        assert_eq!(argmax(&got_next), argmax(&want_next));
+        assert!(worst(&got_next, &want_next) < 2e-4);
+        let next = b.step(13).unwrap();
+        assert_eq!(argmax(&next), argmax(&want_next));
+        assert!(worst(&next, &want_next) < 2e-4);
+    }
+
+    #[test]
+    fn synthetic_deepseek2_device_mla_q8_weights_top1_matches_cpu() {
+        let bytes = model_bytes(&testkit::Deepseek2Opts {
+            wide_mla: true,
+            ..testkit::Deepseek2Opts::default()
+        });
+        let set = set_of(&bytes);
+        let model = Deepseek2::load(&set).unwrap();
+        let long: Vec<u32> = [7u32, 19, 3, 42, 11, 5].repeat(4);
+        let mut st = model.new_state();
+        let want = model.forward_batch(&mut st, &long).unwrap();
+        let mut dev = Deepseek2Vk::open(&set, 64).unwrap();
+        assert!(dev.device_mla.is_some());
+        let got = dev.prefill(&long).unwrap();
+        let err = worst(&got, &want);
+        assert_eq!(argmax(&got), argmax(&want));
+        // The CPU one-row Q8_0 matvec quantises its activation while the device MLA kernels multiply dequantised f32
+        // weights by f32 activations (documented tolerance difference on random Q8_0 k_b/v_b fixtures).
+        assert!(err < 1.5e-1, "device MLA Q8_0 prefill error {err:e}");
+        eprintln!("deepseek2 device MLA Q8_0 prefill worst rel {err:e}");
     }
 
     #[test]
