@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use strata_engine::deepseek2::{AttnProjections, Deepseek2, Deepseek2Hparams, Gating};
 use strata_engine::model::{LayerState, SeqState};
 use strata_engine::moe::ExpertSet;
-use strata_engine::ops::{dot, rms_norm_weighted, softmax};
+use strata_engine::ops::{axpy, axpy4, dot, rms_norm_weighted, softmax};
 use strata_engine::rope::{RopeScaling, rope_text_interleaved_scaling};
 use strata_engine::slotfile::Slot;
 use strata_gguf::{Dims, GgmlType, GgufSet};
@@ -21,6 +21,10 @@ use crate::qwen35::{
 };
 use crate::weights::{PreparedKind, WKind, prep_rows};
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
+
+/// Prompt chunk rows of the batched prefill path (below 32 so the shared matvec kernels stay on their exact single-row
+/// arithmetic instead of the cooperative prompt GEMMs).
+const CHUNK: usize = 16;
 
 #[derive(Clone, Copy)]
 enum DsRole {
@@ -268,6 +272,7 @@ impl HostIo {
         k: usize,
         attdim: usize,
         vocab: usize,
+        chunk: usize,
     ) -> Result<Self, VkError> {
         let mut off = 0usize;
         let mut take = |n: usize| -> usize {
@@ -275,16 +280,16 @@ impl HostIo {
             off += (n.max(1) * 4).next_multiple_of(16);
             at
         };
-        let q_off = take(qdim);
-        let kv_off = take(kvdim);
-        let iq_off = take(iq);
-        let ik_off = take(ik);
-        let iw_off = take(iw);
-        let router_off = take(ne);
+        let q_off = take(qdim * chunk);
+        let kv_off = take(kvdim * chunk);
+        let iq_off = take(iq * chunk);
+        let ik_off = take(ik * chunk);
+        let iw_off = take(iw * chunk);
+        let router_off = take(ne * chunk);
         let log_off = take(vocab);
         Ok(Self {
-            x: vk.host_buffer_mapped(4 * e as u64)?,
-            att: vk.host_buffer_mapped(4 * attdim as u64)?,
+            x: vk.host_buffer_mapped((4 * e * chunk) as u64)?,
+            att: vk.host_buffer_mapped((4 * attdim * chunk) as u64)?,
             wts: vk.host_buffer_mapped(4 * k as u64)?,
             rd: vk.host_readback_mapped(off as u64)?,
             q_off,
@@ -310,11 +315,19 @@ impl HostKeyB<'_> {
             Self::Split(set) => set.get(h).matvec_seq(x, out),
             Self::Legacy(w) => {
                 out.fill(0.0);
-                for (c, &xc) in x.iter().enumerate().take(nope) {
+                let mut c = 0usize;
+                while c + 4 <= nope {
+                    let r0 = &w[(h * nope + c) * kl..][..kl];
+                    let r1 = &w[(h * nope + c + 1) * kl..][..kl];
+                    let r2 = &w[(h * nope + c + 2) * kl..][..kl];
+                    let r3 = &w[(h * nope + c + 3) * kl..][..kl];
+                    axpy4(out, [r0, r1, r2, r3], [x[c], x[c + 1], x[c + 2], x[c + 3]]);
+                    c += 4;
+                }
+                while c < nope {
                     let row = &w[(h * nope + c) * kl..][..kl];
-                    for (o, &r) in out.iter_mut().zip(row) {
-                        *o += xc * r;
-                    }
+                    axpy(out, row, x[c]);
+                    c += 1;
                 }
             }
         }
@@ -404,6 +417,79 @@ fn load_host_attn<'a>(
     }
 }
 
+/// Device buffers of the batched prefill chunks (up to `CHUNK` token rows).
+struct ChunkWork {
+    x: Buffer,
+    next: Buffer,
+    norm: Buffer,
+    a: Buffer,
+    an: Buffer,
+    q: Buffer,
+    kv: Buffer,
+    att: Buffer,
+    mixed: Buffer,
+    residual: Buffer,
+    norm2: Buffer,
+    g: Buffer,
+    u: Buffer,
+    act: Buffer,
+    ffn: Buffer,
+    sh: Buffer,
+    down_all: Buffer,
+    router_logits: Buffer,
+    route_probs: Buffer,
+    route_scores: Buffer,
+    route_ids: Buffer,
+    route_wts: Buffer,
+}
+
+impl ChunkWork {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the chunk buffers are sized from the model's dimensions in one place"
+    )]
+    fn new(
+        vk: &Vulkan,
+        e: usize,
+        q_lora: usize,
+        qdim: usize,
+        kvdim: usize,
+        attdim: usize,
+        max_ff: usize,
+        ff_exp: usize,
+        ne: usize,
+        k: usize,
+    ) -> Result<Self, VkError> {
+        let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer(4 * n.max(1) as u64) };
+        let rows = |n: usize| n.max(1) * CHUNK;
+        let wide = (CHUNK * max_ff).max(k * ff_exp);
+        Ok(Self {
+            x: b(rows(e))?,
+            next: b(rows(e))?,
+            norm: b(rows(e))?,
+            a: b(rows(q_lora.max(e)))?,
+            an: b(rows(q_lora.max(1)))?,
+            q: b(rows(qdim))?,
+            kv: b(rows(kvdim))?,
+            att: b(rows(attdim))?,
+            mixed: b(rows(e))?,
+            residual: b(rows(e))?,
+            norm2: b(rows(e))?,
+            g: b(wide)?,
+            u: b(wide)?,
+            act: b(wide)?,
+            ffn: b(rows(e))?,
+            sh: b(rows(e))?,
+            down_all: b(rows(k * e))?,
+            router_logits: b(rows(ne))?,
+            route_probs: b(rows(ne))?,
+            route_scores: b(rows(ne))?,
+            route_ids: b(rows(k))?,
+            route_wts: b(rows(k))?,
+        })
+    }
+}
+
 /// A `deepseek2` model on one native Vulkan device (queue item 10; exact host attention/routing split).
 pub struct Deepseek2Vk<'a> {
     model: Deepseek2<'a>,
@@ -422,9 +508,12 @@ pub struct Deepseek2Vk<'a> {
     /// for every expert's gate/up matvec across the layer.
     scratch2: ActScratch,
     expert_ids: Option<ExpertIds>,
+    chunk_prefill: bool,
+    chunk_work: Option<ChunkWork>,
     output_norm: Buffer,
     output: Mat,
     host_io: HostIo,
+    head_in: Buffer,
     head_normed: Buffer,
     head_scratch: ActScratch,
     logits: Buffer,
@@ -479,9 +568,29 @@ fn attend_local(
     let kbuf: &[f32] = kbuf_cow.as_ref();
     let need = kl.saturating_mul(n);
     attn_scratch.vt.resize(need, 0.0);
-    for (p, row) in kbuf.chunks_exact(w).take(n).enumerate() {
-        for (d, &v) in row.iter().enumerate().take(kl) {
-            attn_scratch.vt[d * n + p] = v;
+    // Tile the latent transpose so each key-row segment is read contiguously and each transposed row is written in
+    // a contiguous position block; the previous p-outer loop wrote one cache line per element.
+    const PT: usize = 8;
+    const DT: usize = 64;
+    if n > 0 {
+        let vt = &mut attn_scratch.vt[..need];
+        let mut db = 0usize;
+        while db < kl {
+            let de = (db + DT).min(kl);
+            let mut pb = 0usize;
+            while pb < n {
+                let pe = (pb + PT).min(n);
+                let mut d = db;
+                while d < de {
+                    let out = &mut vt[d * n + pb..d * n + pe];
+                    for (pi, p) in (pb..pe).enumerate() {
+                        out[pi] = kbuf[p * w + d];
+                    }
+                    d += 1;
+                }
+                pb += PT;
+            }
+            db += DT;
         }
     }
     attn_scratch.scores.resize(nh * n, 0.0);
@@ -491,6 +600,7 @@ fn attend_local(
         vt,
         scores,
         lat,
+        ..
     } = attn_scratch;
     let qa = &qa[..qa_len];
     let vt = &vt[..need];
@@ -561,7 +671,7 @@ impl<'a> Deepseek2Vk<'a> {
             .max(attdim)
             .max(ix_qdim)
             .max(ix_dim);
-        let scratch = ActScratch::new(&vk, max_cols, 1)?;
+        let scratch = ActScratch::new(&vk, max_cols, CHUNK)?;
         let scratch2 = ActScratch::new(&vk, max_cols, 1)?;
         let work = Work::new(
             &vk, e, hp.q_lora, qdim, kvdim, attdim, ff, ne, k, ix_qdim, ix_dim, ix_heads,
@@ -773,7 +883,9 @@ impl<'a> Deepseek2Vk<'a> {
             k,
             attdim,
             hp.n_vocab,
+            CHUNK,
         )?;
+        let head_in = zero(&vk, 4 * e as u64)?;
         let head_normed = zero(&vk, 4 * e as u64)?;
         let head_scratch = ActScratch::new(&vk, e, 1)?;
         let logits = zero(&vk, 4 * hp.n_vocab as u64)?;
@@ -788,6 +900,27 @@ impl<'a> Deepseek2Vk<'a> {
                 v.push(w);
             }
             Some(v)
+        } else {
+            None
+        };
+        let chunk_prefill = hp.indexer.is_none()
+            && !layers.is_empty()
+            && layers
+                .iter()
+                .all(|l| matches!(l.ffn, FfnW::Dense(_)) || l.device_routing);
+        let chunk_work = if chunk_prefill {
+            Some(ChunkWork::new(
+                &vk,
+                e,
+                hp.q_lora,
+                qdim,
+                kvdim,
+                attdim,
+                ff,
+                hp.n_ff_exp,
+                ne,
+                k,
+            )?)
         } else {
             None
         };
@@ -806,9 +939,12 @@ impl<'a> Deepseek2Vk<'a> {
             scratch,
             scratch2,
             expert_ids,
+            chunk_prefill,
+            chunk_work,
             output_norm,
             output,
             host_io,
+            head_in,
             head_normed,
             head_scratch,
             logits,
@@ -848,10 +984,10 @@ impl<'a> Deepseek2Vk<'a> {
         self.model.hp.n_expert
     }
 
-    /// Tokens one batched prefill piece takes (sequential token loop for now).
+    /// Tokens one batched prefill piece takes.
     #[must_use]
     pub fn chunk_rows(&self) -> usize {
-        1
+        if self.chunk_prefill { CHUNK } else { 1 }
     }
 
     /// KV bytes the sequence holds at its current position (f32 host latent rows, including any indexer key).
@@ -950,14 +1086,25 @@ impl<'a> Deepseek2Vk<'a> {
         b: &Buffer,
         out: &Buffer,
     ) -> Result<(), VkError> {
-        let e = self.model.hp.n_embd;
+        self.add_n(dev, rec, self.model.hp.n_embd, a, b, out)
+    }
+
+    fn add_n(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        n: usize,
+        a: &Buffer,
+        b: &Buffer,
+        out: &Buffer,
+    ) -> Result<(), VkError> {
         d(
             dev.vk,
             rec,
             &dev.pipes.add,
             &[Bind::all(a), Bind::all(b), Bind::all(out)],
-            &pc(&[e as u32]),
-            [(e as u32).div_ceil(64).max(1), 1, 1],
+            &pc(&[n as u32]),
+            [(n as u32).div_ceil(64).max(1), 1, 1],
         )
     }
 
@@ -1175,10 +1322,10 @@ impl<'a> Deepseek2Vk<'a> {
         mat: &Mat,
         base_index: usize,
         per_slot: bool,
-        x: &Buffer,
+        x: Bind<'_>,
         cols: usize,
         rows: usize,
-        ids: &Buffer,
+        ids: Bind<'_>,
         table: &Buffer,
         y: Bind<'_>,
         qfmt: &mut Option<u8>,
@@ -1186,7 +1333,7 @@ impl<'a> Deepseek2Vk<'a> {
         let f = act_fmt_code(mat)
             .ok_or_else(|| err("device-id expert matrix has no quantised activation"))?;
         if *qfmt != Some(f) {
-            quantize_act_for(dev, &self.scratch, rec, Bind::all(x), cols, rows, f)?;
+            quantize_act_for(dev, &self.scratch, rec, x, cols, rows, f)?;
             *qfmt = Some(f);
         }
         let k = self.model.hp.n_expert_used as u32;
@@ -1203,7 +1350,7 @@ impl<'a> Deepseek2Vk<'a> {
                     rec,
                     pipe,
                     &[
-                        Bind::all(ids),
+                        ids,
                         Bind::all(table),
                         Bind::all(&self.scratch.q),
                         Bind::all(&self.scratch.d),
@@ -1230,7 +1377,7 @@ impl<'a> Deepseek2Vk<'a> {
                     rec,
                     pipe,
                     &[
-                        Bind::all(ids),
+                        ids,
                         Bind::all(table),
                         Bind::all(&self.scratch.q),
                         Bind::all(&self.scratch.d),
@@ -1238,6 +1385,99 @@ impl<'a> Deepseek2Vk<'a> {
                         Bind::all(&dev.pipes.kvt),
                     ],
                     &pc(&[mat.rows as u32, mat.cols as u32, kind, base_index as u32]),
+                    grid,
+                )
+            }
+            WKind::F32 => Err(err("F32 expert matrix has no device-id kernel")),
+        }
+    }
+
+    /// Dispatches one row-batched device-id indexed expert matrix for a prompt chunk: `y[g * rows + r]` for
+    /// `g = token * k + slot`, reading the expert id from `ids[g]` and the activation blocks of token `g / k`
+    /// (`per_slot = 0`) or row g (`per_slot = 1`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, matrix, base index, activation, ids, address table and output are all in scope"
+    )]
+    fn expert_ids_rows_mv(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        mat: &Mat,
+        base_index: usize,
+        per_slot: bool,
+        x: &Buffer,
+        cols: usize,
+        rows: usize,
+        ids: &Buffer,
+        table: &Buffer,
+        y: Bind<'_>,
+        t: usize,
+        k: usize,
+        qfmt: &mut Option<u8>,
+    ) -> Result<(), VkError> {
+        let f = act_fmt_code(mat)
+            .ok_or_else(|| err("device-id expert matrix has no quantised activation"))?;
+        if *qfmt != Some(f) {
+            quantize_act_for(dev, &self.scratch, rec, Bind::all(x), cols, rows, f)?;
+            *qfmt = Some(f);
+        }
+        let gy = (t * k) as u32;
+        let grid = [(mat.rows as u32).div_ceil(8).max(1), gy, 1];
+        match mat.kind {
+            WKind::Q8_0 => {
+                let pipe = dev
+                    .pipes
+                    .q8_ids_rows
+                    .as_ref()
+                    .ok_or_else(|| err("matvec_q8_0_rows_ids pipeline missing"))?;
+                d(
+                    dev.vk,
+                    rec,
+                    pipe,
+                    &[
+                        Bind::all(ids),
+                        Bind::all(table),
+                        Bind::all(&self.scratch.q),
+                        Bind::all(&self.scratch.d),
+                        y,
+                    ],
+                    &pc(&[
+                        mat.rows as u32,
+                        (mat.cols / 32) as u32,
+                        base_index as u32,
+                        u32::from(per_slot),
+                        k as u32,
+                    ]),
+                    grid,
+                )
+            }
+            WKind::Quant(kind) => {
+                let pipe = dev
+                    .pipes
+                    .kquant_ids_rows
+                    .as_ref()
+                    .ok_or_else(|| err("kquant_matvec_rows_ids pipeline missing"))?;
+                let kind = kind | if per_slot { 0x100 } else { 0 };
+                d(
+                    dev.vk,
+                    rec,
+                    pipe,
+                    &[
+                        Bind::all(ids),
+                        Bind::all(table),
+                        Bind::all(&self.scratch.q),
+                        Bind::all(&self.scratch.d),
+                        y,
+                        Bind::all(&dev.pipes.kvt),
+                    ],
+                    &pc(&[
+                        mat.rows as u32,
+                        mat.cols as u32,
+                        kind,
+                        base_index as u32,
+                        k as u32,
+                    ]),
                     grid,
                 )
             }
@@ -1311,10 +1551,10 @@ impl<'a> Deepseek2Vk<'a> {
             &first.gate,
             base,
             false,
-            &self.work.norm2,
+            Bind::all(&self.work.norm2),
             e,
             1,
-            &self.work.route_ids,
+            Bind::all(&self.work.route_ids),
             &eid.table,
             Bind::all(&self.work.g),
             &mut qn,
@@ -1325,10 +1565,10 @@ impl<'a> Deepseek2Vk<'a> {
             &first.up,
             base + 1,
             false,
-            &self.work.norm2,
+            Bind::all(&self.work.norm2),
             e,
             1,
-            &self.work.route_ids,
+            Bind::all(&self.work.route_ids),
             &eid.table,
             Bind::all(&self.work.u),
             &mut qn,
@@ -1341,10 +1581,10 @@ impl<'a> Deepseek2Vk<'a> {
             &first.down,
             base + 2,
             true,
-            &self.work.act,
+            Bind::all(&self.work.act),
             ff,
             k,
-            &self.work.route_ids,
+            Bind::all(&self.work.route_ids),
             &eid.table,
             Bind::all(&self.work.down_all),
             &mut qd,
@@ -1410,6 +1650,455 @@ impl<'a> Deepseek2Vk<'a> {
         self.add(dev, rec, &self.work.ffn, &self.work.sh, &self.work.mixed)?;
         self.add(dev, rec, &self.work.residual, &self.work.mixed, x_out)?;
         self.record_tail(dev, rec, il, x_out, want_logits)
+    }
+
+    /// Records the batched projections (query, latent key/value) of layer `il` for `t` token rows and copies them to the
+    /// mapped readback region.
+    fn record_projections_batch(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        il: usize,
+        x_in: &Buffer,
+        t: usize,
+        cw: &ChunkWork,
+    ) -> Result<(), VkError> {
+        let hp = &self.model.hp;
+        let e = hp.n_embd;
+        let layer = &self.layers[il];
+        rmsnorm(
+            dev.vk,
+            rec,
+            &dev.pipes.rmsnorm,
+            x_in,
+            &layer.attn_norm,
+            &cw.norm,
+            e,
+            t,
+            hp.eps,
+        )?;
+        match &layer.query {
+            QueryW::Plain(wq) => matvec_rows(
+                dev,
+                &self.scratch,
+                rec,
+                wq,
+                Bind::all(&cw.norm),
+                Bind::all(&cw.q),
+                t,
+            )?,
+            QueryW::Lora { a, norm, b } => {
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    a,
+                    Bind::all(&cw.norm),
+                    Bind::all(&cw.a),
+                    t,
+                )?;
+                rmsnorm(
+                    dev.vk,
+                    rec,
+                    &dev.pipes.rmsnorm,
+                    &cw.a,
+                    norm,
+                    &cw.an,
+                    hp.q_lora,
+                    t,
+                    hp.eps,
+                )?;
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    b,
+                    Bind::all(&cw.an),
+                    Bind::all(&cw.q),
+                    t,
+                )?;
+            }
+        }
+        matvec_rows(
+            dev,
+            &self.scratch,
+            rec,
+            &layer.wkv_a,
+            Bind::all(&cw.norm),
+            Bind::all(&cw.kv),
+            t,
+        )?;
+        let io = &self.host_io;
+        let rd = io.rd.buffer();
+        dev.vk.barrier(rec);
+        let qdim = hp.n_head * (hp.nope + hp.rope);
+        let n = (4 * qdim * t) as u64;
+        dev.vk.copy_range(
+            rec,
+            Bind::all(&cw.q),
+            Bind::range(rd, io.q_off as u64, n),
+            n,
+        );
+        let kvdim = hp.kv_lora + hp.rope;
+        let n = (4 * kvdim * t) as u64;
+        dev.vk.copy_range(
+            rec,
+            Bind::all(&cw.kv),
+            Bind::range(rd, io.kv_off as u64, n),
+            n,
+        );
+        Ok(())
+    }
+
+    /// Records the next layer's batched projections (or the head on the last row) after a chunk tail.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, layer, residual buffer, chunk rows/scratch and logits flag are all in scope"
+    )]
+    fn record_tail_chunk(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        il: usize,
+        x_out: &Buffer,
+        t: usize,
+        cw: &ChunkWork,
+        want_logits: bool,
+    ) -> Result<(), VkError> {
+        if il + 1 < self.layers.len() {
+            dev.vk.barrier(rec);
+            self.record_projections_batch(dev, rec, il + 1, x_out, t, cw)?;
+        } else if want_logits {
+            let e = self.model.hp.n_embd;
+            let off = ((t - 1) * e * 4) as u64;
+            let n = (4 * e) as u64;
+            dev.vk.barrier(rec);
+            dev.vk
+                .copy_range(rec, Bind::range(x_out, off, n), Bind::all(&self.head_in), n);
+            dev.vk.barrier(rec);
+            self.record_head(dev, rec, &self.head_in)?;
+        }
+        Ok(())
+    }
+
+    /// Runs a prompt chunk of at most [`CHUNK`] tokens: batched device projections, the sequential CPU-exact attention
+    /// core over the host readback, then one submission per layer with batched `wo`/dense/shared FFN and the
+    /// device-routed experts per token (or the head on the last row when `want_logits`).
+    fn prefill_chunk(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, VkError> {
+        let hp = self.model.hp.clone();
+        let e = hp.n_embd;
+        let t = tokens.len();
+        let pos = self.pos;
+        let mut emb = Vec::with_capacity(t * e);
+        for &token in tokens {
+            let row = self
+                .model
+                .embed(token)
+                .map_err(|es| err(format!("embed: {es}")))?;
+            emb.extend_from_slice(&row);
+        }
+        self.host_io.x.write(0, &f32s(&emb))?;
+        let cw = self
+            .chunk_work
+            .as_ref()
+            .ok_or_else(|| err("chunk buffers missing"))?;
+        let qdim = hp.n_head * (hp.nope + hp.rope);
+        let kvdim = hp.kv_lora + hp.rope;
+        let attdim = hp.n_head * hp.v_dim;
+        // Initial submission: embedding copy and layer 0's batched projections.
+        let mut rec = self.vk.record()?;
+        let res = (|| -> Result<(), VkError> {
+            let dev = Dev {
+                vk: &self.vk,
+                pipes: &self.pipes,
+            };
+            self.vk.barrier(&mut rec);
+            self.vk.copy_range(
+                &mut rec,
+                Bind::all(self.host_io.x.buffer()),
+                Bind::all(&cw.x),
+                (4 * e * t) as u64,
+            );
+            self.vk.barrier(&mut rec);
+            self.record_projections_batch(&dev, &mut rec, 0, &cw.x, t, cw)?;
+            Ok(())
+        })();
+        let sub = res.and_then(|()| self.submit(&mut rec));
+        self.submit_failed(rec, sub)?;
+        let mut use_x = true;
+        for il in 0..self.layers.len() {
+            let x_in: &Buffer = if use_x { &cw.x } else { &cw.next };
+            let x_out: &Buffer = if use_x { &cw.next } else { &cw.x };
+            let weights = self
+                .host_attn
+                .as_ref()
+                .ok_or_else(|| err("host attention weights missing"))?;
+            let mut att_all = Vec::with_capacity(t * attdim);
+            for i in 0..t {
+                let qraw = self
+                    .host_io
+                    .rd
+                    .read(self.host_io.q_off + i * qdim * 4, qdim * 4)?;
+                let kvraw = self
+                    .host_io
+                    .rd
+                    .read(self.host_io.kv_off + i * kvdim * 4, kvdim * 4)?;
+                let att = attend_local(
+                    &mut self.state,
+                    &weights[il],
+                    &mut self.attn_scratch,
+                    &hp,
+                    self.attn_scale,
+                    &self.rope_scaling,
+                    il,
+                    (pos + i) as u32,
+                    bytes_f32(&qraw),
+                    bytes_f32(&kvraw),
+                )?;
+                att_all.extend_from_slice(&att);
+            }
+            self.host_io.att.write(0, &f32s(&att_all))?;
+            let mut rec = self.vk.record()?;
+            let res = (|| -> Result<(), VkError> {
+                let dev = Dev {
+                    vk: &self.vk,
+                    pipes: &self.pipes,
+                };
+                self.vk.barrier(&mut rec);
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::all(self.host_io.att.buffer()),
+                    Bind::all(&cw.att),
+                    (4 * attdim * t) as u64,
+                );
+                self.vk.barrier(&mut rec);
+                let layer = &self.layers[il];
+                matvec_rows(
+                    &dev,
+                    &self.scratch,
+                    &mut rec,
+                    &layer.wo,
+                    Bind::all(&cw.att),
+                    Bind::all(&cw.mixed),
+                    t,
+                )?;
+                self.add_n(&dev, &mut rec, e * t, x_in, &cw.mixed, &cw.residual)?;
+                rmsnorm(
+                    &self.vk,
+                    &mut rec,
+                    &dev.pipes.rmsnorm,
+                    &cw.residual,
+                    &layer.ffn_norm,
+                    &cw.norm2,
+                    e,
+                    t,
+                    hp.eps,
+                )?;
+                match &layer.ffn {
+                    FfnW::Dense(dw) => {
+                        matvec_rows(
+                            &dev,
+                            &self.scratch,
+                            &mut rec,
+                            &dw.gate,
+                            Bind::all(&cw.norm2),
+                            Bind::all(&cw.g),
+                            t,
+                        )?;
+                        matvec_rows(
+                            &dev,
+                            &self.scratch,
+                            &mut rec,
+                            &dw.up,
+                            Bind::all(&cw.norm2),
+                            Bind::all(&cw.u),
+                            t,
+                        )?;
+                        silu_mul_flat(&dev, &mut rec, &cw.g, &cw.u, &cw.act, t * hp.n_ff)?;
+                        matvec_rows(
+                            &dev,
+                            &self.scratch,
+                            &mut rec,
+                            &dw.down,
+                            Bind::all(&cw.act),
+                            Bind::all(&cw.ffn),
+                            t,
+                        )?;
+                        self.add_n(&dev, &mut rec, e * t, &cw.residual, &cw.ffn, x_out)?;
+                        self.record_tail_chunk(&dev, &mut rec, il, x_out, t, cw, want_logits)?;
+                    }
+                    FfnW::Moe {
+                        router,
+                        experts,
+                        shared,
+                    } => {
+                        matvec_rows(
+                            &dev,
+                            &self.scratch,
+                            &mut rec,
+                            router,
+                            Bind::all(&cw.norm2),
+                            Bind::all(&cw.router_logits),
+                            t,
+                        )?;
+                        let route = dev
+                            .pipes
+                            .route_ds2
+                            .as_ref()
+                            .ok_or_else(|| err("route_ds2 pipeline missing"))?;
+                        let sigmoid = u32::from(matches!(hp.gating, Gating::Sigmoid));
+                        d(
+                            &self.vk,
+                            &mut rec,
+                            route,
+                            &[
+                                Bind::all(&cw.router_logits),
+                                Bind::all(&layer.select_bias),
+                                Bind::all(&cw.route_probs),
+                                Bind::all(&cw.route_scores),
+                                Bind::all(&cw.route_ids),
+                                Bind::all(&cw.route_wts),
+                            ],
+                            &pc(&[
+                                hp.n_expert as u32,
+                                hp.n_expert_used as u32,
+                                sigmoid,
+                                hp.n_expert_groups as u32,
+                                hp.n_group_used as u32,
+                                u32::from(hp.expert_weights_norm),
+                                hp.expert_weights_scale.to_bits(),
+                                0,
+                            ]),
+                            [t as u32, 1, 1],
+                        )?;
+                        let k = hp.n_expert_used;
+                        let ff = hp.n_ff_exp;
+                        let shared_w = ff * hp.n_expert_shared;
+                        let first = experts
+                            .first()
+                            .ok_or_else(|| err("MoE layer without experts"))?;
+                        let eid = self
+                            .expert_ids
+                            .as_ref()
+                            .ok_or_else(|| err("device expert address table missing"))?;
+                        let base = il * hp.n_expert * 3;
+                        let mut qn = None;
+                        self.expert_ids_rows_mv(
+                            &dev,
+                            &mut rec,
+                            &first.gate,
+                            base,
+                            false,
+                            &cw.norm2,
+                            e,
+                            t,
+                            &cw.route_ids,
+                            &eid.table,
+                            Bind::all(&cw.g),
+                            t,
+                            k,
+                            &mut qn,
+                        )?;
+                        self.expert_ids_rows_mv(
+                            &dev,
+                            &mut rec,
+                            &first.up,
+                            base + 1,
+                            false,
+                            &cw.norm2,
+                            e,
+                            t,
+                            &cw.route_ids,
+                            &eid.table,
+                            Bind::all(&cw.u),
+                            t,
+                            k,
+                            &mut qn,
+                        )?;
+                        silu_mul_flat(&dev, &mut rec, &cw.g, &cw.u, &cw.act, t * k * ff)?;
+                        let mut qd = None;
+                        self.expert_ids_rows_mv(
+                            &dev,
+                            &mut rec,
+                            &first.down,
+                            base + 2,
+                            true,
+                            &cw.act,
+                            ff,
+                            t * k,
+                            &cw.route_ids,
+                            &eid.table,
+                            Bind::all(&cw.down_all),
+                            t,
+                            k,
+                            &mut qd,
+                        )?;
+                        let combine = dev
+                            .pipes
+                            .moe_combine_t
+                            .as_ref()
+                            .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+                        d(
+                            &self.vk,
+                            &mut rec,
+                            combine,
+                            &[
+                                Bind::all(&self.work.zero),
+                                Bind::all(&cw.down_all),
+                                Bind::all(&cw.route_wts),
+                                Bind::all(&self.work.zero),
+                                Bind::all(&self.work.zero),
+                                Bind::all(&cw.ffn),
+                            ],
+                            &pc(&[e as u32, k as u32, 0, 0, t as u32, 0, 0, 0]),
+                            [(e as u32).div_ceil(64).max(1), t as u32, 1],
+                        )?;
+                        matvec_rows(
+                            &dev,
+                            &self.scratch,
+                            &mut rec,
+                            &shared.gate,
+                            Bind::all(&cw.norm2),
+                            Bind::all(&cw.g),
+                            t,
+                        )?;
+                        matvec_rows(
+                            &dev,
+                            &self.scratch,
+                            &mut rec,
+                            &shared.up,
+                            Bind::all(&cw.norm2),
+                            Bind::all(&cw.u),
+                            t,
+                        )?;
+                        silu_mul_flat(&dev, &mut rec, &cw.g, &cw.u, &cw.act, t * shared_w)?;
+                        matvec_rows(
+                            &dev,
+                            &self.scratch,
+                            &mut rec,
+                            &shared.down,
+                            Bind::all(&cw.act),
+                            Bind::all(&cw.sh),
+                            t,
+                        )?;
+                        self.add_n(&dev, &mut rec, e * t, &cw.ffn, &cw.sh, &cw.mixed)?;
+                        self.add_n(&dev, &mut rec, e * t, &cw.residual, &cw.mixed, x_out)?;
+                        self.record_tail_chunk(&dev, &mut rec, il, x_out, t, cw, want_logits)?;
+                    }
+                }
+                Ok(())
+            })();
+            let sub = res.and_then(|()| self.submit(&mut rec));
+            self.submit_failed(rec, sub)?;
+            use_x = !use_x;
+        }
+        self.pos += t;
+        self.state.pos = self.pos as u32;
+        if want_logits {
+            self.read_rd(self.host_io.log_off, hp.n_vocab)
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     /// Records, at the end of the current command buffer, the next layer's projections (or the head after the last
@@ -1849,6 +2538,17 @@ impl<'a> Deepseek2Vk<'a> {
     /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
+        if self.chunk_prefill && tokens.len() > 1 {
+            let mut last: Vec<f32> = Vec::new();
+            let total = tokens.len();
+            let mut start = 0usize;
+            while start < total {
+                let end = (start + CHUNK).min(total);
+                last = self.prefill_chunk(&tokens[start..end], end == total)?;
+                start = end;
+            }
+            return Ok(last);
+        }
         let mut last: Vec<f32> = Vec::new();
         for (i, &token) in tokens.iter().enumerate() {
             last = self.run_token(token, i + 1 == tokens.len())?;
@@ -2061,6 +2761,26 @@ mod tests {
             }
             assert!(worst_rel < 2e-4, "{name} device routed worst {worst_rel:e}");
             eprintln!("deepseek2 {name} device-routed decode worst rel {worst_rel:e}");
+            dev.reset().unwrap();
+            assert_eq!(dev.chunk_rows(), CHUNK);
+            let long: Vec<u32> = [7u32, 19, 3, 42, 11, 5].repeat(4);
+            let mut st = model.new_state();
+            let want_long = model.forward_batch(&mut st, &long).unwrap();
+            let got_long = dev.prefill(&long).unwrap();
+            assert_eq!(
+                argmax(&got_long),
+                argmax(&want_long),
+                "{name} chunk prefill"
+            );
+            assert!(
+                worst(&got_long, &want_long) < 2e-4,
+                "{name} chunk prefill error {}",
+                worst(&got_long, &want_long)
+            );
+            eprintln!(
+                "deepseek2 {name} chunked prefill (24 tokens) worst rel {:.3e}",
+                worst(&got_long, &want_long)
+            );
         }
     }
 

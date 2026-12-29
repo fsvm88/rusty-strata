@@ -1,6 +1,7 @@
 //! Hand-run real-file checks of the Vulkan attention/MoE engines against the CPU engine:
 //! `STRATA_REAL_QWEN3MOE=... STRATA_REAL_QWEN2MOE=... cargo test -p strata-vulkan --release --test moe_real -- --ignored --nocapture --test-threads=1`
-//! Optional `STRATA_REAL_SPEED=1` runs a calibrated ~10 s decode workload three times after the parity check;
+//! Optional `STRATA_REAL_PREFILL_SPEED=1` runs `STRATA_REAL_PREFILL_TOKENS` (default 512) prompt tokens three times
+//! from a reset engine after the parity check. Optional `STRATA_REAL_SPEED=1` runs a calibrated ~10 s decode workload three times after the parity check;
 //! `STRATA_REAL_RESET=1` resets the engine before each of the three runs (the same low-context workload each time),
 //! and `STRATA_REAL_STEPS=N` fixes the tokens per run instead of calibrating.
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -76,6 +77,31 @@ fn speed<V: FnMut(Option<u32>)>(name: &str, mut step: V, vocab: usize) {
     }
 }
 
+fn prefill_speed<V: FnMut(Option<&[u32]>)>(name: &str, mut run: V, vocab: usize, max_ctx: usize) {
+    if std::env::var_os("STRATA_REAL_PREFILL_SPEED").is_none() {
+        return;
+    }
+    let n: usize = std::env::var("STRATA_REAL_PREFILL_TOKENS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(512)
+        .min(max_ctx.max(1));
+    let tokens: Vec<u32> = (0..n)
+        .map(|i| ((i * 17 + 5) % vocab.max(1)) as u32)
+        .collect();
+    for r in 0..3 {
+        run(None);
+        let t = std::time::Instant::now();
+        run(Some(&tokens));
+        let dt = t.elapsed().as_secs_f64();
+        eprintln!(
+            "{name} prefill run {r}: {n} tokens in {dt:.3} s = {:.2} ms/token, {:.2} tok/s",
+            dt * 1000.0 / n.max(1) as f64,
+            n as f64 / dt
+        );
+    }
+}
+
 macro_rules! real_test {
     ($test_name:ident, $env:literal, $label:literal, $cpu_ty:path, $vk_ty:path) => {
         #[test]
@@ -130,6 +156,17 @@ macro_rules! real_test {
                     None => vk.reset().expect("vk reset"),
                 },
                 vocab,
+            );
+            prefill_speed(
+                $label,
+                |cmd| match cmd {
+                    Some(tokens) => {
+                        let _ = vk.prefill(tokens).expect("vk prefill");
+                    }
+                    None => vk.reset().expect("vk reset"),
+                },
+                vocab,
+                max_ctx,
             );
         }
     };

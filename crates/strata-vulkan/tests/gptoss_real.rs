@@ -109,3 +109,27 @@ fn gptoss_real_decode_speed() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs STRATA_REAL_GPTOSS and the card"]
+fn gptoss_real_prefill_speed() {
+    let path = std::env::var("STRATA_REAL_GPTOSS").expect("STRATA_REAL_GPTOSS");
+    let set = GgufSet::open(Path::new(&path)).expect("open real file");
+    let n: usize = std::env::var("STRATA_REAL_GPTOSS_PREFILL_TOKENS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024);
+    let mut vk = GptOssVk::open(&set, n + 16).expect("vulkan open");
+    let tokens: Vec<u32> = (0..n).map(|i| ((i * 17 + 5) % 1000) as u32).collect();
+    for r in 0..3 {
+        vk.reset().expect("reset");
+        let t = std::time::Instant::now();
+        let _ = vk.prefill(&tokens).expect("prefill");
+        let dt = t.elapsed().as_secs_f64();
+        eprintln!(
+            "gpt-oss prefill run {r}: {n} tokens in {dt:.3} s = {:.2} ms/token, {:.2} tok/s",
+            dt * 1000.0 / n.max(1) as f64,
+            n as f64 / dt
+        );
+    }
+}

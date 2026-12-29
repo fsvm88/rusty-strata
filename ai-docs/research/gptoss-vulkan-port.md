@@ -172,3 +172,23 @@ Evidence:
   skipped), 1,117 device passed (8 skipped), 760/780 requirements**.
 - Remaining open: prefill kernel coalescing/speed, the remaining gap to HIP's ~77-124 tok/s, per-token host recording
   and device MLA/routing for DeepSeek2.
+
+
+## Coalesced MXFP4 chunk expert prefill (2026-12-29)
+
+`expert_mxfp4.comp` (the chunk-prefill MXFP4 kernel, used by `mx_mv` grouped by expert) had the same uncoalesced
+one-thread-per-row layout as the old decode kernel. It now uses one 256-thread workgroup for four rows of an item
+(64 lanes per row), spreading the row's blocks over the lanes and adding the exact per-block terms in block order in lane
+0 (bit-identical to the old serial sum), with `mx_mv` dispatching `[ceil(rows / 4), n_rows]`. Combined with the earlier
+decode fast path, this accelerates prompt chunks while keeping the exact arithmetic.
+
+Evidence:
+- `cargo test -p strata-vulkan --lib gptoss`: **7 passed** (MXFP4/F32 decode and chunk prefill parity unchanged).
+- Real `gpt-oss-20b-MXFP4.gguf`: 5-token prefill parity unchanged (**rel 2.820e-2**, top-1 `13`, 4 greedy tokens
+  equal), 63.4 ms vs CPU 290.2 ms; `gptoss_real_prefill_speed` 512 tokens x3: **1.966 / 1.542 / 1.540 s = 3.84 / 3.01
+  / 3.01 ms/token = 260.4 / 332.0 / 332.5 tok/s**, from 2.343 / 1.812 / 1.674 s = 4.58 / 3.54 / 3.27 ms/token =
+  218.5 / 282.5 / 305.8 tok/s (~15-20% faster per run). A ~10 s workload, 2048 tokens x3: **7.806 / 7.426 / 7.324 s =
+  3.81 / 3.63 / 3.58 ms/token = 262.4 / 275.8 / 279.6 tok/s**.
+- `tests/gptoss_real.rs` gained `gptoss_real_prefill_speed` (`STRATA_REAL_GPTOSS_PREFILL_TOKENS`, default 1024).
+- Remaining prefill gap: HIP fast mode's device attention + device routing + grouped 256-row chunks reaches ~1000 tok/s
+  with tolerance arithmetic; this exact split still routes on the host per chunk. Full `scripts/ci.sh` pending.

@@ -238,7 +238,7 @@ fn mx_mv(
             items,
         ],
         &pc(&[m.rows as u32, m.nb as u32, m.slot_words as u32, 1]),
-        [((m.rows as u32).div_ceil(64)).max(1), n_rows as u32, 1],
+        [(m.rows as u32).div_ceil(4).max(1), n_rows as u32, 1],
     )
 }
 

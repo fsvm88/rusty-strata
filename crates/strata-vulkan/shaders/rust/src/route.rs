@@ -417,6 +417,7 @@ pub struct RouteDs2Pc {
 #[spirv(compute(threads(256)))]
 pub fn route_ds2(
     #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(workgroup_id)] wg: UVec3,
     #[spirv(push_constant)] pc: &RouteDs2Pc,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] logits: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] bias: &[f32],
@@ -436,12 +437,15 @@ pub fn route_ds2(
     if n == 0 || n > 512 || k == 0 || k > n {
         return;
     }
+    let tok = wg.x as usize;
+    let lbase = tok * n;
+    let kbase = tok * k;
     let groups = pc.groups as usize;
     if pc.sigmoid != 0u32 {
         let mut i = t as usize;
         while i < n {
-            let v = logits[i];
-            probs[i] = 1.0 / (1.0 + (-v).exp());
+            let v = logits[lbase + i];
+            probs[lbase + i] = 1.0 / (1.0 + (-v).exp());
             i += 256;
         }
         barrier_wg();
@@ -449,7 +453,7 @@ pub fn route_ds2(
         let mut mx = -3.0e38f32;
         let mut i = t as usize;
         while i < n {
-            mx = mx.max(logits[i]);
+            mx = mx.max(logits[lbase + i]);
             i += 256;
         }
         red[t as usize] = mx;
@@ -471,11 +475,11 @@ pub fn route_ds2(
         let mut i = t as usize;
         while i < n {
             let e = if i < whole {
-                exp_ggml(logits[i] - m)
+                exp_ggml(logits[lbase + i] - m)
             } else {
-                (logits[i] - m).exp()
+                (logits[lbase + i] - m).exp()
             };
-            probs[i] = e;
+            probs[lbase + i] = e;
             part += e as f64;
             i += 256;
         }
@@ -496,14 +500,14 @@ pub fn route_ds2(
         let scale = red[0];
         let mut i = t as usize;
         while i < n {
-            probs[i] *= scale;
+            probs[lbase + i] *= scale;
             i += 256;
         }
         barrier_wg();
     }
     let mut i = t as usize;
     while i < n {
-        scores[i] = probs[i] + bias[i];
+        scores[lbase + i] = probs[lbase + i] + bias[i];
         i += 256;
     }
     barrier_wg();
@@ -519,7 +523,7 @@ pub fn route_ds2(
             let mut found2 = false;
             let mut j = lo;
             while j < hi {
-                let v = scores[j];
+                let v = scores[lbase + j];
                 if !found1 || v > v1 {
                     if found1 {
                         v2 = v1;
@@ -589,7 +593,7 @@ pub fn route_ds2(
                     s += 1;
                 }
                 if !kept {
-                    scores[i] = f32::NEG_INFINITY;
+                    scores[lbase + i] = f32::NEG_INFINITY;
                 }
                 i += 256;
             }
@@ -614,7 +618,7 @@ pub fn route_ds2(
         if !taken {
             let mut i = t as usize;
             while i < n {
-                let v = scores[i];
+                let v = scores[lbase + i];
                 if v > bv || (v == bv && (i as u32) < bi) {
                     bv = v;
                     bi = i as u32;
@@ -654,7 +658,7 @@ pub fn route_ds2(
         let mut sum = 0.0f32;
         let mut s = 0usize;
         while s < k {
-            sum += probs[sel[s] as usize];
+            sum += probs[lbase + sel[s] as usize];
             s += 1;
         }
         let d = if sum > 6.103_515_6e-5 {
@@ -665,15 +669,15 @@ pub fn route_ds2(
         let scale = f32::from_bits(pc.scale);
         let mut s = 0usize;
         while s < k {
-            let mut w = probs[sel[s] as usize];
+            let mut w = probs[lbase + sel[s] as usize];
             if pc.norm != 0u32 {
                 w /= d;
             }
             if scale != 0.0 && scale != 1.0 {
                 w *= scale;
             }
-            ids[s] = sel[s];
-            wts[s] = w;
+            ids[kbase + s] = sel[s];
+            wts[kbase + s] = w;
             s += 1;
         }
     }

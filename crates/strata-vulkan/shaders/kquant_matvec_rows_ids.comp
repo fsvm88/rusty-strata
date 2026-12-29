@@ -1,0 +1,94 @@
+// Row-batched device-id indexed k-quant matvec for prompt chunks (Q4_K/Q5_K/Q6_K/IQ4_XS): workgroup y selects the
+// (token, slot) pair `g = token * k + slot`, reads the expert id `ids[g]` and the matrix address from the address table
+// (`addr[base + id * 3]`), reads token `g / k`'s activation blocks (per_slot = 0) or row g's blocks (per_slot = 1) and
+// writes `y[g * rows + row]`. Same item arithmetic and reduction as `kquant_matvec_ids`. Grid
+// [ceil(rows / 8), tokens * k, 1]; bindings: ids, addresses, qa, da, y, kvt; push { rows, cols, kind | flags, base, k }.
+
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer W { uint w[]; };
+layout(push_constant) uniform Pc { uint rows; uint cols; uint kind; uint base; uint k; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufIds { uint ids[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufAddr { uvec2 addr[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufQa { uint qa[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufDa { float da[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufY { float y[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufKv { uint kvt[]; };
+
+shared float red[256];
+
+#include "kquant_items.glsl"
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint lane = t & 31u;
+    const uint row_local = t >> 5u;
+    const uint row = gl_WorkGroupID.x * 8u + row_local;
+    const uint g = gl_WorkGroupID.y;
+    const uint kind = pc.kind & 0xFFu;
+    const bool per_slot = (pc.kind & 0x100u) != 0u;
+    const uint kk = max(pc.k, 1u);
+    const uint token = per_slot ? g : g / kk;
+    const uint id = ids[g];
+    W wbuf = W(addr[pc.base + id * 3u]);
+    const uint abase = (per_slot ? g : token) * (pc.cols >> 8u);
+    float acc = 0.0;
+    const bool in_row = row < pc.rows;
+    if (kind == 0u) {
+        const uint blocks = pc.cols >> 8u;
+        const uint base = row * blocks * 144u;
+        const uint items = blocks * 8u;
+        if (in_row) {
+            for (uint it = lane; it < items; it += 32u) {
+                const uint b = it >> 3u;
+                acc += q4_k_item(wbuf, base + b * 144u, abase + b, it - b * 8u);
+            }
+        }
+    } else if (kind == 1u) {
+        const uint blocks = pc.cols >> 8u;
+        const uint base = row * blocks * 176u;
+        const uint items = blocks * 8u;
+        if (in_row) {
+            for (uint it = lane; it < items; it += 32u) {
+                const uint b = it >> 3u;
+                acc += q5_k_item(wbuf, base + b * 176u, abase + b, it - b * 8u);
+            }
+        }
+    } else if (kind == 2u) {
+        const uint blocks = pc.cols >> 8u;
+        const uint base = row * blocks * 210u;
+        const uint items = blocks * 16u;
+        if (in_row) {
+            for (uint it = lane; it < items; it += 32u) {
+                const uint b = it >> 4u;
+                acc += q6_k_item(wbuf, base + b * 210u, abase + b, it - b * 16u);
+            }
+        }
+    } else if (kind == 3u) {
+        const uint blocks = pc.cols >> 8u;
+        const uint base = row * blocks * 136u;
+        const uint items = blocks * 8u;
+        if (in_row) {
+            for (uint it = lane; it < items; it += 32u) {
+                const uint b = it >> 3u;
+                acc += iq4_xs_item(wbuf, base + b * 136u, abase + b, it - b * 8u);
+            }
+        }
+    }
+    red[t] = acc;
+    barrier();
+    for (uint h = 16u; h > 0u; h >>= 1u) {
+        if (lane < h) {
+            red[t] = red[t] + red[t + h];
+        }
+        barrier();
+    }
+    if (lane == 0u && in_row) {
+        y[g * pc.rows + row] = red[t];
+    }
+}

@@ -255,3 +255,39 @@ Evidence (2026-12-29):
 - Remaining gap: HIP fast mode's device MLA attention over a device latent cache (~127 tok/s on V2-Lite), batched prompt
   chunks and the V3.2 quant kinds/store stay open. Full `scripts/ci.sh` on `03f11839`: **536 s, 2,904 default passed
   (2 slow, 206 skipped), 1,117 device passed (8 skipped), 760/780 requirements**.
+
+
+## Chunked prompt prefill (2026-12-29)
+
+`Deepseek2Vk::prefill` no longer runs one token at a time when the model has no indexer and every MoE layer uses the
+device-routed experts (the real V2/V3 files and the Q8_0 synthetic `wide_mla` fixture): it takes chunks of `CHUNK = 16`
+tokens (`chunk_rows()` returns 16). Per chunk:
+
+- one initial submission copies the embeddings and records batched layer-0 projections (`matvec_rows` rows = t, below the
+  32-row cooperative-GEMM threshold so the exact single-row arithmetic is kept); the query/latent readback regions of
+  `HostIo` are widened to `16` tokens.
+- for each layer, the CPU-exact attention core runs over the 16 readback rows in token order (single-token call per row,
+  same arithmetic as `attend_local`; `deepseek32` keeps its sequential indexer path and any F32/synthetic model keeps the
+  old loop).
+- one submission per layer records batched `wo`/residual/post-attention norm, batched dense FFN or the MoE router, the
+  device route kernel (`route::route_ds2` now uses `workgroup_id.x` as the token index and handles `t` tokens in one
+  launch), the row-batched device-id expert kernels for all `(token, slot)` pairs in three dispatches (new
+  `matvec_q8_0_rows_ids.comp` and `kquant_matvec_rows_ids.comp`, same exact arithmetic as the decode id kernels), the
+  batched shared expert, `moe_combine_t` over `t` tokens, batched adds, and the next layer's batched projections or the
+  head on the last row (`head` copies the last row into `head_in` first).
+- legacy `wk_b` f32 absorption uses the AVX2 `axpy4` helper (same bits) and the latent transpose is cache-tiled; a
+  position-major/`qa_batch` chunk attention rewrite was tried and measured no faster (reverted).
+
+Evidence (2026-12-29):
+- `cargo test -p strata-vulkan --lib deepseek2`: **6 passed**; `synthetic_deepseek2_device_routed_experts_match_cpu` now
+  also runs a 24-token `prefill` through two chunks (16 + 8) on the `wide_mla` V2/V3 fixtures vs the CPU engine:
+  worst rel **3.885e-7** (V2) and **1.097e-7** (V3), and asserts `chunk_rows() == 16`.
+- Real V2-Lite Q4_K_M, `STRATA_REAL_PREFILL_SPEED=1 STRATA_REAL_PREFILL_TOKENS=512` (three runs, each from `reset()`):
+  **7.420 / 7.552 / 7.144 s = 14.49 / 14.75 / 13.95 ms/token = 69.00 / 67.80 / 71.66 tok/s**, from the
+  token-by-token loop's **11.391 / 11.337 / 11.369 s = 22.25 / 22.14 / 22.21 ms/token = 44.95 / 45.16 / 45.03 tok/s**
+  (~1.53x; the 4-token prefill parity/greedy check stays rel **2.676e-2**, top-1 3883 equal and 4 greedy tokens equal).
+  A 256-token run measured ~80-89 tok/s. HIP's exact token-by-token prefill is 39.9 tok/s and its 16-row chunked
+  prefill 79.6 tok/s (S24-R012), so this is on par with the batched host-attention reference; HIP fast mode's device MLA
+  attention reaches 477-707 tok/s and remains open.
+- `crates/strata-vulkan/tests/moe_real.rs` gained `STRATA_REAL_PREFILL_SPEED=1` and `STRATA_REAL_PREFILL_TOKENS=N`.
+- Full `scripts/ci.sh` pending.
