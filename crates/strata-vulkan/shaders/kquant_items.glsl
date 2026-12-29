@@ -23,27 +23,37 @@ uint nibbles(uint qw, bool high) {
 }
 
 // The 6-bit scale (x) and min (y) of sub-block `sub` (0..7) of a Q4_K/Q5_K block: llama.cpp's get_scale_min_k4.
+// Q4_K/Q5_K blocks (144/176 bytes) are 4-byte aligned, so the 12 scale bytes are read as three aligned words.
 uvec2 k4_scale_min(W wbuf, uint blk, uint sub) {
+    const uint wb = (blk >> 2u) + 1u;
+    const uint w1 = uint(wbuf.w[wb]);
+    const uint w2 = uint(wbuf.w[wb + 1u]);
     if (sub < 4u) {
-        return uvec2(kbyte(wbuf, blk + 4u + sub) & 63u, kbyte(wbuf, blk + 8u + sub) & 63u);
+        const uint sh = 8u * sub;
+        return uvec2((w1 >> sh) & 63u, (w2 >> sh) & 63u);
     }
-    return uvec2(
-        (kbyte(wbuf, blk + 8u + sub) & 15u) | ((kbyte(wbuf, blk + sub) >> 6u) << 4u),
-        (kbyte(wbuf, blk + 8u + sub) >> 4u) | ((kbyte(wbuf, blk + 4u + sub) >> 6u) << 4u));
+    const uint w3 = uint(wbuf.w[wb + 2u]);
+    const uint sh = 8u * (sub - 4u);
+    const uint b8 = (w2 >> sh) & 0xFFu;
+    const uint b0 = (w3 >> sh) & 0xFFu;
+    const uint b4 = (w1 >> sh) & 0xFFu;
+    return uvec2((b0 & 15u) | ((b4 >> 6u) << 4u), (b0 >> 4u) | ((b8 >> 6u) << 4u));
 }
 
 // Q4_K item: block 144 bytes (f16 d at 0, f16 dmin at 2, scales[12] at 4, qs[128] at 16). Item sub = 2j + hi is the low (hi = 0)
 // or high (hi = 1) nibbles of group j (32 values).
 float q4_k_item(W wbuf, uint blk, uint ab, uint sub) {
-    const float d = f16_low(byte_word(wbuf, blk));
-    const float dmin = f16_low(byte_word(wbuf, blk + 2u));
+    const uint wb = blk >> 2u;
+    const uint dh = uint(wbuf.w[wb]);
+    const float d = f16_low(dh);
+    const float dmin = unpackHalf2x16(dh).y;
     const uvec2 dm = k4_scale_min(wbuf, blk, sub);
     const uint j = sub >> 1u;
     const uint hi = sub & 1u;
     int tot = 0;
     int sa = 0;
     for (uint q = 0u; q < 8u; q++) {
-        const uint qw = byte_word(wbuf, blk + 16u + j * 32u + 4u * q);
+        const uint qw = uint(wbuf.w[wb + 4u + j * 8u + q]);
         const uint nib = nibbles(qw, hi == 1u);
         const uint aw = qa[ab * 64u + j * 16u + hi * 8u + q];
         tot += dotPacked4x8EXT(int(nib), int(aw));
@@ -55,16 +65,18 @@ float q4_k_item(W wbuf, uint blk, uint ab, uint sub) {
 // Q5_K item: block 176 bytes (f16 d at 0, f16 dmin at 2, scales[12] at 4, qh[32] at 16, qs[128] at 48). Item sub = 2j + hi; the
 // fifth bit is qh bit 2j + hi of byte l, added as 16.
 float q5_k_item(W wbuf, uint blk, uint ab, uint sub) {
-    const float d = f16_low(byte_word(wbuf, blk));
-    const float dmin = f16_low(byte_word(wbuf, blk + 2u));
+    const uint wb = blk >> 2u;
+    const uint dh = uint(wbuf.w[wb]);
+    const float d = f16_low(dh);
+    const float dmin = unpackHalf2x16(dh).y;
     const uvec2 dm = k4_scale_min(wbuf, blk, sub);
     const uint j = sub >> 1u;
     const uint hi = sub & 1u;
     int tot = 0;
     int sa = 0;
     for (uint q = 0u; q < 8u; q++) {
-        const uint qw = byte_word(wbuf, blk + 48u + j * 32u + 4u * q);
-        const uint qhw = byte_word(wbuf, blk + 16u + 4u * q);
+        const uint qw = uint(wbuf.w[wb + 12u + j * 8u + q]);
+        const uint qhw = uint(wbuf.w[wb + 4u + q]);
         const uint nib = nibbles(qw, hi == 1u);
         const uint au = nib | (((qhw >> (2u * j + hi)) & 0x01010101u) << 4u);
         const uint aw = qa[ab * 64u + j * 16u + hi * 8u + q];
