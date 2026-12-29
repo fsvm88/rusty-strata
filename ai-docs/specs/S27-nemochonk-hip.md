@@ -1,6 +1,6 @@
 # S27 - `nemochonk` on the devices (HIP and Vulkan)
 
-Status: **N0 done** (gate passed, numbers in ADR 0058 "N0 result"; S27-R003 checked on the real file: `trace-counts` took the 40 x 512 trace unchanged); the interim stage **I1** (matvec offload) is built (below); N1-N7 are listed in [ADR 0058](../decisions/0058-nemochonk-on-hip.md) D11 and
+Status: **N0 done** (gate passed, numbers in ADR 0058 "N0 result"; S27-R003 checked on the real file: `trace-counts` took the 40 x 512 trace unchanged); the interim stage **I1** (matvec offload) is built; the server path is **Vulkan-only since 2026-12-29** (queue item 2: the HIP offload is retired, while the HIP crate remains until item 19); N1-N7 are listed in [ADR 0058](../decisions/0058-nemochonk-on-hip.md) D11 and
 have **no requirements written yet**: they are written when each step starts (spec first), not before. Of N1-N7 nothing is built.
 Honesty rule: every figure here is marked measured or estimated; the routing curve is measured on the corpora named, which are small and
 not the user's real traffic.

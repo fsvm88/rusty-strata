@@ -65,7 +65,7 @@ Status column is the spec's own status line. Coverage is what `cargo run -q -p x
 | [S24](specs/S24-hip-new-architectures.md) | HIP device paths for gpt-oss and the DeepSeek architectures (ADR 0025) | built for three (`deepseek4`/`deepseek41` removed on 2026-12-27), each bit-identical to the CPU engine on synthetic files and on a real file: `deepseek2`/`deepseek32`/`gpt-oss` run their matrices (and gpt-oss's head) on the device with the stateful core and routing on the host (real DeepSeek-Coder-V2-Lite 27/27 layers: decode 34.3 vs 15.1 tok/s CPU, prefill 79.6 vs 22.6; real gpt-oss-20b 24/24: decode 45.9 vs 11.3, prefill 78.0 vs 28.3) |
 | [S25](specs/S25-dspark.md) | DSpark drafter for `deepseek4` on the CPU engine (ADR 0027) | **removed on 2026-12-27**: text identical, acceptance up to 90%, but 20-45% slower decode on this disk-bound machine; the measurement is kept |
 | [S26](specs/S26-nemochonk.md) | Mistral 5 Nano (`nemochonk`) on the CPU engine (ADR 0057) | built and checked on the real UD-Q4_K_XL file against llama.cpp: logits on short prompts, the top choice up to 7,193 tokens; no MTP |
-| [S27](specs/S27-nemochonk-hip.md) | `nemochonk` on HIP and Vulkan (ADR 0058) | N0 (routing curve) and I1 (matvec offload with an expert store) built, replies equal to the CPU's on the real file; N1-N7 not built |
+| [S27](specs/S27-nemochonk-hip.md) | `nemochonk` on Vulkan (HIP offload retired; ADR 0058) | N0 (routing curve) and I1 (matvec offload with an expert store) built, replies equal to the CPU's on the real file; Vulkan-only server path since 2026-12-29 (queue item 2); N1-N7 not built |
 
 Helper: [specs/README.md](specs/README.md) is the spec backlog table with the same statuses.
 
