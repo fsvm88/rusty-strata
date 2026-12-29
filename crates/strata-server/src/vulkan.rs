@@ -955,210 +955,21 @@ impl VulkanBackedEngine {
         let qwen35vk = self.arch == Arch::Qwen35Moe
             || (self.arch == Arch::Qwen35 && !strata_engine::hadamard::is_folded(self.set));
         let eng = if self.arch == Arch::Qwen4Exp {
-            let ceiling_bytes = self
-                .options
-                .expert_cache_mib
-                .map(|m| m.saturating_mul(1 << 20));
-            let profile = match &self.options.expert_profile {
-                Some(p) => {
-                    let bytes = std::fs::read(p).map_err(|e| {
-                        Refusal::Failed(format!("device.expert_profile {}: {e}", p.display()))
-                    })?;
-                    Some(Arc::new(
-                        strata_engine::expert_plan::Profile::from_bytes(&bytes).map_err(|e| {
-                            Refusal::Option(format!("device.expert_profile {}: {e}", p.display()))
-                        })?,
-                    ))
-                }
-                None => None,
-            };
-            *lock(&self.profile) = profile.clone();
-            let kv = self.options.kv;
-            // ADR 0056 (transposed from the HIP engine): a governed load sizes the expert cache from the card's
-            // free memory before the load, subtracting the non-expert weights, the KV estimate and the allowance,
-            // instead of opening with a fixed 4 GiB budget that could fail or underfill the profile preload.
-            let budget = if self.options.vram_governor {
-                let reserve = self.governor_reserve.load(Ordering::Relaxed);
-                match strata_vulkan::device_free_bytes() {
-                    Some(free) => {
-                        let fixed = crate::vram_governor::device_non_expert_bytes(self.set)
-                            .saturating_add(crate::vram_governor::GOVERNED_LOAD_ALLOWANCE)
-                            .saturating_add(crate::vram_governor::governed_kv_estimate(
-                                self.set,
-                                self.context,
-                                kv_format(kv),
-                            ));
-                        let (_, expert) = crate::vram_governor::expert_split_bytes(self.set);
-                        let mut budget = crate::vram_governor::initial_expert_budget(
-                            free,
-                            reserve,
-                            fixed,
-                            ceiling_bytes,
-                            expert,
-                        );
-                        if let Some(budget_mib) = self.options.vram_budget_mib {
-                            budget = budget.min((budget_mib << 20).saturating_sub(fixed));
-                        }
-                        tracing::info!(
-                            target: "strata::device",
-                            free_mib = free >> 20,
-                            reserve_mib = reserve >> 20,
-                            fixed_mib = fixed >> 20,
-                            experts_mib = expert >> 20,
-                            budget_mib = budget >> 20,
-                            "governed expert budget"
-                        );
-                        budget
-                    }
-                    None => ceiling_bytes.unwrap_or(4096 << 20),
-                }
-            } else {
-                ceiling_bytes.unwrap_or(4096 << 20)
-            };
-            let segment_bytes = self.options.expert_segment_mib.map(|m| m << 20);
-            let mut eng = Qwen4Vk::open_with_kv_segment(
-                self.set,
-                self.context,
-                budget,
-                profile.as_deref(),
-                kv,
-                segment_bytes,
-            )
-            .map_err(refusal)?;
-            if self.options.vram_governor || self.options.vram_budget_mib.is_some() {
-                let current = eng.expert_cache_capacity_bytes();
-                let total = eng.expert_total_bytes();
-                let ceiling = self.expert_ceiling(total, current);
-                let reserve = self.governor_reserve.load(Ordering::Relaxed);
-                let target = if self.options.vram_governor {
-                    match eng.device_free_bytes() {
-                        Some(free) => match crate::vram_governor::settle(
-                            free,
-                            reserve,
-                            current,
-                            Some(ceiling),
-                            total,
-                            0,
-                        ) {
-                            crate::vram_governor::Settle::Grow(grow) => {
-                                current.saturating_add(grow)
-                            }
-                            crate::vram_governor::Settle::Shrink(short) => {
-                                current.saturating_sub(short)
-                            }
-                            crate::vram_governor::Settle::Hold => current,
-                        },
-                        None => current,
-                    }
-                } else {
-                    current.min(ceiling)
-                };
-                if target != current {
-                    match self.apply_resize(&mut eng, target, reserve, self.options.vram_governor) {
-                        Ok((freed, added)) => tracing::info!(
-                            target: "strata::device",
-                            freed_mib = freed >> 20,
-                            added_mib = added >> 20,
-                            "expert cache settled"
-                        ),
-                        Err(err) => tracing::warn!(
-                            target: "strata::device",
-                            error = %err,
-                            "expert cache settle skipped; serving the load's placement"
-                        ),
-                    }
-                }
-            }
-            if self.mtp.is_some() || strata_engine::mtp::draft_head_report(self.set, None).embedded
-            {
-                let model =
-                    Qwen4Exp::load(self.set).map_err(|e| Refusal::Unsupported(e.to_string()))?;
-                let source = self.mtp.unwrap_or(self.set);
-                strata_engine::mtp::MtpDrafter::load(source, &model)
-                    .map_err(|e| Refusal::Unsupported(e.to_string()))?;
-            }
-            eng.set_cpu_experts_auto(self.options.spec_draft > 0)
-                .map_err(refusal)?;
-            let n_layers = eng.n_layer();
-            let n_expert = eng.n_expert();
-            let slots = eng.expert_slots() as u64;
-            {
-                let mut r = lock(&self.routes);
-                if r.n_layers == 0 {
-                    r.n_layers = n_layers;
-                    r.n_expert = n_expert;
-                    if let Some(save) = &self.options.expert_profile_save {
-                        let path = counts_path(save);
-                        match std::fs::read(&path) {
-                            Ok(bytes) => {
-                                match strata_engine::expert_plan::counts_from_bytes(&bytes) {
-                                    Ok((l, e, counts))
-                                        if l as usize == n_layers && e as usize == n_expert =>
-                                    {
-                                        tracing::info!(target: "strata::engine", path = %path.display(),
-                                        routed = counts.iter().sum::<u64>(), "learned route counts loaded");
-                                        r.lifetime = counts;
-                                    }
-                                    Ok((l, e, _)) => tracing::warn!(target: "strata::engine",
-                                    path = %path.display(), "learned route counts are for {l} x {e} experts, ignored"),
-                                    Err(e) => tracing::warn!(target: "strata::engine",
-                                    path = %path.display(), "learned route counts ignored: {e}"),
-                                }
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(e) => tracing::warn!(target: "strata::engine",
-                                path = %path.display(), "learned route counts not read: {e}"),
-                        }
-                    }
-                }
-                r.slots = slots;
-                let cells = n_layers.saturating_mul(n_expert);
-                if r.counts.len() != cells {
-                    r.counts = vec![0; cells];
-                }
-                if r.lifetime.len() != cells {
-                    r.lifetime = vec![0; cells];
-                }
-            }
-            if let Err(err) = self.preload_new_slots(&mut eng) {
-                tracing::warn!(target: "strata::device", error = %err, "new expert slots not preloaded");
-            }
-            VulkanModel::Qwen4(Box::new(eng))
+            self.build_qwen4()?
         } else if qwen35vk {
-            let eng = Qwen35Vk::open(self.set, self.context).map_err(refusal)?;
-            VulkanModel::Qwen35(Box::new(eng))
+            self.build_qwen35()?
         } else if self.arch == Arch::Qwen3Moe || self.arch == Arch::Qwen3 {
-            let eng = Qwen3Vk::open(self.set, self.context).map_err(refusal)?;
-            VulkanModel::Qwen3(Box::new(eng))
+            self.build_qwen3()?
         } else if self.arch == Arch::Qwen2Moe {
-            let eng = Qwen2Vk::open(self.set, self.context).map_err(refusal)?;
-            VulkanModel::Qwen2(Box::new(eng))
+            self.build_qwen2()?
         } else if self.arch == Arch::Mixtral {
-            let eng = MixtralVk::open(self.set, self.context).map_err(refusal)?;
-            VulkanModel::Mixtral(Box::new(eng))
+            self.build_mixtral()?
         } else if self.arch == Arch::GptOss {
-            let eng = GptOssVk::open(self.set, self.context).map_err(refusal)?;
-            VulkanModel::GptOss(Box::new(eng))
+            self.build_gptoss()?
         } else if matches!(self.arch, Arch::Deepseek2 | Arch::Deepseek32) {
-            let eng = Deepseek2Vk::open(self.set, self.context).map_err(refusal)?;
-            VulkanModel::Deepseek2(Box::new(eng))
+            self.build_deepseek2()?
         } else {
-            let mut eng =
-                VkBonsai::load_kv(self.set, self.context, self.options.kv).map_err(refusal)?;
-            // the MTP draft head of a file that carries one: drafts of up to `STRATA_QWEN35_MTP` tokens (default 3, 0 = off), as the HIP engine.
-            // Unset it is best effort (no head in the file: the model decodes plainly); set explicitly it must load.
-            let explicit = strata_gguf::switch::number::<usize>("STRATA_QWEN35_MTP");
-            let k = crate::spec_support::mtp_depth(explicit, true);
-            if k > 0 {
-                match eng.arm_mtp(self.set, k) {
-                    Ok(()) => {}
-                    Err(e) if explicit.is_none() => {
-                        tracing::info!(target: "strata::load", "the MTP draft head is off: {e}");
-                    }
-                    Err(e) => return Err(refusal(e)),
-                }
-            }
-            VulkanModel::Bonsai(Box::new(eng))
+            self.build_bonsai()?
         };
         Ok(Live {
             eng,
@@ -1166,6 +977,232 @@ impl VulkanBackedEngine {
             failed: false,
             mark_len: std::cell::Cell::new(0),
         })
+    }
+
+    // Each engine constructor lives in its own non-inlined frame: keeping every engine's local value on `build`'s
+    // frame summed ~1 MB and pushed the Qwen35 open path over the 2 MiB test-thread stack.
+    #[inline(never)]
+    fn build_qwen4(&self) -> Result<VulkanModel, Refusal> {
+        let ceiling_bytes = self
+            .options
+            .expert_cache_mib
+            .map(|m| m.saturating_mul(1 << 20));
+        let profile = match &self.options.expert_profile {
+            Some(p) => {
+                let bytes = std::fs::read(p).map_err(|e| {
+                    Refusal::Failed(format!("device.expert_profile {}: {e}", p.display()))
+                })?;
+                Some(Arc::new(
+                    strata_engine::expert_plan::Profile::from_bytes(&bytes).map_err(|e| {
+                        Refusal::Option(format!("device.expert_profile {}: {e}", p.display()))
+                    })?,
+                ))
+            }
+            None => None,
+        };
+        *lock(&self.profile) = profile.clone();
+        let kv = self.options.kv;
+        // ADR 0056 (transposed from the HIP engine): a governed load sizes the expert cache from the card's
+        // free memory before the load, subtracting the non-expert weights, the KV estimate and the allowance,
+        // instead of opening with a fixed 4 GiB budget that could fail or underfill the profile preload.
+        let budget = if self.options.vram_governor {
+            let reserve = self.governor_reserve.load(Ordering::Relaxed);
+            match strata_vulkan::device_free_bytes() {
+                Some(free) => {
+                    let fixed = crate::vram_governor::device_non_expert_bytes(self.set)
+                        .saturating_add(crate::vram_governor::GOVERNED_LOAD_ALLOWANCE)
+                        .saturating_add(crate::vram_governor::governed_kv_estimate(
+                            self.set,
+                            self.context,
+                            kv_format(kv),
+                        ));
+                    let (_, expert) = crate::vram_governor::expert_split_bytes(self.set);
+                    let mut budget = crate::vram_governor::initial_expert_budget(
+                        free,
+                        reserve,
+                        fixed,
+                        ceiling_bytes,
+                        expert,
+                    );
+                    if let Some(budget_mib) = self.options.vram_budget_mib {
+                        budget = budget.min((budget_mib << 20).saturating_sub(fixed));
+                    }
+                    tracing::info!(
+                        target: "strata::device",
+                        free_mib = free >> 20,
+                        reserve_mib = reserve >> 20,
+                        fixed_mib = fixed >> 20,
+                        experts_mib = expert >> 20,
+                        budget_mib = budget >> 20,
+                        "governed expert budget"
+                    );
+                    budget
+                }
+                None => ceiling_bytes.unwrap_or(4096 << 20),
+            }
+        } else {
+            ceiling_bytes.unwrap_or(4096 << 20)
+        };
+        let segment_bytes = self.options.expert_segment_mib.map(|m| m << 20);
+        let mut eng = Qwen4Vk::open_with_kv_segment(
+            self.set,
+            self.context,
+            budget,
+            profile.as_deref(),
+            kv,
+            segment_bytes,
+        )
+        .map_err(refusal)?;
+        if self.options.vram_governor || self.options.vram_budget_mib.is_some() {
+            let current = eng.expert_cache_capacity_bytes();
+            let total = eng.expert_total_bytes();
+            let ceiling = self.expert_ceiling(total, current);
+            let reserve = self.governor_reserve.load(Ordering::Relaxed);
+            let target = if self.options.vram_governor {
+                match eng.device_free_bytes() {
+                    Some(free) => match crate::vram_governor::settle(
+                        free,
+                        reserve,
+                        current,
+                        Some(ceiling),
+                        total,
+                        0,
+                    ) {
+                        crate::vram_governor::Settle::Grow(grow) => current.saturating_add(grow),
+                        crate::vram_governor::Settle::Shrink(short) => {
+                            current.saturating_sub(short)
+                        }
+                        crate::vram_governor::Settle::Hold => current,
+                    },
+                    None => current,
+                }
+            } else {
+                current.min(ceiling)
+            };
+            if target != current {
+                match self.apply_resize(&mut eng, target, reserve, self.options.vram_governor) {
+                    Ok((freed, added)) => tracing::info!(
+                        target: "strata::device",
+                        freed_mib = freed >> 20,
+                        added_mib = added >> 20,
+                        "expert cache settled"
+                    ),
+                    Err(err) => tracing::warn!(
+                        target: "strata::device",
+                        error = %err,
+                        "expert cache settle skipped; serving the load's placement"
+                    ),
+                }
+            }
+        }
+        if self.mtp.is_some() || strata_engine::mtp::draft_head_report(self.set, None).embedded {
+            let model =
+                Qwen4Exp::load(self.set).map_err(|e| Refusal::Unsupported(e.to_string()))?;
+            let source = self.mtp.unwrap_or(self.set);
+            strata_engine::mtp::MtpDrafter::load(source, &model)
+                .map_err(|e| Refusal::Unsupported(e.to_string()))?;
+        }
+        eng.set_cpu_experts_auto(self.options.spec_draft > 0)
+            .map_err(refusal)?;
+        let n_layers = eng.n_layer();
+        let n_expert = eng.n_expert();
+        let slots = eng.expert_slots() as u64;
+        {
+            let mut r = lock(&self.routes);
+            if r.n_layers == 0 {
+                r.n_layers = n_layers;
+                r.n_expert = n_expert;
+                if let Some(save) = &self.options.expert_profile_save {
+                    let path = counts_path(save);
+                    match std::fs::read(&path) {
+                        Ok(bytes) => match strata_engine::expert_plan::counts_from_bytes(&bytes) {
+                            Ok((l, e, counts))
+                                if l as usize == n_layers && e as usize == n_expert =>
+                            {
+                                tracing::info!(target: "strata::engine", path = %path.display(),
+                                        routed = counts.iter().sum::<u64>(), "learned route counts loaded");
+                                r.lifetime = counts;
+                            }
+                            Ok((l, e, _)) => tracing::warn!(target: "strata::engine",
+                                    path = %path.display(), "learned route counts are for {l} x {e} experts, ignored"),
+                            Err(e) => tracing::warn!(target: "strata::engine",
+                                    path = %path.display(), "learned route counts ignored: {e}"),
+                        },
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => tracing::warn!(target: "strata::engine",
+                                path = %path.display(), "learned route counts not read: {e}"),
+                    }
+                }
+            }
+            r.slots = slots;
+            let cells = n_layers.saturating_mul(n_expert);
+            if r.counts.len() != cells {
+                r.counts = vec![0; cells];
+            }
+            if r.lifetime.len() != cells {
+                r.lifetime = vec![0; cells];
+            }
+        }
+        if let Err(err) = self.preload_new_slots(&mut eng) {
+            tracing::warn!(target: "strata::device", error = %err, "new expert slots not preloaded");
+        }
+        Ok(VulkanModel::Qwen4(Box::new(eng)))
+    }
+
+    #[inline(never)]
+    fn build_qwen35(&self) -> Result<VulkanModel, Refusal> {
+        let eng = Qwen35Vk::open(self.set, self.context).map_err(refusal)?;
+        Ok(VulkanModel::Qwen35(Box::new(eng)))
+    }
+
+    #[inline(never)]
+    fn build_qwen3(&self) -> Result<VulkanModel, Refusal> {
+        let eng = Qwen3Vk::open(self.set, self.context).map_err(refusal)?;
+        Ok(VulkanModel::Qwen3(Box::new(eng)))
+    }
+
+    #[inline(never)]
+    fn build_qwen2(&self) -> Result<VulkanModel, Refusal> {
+        let eng = Qwen2Vk::open(self.set, self.context).map_err(refusal)?;
+        Ok(VulkanModel::Qwen2(Box::new(eng)))
+    }
+
+    #[inline(never)]
+    fn build_mixtral(&self) -> Result<VulkanModel, Refusal> {
+        let eng = MixtralVk::open(self.set, self.context).map_err(refusal)?;
+        Ok(VulkanModel::Mixtral(Box::new(eng)))
+    }
+
+    #[inline(never)]
+    fn build_gptoss(&self) -> Result<VulkanModel, Refusal> {
+        let eng = GptOssVk::open(self.set, self.context).map_err(refusal)?;
+        Ok(VulkanModel::GptOss(Box::new(eng)))
+    }
+
+    #[inline(never)]
+    fn build_deepseek2(&self) -> Result<VulkanModel, Refusal> {
+        let eng = Deepseek2Vk::open(self.set, self.context).map_err(refusal)?;
+        Ok(VulkanModel::Deepseek2(Box::new(eng)))
+    }
+
+    #[inline(never)]
+    fn build_bonsai(&self) -> Result<VulkanModel, Refusal> {
+        let mut eng =
+            VkBonsai::load_kv(self.set, self.context, self.options.kv).map_err(refusal)?;
+        // the MTP draft head of a file that carries one: drafts of up to `STRATA_QWEN35_MTP` tokens (default 3, 0 = off), as the HIP engine.
+        // Unset it is best effort (no head in the file: the model decodes plainly); set explicitly it must load.
+        let explicit = strata_gguf::switch::number::<usize>("STRATA_QWEN35_MTP");
+        let k = crate::spec_support::mtp_depth(explicit, true);
+        if k > 0 {
+            match eng.arm_mtp(self.set, k) {
+                Ok(()) => {}
+                Err(e) if explicit.is_none() => {
+                    tracing::info!(target: "strata::load", "the MTP draft head is off: {e}");
+                }
+                Err(e) => return Err(refusal(e)),
+            }
+        }
+        Ok(VulkanModel::Bonsai(Box::new(eng)))
     }
 
     fn record_load(&self, seconds: f64) {

@@ -116,6 +116,13 @@ Evidence (synthetic `tiny_deepseek2_opts { dsa: true }`, 4 layers, 2 indexer hea
   tests (including `deepseek32_vulkan_engine_matches_the_cpu_engine_tokens` with 4 device layers and
   `deepseek32_vulkan_slots_save_restore_and_resave_identically`) and **36 passed** `device_select` tests
   (`vulkan_deepseek32_accepts_f32_and_refuses_other_kv_or_qwen4_options`).
+- Full `scripts/ci.sh` on the item-10 commit `a7f3cd56` passed every step through `test-default` and
+  `clippy-device`, then failed `test-device` with 18 SIGABRTs: `VulkanBackedEngine::build` kept every engine's local
+  value on one frame (~1.07 MB after `Deepseek2Vk`'s 111 KB was added), and the Qwen35 open chain (~1 MB) crossed the
+  2 MiB test-thread stack, aborting all `vulkan_qwen4`/`vulkan_qwen35` tests. Fixed by moving each engine constructor
+  into its own `#[inline(never)]` helper returning `VulkanModel` (`build_qwen4`, `build_qwen35`, ..., `build_bonsai`);
+  focused `vulkan_qwen4` 11, `vulkan_qwen35` 7, `vulkan_deepseek2` 8 and `device_select` 36 tests pass again. The
+  full CI for item 11 + this fix is rerun after the merge.
 - Real-file `deepseek32`: **none available/run.** `README` S17g notes no real indexer file; the fetched
   `DeepSeek-V3.2-UD-TQ1_0.gguf` is arch key `deepseek2` without indexer tensors, and its IQ1_S/IQ2_XXS/IQ3_XXS/IQ4_NL/
   Q2_K mix plus 161 GB size are blocked by missing Vulkan quant kernels and an expert store. This real-file gap and the
