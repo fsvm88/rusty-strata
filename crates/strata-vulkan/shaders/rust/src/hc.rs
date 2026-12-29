@@ -267,3 +267,70 @@ pub fn hc_combine_rows(
     }
     res[k as usize] += block_out[(row * pc.e + i) as usize] * w;
 }
+
+/// Fused [`hc_gate`] plus Q8_0 quantisation of its output (`y`, and the same blocks as `q8k::quant_q8_0` into
+/// `qa`/`da`), one 64-thread workgroup per two 32-value blocks (`wg.x * 64 + lid.x` is the column): each warp owns one
+/// block, reduces its absolute maximum with butterfly shuffles, and writes the packed words from the four lanes of
+/// each word. Bindings: x, g, y, qa, da; push: [`Params`] (`n = H * E`, `e = E`, `scale = 1 / H`).
+#[spirv(compute(threads(64)))]
+pub fn hc_gate_q8(
+    #[spirv(workgroup_id)] wg: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] pc: &Params,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] x: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] g: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] y: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] qa: &mut [u32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] da: &mut [f32],
+) {
+    let lane = lid.x & 31;
+    let warp = lid.x >> 5;
+    let block = wg.x * 2 + warp;
+    let nblocks = pc.e >> 5;
+    let mut v = 0.0f32;
+    let idx = wg.x * 64 + lid.x;
+    if idx < pc.e {
+        let h = pc.n / pc.e;
+        let mut acc = x[idx as usize] * (1.0 / (1.0 + (-g[idx as usize]).exp()));
+        let mut c = 1u32;
+        while c < h {
+            let k = (c * pc.e + idx) as usize;
+            acc += x[k] * (1.0 / (1.0 + (-g[k]).exp()));
+            c += 1;
+        }
+        v = acc * pc.scale;
+        y[idx as usize] = v;
+    }
+    let mut amax = v.abs();
+    let mut sh = 16u32;
+    while sh > 0 {
+        let other = spirv_std::arch::subgroup_shuffle_xor(amax, sh);
+        amax = amax.max(other);
+        sh >>= 1;
+    }
+    let scale = amax / 127.0f32;
+    let d = crate::round_act::f16_round(scale);
+    let inv = if scale != 0.0 { 1.0f32 / scale } else { 0.0 };
+    let q = if inv != 0.0 {
+        crate::q8k::round_even(v * inv).clamp(-127.0, 127.0) as i32
+    } else {
+        0
+    };
+    let base = lane & !3;
+    let q0 = q as u32;
+    let q1 = spirv_std::arch::subgroup_shuffle(q0, base + 1);
+    let q2 = spirv_std::arch::subgroup_shuffle(q0, base + 2);
+    let q3 = spirv_std::arch::subgroup_shuffle(q0, base + 3);
+    if block < nblocks {
+        if lane & 3 == 0 {
+            let word = (q0 & 0xFF)
+                | ((q1 & 0xFF) << 8)
+                | ((q2 & 0xFF) << 16)
+                | ((q3 & 0xFF) << 24);
+            qa[(block * 8 + lane / 4) as usize] = word;
+        }
+        if lane == 0 {
+            da[block as usize] = d;
+        }
+    }
+}

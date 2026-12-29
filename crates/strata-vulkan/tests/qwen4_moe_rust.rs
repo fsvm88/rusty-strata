@@ -447,3 +447,95 @@ fn moe_combine_t_matches_cpu() {
         }
     }
 }
+
+#[test]
+fn hc_gate_q8_matches_hc_gate_then_quant_q8_0_fast_bit_for_bit() {
+    let Some(vk) = device() else { return };
+    let mut rng = Rng(801);
+    let (h, e) = (4usize, 128usize);
+    let n = h * e;
+    let x = rng.vec(n, 1.0);
+    let g = rng.vec(n, 2.0);
+    let bx = buf(&vk, &x);
+    let bg = buf(&vk, &g);
+    let by1 = vk.buffer((n * 4) as u64).unwrap();
+    let by2 = vk.buffer((n * 4) as u64).unwrap();
+    let nb = e / 32;
+    let bqa1 = vk.buffer((nb * 8 * 4) as u64).unwrap();
+    let bda1 = vk.buffer((nb * 4) as u64).unwrap();
+    let bqa2 = vk.buffer((nb * 8 * 4) as u64).unwrap();
+    let bda2 = vk.buffer((nb * 4) as u64).unwrap();
+    let mut push = Vec::new();
+    for w in [n as u32, e as u32, 0u32, (1.0f32 / h as f32).to_bits()] {
+        push.extend_from_slice(&w.to_le_bytes());
+    }
+    let gate_spv = strata_vulkan::rust_shader("hc::hc_gate").unwrap();
+    let gate = vk
+        .pipeline_named("hc::hc_gate", gate_spv, 3, 16, None)
+        .unwrap();
+    let fused_spv = strata_vulkan::rust_shader("hc::hc_gate_q8").unwrap();
+    let fused = vk
+        .pipeline_named("hc::hc_gate_q8", fused_spv, 5, 16, Some(32))
+        .unwrap();
+    let quant_spv = shader("quant_q8_0_fast").unwrap();
+    let quant = vk.pipeline(quant_spv, 3, 16, Some(32)).unwrap();
+    let qpush: Vec<u8> = [nb as u32, 0, 0, 0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut rec = vk.record().unwrap();
+    vk.dispatch(
+        &mut rec,
+        &gate,
+        &[Bind::all(&bx), Bind::all(&bg), Bind::all(&by1)],
+        &push,
+        [2, 1, 1],
+    )
+    .unwrap();
+    vk.barrier(&mut rec);
+    vk.dispatch(
+        &mut rec,
+        &quant,
+        &[Bind::all(&by1), Bind::all(&bqa1), Bind::all(&bda1)],
+        &qpush,
+        [1, 1, 1],
+    )
+    .unwrap();
+    vk.barrier(&mut rec);
+    vk.dispatch(
+        &mut rec,
+        &fused,
+        &[
+            Bind::all(&bx),
+            Bind::all(&bg),
+            Bind::all(&by2),
+            Bind::all(&bqa2),
+            Bind::all(&bda2),
+        ],
+        &push,
+        [2, 1, 1],
+    )
+    .unwrap();
+    vk.finish(&rec).unwrap();
+    vk.submit(&rec).unwrap();
+    vk.free_recorder(rec);
+    let y1 = floats(&vk.download(&by1, (n * 4) as u64).unwrap());
+    let y2 = floats(&vk.download(&by2, (n * 4) as u64).unwrap());
+    assert_eq!(
+        y1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        y2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "hc_gate output"
+    );
+    let q1 = vk.download(&bqa1, (nb * 8 * 4) as u64).unwrap();
+    let q2 = vk.download(&bqa2, (nb * 8 * 4) as u64).unwrap();
+    assert_eq!(q1, q2, "qa");
+    let d1 = vk.download(&bda1, (nb * 4) as u64).unwrap();
+    let d2 = vk.download(&bda2, (nb * 4) as u64).unwrap();
+    assert_eq!(d1, d2, "da");
+    for b in [bx, bg, by1, by2, bqa1, bqa2, bda1, bda2] {
+        vk.free_buffer(b);
+    }
+    vk.free_pipeline(gate);
+    vk.free_pipeline(fused);
+    vk.free_pipeline(quant);
+}

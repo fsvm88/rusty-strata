@@ -24,7 +24,7 @@ pub struct Params {
 }
 
 /// `round` ties to even, as WGSL `round` and the CPU's `nearest_int`.
-fn round_even(x: f32) -> f32 {
+pub(crate) fn round_even(x: f32) -> f32 {
     let f = x.floor();
     let d = x - f;
     if d > 0.5 {

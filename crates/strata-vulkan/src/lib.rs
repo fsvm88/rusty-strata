@@ -140,6 +140,10 @@ pub struct Vulkan {
     readback: std::cell::RefCell<Option<HostBuffer>>,
     /// The staging buffer of [`Vulkan::upload_many`], kept and grown between calls.
     upload_stage: std::cell::RefCell<Option<HostBuffer>>,
+    /// Command buffers of freed recorders, reused by [`Vulkan::record`].
+    rec_pool: std::cell::RefCell<Vec<vk::CommandBuffer>>,
+    /// Submission fences of waited submissions, reused by [`Vulkan::start`].
+    fence_pool: std::cell::RefCell<Vec<vk::Fence>>,
     float64: bool,
     /// The driver has `VK_EXT_memory_budget`.
     memory_budget: bool,
@@ -588,6 +592,8 @@ impl Vulkan {
             subgroup_range,
             readback: std::cell::RefCell::new(None),
             upload_stage: std::cell::RefCell::new(None),
+            rec_pool: std::cell::RefCell::new(Vec::new()),
+            fence_pool: std::cell::RefCell::new(Vec::new()),
             float64,
             memory_budget,
             bda,
@@ -1516,13 +1522,17 @@ impl Vulkan {
     /// # Errors
     /// [`VkError`] when the command buffer cannot be allocated or begun.
     pub fn record(&self) -> Result<Recorder, VkError> {
-        let cbai = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        // SAFETY: a live device and pool.
-        let cb = unsafe { self.device.allocate_command_buffers(&cbai) }
-            .map_err(|e| vk_err("allocate_command_buffers", e))?[0];
+        let cb = if let Some(cb) = self.rec_pool.borrow_mut().pop() {
+            cb
+        } else {
+            let cbai = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            // SAFETY: a live device and pool.
+            unsafe { self.device.allocate_command_buffers(&cbai) }
+                .map_err(|e| vk_err("allocate_command_buffers", e))?[0]
+        };
         #[cfg(test)]
         strata_testkit::faults::recorder(1);
         let rec = Recorder {
@@ -1826,10 +1836,19 @@ impl Vulkan {
         let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
         // SAFETY: the command buffer is complete and the queue belongs to this device; `wait` ends the use of the fence.
         unsafe {
-            let fence = self
-                .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|e| vk_err("create_fence", e))?;
+            let fence = match self.fence_pool.borrow_mut().pop() {
+                Some(f) => {
+                    if let Err(e) = self.device.reset_fences(&[f]) {
+                        self.device.destroy_fence(f, None);
+                        return Err(vk_err("reset_fences", e));
+                    }
+                    f
+                }
+                None => self
+                    .device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+                    .map_err(|e| vk_err("create_fence", e))?,
+            };
             if let Err(e) = self.device.queue_submit(self.queue, &submit, fence) {
                 self.device.destroy_fence(fence, None);
                 return Err(vk_err("queue_submit", e));
@@ -1848,7 +1867,9 @@ impl Vulkan {
         // SAFETY: the fence was created by `start` on this device and is waited for exactly once (`Pending` is consumed).
         unsafe {
             let r = self.device.wait_for_fences(&[pending.0], true, u64::MAX);
-            if r.is_ok() || self.settle().is_ok() {
+            if r.is_ok() {
+                self.fence_pool.borrow_mut().push(pending.0);
+            } else if self.settle().is_ok() {
                 self.device.destroy_fence(pending.0, None);
             }
             r.map_err(|e| vk_err("wait_for_fences", e))
@@ -1958,12 +1979,12 @@ impl Vulkan {
     pub fn free_recorder(&self, rec: Recorder) {
         #[cfg(test)]
         strata_testkit::faults::recorder(-1);
-        // SAFETY: no submission of it is pending (every submit waits).
-        unsafe { self.device.free_command_buffers(self.pool, &[rec.cb]) };
         if let Some((qp, _)) = rec.prof {
-            // SAFETY: as above; the pool's results were read or are no longer wanted.
+            // SAFETY: no submission is pending (every submit waits); the pool's results were read or are unwanted.
             unsafe { self.device.destroy_query_pool(qp, None) };
         }
+        // SAFETY: no submission of it is pending (every submit waits); the next begin resets it.
+        self.rec_pool.borrow_mut().push(rec.cb);
     }
 
     /// Fills a device-local buffer with zeros and waits.
@@ -2000,6 +2021,10 @@ impl Drop for Vulkan {
             let _ = self.device.device_wait_idle();
             self.readback.borrow_mut().take();
             self.upload_stage.borrow_mut().take();
+            self.rec_pool.borrow_mut().clear();
+            for f in self.fence_pool.borrow_mut().drain(..) {
+                self.device.destroy_fence(f, None);
+            }
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);

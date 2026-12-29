@@ -835,6 +835,7 @@ struct Pipes {
     hc_silu: Pipeline,
     hc_silu_q8: Pipeline,
     hc_gate: Pipeline,
+    hc_gate_q8: Pipeline,
     hc_gate_rows: Pipeline,
     hc_combine: Pipeline,
     hc_combine_rows: Pipeline,
@@ -961,6 +962,8 @@ struct Scratch {
     act_d: Buffer,
     act_q2: Buffer,
     act_d2: Buffer,
+    cur_sh_q: Buffer,
+    cur_sh_d: Buffer,
     kvt: Buffer,
 }
 
@@ -1752,6 +1755,7 @@ impl<'a> Qwen4Vk<'a> {
             hc_silu: rust(&vk, "hc::hc_silu", 1, 16, None)?,
             hc_silu_q8: glsl(&vk, "hc_silu_q8", 3, 16, Some(32))?,
             hc_gate: rust(&vk, "hc::hc_gate", 3, 16, None)?,
+            hc_gate_q8: rust(&vk, "hc::hc_gate_q8", 5, 16, Some(32))?,
             hc_gate_rows: rust(&vk, "hc::hc_gate_rows", 3, 20, None)?,
             hc_combine: rust(&vk, "hc::hc_combine", 3, 16, None)?,
             hc_combine_rows: rust(&vk, "hc::hc_combine_rows", 3, 20, None)?,
@@ -2108,6 +2112,8 @@ impl<'a> Qwen4Vk<'a> {
             act_d,
             act_q2: vk.buffer(max_cols as u64)?,
             act_d2: alloc_zero(&vk, (max_cols / 32).max(1))?,
+            cur_sh_q: vk.buffer(max_cols as u64)?,
+            cur_sh_d: alloc_zero(&vk, (max_cols / 32).max(1))?,
             kvt,
         });
         let chunk = chunk_rows_for(hp, max_ctx, expert_cache_bytes);
@@ -3590,6 +3596,7 @@ impl<'a> Qwen4Vk<'a> {
                 rank,
                 eps,
                 inv,
+                false,
             )?;
             self.mv(
                 &mut rec,
@@ -5359,6 +5366,7 @@ impl<'a> Qwen4Vk<'a> {
                 rank,
                 eps,
                 inv,
+                false,
             )?;
             self.mv(
                 &mut rec,
@@ -5426,6 +5434,18 @@ impl<'a> Qwen4Vk<'a> {
         {
             self.ple_apply(rec, p, emb, e, hc, he, eps)?;
         }
+        let cur_q8 = self.cpu.hp.n_embd >= 1024
+            && e.is_multiple_of(64)
+            && match &l.mixer {
+                MixerW::Delta { qkv, .. } => {
+                    let r = qkv.as_ref();
+                    r.cols == e && r.kind == WKind::Q8_0
+                }
+                MixerW::Attn { q, .. } => {
+                    let r = q.as_ref();
+                    r.cols == e && r.kind == WKind::Q8_0
+                }
+            };
         self.hc_norm_read(
             rec,
             &l.hc_attn.norm,
@@ -5438,6 +5458,7 @@ impl<'a> Qwen4Vk<'a> {
             rank,
             eps,
             inv,
+            cur_q8,
         )?;
         match &l.mixer {
             MixerW::Delta {
@@ -5455,14 +5476,18 @@ impl<'a> Qwen4Vk<'a> {
                 ..
             } => {
                 let qkv_r = qkv.as_ref();
-                let pre = self.quantize_act(
-                    rec,
-                    &self.sc.cur,
-                    qkv_r.cols,
-                    qkv_r.kind,
-                    &self.sc.act_q2,
-                    &self.sc.act_d2,
-                )?;
+                let pre = if cur_q8 {
+                    Some(ActFmt::Q8_0)
+                } else {
+                    self.quantize_act(
+                        rec,
+                        &self.sc.cur,
+                        qkv_r.cols,
+                        qkv_r.kind,
+                        &self.sc.act_q2,
+                        &self.sc.act_d2,
+                    )?
+                };
                 for (m, out) in [
                     (qkv_r, &self.sc.qkv),
                     (gate.as_ref(), &self.sc.z),
@@ -5591,14 +5616,18 @@ impl<'a> Qwen4Vk<'a> {
                     None => false,
                 };
                 let q_r = q.as_ref();
-                let pre = self.quantize_act(
-                    rec,
-                    &self.sc.cur,
-                    q_r.cols,
-                    q_r.kind,
-                    &self.sc.act_q2,
-                    &self.sc.act_d2,
-                )?;
+                let pre = if cur_q8 {
+                    Some(ActFmt::Q8_0)
+                } else {
+                    self.quantize_act(
+                        rec,
+                        &self.sc.cur,
+                        q_r.cols,
+                        q_r.kind,
+                        &self.sc.act_q2,
+                        &self.sc.act_d2,
+                    )?
+                };
                 for (m, out) in [
                     (q_r, &self.sc.qfull),
                     (k.as_ref(), &self.sc.kraw),
@@ -6027,6 +6056,7 @@ impl<'a> Qwen4Vk<'a> {
             rank,
             eps,
             inv,
+            false,
         )?;
         let l = &self.w.layers[il];
         self.mv(
@@ -6038,6 +6068,33 @@ impl<'a> Qwen4Vk<'a> {
         let mut rpush = Vec::new();
         for w in [hp.n_expert as u32, hp.n_expert_used as u32, 1u32, 0u32] {
             rpush.extend_from_slice(&w.to_le_bytes());
+        }
+        if self.cpu.hp.n_embd >= 1024 {
+            // Quantise the FFN input once while the router runs: the routed experts need Q8_K and the shared
+            // expert needs the shared gate's format (Q8_0); both overlap with `route_fast` on a 1-workgroup grid.
+            if let Some((gk, _)) = self.indexed_expert_kinds(&l.moe, &hp) {
+                self.quantize_act_b(
+                    rec,
+                    &self.sc.cur,
+                    e,
+                    WKind::Quant(gk),
+                    &self.sc.act_q2,
+                    &self.sc.act_d2,
+                    false,
+                )?;
+            }
+            let sh_gate = l.moe.sh_gate.as_ref();
+            if sh_gate.cols == e && act_fmt(sh_gate.kind).is_some() {
+                self.quantize_act_b(
+                    rec,
+                    &self.sc.cur,
+                    e,
+                    sh_gate.kind,
+                    &self.sc.cur_sh_q,
+                    &self.sc.cur_sh_d,
+                    false,
+                )?;
+            }
         }
         let route_pipe =
             if self.cpu.hp.n_embd >= 1024 && hp.n_expert <= 256 && hp.n_expert_used <= 8 {
@@ -7709,6 +7766,7 @@ impl<'a> Qwen4Vk<'a> {
         rank: usize,
         eps: f32,
         inv: f32,
+        q8_cur: bool,
     ) -> Result<(), VkError> {
         let mut push = Vec::new();
         push.extend_from_slice(&(he as u32).to_le_bytes());
@@ -7857,18 +7915,35 @@ impl<'a> Qwen4Vk<'a> {
         push.extend_from_slice(&(e as u32).to_le_bytes());
         push.extend_from_slice(&0f32.to_bits().to_le_bytes());
         push.extend_from_slice(&inv.to_le_bytes());
-        run(
-            &self.vk,
-            rec,
-            &self.pipes.hc_gate,
-            &[
-                Bind::all(&self.sc.xn),
-                Bind::all(&self.sc.hcgate),
-                Bind::all(&self.sc.cur),
-            ],
-            &push,
-            [(e as u32).div_ceil(64).max(1), 1, 1],
-        )?;
+        if q8_cur && self.cpu.hp.n_embd >= 1024 {
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.hc_gate_q8,
+                &[
+                    Bind::all(&self.sc.xn),
+                    Bind::all(&self.sc.hcgate),
+                    Bind::all(&self.sc.cur),
+                    Bind::all(&self.sc.act_q2),
+                    Bind::all(&self.sc.act_d2),
+                ],
+                &push,
+                [(e as u32).div_ceil(64).max(1), 1, 1],
+            )?;
+        } else {
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.hc_gate,
+                &[
+                    Bind::all(&self.sc.xn),
+                    Bind::all(&self.sc.hcgate),
+                    Bind::all(&self.sc.cur),
+                ],
+                &push,
+                [(e as u32).div_ceil(64).max(1), 1, 1],
+            )?;
+        }
         if !early_inject && let Some((inj, dst)) = inject {
             let ir = inj.as_ref();
             if let Some(fmt) = cached
@@ -8533,14 +8608,16 @@ impl<'a> Qwen4Vk<'a> {
             .as_ref()
             .ok_or_else(|| VkError::new("slot-indexed k-quant pipeline is not built".into()))?;
         let n_active = active.len() as u32;
-        self.quantize_act(
-            rec,
-            &self.sc.cur,
-            e,
-            WKind::Quant(gk),
-            &self.sc.act_q2,
-            &self.sc.act_d2,
-        )?;
+        if self.cpu.hp.n_embd < 1024 {
+            self.quantize_act(
+                rec,
+                &self.sc.cur,
+                e,
+                WKind::Quant(gk),
+                &self.sc.act_q2,
+                &self.sc.act_d2,
+            )?;
+        }
         let push_mat = |rows: usize, cols: usize, kind: u32| -> Vec<u8> {
             let mut p = Vec::new();
             for v in [rows as u32, cols as u32, kind, 0u32] {
@@ -8592,18 +8669,9 @@ impl<'a> Qwen4Vk<'a> {
             && sh_down_r.kind == WKind::Q8_0
             && hp.n_ff_shexp.is_multiple_of(32);
         if interleave {
-            // Shared-expert quantisation rides with the routed SwiGLU+Q8_K, then the shared gate/up and gate-input
-            // projections ride with the routed down matvec; the two sides use disjoint scratch buffers at each step.
+            // The shared gate/up and gate-input projections ride with the routed down matvec; the two sides use
+            // disjoint scratch buffers at each step (the shared activation was quantised with the router).
             let sfmt = act_fmt(sh_gate_r.kind).unwrap_or(ActFmt::Q8_0);
-            self.quantize_act_b(
-                rec,
-                &self.sc.cur,
-                sh_gate_r.cols,
-                sh_gate_r.kind,
-                &self.sc.act_q2,
-                &self.sc.act_d2,
-                false,
-            )?;
             run(
                 &self.vk,
                 rec,
@@ -8622,8 +8690,8 @@ impl<'a> Qwen4Vk<'a> {
                 rec,
                 &sh_gate_r,
                 Bind::all(&self.sc.ff_gate),
-                &self.sc.act_q2,
-                &self.sc.act_d2,
+                &self.sc.cur_sh_q,
+                &self.sc.cur_sh_d,
                 sfmt,
                 false,
             )?;
@@ -8631,8 +8699,8 @@ impl<'a> Qwen4Vk<'a> {
                 rec,
                 &sh_up_r,
                 Bind::all(&self.sc.ff_up),
-                &self.sc.act_q2,
-                &self.sc.act_d2,
+                &self.sc.cur_sh_q,
+                &self.sc.cur_sh_d,
                 sfmt,
                 false,
             )?;
@@ -8823,8 +8891,13 @@ impl<'a> Qwen4Vk<'a> {
             && act_fmt(gate_r.kind).is_some()
             && act_fmt(gate_r.kind) == act_fmt(up_r.kind);
         let mut done = false;
-        if can_share
-            && let Some(fmt) = self.quantize_act(
+        let pre_sh = self.cpu.hp.n_embd >= 1024
+            && gate_r.cols == self.cpu.hp.n_embd
+            && act_fmt(gate_r.kind).is_some();
+        let pre_fmt = if pre_sh {
+            act_fmt(gate_r.kind)
+        } else if can_share {
+            self.quantize_act(
                 rec,
                 &self.sc.cur,
                 gate_r.cols,
@@ -8832,25 +8905,25 @@ impl<'a> Qwen4Vk<'a> {
                 &self.sc.act_q2,
                 &self.sc.act_d2,
             )?
-        {
+        } else {
+            None
+        };
+        if can_share && let Some(fmt) = pre_fmt {
+            let (sq, sd) = if pre_sh {
+                (&self.sc.cur_sh_q, &self.sc.cur_sh_d)
+            } else {
+                (&self.sc.act_q2, &self.sc.act_d2)
+            };
             self.mv_ref_preq(
                 rec,
                 &gate_r,
                 Bind::all(&self.sc.ff_gate),
-                &self.sc.act_q2,
-                &self.sc.act_d2,
+                sq,
+                sd,
                 fmt,
                 false,
             )?;
-            self.mv_ref_preq(
-                rec,
-                &up_r,
-                Bind::all(&self.sc.ff_up),
-                &self.sc.act_q2,
-                &self.sc.act_d2,
-                fmt,
-                false,
-            )?;
+            self.mv_ref_preq(rec, &up_r, Bind::all(&self.sc.ff_up), sq, sd, fmt, false)?;
             done = true;
         }
         if !done {
