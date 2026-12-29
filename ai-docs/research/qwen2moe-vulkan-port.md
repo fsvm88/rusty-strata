@@ -54,6 +54,8 @@ width 64, 8 routed experts top-2 unnormalised)
   steps/run at ~30.3 ms/token (context 2048, f32 KV): **10.33 / 11.37 / 12.63 s = 31.84 / 28.95 / 26.05 tok/s**
   (runs slowed while other downloads/load were active; spread noted).
 - The older `Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf` file is also on disk but uses Q2_K/Q3_K, which Vulkan still refuses.
+- Full `scripts/ci.sh` green after the Q5_0 repack commit (`f90275a6`): **522 s, 2,868 default tests passed
+  (202 skipped), 1,072 device tests passed (8 skipped), 760/780 requirements**.
 
 ## Open
 
