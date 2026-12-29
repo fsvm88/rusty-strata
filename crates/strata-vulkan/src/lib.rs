@@ -1740,26 +1740,29 @@ impl Vulkan {
                 pipeline.n_buffers
             )));
         }
-        let infos: Vec<_> = binds
-            .iter()
-            .map(|b| {
-                self.checked_bind(*b, true)?;
-                Ok([vk::DescriptorBufferInfo::default()
-                    .buffer(b.buffer.raw)
-                    .offset(b.offset)
-                    .range(b.size.unwrap_or(vk::WHOLE_SIZE))])
-            })
-            .collect::<Result<_, VkError>>()?;
-        let writes: Vec<_> = infos
-            .iter()
-            .enumerate()
-            .map(|(i, info)| {
-                vk::WriteDescriptorSet::default()
-                    .dst_binding(i as u32)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(info)
-            })
-            .collect();
+        const MAX_BINDINGS: usize = 16;
+        if binds.len() > MAX_BINDINGS {
+            return Err(VkError::new(format!(
+                "{} buffers exceed the {MAX_BINDINGS}-binding stack limit",
+                binds.len()
+            )));
+        }
+        let mut infos = [vk::DescriptorBufferInfo::default(); MAX_BINDINGS];
+        for (i, b) in binds.iter().enumerate() {
+            self.checked_bind(*b, true)?;
+            infos[i] = vk::DescriptorBufferInfo::default()
+                .buffer(b.buffer.raw)
+                .offset(b.offset)
+                .range(b.size.unwrap_or(vk::WHOLE_SIZE));
+        }
+        let mut writes = [vk::WriteDescriptorSet::default(); MAX_BINDINGS];
+        for (i, info) in infos.iter().enumerate().take(binds.len()) {
+            writes[i] = vk::WriteDescriptorSet::default()
+                .dst_binding(i as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(info));
+        }
+        let n = binds.len();
         // SAFETY: the command buffer is in the recording state; the handles live as long as the command buffer is used (the caller keeps the
         // buffers and pipelines until it frees the recorder).
         unsafe {
@@ -1779,7 +1782,7 @@ impl Vulkan {
                 vk::PipelineBindPoint::COMPUTE,
                 pipeline.layout,
                 0,
-                &writes,
+                &writes[..n],
             );
             if !push.is_empty() {
                 self.device.cmd_push_constants(

@@ -1657,6 +1657,27 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_deepseek2_long_prompt_matches_cpu() {
+        let bytes = model_bytes(&testkit::Deepseek2Opts {
+            v3: true,
+            ..testkit::Deepseek2Opts::default()
+        });
+        let set = set_of(&bytes);
+        let model = Deepseek2::load(&set).unwrap();
+        let tokens: Vec<u32> = [7u32, 19, 3, 42, 11, 5].repeat(4);
+        let mut st = model.new_state();
+        let want = model.forward_batch(&mut st, &tokens).unwrap();
+        let mut dev = Deepseek2Vk::open(&set, 64).unwrap();
+        let got = dev.prefill(&tokens).unwrap();
+        assert_eq!(argmax(&got), argmax(&want));
+        assert!(
+            worst(&got, &want) < 2e-4,
+            "long prefill error {}",
+            worst(&got, &want)
+        );
+    }
+
+    #[test]
     fn synthetic_deepseek32_sparse_selection_and_slots_match_cpu() {
         let bytes = model_bytes(&testkit::Deepseek2Opts {
             dsa: true,

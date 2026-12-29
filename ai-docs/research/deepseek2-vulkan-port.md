@@ -197,3 +197,22 @@ Evidence (2026-12-29):
 - Remaining gap: HIP fast-mode device MLA attention, device routing and slot-indexed expert launches (S24-R014/R022/R026,
   ~127 tok/s on V2-Lite) are still open; the host core is still O(context), as are batched prompt chunks and the
   DeepSeek-V3.2 quant kinds/store. Full `scripts/ci.sh` pending.
+
+
+## Attention v2 trial, long-prompt synthetic test and final numbers (2026-12-29)
+
+A v2 of `attend_local` that scored positions across all heads in one pass (`scores_t` position-major) and computed the
+latent dots dimension-major across all heads (`lat_t`) was tried to cut KV re-reads; it measured slightly slower at low
+context (fixed 213 steps: 23.03 / 28.56 / 33.48 ms/token vs v1 22.03 / 28.05 / 33.84; reset 536 steps:
+26.17 / 26.10 / 26.20 ms vs v1 25.49 / 25.43 / 25.51) and was reverted, keeping v1. A new
+`synthetic_deepseek2_long_prompt_matches_cpu` test runs a 24-token prompt (beyond the 16-position chunk sizes probed
+before) through prefill vs CPU (`5` deepseek2 lib tests passed; V2 1.0467e-6, V3 7.5553e-7, lite 3.0975e-6, dsa
+8.0544e-7).
+
+- `f4f58e30` (gpt-oss coalesced pass + DeepSeek2 local attention) full `scripts/ci.sh`: **541 s, 2,902 default passed
+  (1 slow, 206 skipped), 1,117 device passed (8 skipped), 760/780 requirements**.
+- With v1 + stack-allocated dispatch descriptors (the next commit): real V2-Lite Q4_K_M parity unchanged (rel 1.851e-2,
+  top-1 `3883`, 4 greedy equal); fixed 213-step A/B **4.654 / 5.915 / 7.219 s = 21.85 / 27.77 / 33.89 ms/token
+  (45.76 / 36.01 / 29.50 tok/s)**; reset 536 steps x3 **13.724 / 13.609 / 13.708 s = 25.60 / 25.39 / 25.58 ms/token
+  (39.06 / 39.39 / 39.10 tok/s)**. Remaining: HIP fast-mode device MLA attention/routing/slot-indexed experts (~127 tok/s
+  on V2-Lite), batched prompt chunks, DeepSeek-V3.2 quant kinds/store; full CI on this final commit pending.

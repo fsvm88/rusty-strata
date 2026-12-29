@@ -149,3 +149,24 @@ Evidence (2026-12-29):
 - Remaining gap: HIP's ~77-124 tok/s is still higher; the named leftovers are per-token host recording of ~755 dispatches
   (~2.7 ms), the still-largest MXFP4 read (~4.4 ms, ~270 GB/s effective), attention/head matvecs, and prefill speed.
   Full `scripts/ci.sh` pending.
+
+
+## Descriptor-stack dispatch and current state (2026-12-29)
+
+`Vulkan::dispatch` allocated two `Vec`s (`[DescriptorBufferInfo; 1]` and `WriteDescriptorSet`) on every recorded dispatch.
+They are now fixed stack arrays of up to 16 bindings (every pipeline has at most 8), with the descriptor writes referring
+into the same arrays; no arithmetic or command changed (all tests and real parity unchanged). gpt-oss's fast path records
+~755 dispatches per token, so this is host overhead only.
+
+Evidence:
+- `expert_mxfp4_ids` coalescing + shared Q8_0 coalesced pass (`648fec31`) and DeepSeek2 local attention (`f4f58e30`) full
+  CI on `f4f58e30`: **541 s, 2,902 default passed (1 slow, 206 skipped), 1,117 device passed (8 skipped), 760/780
+  requirements**.
+- Real gpt-oss `gptoss_real_decode_speed` 300 tokens x3 after the stack change: **4.063 / 4.567 / 5.097 s = 13.54 /
+  15.22 / 16.99 ms/token = 73.83 / 65.69 / 58.86 tok/s** (prior coalesced pass 14.70 / 16.51 / 18.26 ms = 68.03 /
+  60.57 / 54.77 tok/s; ~8% lower per run). Reset-per-run 720 steps x3: **10.611 / 10.639 / 10.630 s = 14.74 / 14.78 /
+  14.76 ms/token = 67.86 / 67.68 / 67.73 tok/s**, flat within noise against the 14.75 ms from before the stack change
+  (longer per-run context is dominated by GPU attention/experts). Real parity re-checked unchanged (rel 2.820e-2,
+  top-1 `13`, 4 greedy equal, prefill 85.8 ms); synthetic gptoss lib 7 passed.
+- Remaining open: prefill kernel coalescing/speed, the remaining gap to HIP's ~77-124 tok/s, per-token host recording
+  and device MLA/routing for DeepSeek2. Full `scripts/ci.sh` on the stack-change commit pending.
