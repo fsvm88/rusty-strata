@@ -1,6 +1,6 @@
 # `qwen35moe` on the native Vulkan engine (queue item 3)
 
-Status: **V0 and V1 done 2026-12-29 (test-only module); V2-V5 not started — no engine/FFN yet.** This is the plan for item 3 of
+Status: **V0-V2 done 2026-12-29 (test-only module); V3-V5 not started — no engine/embedding/head/chunk/slots yet.** This is the plan for item 3 of
 `research/vulkan-port-queue.md`. V0 extracted the device-free matrix loader (`crates/strata-vulkan/src/weights.rs`:
 `round_mode`/`row_bytes`/`quant_kind_of`/`mat_geom`/`prep_rows`/`PreparedMat`/`WKind`, shared with `qwen4.rs`) and
 added unit tests over the synthetic `Cfg35` file (`weights::tests::synthetic_qwen35_*`) for Q8_0 aligned rows, F32
@@ -19,8 +19,18 @@ trace `attn_residual-{il}` over three tokens on `Cfg35` (`mix=F32`, `state=128`,
 with `sections=[8,4,4,0]`): worst relative error **2.62e-6** (delta, layer 0) and **1.55e-6** (attention, layer 1),
 and reset reproduces token 0. V1 supports F32/F16/BF16 projections only (a quantised projection is refused with the
 tensor name and `V1`), and the delta kernel requires `ssm.state_size` 128; quantised projections/`ssm_*` and FFN are
-V2+. Module and type policy are `#[cfg(test)]` until the engine wiring in V2/V3. Scoped `cargo test -p strata-vulkan --lib`
-(42 passed) and clippy lib/all-targets pass; full `scripts/ci.sh` after V1 is pending. Real `qwen35moe` files are gone from this machine (see the queue's model note), so
+V2+. Module and type policy are `#[cfg(test)]` until the engine wiring in V3. V2 added the FFN of the layer (F32/F16/BF16
+weights, test-only): `Qwen35Layer` loads `post_attention_norm`, the dense `ffn_gate/up/down` weights or the MoE
+`ffn_gate_inp` F32 router, shared expert (`ffn_gate/up/down_shexp` and its `ffn_gate_inp_shexp` scalar vector) and all
+`n_expert` resident routed gate/up/down stacks, and runs post-norm -> router matvec + `route_fast` (softmax/top-k/normalise)
+-> host readback of the selected ids (2 submissions per MoE token for now) -> shared SwiGLU + sigmoid gate scalar ->
+each selected expert's gate/up/SwiGLU/down -> `moe_combine` -> residual add, or the dense gate/up/SwiGLU/down path.
+Synthetic `Cfg35` full-layer tests against CPU `l_out-{il}` over 3 tokens pass: MoE delta layer 0 worst **2.62e-6**,
+MoE attention layer 1 **1.55e-6**, dense FFN layer **2.62e-6**; a F16 router and a Q8_0 expert are refused by the
+layer load; reset reproduces token 0. `cargo test -p strata-vulkan --lib` **45 passed**; clippy lib and all-targets
+clean. Real qwen35moe weights are quantised (Q4_K/Q5_K/Q6_K/IQ4/...) and much larger: those loaders/kernels, expert
+placement/caching, chunked prefill, embedding/head, slots and server wiring are V3+. Full `scripts/ci.sh` after V2 is
+pending. Real `qwen35moe` files are gone from this machine (see the queue's model note), so
 the gate is synthetic fixtures against the CPU engine (`strata_engine::model::Qwen35Moe`) plus the existing
 fixture builders in `strata_testkit::device::qwen35`; a real-file speed/reply run is open until a file is supplied.
 
