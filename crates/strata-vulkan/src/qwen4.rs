@@ -3311,7 +3311,10 @@ impl<'a> Qwen4Vk<'a> {
             return Err(VkError::new(format!("context {} exceeded", self.max_ctx)));
         }
         let pos = self.pos;
-        self.set_pin_high(true);
+        // Decode pinning: the top half of the profile ranks stays resident, leaving the rest of the slot pool for LRU
+        // on the experts this sequence actually selects (a higher pin leaves too few dynamic slots: measured 12.9 vs
+        // 11.4 misses/token and 14.9 vs 14.6 ms/token at a 9,216 MiB cache).
+        self.set_pin_high(false);
         let row = embedding_row(self.set, "token_embd.weight", token as usize, e)?;
         let mut res = Vec::with_capacity(he);
         for _ in 0..hc {
