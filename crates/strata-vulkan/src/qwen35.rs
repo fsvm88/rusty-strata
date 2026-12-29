@@ -14,6 +14,9 @@ use strata_gguf::GgufSet;
 use crate::weights::{PreparedKind, Q35Role, WKind, q35_prep_rows};
 use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader};
 
+/// Maximum tokens in one batched prefill chunk.
+const CHUNK35: usize = 64;
+
 fn err(s: impl Into<String>) -> VkError {
     VkError::new(s.into())
 }
@@ -79,7 +82,10 @@ struct Pipes {
     sigmoid_gate: Option<Pipeline>,
     silu_mul: Pipeline,
     route: Option<Pipeline>,
+    route_t: Option<Pipeline>,
     moe_combine: Option<Pipeline>,
+    moe_combine_t: Option<Pipeline>,
+    rows: Option<Pipeline>,
     quant_q8_0: Pipeline,
     quant_q8_k: Pipeline,
     matvec_q8_0: Pipeline,
@@ -116,11 +122,14 @@ impl Pipes {
             sigmoid_gate: opt(vk, attn, "sigmoid_gate", 2, 4, None)?,
             silu_mul: mk(vk, "silu_mul", 3, 4, None)?,
             route: opt(vk, moe, "route_fast", 4, 16, Some(32))?,
+            route_t: opt_rust(vk, moe, "route::route_t", 4, 16, None)?,
             moe_combine: opt_rust(vk, moe, "moe::moe_combine", 6, 16, None)?,
+            moe_combine_t: opt_rust(vk, moe, "moe::moe_combine_t", 6, 32, None)?,
+            rows: opt_rust(vk, moe, "rows::gather_scatter", 3, 16, None)?,
             quant_q8_0: mk_rust(vk, "q8k::quant_q8_0", 3, 16, None)?,
             quant_q8_k: mk_rust(vk, "q8k::quant_q8_k", 3, 16, None)?,
             matvec_q8_0: mk(vk, "matvec_q8_0_exact", 4, 8, None)?,
-            kquant: mk(vk, "kquant_matvec", 5, 16, None)?,
+            kquant: mk(vk, "kquant_matvec_t", 5, 16, None)?,
             kvt,
         })
     }
@@ -141,11 +150,116 @@ struct ActScratch {
 }
 
 impl ActScratch {
-    fn new(vk: &Vulkan, max_cols: usize) -> Result<Self, VkError> {
+    fn new(vk: &Vulkan, max_cols: usize, rows: usize) -> Result<Self, VkError> {
+        let values = rows * max_cols;
         Ok(Self {
-            rounded: vk.buffer(4 * max_cols as u64)?,
-            q: vk.buffer(4 * max_cols as u64)?,
-            d: vk.buffer(4 * max_cols.div_ceil(32).max(1) as u64)?,
+            rounded: vk.buffer((4 * values) as u64)?,
+            q: vk.buffer((4 * values) as u64)?,
+            d: vk.buffer((4 * rows * max_cols.div_ceil(32).max(1)) as u64)?,
+        })
+    }
+}
+
+/// Row-batched scratch for one `CHUNK35`-token prefill chunk of a layer.
+struct ChunkScratch {
+    x: Buffer,
+    norm: Buffer,
+    mixed: Buffer,
+    residual: Buffer,
+    norm2: Buffer,
+    qkv: Buffer,
+    z: Buffer,
+    alpha: Buffer,
+    beta: Buffer,
+    conv_out: Buffer,
+    gb: Buffer,
+    o_d: Buffer,
+    normed_d: Buffer,
+    qfull: Buffer,
+    qraw: Buffer,
+    gate: Buffer,
+    kraw: Buffer,
+    vraw: Buffer,
+    qn: Buffer,
+    kn: Buffer,
+    qrot: Buffer,
+    att: Buffer,
+    g: Buffer,
+    u: Buffer,
+    act: Buffer,
+    ffn_out: Buffer,
+    final_out: Buffer,
+    router_logits: Buffer,
+    route_probs: Buffer,
+    route_ids: Buffer,
+    wts: Buffer,
+    sh_out: Buffer,
+    sg: Buffer,
+    down_all: Buffer,
+    zero: Buffer,
+    expert_x: Buffer,
+    expert_out: Buffer,
+    expert_idx: Buffer,
+}
+
+impl ChunkScratch {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the layer's weight dimensions all size one chunk scratch"
+    )]
+    fn new(
+        vk: &Vulkan,
+        e: usize,
+        conv_dim: usize,
+        value_dim: usize,
+        nv: usize,
+        qdim: usize,
+        kvdim: usize,
+        max_ff: usize,
+        ne: usize,
+        k: usize,
+    ) -> Result<Self, VkError> {
+        let t = CHUNK35;
+        let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer(4 * n.max(1) as u64) };
+        Ok(Self {
+            x: b(t * e)?,
+            norm: b(t * e)?,
+            mixed: b(t * e)?,
+            residual: b(t * e)?,
+            norm2: b(t * e)?,
+            qkv: b(t * conv_dim)?,
+            z: b(t * value_dim)?,
+            alpha: b(t * nv)?,
+            beta: b(t * nv)?,
+            conv_out: b(t * conv_dim)?,
+            gb: b(t * 2 * nv)?,
+            o_d: b(t * value_dim)?,
+            normed_d: b(t * value_dim)?,
+            qfull: b(t * 2 * qdim)?,
+            qraw: b(t * qdim)?,
+            gate: b(t * qdim)?,
+            kraw: b(t * kvdim)?,
+            vraw: b(t * kvdim)?,
+            qn: b(t * qdim)?,
+            kn: b(t * kvdim)?,
+            qrot: b(t * qdim)?,
+            att: b(t * qdim)?,
+            g: b(t * max_ff)?,
+            u: b(t * max_ff)?,
+            act: b(t * max_ff)?,
+            ffn_out: b(t * e)?,
+            final_out: b(t * e)?,
+            router_logits: b(t * ne)?,
+            route_probs: b(t * ne)?,
+            route_ids: b(t * k)?,
+            wts: b(t * k)?,
+            sh_out: b(t * e)?,
+            sg: b(t)?,
+            down_all: b(t * k * e)?,
+            zero: zero(vk, 4 * e as u64)?,
+            expert_x: b(t * e)?,
+            expert_out: b(t * e)?,
+            expert_idx: b(2 * t * k)?,
         })
     }
 }
@@ -262,11 +376,12 @@ pub(crate) struct Qwen35Layer<'a> {
     ffn_out: Buffer,
     final_out: Buffer,
     scratch: ActScratch,
+    chunk: ChunkScratch,
     e: usize,
     n_expert: usize,
     n_expert_used: usize,
     n_ff: usize,
-    max_ff: usize,
+    sh_ff: usize,
     eps: f32,
     n_head: usize,
     n_head_kv: usize,
@@ -419,6 +534,24 @@ fn d(
     Ok(())
 }
 
+fn silu_mul_flat(
+    dev: &Dev,
+    rec: &mut Recorder,
+    g: &Buffer,
+    u: &Buffer,
+    act: &Buffer,
+    n: usize,
+) -> Result<(), VkError> {
+    d(
+        dev.vk,
+        rec,
+        &dev.pipes.silu_mul,
+        &[Bind::all(g), Bind::all(u), Bind::all(act)],
+        &pc(&[n as u32]),
+        [(n as u32).div_ceil(64).max(1), 1, 1],
+    )
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "device, recorder, pipeline, source, gain, destination, width, rows and eps"
@@ -444,18 +577,20 @@ fn rmsnorm(
     )
 }
 
-fn quantize_act(
+fn quantize_act_rows(
     dev: &Dev,
     scratch: &ActScratch,
     rec: &mut Recorder,
-    x: &Buffer,
+    x: Bind<'_>,
     cols: usize,
+    rows: usize,
     fmt: ActFmt,
 ) -> Result<(), VkError> {
     let nb = match fmt {
         ActFmt::Q8_0 => cols / 32,
         ActFmt::Q8K => cols / 256,
     };
+    let nblocks = (rows * nb).max(1) as u32;
     let pipe = match fmt {
         ActFmt::Q8_0 => &dev.pipes.quant_q8_0,
         ActFmt::Q8K => &dev.pipes.quant_q8_k,
@@ -464,10 +599,90 @@ fn quantize_act(
         dev.vk,
         rec,
         pipe,
-        &[Bind::all(x), Bind::all(&scratch.q), Bind::all(&scratch.d)],
-        &pc(&[nb as u32, 0, 0, 0]),
-        [nb.max(1) as u32, 1, 1],
+        &[x, Bind::all(&scratch.q), Bind::all(&scratch.d)],
+        &pc(&[nblocks, 0, 0, 0]),
+        [nblocks, 1, 1],
     )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device, scratch, recorder, matrix, input/output ranges and row count are all in scope"
+)]
+fn matvec_rows(
+    dev: &Dev,
+    scratch: &ActScratch,
+    rec: &mut Recorder,
+    m: &Mat,
+    x: Bind<'_>,
+    y: Bind<'_>,
+    rows: usize,
+) -> Result<(), VkError> {
+    let vk = dev.vk;
+    let pipes = dev.pipes;
+    let t = rows as u32;
+    match m.kind {
+        WKind::F32 => {
+            let input = if let Some(mode) = m.round {
+                let n = rows * m.cols;
+                d(
+                    vk,
+                    rec,
+                    &pipes.round_act,
+                    &[x, Bind::all(&scratch.rounded)],
+                    &pc(&[n as u32, mode, 0, 0]),
+                    [(n as u32).div_ceil(64).max(1), 1, 1],
+                )?;
+                Bind::all(&scratch.rounded)
+            } else {
+                x
+            };
+            d(
+                vk,
+                rec,
+                &pipes.mv32,
+                &[Bind::all(&m.buf), input, y],
+                &pc(&[m.rows as u32, m.cols as u32, t]),
+                [m.rows as u32, t, 1],
+            )
+        }
+        WKind::Q8_0 => {
+            let nb = m.cols / 32;
+            quantize_act_rows(dev, scratch, rec, x, m.cols, rows, ActFmt::Q8_0)?;
+            d(
+                vk,
+                rec,
+                &pipes.matvec_q8_0,
+                &[
+                    Bind::all(&m.buf),
+                    Bind::all(&scratch.q),
+                    Bind::all(&scratch.d),
+                    y,
+                ],
+                &pc(&[m.rows as u32, nb as u32]),
+                [(m.rows as u32).div_ceil(64).max(1), t, 1],
+            )
+        }
+        WKind::Quant(kind) => {
+            let fmt =
+                act_fmt(m.kind).ok_or_else(|| err("quantised matrix has no activation format"))?;
+            quantize_act_rows(dev, scratch, rec, x, m.cols, rows, fmt)?;
+            d(
+                vk,
+                rec,
+                &pipes.kquant,
+                &[
+                    Bind::all(&m.buf),
+                    Bind::all(&scratch.q),
+                    Bind::all(&scratch.d),
+                    y,
+                    Bind::all(&pipes.kvt),
+                ],
+                &pc(&[m.rows as u32, m.cols as u32, kind, t]),
+                [(m.rows as u32).div_ceil(8).max(1), t, 1],
+            )
+        }
+    }
 }
 
 #[allow(
@@ -482,69 +697,7 @@ fn matvec(
     x: &Buffer,
     y: &Buffer,
 ) -> Result<(), VkError> {
-    let vk = dev.vk;
-    let pipes = dev.pipes;
-    match m.kind {
-        WKind::F32 => {
-            let input = if let Some(mode) = m.round {
-                d(
-                    vk,
-                    rec,
-                    &pipes.round_act,
-                    &[Bind::all(x), Bind::all(&scratch.rounded)],
-                    &pc(&[m.cols as u32, mode, 0, 0]),
-                    [(m.cols as u32).div_ceil(64).max(1), 1, 1],
-                )?;
-                &scratch.rounded
-            } else {
-                x
-            };
-            d(
-                vk,
-                rec,
-                &pipes.mv32,
-                &[Bind::all(&m.buf), Bind::all(input), Bind::all(y)],
-                &pc(&[m.rows as u32, m.cols as u32, 1]),
-                [m.rows as u32, 1, 1],
-            )
-        }
-        WKind::Q8_0 => {
-            let nb = m.cols / 32;
-            quantize_act(dev, scratch, rec, x, m.cols, ActFmt::Q8_0)?;
-            d(
-                vk,
-                rec,
-                &pipes.matvec_q8_0,
-                &[
-                    Bind::all(&m.buf),
-                    Bind::all(&scratch.q),
-                    Bind::all(&scratch.d),
-                    Bind::all(y),
-                ],
-                &pc(&[m.rows as u32, nb as u32]),
-                [m.rows as u32, 1, 1],
-            )
-        }
-        WKind::Quant(kind) => {
-            let fmt =
-                act_fmt(m.kind).ok_or_else(|| err("quantised matrix has no activation format"))?;
-            quantize_act(dev, scratch, rec, x, m.cols, fmt)?;
-            d(
-                vk,
-                rec,
-                &pipes.kquant,
-                &[
-                    Bind::all(&m.buf),
-                    Bind::all(&scratch.q),
-                    Bind::all(&scratch.d),
-                    Bind::all(y),
-                    Bind::all(&pipes.kvt),
-                ],
-                &pc(&[m.rows as u32, m.cols as u32, kind, 0]),
-                [(m.rows as u32).div_ceil(8).max(1), 1, 1],
-            )
-        }
-    }
+    matvec_rows(dev, scratch, rec, m, Bind::all(x), Bind::all(y), 1)
 }
 
 impl<'a> Qwen35Layer<'a> {
@@ -624,7 +777,7 @@ impl<'a> Qwen35Layer<'a> {
                     att: b(qdim)?,
                     kc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
                     vc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
-                    cs: b(n_rot.max(1))?,
+                    cs: b((CHUNK35 * n_rot).max(1))?,
                 },
             )
         } else {
@@ -673,6 +826,7 @@ impl<'a> Qwen35Layer<'a> {
             )
         };
         let (n_expert, n_expert_used, n_ff) = (hp.n_expert, hp.n_expert_used, hp.n_ff);
+        let sh_ff = if dense { hp.n_ff } else { hp.n_ff_shexp };
         let ffn = if dense {
             Ffn::Dense(DenseW {
                 gate: load_mat(vk, set, &t("ffn_gate.weight"), e, hp.n_ff, Q35Role::Matrix)?,
@@ -754,7 +908,25 @@ impl<'a> Qwen35Layer<'a> {
             vk.fill_zero(&x)?;
             Ok(x)
         };
-        let scratch = ActScratch::new(vk, max_cols)?;
+        let scratch = ActScratch::new(vk, max_cols, CHUNK35)?;
+        let (cd, vd, nv) = (
+            hp.linear.conv_dim(),
+            hp.linear.value_dim(),
+            hp.linear.n_v_heads,
+        );
+        let (qdim, kvdim) = (n_head * head_dim, n_head_kv * head_dim);
+        let chunk = ChunkScratch::new(
+            vk,
+            e,
+            cd,
+            vd,
+            nv,
+            qdim,
+            kvdim,
+            max_ff,
+            n_expert,
+            n_expert_used,
+        )?;
         Ok(Self {
             x: b(e)?,
             cur: b(e)?,
@@ -768,6 +940,7 @@ impl<'a> Qwen35Layer<'a> {
             ffn_out: b(e)?,
             final_out: b(e)?,
             scratch,
+            chunk,
             attn_norm,
             post_norm,
             mixer,
@@ -776,7 +949,7 @@ impl<'a> Qwen35Layer<'a> {
             n_expert,
             n_expert_used,
             n_ff,
-            max_ff,
+            sh_ff,
             eps: hp.eps,
             n_head,
             n_head_kv,
@@ -1074,14 +1247,7 @@ impl<'a> Qwen35Layer<'a> {
     }
 
     fn silu_mul(&self, dev: &Dev, rec: &mut Recorder, n: usize) -> Result<(), VkError> {
-        d(
-            dev.vk,
-            rec,
-            &dev.pipes.silu_mul,
-            &[Bind::all(&self.g), Bind::all(&self.u), Bind::all(&self.act)],
-            &pc(&[n as u32]),
-            [(n as u32).div_ceil(64).max(1), 1, 1],
-        )
+        silu_mul_flat(dev, rec, &self.g, &self.u, &self.act, n)
     }
 
     fn record_dense_ffn(&self, dev: &Dev, rec: &mut Recorder, w: &DenseW) -> Result<(), VkError> {
@@ -1140,7 +1306,7 @@ impl<'a> Qwen35Layer<'a> {
         ids: &[usize],
     ) -> Result<(), VkError> {
         let e = self.e;
-        let sh = self.max_ff;
+        let sh = self.sh_ff;
         let ff = m.experts.first().map_or(0, |x| x.gate.rows);
         // shared expert: gate/up -> SwiGLU -> down; its scalar gate rides in `s.sg`.
         matvec(dev, &self.scratch, rec, &m.sh_gate, &self.cur2, &self.g)?;
@@ -1204,6 +1370,706 @@ impl<'a> Qwen35Layer<'a> {
             &pc(&[e as u32]),
             [(e as u32).div_ceil(64).max(1), 1, 1],
         )
+    }
+
+    fn record_mixer_chunk(&self, dev: &Dev, rec: &mut Recorder, t: usize) -> Result<(), VkError> {
+        let cs = &self.chunk;
+        let e = self.e;
+        let eps = self.eps;
+        let tu = t as u32;
+        rmsnorm(
+            dev.vk,
+            rec,
+            &dev.pipes.rmsnorm,
+            &cs.x,
+            &self.attn_norm,
+            &cs.norm,
+            e,
+            t,
+            eps,
+        )?;
+        match &self.mixer {
+            Mixer::Delta(w, s) => {
+                let (nv, nk, ck, cd) = (
+                    self.n_v_heads,
+                    self.n_k_heads,
+                    self.conv_kernel,
+                    self.conv_dim,
+                );
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &w.qkv,
+                    Bind::all(&cs.norm),
+                    Bind::all(&cs.qkv),
+                    t,
+                )?;
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &w.gate,
+                    Bind::all(&cs.norm),
+                    Bind::all(&cs.z),
+                    t,
+                )?;
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &w.alpha,
+                    Bind::all(&cs.norm),
+                    Bind::all(&cs.alpha),
+                    t,
+                )?;
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &w.beta,
+                    Bind::all(&cs.norm),
+                    Bind::all(&cs.beta),
+                    t,
+                )?;
+                let gates = dev
+                    .pipes
+                    .delta_gates
+                    .as_ref()
+                    .ok_or_else(|| err("delta_gates pipeline missing"))?;
+                d(
+                    dev.vk,
+                    rec,
+                    gates,
+                    &[
+                        Bind::all(&cs.beta),
+                        Bind::all(&cs.alpha),
+                        Bind::all(&w.dt_bias),
+                        Bind::all(&w.a_gain),
+                        Bind::all(&cs.gb),
+                    ],
+                    &pc(&[nv as u32, tu]),
+                    [(nv * t).div_ceil(64).max(1) as u32, 1, 1],
+                )?;
+                let conv = dev
+                    .pipes
+                    .delta_conv
+                    .as_ref()
+                    .ok_or_else(|| err("delta_conv pipeline missing"))?;
+                d(
+                    dev.vk,
+                    rec,
+                    conv,
+                    &[
+                        Bind::all(&s.hist),
+                        Bind::all(&cs.qkv),
+                        Bind::all(&w.conv_w),
+                        Bind::all(&cs.conv_out),
+                        Bind::all(&s.snap),
+                    ],
+                    &pc(&[cd as u32, ck as u32, tu, 0]),
+                    [(cd as u32).div_ceil(64).max(1), 1, 1],
+                )?;
+                let gdn = dev
+                    .pipes
+                    .gdn_gate
+                    .as_ref()
+                    .ok_or_else(|| err("gdn_gate pipeline missing"))?;
+                d(
+                    dev.vk,
+                    rec,
+                    gdn,
+                    &[
+                        Bind::all(&s.state),
+                        Bind::all(&cs.conv_out),
+                        Bind::all(&cs.gb),
+                        Bind::all(&cs.o_d),
+                        Bind::all(&s.snap),
+                        Bind::all(&cs.z),
+                        Bind::all(&w.norm),
+                        Bind::all(&cs.normed_d),
+                    ],
+                    &pc(&[nk as u32, nv as u32, tu, eps.to_bits(), 0]),
+                    [nv as u32, 1, 1],
+                )?;
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &w.out,
+                    Bind::all(&cs.normed_d),
+                    Bind::all(&cs.mixed),
+                    t,
+                )?;
+            }
+            Mixer::Attn(w, s) => {
+                let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
+                let (qdim, kvdim) = (nh * hd, nkv * hd);
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &w.q,
+                    Bind::all(&cs.norm),
+                    Bind::all(&cs.qfull),
+                    t,
+                )?;
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &w.k,
+                    Bind::all(&cs.norm),
+                    Bind::all(&cs.kraw),
+                    t,
+                )?;
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &w.v,
+                    Bind::all(&cs.norm),
+                    Bind::all(&cs.vraw),
+                    t,
+                )?;
+                let split = dev
+                    .pipes
+                    .attn_split
+                    .as_ref()
+                    .ok_or_else(|| err("attn_split pipeline missing"))?;
+                d(
+                    dev.vk,
+                    rec,
+                    split,
+                    &[
+                        Bind::all(&cs.qfull),
+                        Bind::all(&cs.qraw),
+                        Bind::all(&cs.gate),
+                    ],
+                    &pc(&[nh as u32, hd as u32, tu]),
+                    [(t * qdim).div_ceil(64).max(1) as u32, 1, 1],
+                )?;
+                rmsnorm(
+                    dev.vk,
+                    rec,
+                    &dev.pipes.rmsnorm,
+                    &cs.qraw,
+                    &w.q_norm,
+                    &cs.qn,
+                    hd,
+                    t * nh,
+                    eps,
+                )?;
+                rmsnorm(
+                    dev.vk,
+                    rec,
+                    &dev.pipes.rmsnorm,
+                    &cs.kraw,
+                    &w.k_norm,
+                    &cs.kn,
+                    hd,
+                    t * nkv,
+                    eps,
+                )?;
+                let (kc, vc, cs_table) = (&s.kc, &s.vc, &s.cs);
+                let rope = dev
+                    .pipes
+                    .rope
+                    .as_ref()
+                    .ok_or_else(|| err("rope_neox pipeline missing"))?;
+                d(
+                    dev.vk,
+                    rec,
+                    rope,
+                    &[Bind::all(&cs.qn), Bind::all(cs_table), Bind::all(&cs.qrot)],
+                    &pc(&[nh as u32, hd as u32, self.n_rot as u32, qdim as u32, 0, tu]),
+                    [(t * qdim).div_ceil(64).max(1) as u32, 1, 1],
+                )?;
+                d(
+                    dev.vk,
+                    rec,
+                    rope,
+                    &[Bind::all(&cs.kn), Bind::all(cs_table), Bind::all(kc)],
+                    &pc(&[
+                        nkv as u32,
+                        hd as u32,
+                        self.n_rot as u32,
+                        kvdim as u32,
+                        self.pos as u32,
+                        tu,
+                    ]),
+                    [(t * kvdim).div_ceil(64).max(1) as u32, 1, 1],
+                )?;
+                let copy = dev
+                    .pipes
+                    .copy_rows
+                    .as_ref()
+                    .ok_or_else(|| err("copy_rows pipeline missing"))?;
+                d(
+                    dev.vk,
+                    rec,
+                    copy,
+                    &[Bind::all(&cs.vraw), Bind::all(vc)],
+                    &pc(&[(t * kvdim) as u32, kvdim as u32, self.pos as u32]),
+                    [((t * kvdim) as u32).div_ceil(256).max(1), 1, 1],
+                )?;
+                let attn = dev
+                    .pipes
+                    .attention
+                    .as_ref()
+                    .ok_or_else(|| err("attention_prompt pipeline missing"))?;
+                let scale = 1.0f32 / (hd as f32).sqrt();
+                d(
+                    dev.vk,
+                    rec,
+                    attn,
+                    &[
+                        Bind::all(&cs.qrot),
+                        Bind::all(kc),
+                        Bind::all(vc),
+                        Bind::all(&cs.att),
+                    ],
+                    &pc(&[
+                        nh as u32,
+                        nkv as u32,
+                        hd as u32,
+                        self.pos as u32,
+                        scale.to_bits(),
+                        tu,
+                    ]),
+                    [nh as u32, tu, 1],
+                )?;
+                let gate = dev
+                    .pipes
+                    .sigmoid_gate
+                    .as_ref()
+                    .ok_or_else(|| err("sigmoid_gate pipeline missing"))?;
+                let n = t * qdim;
+                d(
+                    dev.vk,
+                    rec,
+                    gate,
+                    &[Bind::all(&cs.att), Bind::all(&cs.gate)],
+                    &pc(&[n as u32]),
+                    [(n as u32).div_ceil(64).max(1), 1, 1],
+                )?;
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &w.o,
+                    Bind::all(&cs.att),
+                    Bind::all(&cs.mixed),
+                    t,
+                )?;
+            }
+        }
+        let n = t * e;
+        d(
+            dev.vk,
+            rec,
+            &dev.pipes.add,
+            &[
+                Bind::all(&cs.x),
+                Bind::all(&cs.mixed),
+                Bind::all(&cs.residual),
+            ],
+            &pc(&[n as u32]),
+            [(n as u32).div_ceil(64).max(1), 1, 1],
+        )
+    }
+
+    fn record_post_norm_chunk(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
+    ) -> Result<(), VkError> {
+        let cs = &self.chunk;
+        rmsnorm(
+            dev.vk,
+            rec,
+            &dev.pipes.rmsnorm,
+            &cs.residual,
+            &self.post_norm,
+            &cs.norm2,
+            self.e,
+            t,
+            self.eps,
+        )
+    }
+
+    fn record_dense_ffn_chunk(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        w: &DenseW,
+        t: usize,
+    ) -> Result<(), VkError> {
+        let cs = &self.chunk;
+        matvec_rows(
+            dev,
+            &self.scratch,
+            rec,
+            &w.gate,
+            Bind::all(&cs.norm2),
+            Bind::all(&cs.g),
+            t,
+        )?;
+        matvec_rows(
+            dev,
+            &self.scratch,
+            rec,
+            &w.up,
+            Bind::all(&cs.norm2),
+            Bind::all(&cs.u),
+            t,
+        )?;
+        silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, t * self.n_ff)?;
+        matvec_rows(
+            dev,
+            &self.scratch,
+            rec,
+            &w.down,
+            Bind::all(&cs.act),
+            Bind::all(&cs.ffn_out),
+            t,
+        )?;
+        let n = t * self.e;
+        d(
+            dev.vk,
+            rec,
+            &dev.pipes.add,
+            &[
+                Bind::all(&cs.residual),
+                Bind::all(&cs.ffn_out),
+                Bind::all(&cs.final_out),
+            ],
+            &pc(&[n as u32]),
+            [(n as u32).div_ceil(64).max(1), 1, 1],
+        )
+    }
+
+    fn record_moe_prep_chunk(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        m: &MoeW,
+        t: usize,
+    ) -> Result<(), VkError> {
+        let cs = &self.chunk;
+        let tu = t as u32;
+        matvec_rows(
+            dev,
+            &self.scratch,
+            rec,
+            &m.router,
+            Bind::all(&cs.norm2),
+            Bind::all(&cs.router_logits),
+            t,
+        )?;
+        let route = dev
+            .pipes
+            .route_t
+            .as_ref()
+            .ok_or_else(|| err("route_t pipeline missing"))?;
+        d(
+            dev.vk,
+            rec,
+            route,
+            &[
+                Bind::all(&cs.router_logits),
+                Bind::all(&cs.route_probs),
+                Bind::all(&cs.route_ids),
+                Bind::all(&cs.wts),
+            ],
+            &pc(&[self.n_expert as u32, self.n_expert_used as u32, 1, tu]),
+            [tu, 1, 1],
+        )?;
+        matvec_rows(
+            dev,
+            &self.scratch,
+            rec,
+            &m.sh_gate,
+            Bind::all(&cs.norm2),
+            Bind::all(&cs.g),
+            t,
+        )?;
+        matvec_rows(
+            dev,
+            &self.scratch,
+            rec,
+            &m.sh_up,
+            Bind::all(&cs.norm2),
+            Bind::all(&cs.u),
+            t,
+        )?;
+        silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, t * self.sh_ff)?;
+        matvec_rows(
+            dev,
+            &self.scratch,
+            rec,
+            &m.sh_down,
+            Bind::all(&cs.act),
+            Bind::all(&cs.sh_out),
+            t,
+        )?;
+        matvec_rows(
+            dev,
+            &self.scratch,
+            rec,
+            &m.sh_gate_inp,
+            Bind::all(&cs.norm2),
+            Bind::all(&cs.sg),
+            t,
+        )
+    }
+
+    fn record_moe_routed_chunk(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        m: &MoeW,
+        ids_rows: &[Vec<usize>],
+    ) -> Result<(), VkError> {
+        let cs = &self.chunk;
+        let t = ids_rows.len();
+        let e = self.e;
+        let k = self.n_expert_used;
+        let ff = m.experts.first().map_or(0, |x| x.gate.rows);
+        let mut groups: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        for (ti, ids) in ids_rows.iter().enumerate() {
+            if ids.len() != k {
+                return Err(err(format!(
+                    "route returned {} experts for token {ti}, expected {k}",
+                    ids.len()
+                )));
+            }
+            for (slot, &id) in ids.iter().enumerate() {
+                if id >= m.experts.len() {
+                    return Err(err(format!(
+                        "expert {id} outside {} experts",
+                        m.experts.len()
+                    )));
+                }
+                if let Some(g) = groups.iter_mut().find(|(gid, _)| *gid == id) {
+                    g.1.push((ti, slot));
+                } else {
+                    groups.push((id, vec![(ti, slot)]));
+                }
+            }
+        }
+        groups.sort_by_key(|(id, _)| *id);
+        let total_uses: usize = groups.iter().map(|(_, uses)| uses.len()).sum();
+        let mut idx = Vec::with_capacity(2 * total_uses * 4);
+        for (_, uses) in &groups {
+            for &(ti, _) in uses {
+                idx.extend_from_slice(&(ti as u32).to_le_bytes());
+            }
+        }
+        for (_, uses) in &groups {
+            for &(ti, slot) in uses {
+                idx.extend_from_slice(&((ti * k + slot) as u32).to_le_bytes());
+            }
+        }
+        dev.vk.upload(&cs.expert_idx, &idx)?;
+        let rows_pipe = dev
+            .pipes
+            .rows
+            .as_ref()
+            .ok_or_else(|| err("rows gather_scatter pipeline missing"))?;
+        let mut cursor = 0usize;
+        for (id, uses) in &groups {
+            let ex = m
+                .experts
+                .get(*id)
+                .ok_or_else(|| err(format!("expert {id} outside {} experts", m.experts.len())))?;
+            let n_rows = uses.len();
+            let n_vals = n_rows * e;
+            d(
+                dev.vk,
+                rec,
+                rows_pipe,
+                &[
+                    Bind::all(&cs.norm2),
+                    Bind::range(&cs.expert_idx, (cursor * 4) as u64, (n_rows * 4) as u64),
+                    Bind::all(&cs.expert_x),
+                ],
+                &pc(&[e as u32, n_rows as u32, 0, 0]),
+                [(n_vals as u32).div_ceil(256).max(1), 1, 1],
+            )?;
+            matvec_rows(
+                dev,
+                &self.scratch,
+                rec,
+                &ex.gate,
+                Bind::all(&cs.expert_x),
+                Bind::all(&cs.g),
+                n_rows,
+            )?;
+            matvec_rows(
+                dev,
+                &self.scratch,
+                rec,
+                &ex.up,
+                Bind::all(&cs.expert_x),
+                Bind::all(&cs.u),
+                n_rows,
+            )?;
+            silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, n_rows * ff)?;
+            matvec_rows(
+                dev,
+                &self.scratch,
+                rec,
+                &ex.down,
+                Bind::all(&cs.act),
+                Bind::all(&cs.expert_out),
+                n_rows,
+            )?;
+            d(
+                dev.vk,
+                rec,
+                rows_pipe,
+                &[
+                    Bind::all(&cs.expert_out),
+                    Bind::range(
+                        &cs.expert_idx,
+                        ((total_uses + cursor) * 4) as u64,
+                        (n_rows * 4) as u64,
+                    ),
+                    Bind::all(&cs.down_all),
+                ],
+                &pc(&[e as u32, n_rows as u32, 1, 0]),
+                [(n_vals as u32).div_ceil(256).max(1), 1, 1],
+            )?;
+            cursor += n_rows;
+        }
+        let combine = dev
+            .pipes
+            .moe_combine_t
+            .as_ref()
+            .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+        d(
+            dev.vk,
+            rec,
+            combine,
+            &[
+                Bind::all(&cs.zero),
+                Bind::all(&cs.down_all),
+                Bind::all(&cs.wts),
+                Bind::all(&cs.sh_out),
+                Bind::all(&cs.sg),
+                Bind::all(&cs.ffn_out),
+            ],
+            &pc(&[e as u32, k as u32, 1, 0, t as u32, 0, 0, 0]),
+            [(e as u32).div_ceil(64).max(1), t as u32, 1],
+        )?;
+        let n = t * e;
+        d(
+            dev.vk,
+            rec,
+            &dev.pipes.add,
+            &[
+                Bind::all(&cs.residual),
+                Bind::all(&cs.ffn_out),
+                Bind::all(&cs.final_out),
+            ],
+            &pc(&[n as u32]),
+            [(n as u32).div_ceil(64).max(1), 1, 1],
+        )
+    }
+
+    /// One batched prefill chunk through this layer: `x` is `[t][e]` and the result is `[t][e]`.
+    ///
+    /// # Errors
+    /// [`VkError`] for an empty/oversized chunk, a wrong input length, a context overflow, a bad route, or a device
+    /// failure.
+    pub(crate) fn forward_chunk(
+        &mut self,
+        dev: &Dev,
+        x: &[f32],
+        t: usize,
+    ) -> Result<Vec<f32>, VkError> {
+        if t == 0 || t > CHUNK35 {
+            return Err(err(format!("a chunk holds 1..={CHUNK35} tokens, not {t}")));
+        }
+        if x.len() != t * self.e {
+            return Err(err(format!(
+                "input has {} values, expected {}",
+                x.len(),
+                t * self.e
+            )));
+        }
+        if self.pos + t > self.max_ctx {
+            return Err(err(format!(
+                "{} + {} tokens leave the context of {}",
+                self.pos, t, self.max_ctx
+            )));
+        }
+        dev.vk.upload(&self.chunk.x, &f32s(x))?;
+        if let Mixer::Attn(_, s) = &self.mixer {
+            let mut table = Vec::with_capacity(t * self.n_rot);
+            for i in 0..t {
+                table.extend_from_slice(&rope_pairs(
+                    self.n_rot,
+                    (self.pos + i) as u32,
+                    self.rope_base,
+                    self.rope_sections.as_ref(),
+                ));
+            }
+            dev.vk.upload(&s.cs, &f32s(&table))?;
+        }
+        match &self.ffn {
+            Ffn::Dense(w) => {
+                let mut rec = dev.vk.record()?;
+                let res = self
+                    .record_mixer_chunk(dev, &mut rec, t)
+                    .and_then(|()| self.record_post_norm_chunk(dev, &mut rec, t))
+                    .and_then(|()| self.record_dense_ffn_chunk(dev, &mut rec, w, t))
+                    .and_then(|()| dev.vk.finish(&rec))
+                    .and_then(|()| dev.vk.submit(&rec));
+                dev.vk.free_recorder(rec);
+                res?;
+            }
+            Ffn::Moe(m, _) => {
+                let mut rec = dev.vk.record()?;
+                let res = self
+                    .record_mixer_chunk(dev, &mut rec, t)
+                    .and_then(|()| self.record_post_norm_chunk(dev, &mut rec, t))
+                    .and_then(|()| self.record_moe_prep_chunk(dev, &mut rec, m, t))
+                    .and_then(|()| dev.vk.finish(&rec))
+                    .and_then(|()| dev.vk.submit(&rec));
+                dev.vk.free_recorder(rec);
+                res?;
+                let k = self.n_expert_used;
+                let raw = dev.vk.download(&self.chunk.route_ids, (4 * t * k) as u64)?;
+                let vals: Vec<usize> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c) as usize)
+                    .collect();
+                let ids_rows: Vec<Vec<usize>> = vals.chunks(k).map(|row| row.to_vec()).collect();
+                let mut rec = dev.vk.record()?;
+                let res = self
+                    .record_moe_routed_chunk(dev, &mut rec, m, &ids_rows)
+                    .and_then(|()| dev.vk.finish(&rec))
+                    .and_then(|()| dev.vk.submit(&rec));
+                dev.vk.free_recorder(rec);
+                res?;
+            }
+        }
+        let raw = dev
+            .vk
+            .download(&self.chunk.final_out, (4 * t * self.e) as u64)?;
+        let out: Vec<f32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        self.pos += t;
+        Ok(out)
     }
 
     /// One token's mixer part: `rmsnorm(x, attn_norm) -> mixer -> x + mixed` (the CPU `attn_residual-{il}` trace).
@@ -1361,7 +2227,7 @@ impl<'a> Qwen35Vk<'a> {
         }
         let head_x = zero(&vk, 4 * e as u64)?;
         let head_normed = zero(&vk, 4 * e as u64)?;
-        let head_scratch = ActScratch::new(&vk, e)?;
+        let head_scratch = ActScratch::new(&vk, e, 1)?;
         let logits = zero(&vk, 4 * hp.n_vocab as u64)?;
         Ok(Self {
             model,
@@ -1492,22 +2358,42 @@ impl<'a> Qwen35Vk<'a> {
 
     /// Feeds a prompt chunk and returns the logits after its last token.
     ///
-    /// V3a runs the chunk as a sequential token loop (state and logits match feeding one token at a time); the batched
-    /// T-row path is V3b. On error the state is unspecified.
+    /// V3b splits the input into up to [`CHUNK35`] token chunks and runs each layer's batched T-row path; layers still
+    /// hand their residual chunk back through the host for now. On error the state is unspecified.
     ///
     /// # Errors
     /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
-        let mut x = Vec::new();
-        for &token in tokens {
-            x = self.run_layers(token)?;
+        let e = self.model.hp.n_embd;
+        let mut last = Vec::new();
+        for part in tokens.chunks(CHUNK35) {
+            let t = part.len();
+            let mut x = Vec::with_capacity(t * e);
+            for &token in part {
+                let row = self
+                    .model
+                    .embed(token, None)
+                    .map_err(|e| err(format!("embed: {e}")))?;
+                x.extend_from_slice(&row);
+            }
+            {
+                let dev = Dev {
+                    vk: &self.vk,
+                    pipes: &self.pipes,
+                };
+                for layer in &mut self.layers {
+                    x = layer.forward_chunk(&dev, &x, t)?;
+                }
+            }
+            last = x[(t - 1) * e..t * e].to_vec();
+            self.pos += t;
         }
         let dev = Dev {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        self.head(&dev, &x)
+        self.head(&dev, &last)
     }
 }
 
@@ -1817,6 +2703,74 @@ mod tests {
         let next_err = worst(&got_next, &want_next);
         assert!(next_err < 5e-3, "step after prefill error {next_err:e}");
         eprintln!("qwen35 prefill worst rel {prefill_err:e}, continuation {next_err:e}");
+    }
+
+    #[test]
+    fn synthetic_qwen35_dense_prefill_matches_cpu() {
+        let mut cfg = config(false);
+        cfg.dense = true;
+        let set = set_of(&cfg);
+        let model = Qwen35Moe::load(&set).unwrap();
+        let tokens = [7u32, 19, 3];
+        let mut st = model.new_state();
+        let want = model.forward_batch(&mut st, &tokens).unwrap();
+        let mut dev = Qwen35Vk::open(&set, 16).unwrap();
+        let got = dev.prefill(&tokens).unwrap();
+        assert_eq!(argmax(&got), argmax(&want));
+        let err = worst(&got, &want);
+        assert!(err < 2e-4, "dense prefill error {err:e}");
+        assert_eq!(dev.positions(), tokens.len());
+        eprintln!("qwen35 dense prefill worst rel {err:e}");
+    }
+
+    #[test]
+    fn synthetic_qwen35_chunked_prefill_spans_multiple_chunks() {
+        let mut cfg = config(true);
+        cfg.kinds = Kinds4 {
+            mix: strata_gguf::GgmlType::Q8_0,
+            exp_gu: strata_gguf::GgmlType::Q5K,
+            exp_down: strata_gguf::GgmlType::Q6K,
+            sh_gu: strata_gguf::GgmlType::Iq4Xs,
+            sh_down: strata_gguf::GgmlType::Iq4Nl,
+        };
+        let set = set_of(&cfg);
+        let model = Qwen35Moe::load(&set).unwrap();
+        let tokens: Vec<u32> = (0..CHUNK35 + 2)
+            .map(|i| ((i * 7 + 3) % cfg.vocab) as u32)
+            .collect();
+        let mut st = model.new_state();
+        let want = model.forward_batch(&mut st, &tokens).unwrap();
+        let want_next = model.forward(&mut st, 5, None).unwrap();
+        let mut dev = Qwen35Vk::open(&set, 128).unwrap();
+        let got = dev.prefill(&tokens).unwrap();
+        let prefill_err = worst(&got, &want);
+        assert_eq!(dev.positions(), tokens.len());
+        let got_next = dev.step(5).unwrap();
+        let next_err = worst(&got_next, &want_next);
+        let mut seq_dev = Qwen35Vk::open(&set, 128).unwrap();
+        let mut seq_last = Vec::new();
+        for &tok in &tokens {
+            seq_last = seq_dev.step(tok).unwrap();
+        }
+        let seq_next = seq_dev.step(5).unwrap();
+        let prefill_vs_seq = worst(&got, &seq_last);
+        let chunk_vs_seq = worst(&got_next, &seq_next);
+        eprintln!(
+            "qwen35 multi-chunk prefill worst rel {prefill_err:e}, continuation {next_err:e}, chunk-vs-seq prefill {prefill_vs_seq:e}, next {chunk_vs_seq:e}"
+        );
+        assert_eq!(argmax(&got), argmax(&want));
+        assert!(
+            prefill_err < 5e-3,
+            "multi-chunk prefill error {prefill_err:e}"
+        );
+        assert_eq!(argmax(&got_next), argmax(&want_next));
+        assert!(
+            prefill_vs_seq < 5e-6 && chunk_vs_seq < 5e-6,
+            "chunked path differs from sequential device path: {prefill_vs_seq:e} / {chunk_vs_seq:e}"
+        );
+        // Over 66 quantised tokens the route/softmax rounding drift against the CPU logits grows a little even
+        // though every greedy token still agrees; the chunk path is bit-equal to the device's own token path.
+        assert!(next_err < 5e-2, "step after multi-chunk error {next_err:e}");
     }
 
     #[test]
