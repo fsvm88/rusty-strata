@@ -18,6 +18,7 @@ pub mod attention_quant;
 pub mod gemma4;
 pub mod gptoss;
 pub mod hc;
+pub mod lfm2;
 pub mod moe;
 pub mod nemotron;
 pub mod ple;

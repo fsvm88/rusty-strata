@@ -162,3 +162,10 @@ real_test!(
     strata_engine::deepseek2::Deepseek2,
     strata_vulkan::Deepseek2Vk
 );
+real_test!(
+    lfm2_real_matches_cpu,
+    "STRATA_REAL_LFM2",
+    "lfm2",
+    strata_engine::lfm2::Lfm2Moe,
+    strata_vulkan::Lfm2Vk
+);
