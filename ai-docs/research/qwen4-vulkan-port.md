@@ -290,6 +290,25 @@ below was written before the port; the current state is in this block and in `vu
     14.4 ms at 9,216), compute-only pipeline barriers (neutral), and a rust-gpu `hc_combine_norm_q8` (slower,
     14.8 ms, and ulp drift at production e=2048). Full `scripts/ci.sh` green after this fusion: **511 s:
     2,810 default tests passed (194 skipped), 1,051 device tests passed (8 skipped), 760/780 requirements**.
+  - **Decode producer fusions and paired Q8_0 matvecs, 2026-12-29:** `delta_head_gate_q8` (gated head norm +
+    Q8_0 quantisation) and `sigmoid_gate_q8` remove the separate `quant_q8_0_fast` stage before the delta/attention
+    output projections (bit-exact against the two-kernel sequences in
+    `tests/qwen4_decode_fusions.rs`); the shared-expert gate scalar matvec now rides with the router matvec
+    (`mv_f32_nb`), removing a single-workgroup dispatch from the expert stage; `matvec_q8_0_splitk2` and
+    `matvec_q8_0_pair` merge same-input Q8_0 decode pairs (HC down+inject, qkv+gate, beta+alpha, shared gate+up,
+    attention k+v) by row range into one dispatch each with the original kernels' arithmetic (bit-exact in
+    `tests/matvec_q8_pair.rs`); `hc_combine_norm_q8` and `hc_silu_q8` drop the shared `shx`/`qs` buffers and the
+    shared quantisation barrier by quantising from registers / warp shuffles (still bit-exact; neutral on their own).
+    5-token parity values are bit-identical (top-1 5/5, rel 2.213e-2, 8.357e-2, 4.450e-2, 4.653e-2, 4.921e-2);
+    steady 300-token decode (ctx 512, f32 KV, `q5xl-profile.bin`, 3x): **14.1-14.2 ms/token (70.3-70.8 tok/s) at
+    9,216 MiB** (from 14.4 / 69.3-69.7) and **14.4 ms (69.3-69.5 tok/s) at 8,192 MiB** (from 14.5-14.6 / 68.6-68.7),
+    hits/misses unchanged (308.6/11.4 and 306.8/13.2). Tried and reverted: paired gate+up slot kernel
+    `kquant_matvec_slots2` (slower 14.3 despite sharing activation loads/sums; bit-exact), fused
+    SiLU+quantisation inside the up matvec (slower and 6-hit drift over 300 tokens), fused `moe_combine` into the
+    next HC combine+norm (`hc_moe_combine_norm_q8` with the shared sigmoid precomputed in the swiglu rust kernel;
+    bit-exact but neutral because four stream workgroups recompute the MoE sum), precomputed 16-value Q8_K
+    activation sums in the slot kernel (slower in the slot microbenchmark), one-barrier lane-0 slot reduction and
+    warp-shuffle reductions for the slot/f32 matvecs (slower/neutral on this GPU).
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
