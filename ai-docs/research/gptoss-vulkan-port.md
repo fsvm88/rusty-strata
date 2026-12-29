@@ -192,4 +192,7 @@ Evidence:
   3.81 / 3.63 / 3.58 ms/token = 262.4 / 275.8 / 279.6 tok/s**.
 - `tests/gptoss_real.rs` gained `gptoss_real_prefill_speed` (`STRATA_REAL_GPTOSS_PREFILL_TOKENS`, default 1024).
 - Remaining prefill gap: HIP fast mode's device attention + device routing + grouped 256-row chunks reaches ~1000 tok/s
-  with tolerance arithmetic; this exact split still routes on the host per chunk. Full `scripts/ci.sh` pending.
+  with tolerance arithmetic; this exact split still routes on the host per chunk.
+- Full `scripts/ci.sh` on `94666dda`: **584 s, 2,904 default passed (1 slow, 207 skipped), 1,117 device passed (8 skipped),
+  760/780 requirements**. The new coalesced chunk kernel lives in `expert_mxfp4_chunk.comp` (the original `expert_mxfp4.comp`
+  stays for `VkOffload`, whose fault-injection tests caught the shared-kernel break in the previous commit).

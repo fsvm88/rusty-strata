@@ -290,4 +290,7 @@ Evidence (2026-12-29):
   prefill 79.6 tok/s (S24-R012), so this is on par with the batched host-attention reference; HIP fast mode's device MLA
   attention reaches 477-707 tok/s and remains open.
 - `crates/strata-vulkan/tests/moe_real.rs` gained `STRATA_REAL_PREFILL_SPEED=1` and `STRATA_REAL_PREFILL_TOKENS=N`.
-- Full `scripts/ci.sh` pending.
+- Full `scripts/ci.sh` on `94666dda`: **584 s, 2,904 default passed (1 slow, 207 skipped), 1,117 device passed (8 skipped),
+  760/780 requirements**. (The previous commit `066e3469` failed three `strata-vulkan offload_fault_tests` because the
+  rewritten `expert_mxfp4.comp` is also used by `VkOffload`; fixed in `94666dda` by keeping the original shader and moving
+  the coalesced gpt-oss chunk kernel to `expert_mxfp4_chunk.comp`.)
