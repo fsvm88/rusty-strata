@@ -5,15 +5,16 @@
 
 // Fast Q8_0 activation quantisation, bit-identical to the rust-gpu `q8k::quant_q8_0`: one 32-lane subgroup per
 // 32-value block, warp-shuffle max instead of a shared-memory reduction tree, the same f16-rounded scale and
-// nearest-even quantisation, and the eight packed words built from a 32-entry shared array. Grid [nblocks, 1, 1],
-// subgroup size 32 enforced. Push { nblocks, 0, 0, 0 }.
+// nearest-even quantisation, and the eight packed words built from a per-subgroup shared array. A 256-thread
+// workgroup handles eight blocks (one per subgroup) so the launch count is eight times smaller. Grid
+// [ceil(nblocks / 8), 1, 1], subgroup size 32 enforced. Push { nblocks, 0, 0, 0 }.
 
-layout(local_size_x = 32) in;
+layout(local_size_x = 256) in;
 layout(push_constant) uniform Pc { uint nblocks; uint _p0; uint _p1; uint _p2; } pc;
 layout(set = 0, binding = 0, std430) readonly buffer BufX { float x[]; };
 layout(set = 0, binding = 1, std430) writeonly buffer BufQa { uint qa[]; };
 layout(set = 0, binding = 2, std430) writeonly buffer BufDa { float da[]; };
-shared int qs[32];
+shared int qs[256];
 
 float round_even(float x) {
     const float f = floor(x);
@@ -70,33 +71,37 @@ float f16_round(float v) {
 }
 
 void main() {
-    const uint b = gl_WorkGroupID.x;
-    if (b >= pc.nblocks) {
-        return;
+    const uint sub = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint b = gl_WorkGroupID.x * 8u + sub;
+    const bool valid = b < pc.nblocks;
+    float d = 0.0;
+    int qi = 0;
+    if (valid) {
+        const float v = x[b * 32u + lane];
+        float amax = abs(v);
+        amax = max(amax, subgroupShuffleXor(amax, 16u));
+        amax = max(amax, subgroupShuffleXor(amax, 8u));
+        amax = max(amax, subgroupShuffleXor(amax, 4u));
+        amax = max(amax, subgroupShuffleXor(amax, 2u));
+        amax = max(amax, subgroupShuffleXor(amax, 1u));
+        const float scale = amax / 127.0;
+        d = f16_round(scale);
+        const float inv = scale != 0.0 ? 1.0 / scale : 0.0;
+        const float qf = inv != 0.0 ? round_even(v * inv) : 0.0;
+        qi = int(clamp(qf, -127.0, 127.0));
     }
-    const uint t = gl_LocalInvocationID.x;
-    const float v = x[b * 32u + t];
-    float amax = abs(v);
-    amax = max(amax, subgroupShuffleXor(amax, 16u));
-    amax = max(amax, subgroupShuffleXor(amax, 8u));
-    amax = max(amax, subgroupShuffleXor(amax, 4u));
-    amax = max(amax, subgroupShuffleXor(amax, 2u));
-    amax = max(amax, subgroupShuffleXor(amax, 1u));
-    const float scale = amax / 127.0;
-    const float d = f16_round(scale);
-    const float inv = scale != 0.0 ? 1.0 / scale : 0.0;
-    const float qf = inv != 0.0 ? round_even(v * inv) : 0.0;
-    const int qi = int(clamp(qf, -127.0, 127.0));
-    qs[t] = qi;
+    qs[sub * 32u + lane] = qi;
     barrier();
-    if (t == 0u) {
+    if (valid && lane == 0u) {
         da[b] = d;
     }
-    if (t < 8u) {
+    if (valid && lane < 8u) {
         uint word = 0u;
+        const uint base = sub * 32u + lane * 4u;
         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-            word |= ((uint(qs[t * 4u + j])) & 0xFFu) << (8u * j);
+            word |= ((uint(qs[base + j])) & 0xFFu) << (8u * j);
         }
-        qa[b * 8u + t] = word;
+        qa[b * 8u + lane] = word;
     }
 }

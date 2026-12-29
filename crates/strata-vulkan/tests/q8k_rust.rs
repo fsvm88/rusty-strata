@@ -249,7 +249,7 @@ fn quant_q8_0_fast_is_bit_identical() {
         Some(32),
         &[&bx, &bq2, &bd2],
         &push,
-        [nb as u32, 1, 1],
+        [(nb as u32).div_ceil(8), 1, 1],
     );
     assert_eq!(a[1], b[1], "packed words");
     assert_eq!(a[2], b[2], "scales");

@@ -6003,10 +6003,10 @@ impl<'a> Qwen4Vk<'a> {
             ActFmt::Q8_0 => cols / 32,
             ActFmt::Q8K => cols / 256,
         };
-        let pipe = match fmt {
-            ActFmt::Q8_0 if self.cpu.hp.n_embd >= 1024 => &self.pipes.quant_q8_0_fast,
-            ActFmt::Q8_0 => &self.pipes.quant_q8_0,
-            ActFmt::Q8K => &self.pipes.quant_q8_k,
+        let (pipe, per_wg) = match fmt {
+            ActFmt::Q8_0 if self.cpu.hp.n_embd >= 1024 => (&self.pipes.quant_q8_0_fast, 8usize),
+            ActFmt::Q8_0 => (&self.pipes.quant_q8_0, 1),
+            ActFmt::Q8K => (&self.pipes.quant_q8_k, 1),
         };
         let mut push = Vec::new();
         for w in [nb as u32, 0, 0, 0] {
@@ -6018,7 +6018,7 @@ impl<'a> Qwen4Vk<'a> {
             pipe,
             &[Bind::all(x), Bind::all(q), Bind::all(d)],
             &push,
-            [nb as u32, 1, 1],
+            [(nb as u32).div_ceil(per_wg as u32), 1, 1],
         )?;
         Ok(Some(fmt))
     }
@@ -6253,10 +6253,10 @@ impl<'a> Qwen4Vk<'a> {
             ActFmt::Q8K => cols / 256,
         };
         let nblocks = rows as usize * nb;
-        let pipe = match fmt {
-            ActFmt::Q8_0 if self.cpu.hp.n_embd >= 1024 => &self.pipes.quant_q8_0_fast,
-            ActFmt::Q8_0 => &self.pipes.quant_q8_0,
-            ActFmt::Q8K => &self.pipes.quant_q8_k,
+        let (pipe, per_wg) = match fmt {
+            ActFmt::Q8_0 if self.cpu.hp.n_embd >= 1024 => (&self.pipes.quant_q8_0_fast, 8usize),
+            ActFmt::Q8_0 => (&self.pipes.quant_q8_0, 1),
+            ActFmt::Q8K => (&self.pipes.quant_q8_k, 1),
         };
         let mut push = Vec::new();
         for w in [nblocks as u32, 0, 0, 0] {
@@ -6272,7 +6272,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.csc.act_d),
             ],
             &push,
-            [nblocks as u32, 1, 1],
+            [(nblocks as u32).div_ceil(per_wg as u32), 1, 1],
         )?;
         Ok(Some(fmt))
     }
@@ -7111,10 +7111,10 @@ impl<'a> Qwen4Vk<'a> {
             ActFmt::Q8K => cols / 256,
         };
         let nblocks = rows as usize * nb;
-        let pipe = match fmt {
-            ActFmt::Q8_0 if self.cpu.hp.n_embd >= 1024 => &self.pipes.quant_q8_0_fast,
-            ActFmt::Q8_0 => &self.pipes.quant_q8_0,
-            ActFmt::Q8K => &self.pipes.quant_q8_k,
+        let (pipe, per_wg) = match fmt {
+            ActFmt::Q8_0 if self.cpu.hp.n_embd >= 1024 => (&self.pipes.quant_q8_0_fast, 8usize),
+            ActFmt::Q8_0 => (&self.pipes.quant_q8_0, 1),
+            ActFmt::Q8K => (&self.pipes.quant_q8_k, 1),
         };
         let x_bytes = (rows as usize * cols * 4) as u64;
         let mut push = Vec::new();
@@ -7131,7 +7131,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&cs.act_d),
             ],
             &push,
-            [nblocks as u32, 1, 1],
+            [(nblocks as u32).div_ceil(per_wg as u32), 1, 1],
         )?;
         Ok(Some(fmt))
     }
