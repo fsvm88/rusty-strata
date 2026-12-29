@@ -283,3 +283,38 @@ Evidence (2026-12-29):
   ms/token = 366.2 / 374.1 / 374.3 tok/s** (from 254.6 / 259.7 / 259.1 tok/s). Remaining gap at long context is the
   full-attention `attention_sink_window` kernel's quadratic per-token work (one workgroup per head/token with
   repeated 256-thread barriers); HIP fast targets ~1000 tok/s with its device attention.
+
+
+## Fast attention kernels for `gpt-oss` (2026-12-29)
+
+The original `gptoss::attention_sink_window` workgroup (one per head/token, 256 threads) processed 256-cell chunks
+with ~20 workgroup barriers each and scalar per-cell dots. Two rust-gpu kernels replace it for head width `<= 64`:
+
+- **Prefill / prompt chunks (`attention_sink_window_fast`):** one 256-thread workgroup per `(KV head, token)` with one
+  32-lane subgroup per query head of the GQA group (unused subgroups return when the group is smaller). Each lane owns
+  two dims (`lane`, `lane + 32`, clamped past narrower heads with zero query), the score dot is reduced with unrolled
+  subgroup shuffles, online softmax uses the hardware `Exp`, and the inner loop uses `IndexUnchecked` storage loads
+  plus a running row offset instead of per-load bounds checks and index multiplies (no shared memory/barriers in the
+  cell loop). Grid `[n_kv, T, 1]`, subgroup size 32.
+- **Single-token decode (`attention_sink_window_split`):** one 256-thread workgroup (eight 32-lane subgroups) per
+  `(head, token)`; each subgroup handles a strided slice of cells with the same branch-light online softmax, then
+  the eight partial softmaxes merge through shared memory (2 barriers). Grid `[n_head, 1, 1]`, subgroup size 32.
+- The original kernel remains the fallback for `hd > 64` or GQA group > 8. Sinks and sliding windows are handled in
+  both new kernels exactly as in the old one.
+
+Evidence (2026-12-29):
+- `cargo test -p strata-vulkan --lib gptoss`: **8 passed** (F32 decode worst rel `4.71e-6`, MXFP4 decode
+  `1.25e-6`; all prefill/slot/refusal tests unchanged); `cargo test -p strata-server --features vulkan --test
+  vulkan_gptoss`: **6 passed**; clippy clean.
+- Real `gpt-oss-20b-MXFP4.gguf` 64-token prefill parity: **rel 1.839e-2**, top-1 `220` equal, 4 greedy continuation
+  tokens equal; 120.7 ms vs CPU 1.89 s.
+- Real prefill 512 tokens x3: **0.786 / 0.540 / 0.531 s = 1.53 / 1.05 / 1.04 ms/token = 651.5 / 948.2 / 963.4
+  tok/s** (from 565.1 / 796.9 / 806.5; HIP grouped reference 985 tok/s at 512).
+- Real prefill 4096 tokens x3 (~5.7 s per run, ~23 s total): **5.956 / 5.688 / 5.691 s = 1.45 / 1.39 / 1.39
+  ms/token = 687.7 / 720.2 / 719.7 tok/s** (from 366.2 / 374.1 / 374.3 tok/s).
+- Real decode reset 720 steps x3 (same session): **10.788 / 10.814 / 10.755 s = 14.98 / 15.02 / 14.94 ms/token
+  (66.74 / 66.58 / 66.94 tok/s)**; the old kernel in the same session measured 18.6 ms/token (the earlier recorded
+  14.75 ms run was under different machine conditions; the split kernel recovers that level). Tried and not kept:
+  8-subgroup split kernel for prompt chunks (same prefill speed, worse parity), 16-pair batch, exp polynomial in
+  the cell loop (no speed gain vs hardware `Exp`). Remaining gap: HIP fast long-context prefill still uses
+  cooperative-matrix/WMMA attention; at 4096 tokens our attention core still scales with context (~1.4 s of 5.7 s).

@@ -788,11 +788,23 @@ impl<'a> GptOssLayer<'a> {
             &pc(&[(t * kvdim) as u32, kvdim as u32, self.pos as u32]),
             [((t * kvdim) as u32).div_ceil(256).max(1), 1, 1],
         )?;
-        let attn = dev
-            .pipes
-            .gptoss_attention
-            .as_ref()
-            .ok_or_else(|| err("gptoss attention pipeline missing"))?;
+        let gqa = nh / nkv.max(1);
+        let fast_attn = hd <= 64 && nh % nkv.max(1) == 0 && gqa <= 8;
+        let split_attn = hd <= 64 && tu == 1;
+        let attn = if split_attn {
+            dev.pipes
+                .gptoss_attention_split
+                .as_ref()
+                .or(dev.pipes.gptoss_attention_fast.as_ref())
+        } else if fast_attn {
+            dev.pipes
+                .gptoss_attention_fast
+                .as_ref()
+                .or(dev.pipes.gptoss_attention.as_ref())
+        } else {
+            dev.pipes.gptoss_attention.as_ref()
+        }
+        .ok_or_else(|| err("gptoss attention pipeline missing"))?;
         let scale = 1.0f32 / (hd as f32).sqrt();
         d(
             dev.vk,
@@ -814,7 +826,17 @@ impl<'a> GptOssLayer<'a> {
                 tu,
                 self.window as u32,
             ]),
-            [nh as u32, tu, 1],
+            [
+                if split_attn {
+                    nh as u32
+                } else if fast_attn {
+                    nkv as u32
+                } else {
+                    nh as u32
+                },
+                tu,
+                1,
+            ],
         )?;
         self.mv(dev, rec, &self.o, &cs.att, &cs.mixed, t)?;
         add_bias_rows(dev, rec, &cs.mixed, &self.bo, t, e)?;
