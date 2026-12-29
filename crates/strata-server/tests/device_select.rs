@@ -239,6 +239,38 @@ fn vulkan_qwen4_refuses_quantised_kv_and_ignored_option_keys() {
     }
 }
 
+// Queue item 3: qwen35moe/dense qwen35 have a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
+#[test]
+fn vulkan_qwen35_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "qwen35moe");
+    let hook: Vec<String> = Vec::new();
+    let r = reason(choose(
+        &request(DeviceKind::Vulkan, &p, &hook),
+        Probe::Absent,
+    ));
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter, "{r:?}");
+    } else {
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    }
+    for kv in [KvFormat::F16, KvFormat::Int8, KvFormat::Q4, KvFormat::K8V4] {
+        let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+        spec.kv = kv;
+        let r = reason(choose(&spec, Probe::Absent));
+        assert!(matches!(r, Refusal::Option(_)), "{kv:?}: {r:?}");
+        let text = r.to_string();
+        assert!(text.contains("--kv") && text.contains("f32"), "{text}");
+    }
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.expert_cache_mib = Some(64);
+    let r = reason(choose(&spec, Probe::Absent));
+    assert!(
+        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
+        "{r:?}"
+    );
+}
+
 // ADR 0047, S19-R117: the Vulkan choice honours the absent probe instead of opening a device
 #[cfg(feature = "vulkan")]
 #[test]

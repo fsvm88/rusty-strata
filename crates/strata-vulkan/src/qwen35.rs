@@ -7,8 +7,11 @@
 
 use std::marker::PhantomData;
 
-use strata_engine::model::Qwen35Moe;
+use strata_engine::attention::{KvCache, KvFormat, KvStore};
+use strata_engine::deltanet::LinearState;
+use strata_engine::model::{LayerState, Qwen35Moe, SeqState};
 use strata_engine::rope::{Sections, pair_on_extra_track, theta_scale};
+use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
 use crate::weights::{PreparedKind, Q35Role, WKind, q35_prep_rows};
@@ -27,6 +30,14 @@ fn pc(words: &[u32]) -> Vec<u8> {
 
 fn f32s(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn bytes_f32(v: &[u8]) -> Vec<f32> {
+    v.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect()
 }
 
 fn rope_pairs(n_rot: usize, pos: u32, freq_base: f32, sections: Option<&Sections>) -> Vec<f32> {
@@ -2182,6 +2193,7 @@ impl<'a> Qwen35Layer<'a> {
 /// T-row paths). The engine lets the buffers/pipelines drop before the device (declared last).
 pub struct Qwen35Vk<'a> {
     model: Qwen35Moe<'a>,
+    id: String,
     layers: Vec<Qwen35Layer<'a>>,
     pipes: Pipes,
     output_norm: Buffer,
@@ -2229,8 +2241,10 @@ impl<'a> Qwen35Vk<'a> {
         let head_normed = zero(&vk, 4 * e as u64)?;
         let head_scratch = ActScratch::new(&vk, e, 1)?;
         let logits = zero(&vk, 4 * hp.n_vocab as u64)?;
+        let id = set.model_id().to_string();
         Ok(Self {
             model,
+            id,
             layers,
             pipes,
             output_norm,
@@ -2249,6 +2263,230 @@ impl<'a> Qwen35Vk<'a> {
     #[must_use]
     pub fn positions(&self) -> usize {
         self.pos
+    }
+
+    /// The model fingerprint stored in slot files.
+    #[must_use]
+    pub fn model_id(&self) -> String {
+        self.id.clone()
+    }
+
+    /// Vocabulary rows of the model head.
+    #[must_use]
+    pub fn vocab(&self) -> usize {
+        self.model.hp.n_vocab
+    }
+
+    /// Number of trunk layers.
+    #[must_use]
+    pub fn n_layer(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Routed experts per layer (0 for the dense sibling).
+    #[must_use]
+    pub fn n_expert(&self) -> usize {
+        self.model.hp.n_expert
+    }
+
+    /// Tokens one batched prefill piece takes.
+    #[must_use]
+    pub fn chunk_rows(&self) -> usize {
+        CHUNK35
+    }
+
+    /// KV bytes the sequence holds at its current position (f32 attention cells).
+    #[must_use]
+    pub fn kv_bytes(&self) -> usize {
+        let hp = &self.model.hp;
+        let cells = self.pos * hp.n_head_kv * hp.head_dim;
+        self.layers
+            .iter()
+            .filter(|l| matches!(&l.mixer, Mixer::Attn(..)))
+            .map(|_| 2 * cells * 4)
+            .sum()
+    }
+
+    /// A lower bound of the slot-file size at the current position (without ids or logits).
+    #[must_use]
+    pub fn slot_bytes_estimate(&self) -> usize {
+        let hp = &self.model.hp;
+        let pos = self.pos;
+        let cells = pos * hp.n_head_kv * hp.head_dim;
+        let mut n = 1024 + pos * 4;
+        for l in &self.layers {
+            match l.mixer {
+                Mixer::Delta(..) => {
+                    n += 4 * (hp.linear.window_len() + hp.linear.state_len());
+                }
+                Mixer::Attn(..) => {
+                    n += 8 * cells;
+                }
+            }
+        }
+        n
+    }
+
+    /// The sequence as the CPU engine's state: conv histories and recurrent states of the delta layers and the first
+    /// `pos` cells of every f32 attention KV cache.
+    ///
+    /// # Errors
+    /// [`VkError`] on a readback failure.
+    pub fn state(&self) -> Result<SeqState, VkError> {
+        let hp = &self.model.hp;
+        let width = hp.n_head_kv * hp.head_dim;
+        let cells = self.pos * width;
+        let win = hp.linear.window_len();
+        let state_len = hp.linear.state_len();
+        let mut parts: Vec<(&Buffer, u64)> = Vec::new();
+        for layer in &self.layers {
+            match &layer.mixer {
+                Mixer::Delta(_, s) => {
+                    parts.push((&s.hist, (4 * win) as u64));
+                    parts.push((&s.state, (4 * state_len) as u64));
+                }
+                Mixer::Attn(_, s) => {
+                    if cells > 0 {
+                        parts.push((&s.kc, (4 * cells) as u64));
+                        parts.push((&s.vc, (4 * cells) as u64));
+                    }
+                }
+            }
+        }
+        let mut got = self.vk.download_many(&parts)?.into_iter();
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            match &layer.mixer {
+                Mixer::Delta(..) => {
+                    let conv = bytes_f32(&got.next().unwrap_or_default());
+                    let s = bytes_f32(&got.next().unwrap_or_default());
+                    layers.push(LayerState::Linear(LinearState { conv, s }));
+                }
+                Mixer::Attn(..) => {
+                    let (k, v) = if cells > 0 {
+                        (
+                            bytes_f32(&got.next().unwrap_or_default()),
+                            bytes_f32(&got.next().unwrap_or_default()),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    layers.push(LayerState::Attn(KvCache {
+                        format: KvFormat::F32,
+                        k: KvStore::F32(k),
+                        v: KvStore::F32(v),
+                        index: Default::default(),
+                    }));
+                }
+            }
+        }
+        Ok(SeqState {
+            pos: self.pos as u32,
+            layers,
+        })
+    }
+
+    /// Replaces the sequence with `st`: uploads delta conv/recurrent states and the first `pos` f32 KV cells and sets
+    /// the position. A CPU slot in another KV format is decoded to f32 here.
+    ///
+    /// # Errors
+    /// [`VkError`] for a state that does not fit this model (layer kinds or sizes, a position past the cache) or an
+    /// upload failure.
+    pub fn install_state(&mut self, st: &SeqState) -> Result<(), VkError> {
+        let hp = &self.model.hp;
+        let width = hp.n_head_kv * hp.head_dim;
+        let pos = st.pos as usize;
+        if pos > self.max_ctx {
+            return Err(err(format!(
+                "the state holds {pos} positions, the cache {}",
+                self.max_ctx
+            )));
+        }
+        if st.layers.len() != self.layers.len() {
+            return Err(err(format!(
+                "the state has {} layers, the model {}",
+                st.layers.len(),
+                self.layers.len()
+            )));
+        }
+        for (il, (layer, ls)) in self.layers.iter().zip(&st.layers).enumerate() {
+            match (&layer.mixer, ls) {
+                (Mixer::Delta(..), LayerState::Linear(s)) => {
+                    if s.conv.len() != hp.linear.window_len() || s.s.len() != hp.linear.state_len()
+                    {
+                        return Err(err(format!(
+                            "the state of delta layer {il} has the wrong size"
+                        )));
+                    }
+                }
+                (Mixer::Attn(..), LayerState::Attn(c)) => {
+                    if c.index.dim != 0 || !c.index.raw.is_empty() || !c.index.pooled.is_empty() {
+                        return Err(err(format!(
+                            "attention layer {il} carries indexer keys this model has no use for"
+                        )));
+                    }
+                    let n = pos * width;
+                    if c.k.as_f32().len() != n || c.v.as_f32().len() != n {
+                        return Err(err(format!(
+                            "the KV of attention layer {il} does not hold {pos} cells of {width}"
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(err(format!("layer {il} has the wrong kind for this model")));
+                }
+            }
+        }
+        let vk = &self.vk;
+        for (il, (layer, ls)) in self.layers.iter_mut().zip(&st.layers).enumerate() {
+            match (&mut layer.mixer, ls) {
+                (Mixer::Delta(_, s), LayerState::Linear(lin)) => {
+                    vk.upload(&s.hist, &f32s(&lin.conv))?;
+                    vk.upload(&s.state, &f32s(&lin.s))?;
+                }
+                (Mixer::Attn(_, s), LayerState::Attn(c)) => {
+                    if pos == 0 {
+                        vk.fill_zero(&s.kc)?;
+                        vk.fill_zero(&s.vc)?;
+                    } else {
+                        let k = c.k.as_f32();
+                        let v = c.v.as_f32();
+                        vk.upload(&s.kc, &f32s(&k))?;
+                        vk.upload(&s.vc, &f32s(&v))?;
+                    }
+                }
+                _ => {
+                    return Err(err(format!("layer {il} has the wrong kind for this model")));
+                }
+            }
+            layer.pos = pos;
+        }
+        self.pos = pos;
+        Ok(())
+    }
+
+    /// The session as a `qwen35moe` slot file (the CPU engine's own kind, so any engine restores it).
+    ///
+    /// # Errors
+    /// [`VkError`] on a readback failure.
+    pub fn slot_bytes(&self, ids: &[u32], logits: &[f32]) -> Result<Vec<u8>, VkError> {
+        let st = self.state()?;
+        Ok(Slot::encode_qwen35(&self.id, ids, &st, logits))
+    }
+
+    /// Installs a slot file; returns its token ids and stored logits.
+    ///
+    /// # Errors
+    /// [`VkError`] for a foreign or damaged file, one longer than this engine's context, or a state that does not fit
+    /// the model's layer kinds and shapes.
+    pub fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), VkError> {
+        let slot = Slot::decode(bytes, &self.id).map_err(|e| err(e.to_string()))?;
+        let (ids, logits) = (slot.ids.clone(), slot.logits.clone());
+        let st = slot
+            .into_qwen35(&self.model)
+            .map_err(|e| err(e.to_string()))?;
+        self.install_state(&st)?;
+        Ok((ids, logits))
     }
 
     /// Starts a new sequence: clears every layer's recurrent/KV state and the position.
@@ -2771,6 +3009,101 @@ mod tests {
         // Over 66 quantised tokens the route/softmax rounding drift against the CPU logits grows a little even
         // though every greedy token still agrees; the chunk path is bit-equal to the device's own token path.
         assert!(next_err < 5e-2, "step after multi-chunk error {next_err:e}");
+    }
+
+    #[test]
+    fn synthetic_qwen35_slot_round_trip_and_cross_engine() {
+        let mut cfg = config(true);
+        cfg.kinds = Kinds4 {
+            mix: strata_gguf::GgmlType::Q8_0,
+            exp_gu: strata_gguf::GgmlType::Q5K,
+            exp_down: strata_gguf::GgmlType::Q6K,
+            sh_gu: strata_gguf::GgmlType::Iq4Xs,
+            sh_down: strata_gguf::GgmlType::Iq4Nl,
+        };
+        let set = set_of(&cfg);
+        let model = Qwen35Moe::load(&set).unwrap();
+        let id = set.model_id().to_string();
+        let tokens = [7u32, 19, 3];
+        let mut a = Qwen35Vk::open(&set, 16).unwrap();
+        let logits = a.prefill(&tokens).unwrap();
+        let bytes = a.slot_bytes(&tokens, &logits).unwrap();
+        let want_next = a.step(42).unwrap();
+        // The saved session binds to the CPU model and carries its first `pos` KV cells and recurrent state.
+        let decoded = Slot::decode(&bytes, &id).unwrap();
+        assert_eq!(decoded.ids, tokens);
+        assert_eq!(decoded.logits, logits);
+        let mut cpu_st = Slot::decode(&bytes, &id)
+            .unwrap()
+            .into_qwen35(&model)
+            .unwrap();
+        assert_eq!(cpu_st.pos, tokens.len() as u32);
+        let width = model.hp.n_head_kv * model.hp.head_dim;
+        for (il, layer) in cpu_st.layers.iter().enumerate() {
+            if model.is_attention_layer(il) {
+                let LayerState::Attn(c) = layer else {
+                    panic!("layer {il} is attention")
+                };
+                assert_eq!(c.k.as_f32().len(), tokens.len() * width);
+                assert_eq!(c.v.as_f32().len(), tokens.len() * width);
+            } else {
+                let LayerState::Linear(s) = layer else {
+                    panic!("layer {il} is linear")
+                };
+                assert_eq!(s.conv.len(), model.hp.linear.window_len());
+                assert_eq!(s.s.len(), model.hp.linear.state_len());
+            }
+        }
+        let cpu_next = model.forward(&mut cpu_st, 42, None).unwrap();
+        assert_eq!(argmax(&want_next), argmax(&cpu_next));
+        let cross = worst(&want_next, &cpu_next);
+        assert!(cross < 5e-3, "device state vs CPU next token {cross:e}");
+        // A fresh device restores the slot and continues bit-identically, resaving the same bytes.
+        let mut b = Qwen35Vk::open(&set, 16).unwrap();
+        let (ids, loaded) = b.load_slot(&bytes).unwrap();
+        assert_eq!(ids, tokens);
+        assert_eq!(loaded, logits);
+        assert_eq!(b.positions(), tokens.len());
+        assert_eq!(b.slot_bytes(&tokens, &logits).unwrap(), bytes);
+        assert_eq!(b.state().unwrap().pos, tokens.len() as u32);
+        let got_next = b.step(42).unwrap();
+        assert_eq!(argmax(&got_next), argmax(&want_next));
+        let restored = worst(&got_next, &want_next);
+        assert!(
+            restored < 1e-5,
+            "restored slot next token error {restored:e}"
+        );
+        // A CPU slot installs on the device and continues from the same state.
+        let mut fresh = model.new_state();
+        let mut want_prefill = Vec::new();
+        for &tok in &tokens {
+            want_prefill = model.forward(&mut fresh, tok, None).unwrap();
+        }
+        let cpu_bytes = Slot::encode_qwen35(&id, &tokens, &fresh, &want_prefill);
+        let cpu_next = model.forward(&mut fresh, 42, None).unwrap();
+        let mut c = Qwen35Vk::open(&set, 16).unwrap();
+        let (ids, loaded) = c.load_slot(&cpu_bytes).unwrap();
+        assert_eq!(ids, tokens);
+        assert_eq!(loaded, want_prefill);
+        let got = c.step(42).unwrap();
+        assert_eq!(argmax(&got), argmax(&cpu_next));
+        let from_cpu = worst(&got, &cpu_next);
+        assert!(
+            from_cpu < 5e-3,
+            "CPU slot on device next token {from_cpu:e}"
+        );
+        // A damaged file and a state past the cache are refused.
+        let mut bad = bytes.clone();
+        bad[20] ^= 0x55;
+        let e = b.load_slot(&bad).unwrap_err().to_string();
+        assert!(e.contains("damaged"), "{e}");
+        let mut too_long = c.state().unwrap();
+        too_long.pos = 99;
+        let e = c.install_state(&too_long).unwrap_err().to_string();
+        assert!(e.contains("positions"), "{e}");
+        eprintln!(
+            "qwen35 slot round-trip: restored {restored:e}, device-vs-CPU {cross:e}, CPU-slot {from_cpu:e}"
+        );
     }
 
     #[test]

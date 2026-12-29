@@ -595,10 +595,16 @@ fn vulkan_attempt(
     if req.rope_scaling {
         return Err(Refusal::RopeScaling);
     }
-    let arch = architecture(req.path)?;
+    let set = GgufSet::open(req.path)
+        .map_err(|e| Refusal::Failed(format!("{}: {e}", req.path.display())))?;
+    let arch = Arch::from_gguf(&set).map_err(|e| Refusal::Architecture(e.to_string()))?;
     let qwen4 = arch == Arch::Qwen4Exp;
+    let qwen35vk = arch == Arch::Qwen35Moe
+        || (arch == Arch::Qwen35 && !strata_engine::hadamard::is_folded(&set));
     let engine_scope = if qwen4 {
         "qwen4exp on Vulkan supports --kv f32, f16, int8, q4_0 or k8v4, ADR 0061"
+    } else if qwen35vk {
+        "qwen35moe/dense qwen35 on Vulkan currently support an f32 KV cache only, queue item 3"
     } else {
         "it runs the whole dense model with an f32, f16, int8, q4_0 or k8v4 KV cache; no --mtp path (the head comes from the main file), ADR 0047"
     };
@@ -607,6 +613,12 @@ fn vulkan_attempt(
             "{key} on the Vulkan engine ({why}; {engine_scope})"
         ))
     };
+    if qwen35vk && req.kv != KvFormat::F32 {
+        return Err(refuse(
+            "--kv",
+            "qwen35moe/dense qwen35 currently have an f32 KV cache only on Vulkan",
+        ));
+    }
     if req.kv_resident.is_some() {
         return Err(refuse(
             "device.kv_resident",
@@ -739,9 +751,9 @@ fn vulkan_attempt(
             "only the qwen4exp expert cache honours a device-memory cap on Vulkan",
         ));
     }
-    if !matches!(arch, Arch::Qwen35 | Arch::Qwen4Exp) {
+    if !matches!(arch, Arch::Qwen35Moe | Arch::Qwen35 | Arch::Qwen4Exp) {
         return Err(Refusal::Architecture(format!(
-            "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35 and qwen4exp (ADR 0047, ADR 0061)",
+            "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35 and qwen4exp (ADR 0047, ADR 0061)",
             arch.name()
         )));
     }

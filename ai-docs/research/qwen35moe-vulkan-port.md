@@ -1,6 +1,6 @@
 # `qwen35moe` on the native Vulkan engine (queue item 3)
 
-Status: **V0-V2, V3a and V3b (batched T-row chunk path, 64-token chunks) done 2026-12-29; cooperative-matrix prompt GEMMs, V4-V5 not started — no real-file run, slots, MTP or server wiring yet.** This is the plan for item 3 of
+Status: **V0-V4 done 2026-12-29 (synthetic files; V4 slots and server wiring included); cooperative-matrix prompt GEMMs, V5 MTP and real-file parity remain open — no real-file run or expert cache yet.** This is the plan for item 3 of
 `research/vulkan-port-queue.md`. V0 extracted the device-free matrix loader (`crates/strata-vulkan/src/weights.rs`:
 `round_mode`/`row_bytes`/`quant_kind_of`/`mat_geom`/`prep_rows`/`PreparedMat`/`WKind`, shared with `qwen4.rs`) and
 added unit tests over the synthetic `Cfg35` file (`weights::tests::synthetic_qwen35_*`) for Q8_0 aligned rows, F32
@@ -56,10 +56,22 @@ prefill test now exercises the chunk path (**1.61e-6** prefill, **2.86e-6** cont
 prefill logits / **0e0** on the next token; the next token's CPU logit drift after 66 quantised tokens is 2.81e-2 with
 the greedy token still equal. `cargo test -p strata-vulkan --lib` **52 passed**; clippy lib (panic policy) and
 all-targets clean. Cooperative-matrix prompt GEMMs and a device-resident layer-to-layer chunk chain are not built
-(yet); layers still round-trip the residual chunk through the host, all experts are resident, and
-slots/server wiring/real files remain open. Full `scripts/ci.sh` after V3a was green (538 s, 2,829 default tests passed,
-194 skipped, 1,034 device tests passed, 8 skipped, 760/780 requirements) and after V3b (541 s, 2,831 default tests passed,
-194 skipped, 1,034 device tests passed, 8 skipped, 760/780 requirements). Real `qwen35moe` files are gone from
+(yet); layers still round-trip the residual chunk through the host, and all experts are resident.
+V4 adds sequence state, slots and server wiring: `Qwen35Vk::{state, install_state, slot_bytes, load_slot}` encode the
+delta conv/recurrent states and first `pos` f32 KV cells through `Slot::encode_qwen35`/`Slot::into_qwen35` (a CPU slot
+in f16/int8/q4 is decoded to f32; foreign/damaged/wrong-shape states are refused). The server's `VulkanModel` has a
+`Qwen35` arm: `Arch::Qwen35Moe` and dense non-folded `Arch::Qwen35` open on `Qwen35Vk` (folded dense qwen35 stays on
+`VkBonsai`), f32 KV only (other `--kv` refused), `device_select` accepts the architecture, lazy load, slot
+save/restore/resave, repeat-prompt session reuse, lookup-draft snapshot rollback (`device_mark` false, slot snapshots)
+and typed context-overflow mapping work. `--mtp`, the qwen4-only expert/profile/cache options and `/v1/vram` stay
+refused for qwen35. Evidence: `qwen35` lib test slot round trip restores next-token logits **0e0**, device state vs CPU
+next token **2.86e-6**, CPU slot installed on device next token **2.86e-6**; server tests `tests/vulkan_qwen35.rs`
+**7 passed** (synthetic `qwen35moe` and dense `qwen35` greedy tokens equal CPU, typed context overflow, lazy load, slot
+save/restore/resave, repeated-prompt reuse, lookup drafts keep text), `device_select` 29 passed, qwen35 lib **53
+passed**, clippy lib panic-policy clean; full `scripts/ci.sh` pending after V4. Earlier full `scripts/ci.sh` was green
+after V3a (538 s, 2,829 default tests passed, 194 skipped, 1,034 device tests passed, 8 skipped, 760/780 requirements)
+and after V3b (541 s, 2,831 default tests passed, 194 skipped, 1,034 device tests passed, 8 skipped, 760/780
+requirements). Real `qwen35moe` files are gone from
 this machine (see the queue's model note), so the gate is synthetic fixtures against the CPU engine
 (`strata_engine::model::Qwen35Moe`) plus the existing fixture builders in `strata_testkit::device::qwen35`; a real-file
 speed/reply run is open until a file is supplied.
@@ -140,11 +152,14 @@ before the cleanup; it is not here now). Per `S04` the differences from `qwen4ex
    route-id readback per layer per chunk). Tests: existing prefill + a 66-token multi-chunk synthetic prefill against
    CPU `forward_batch`, continuation and reset. Cooperative-matrix prompt GEMMs and the device-resident layer-to-layer
    chunk chain remain open (layers currently round-trip the residual chunk through the host).
-5. **V4 — sequence state, slots, and server/CLI wiring.** Reuse `SeqState`/`Slot::encode_qwen35` layouts for conv
-   history, delta state and KV cells; reset, rollback/prefix rules (recurrent: reset or snapshot, as S19-R104/105),
-   `Arch::Qwen35Moe` dispatch in the server's Vulkan path, `device_select`/server tests. Expert placement/cache for
-   a real file (the synthetic test files are small; a real file would need the Qwen4 store or a resident path to be
-   chosen once the file exists).
+5. **V4 — sequence state, slots, and server/CLI wiring.** Done for synthetic files 2026-12-29:
+   `Qwen35Vk::state`/`install_state`/`slot_bytes`/`load_slot` use the CPU `SeqState` and `Slot::encode_qwen35` /
+   `into_qwen35` layouts for delta conv/recurrent state and f32 KV cells; the server's `VulkanModel::Qwen35` arm runs
+   `Arch::Qwen35Moe` and non-folded dense `Arch::Qwen35` (folded dense qwen35 stays Bonsai), with lazy load, slots,
+   session reuse, lookup-draft snapshots and `device_select` checks (`tests/vulkan_qwen35.rs`,
+   `tests/device_select.rs`). Expert placement/cache for a real file remains open (all experts are resident; the
+   synthetic test files are small; a real file would need the Qwen4 store or a resident path once a file exists), as
+   does device-mark rewind (lookup drafts use slot snapshots here).
 6. **V5 — MTP (if the file carries `nextn`).** Wire the `nextn.*` block through `engine/mtp.rs` only if a synthetic
    `Cfg35 { nextn: true }` fixture and a parity test pass; otherwise document it open as the queue permits.
 

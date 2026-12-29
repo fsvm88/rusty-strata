@@ -1,7 +1,9 @@
-//! The native Vulkan engine as a server engine (ADR 0047): the dense Hadamard-folded `qwen35` family (Ternary Bonsai) on
-//! `strata_vulkan::VkBonsai`, built only with the `vulkan` feature. Plain generation and prompt-lookup drafts through the shared
-//! request path (`device_seq.rs`); sessions are the CPU engine's own `qwen35` slot kind, so slots move between engines. The policy
-//! that chooses it is `device.rs`. The MTP draft head of a file that carries one and a per-row rewind of verify windows (ADR 0047). Not built: `/v1/vram` (the engine is dense), a CPU fallback on device loss (the engine unloads and reloads instead).
+//! The native Vulkan engine as a server engine (ADR 0047, queue item 3): the dense Hadamard-folded `qwen35` family (Ternary
+//! Bonsai) on `strata_vulkan::VkBonsai`, `qwen4exp` on `Qwen4Vk`, and `qwen35moe`/dense `qwen35` on `Qwen35Vk`, built only
+//! with the `vulkan` feature. Plain generation and prompt-lookup drafts through the shared request path (`device_seq.rs`);
+//! sessions are the CPU engine's own `qwen35` slot kind, so slots move between engines. The policy that chooses it is
+//! `device.rs`. The MTP draft head of a Bonsai file and a per-row rewind of verify windows (ADR 0047). Not built: `/v1/vram`
+//! for the dense engines, a CPU fallback on device loss (the engine unloads and reloads instead).
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,7 +18,7 @@ use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
-use strata_vulkan::{Qwen4Vk, VkBonsai, VkError};
+use strata_vulkan::{Qwen4Vk, Qwen35Vk, VkBonsai, VkError};
 
 use crate::device::Refusal;
 use crate::device_seq::{
@@ -70,6 +72,7 @@ pub struct VulkanOptions {
 enum VulkanModel {
     Bonsai(Box<VkBonsai<'static>>),
     Qwen4(Box<Qwen4Vk<'static>>),
+    Qwen35(Box<Qwen35Vk<'static>>),
 }
 
 impl VulkanModel {
@@ -77,6 +80,7 @@ impl VulkanModel {
         match self {
             Self::Bonsai(e) => e.forward(token),
             Self::Qwen4(e) => e.step(token),
+            Self::Qwen35(e) => e.step(token),
         }
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<(), VkError> {
@@ -86,12 +90,16 @@ impl VulkanModel {
                 e.prefill(tokens)?;
                 Ok(())
             }
+            Self::Qwen35(e) => {
+                e.prefill(tokens)?;
+                Ok(())
+            }
         }
     }
     fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), VkError> {
         match self {
             Self::Qwen4(e) => e.step_residual(token),
-            Self::Bonsai(_) => Err(VkError::new(
+            Self::Bonsai(_) | Self::Qwen35(_) => Err(VkError::new(
                 "only qwen4exp has a residual stream for the MTP draft head".into(),
             )),
         }
@@ -99,7 +107,7 @@ impl VulkanModel {
     fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         match self {
             Self::Qwen4(e) => e.prefill_residual(tokens),
-            Self::Bonsai(_) => Err(VkError::new(
+            Self::Bonsai(_) | Self::Qwen35(_) => Err(VkError::new(
                 "only qwen4exp has a residual stream for the MTP draft head".into(),
             )),
         }
@@ -114,72 +122,87 @@ impl VulkanModel {
                 }
                 Ok(rows)
             }
+            Self::Qwen35(e) => {
+                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
+                for &t in tokens {
+                    rows.extend(e.step(t)?);
+                }
+                Ok(rows)
+            }
         }
     }
     fn prefill_piece(&self) -> usize {
         match self {
             Self::Bonsai(_) => strata_vulkan::CHUNK,
             Self::Qwen4(e) => e.chunk_rows(),
+            Self::Qwen35(e) => e.chunk_rows(),
         }
     }
     fn window_piece(&self) -> usize {
         match self {
             Self::Bonsai(_) => strata_vulkan::WINDOW_MAX,
-            Self::Qwen4(_) => usize::MAX,
+            Self::Qwen4(_) | Self::Qwen35(_) => usize::MAX,
         }
     }
     fn reset(&mut self) -> Result<(), VkError> {
         match self {
             Self::Bonsai(e) => e.reset(),
             Self::Qwen4(e) => e.reset(),
+            Self::Qwen35(e) => e.reset(),
         }
     }
     fn mark(&self) -> bool {
         match self {
             Self::Bonsai(e) => e.mark().is_ok(),
             Self::Qwen4(e) => e.mark().is_ok(),
+            Self::Qwen35(_) => false,
         }
     }
     fn rollback(&mut self) -> Result<(), VkError> {
         match self {
             Self::Bonsai(e) => e.rollback().map(|_| ()),
             Self::Qwen4(e) => e.rollback().map(|_| ()),
+            Self::Qwen35(_) => Err(VkError::new(
+                "qwen35moe has no device rollback point".into(),
+            )),
         }
     }
     fn rewind_rows(&mut self, rows: usize) -> Result<bool, VkError> {
         match self {
             Self::Bonsai(e) => e.rewind_rows(rows),
-            Self::Qwen4(_) => Ok(false),
+            Self::Qwen4(_) | Self::Qwen35(_) => Ok(false),
         }
     }
     fn mtp_len(&self) -> usize {
         match self {
             Self::Bonsai(e) => e.mtp_len(),
-            Self::Qwen4(_) => 0,
+            Self::Qwen4(_) | Self::Qwen35(_) => 0,
         }
     }
     fn mtp_ready(&self) -> bool {
         match self {
             Self::Bonsai(e) => e.mtp_ready(),
-            Self::Qwen4(_) => false,
+            Self::Qwen4(_) | Self::Qwen35(_) => false,
         }
     }
     fn mtp_propose(&mut self, next: u32, max_draft: usize) -> Result<Vec<u32>, VkError> {
         match self {
             Self::Bonsai(e) => e.mtp_propose(next, max_draft),
-            Self::Qwen4(_) => Ok(Vec::new()),
+            Self::Qwen4(_) | Self::Qwen35(_) => Ok(Vec::new()),
         }
     }
     fn slot_bytes(&self, history: &[u32], logits: &[f32]) -> Result<Vec<u8>, VkError> {
         match self {
             Self::Bonsai(e) => e.slot_bytes(history, logits),
             Self::Qwen4(e) => e.slot_bytes(history, logits),
+            Self::Qwen35(e) => e.slot_bytes(history, logits),
         }
     }
     fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), VkError> {
         match self {
             Self::Bonsai(e) => e.load_slot(bytes),
             Self::Qwen4(e) => e.load_slot(bytes),
+            Self::Qwen35(e) => e.load_slot(bytes),
         }
     }
     fn slot_encoder(
@@ -201,12 +224,22 @@ impl VulkanModel {
                     Slot::encode_qwen4(&id, &ids, &state, &logits)
                 }))
             }
+            Self::Qwen35(e) => {
+                let id = e.model_id();
+                let state = e.state()?;
+                let ids = history.to_vec();
+                let logits = logits.to_vec();
+                Ok(Box::new(move || {
+                    Slot::encode_qwen35(&id, &ids, &state, &logits)
+                }))
+            }
         }
     }
     fn slot_bytes_estimate(&self) -> usize {
         match self {
             Self::Bonsai(_) => 0,
             Self::Qwen4(e) => e.slot_bytes_estimate(),
+            Self::Qwen35(e) => e.slot_bytes_estimate(),
         }
     }
     fn kv_usage(&self) -> KvUsage {
@@ -219,59 +252,65 @@ impl VulkanModel {
                 device: Some(e.kv_bytes() as u64),
                 host: None,
             },
+            Self::Qwen35(e) => KvUsage {
+                device: Some(e.kv_bytes() as u64),
+                host: None,
+            },
         }
     }
     fn vocab(&self) -> usize {
         match self {
             Self::Bonsai(e) => e.vocab(),
             Self::Qwen4(e) => e.vocab(),
+            Self::Qwen35(e) => e.vocab(),
         }
     }
     fn layer_count(&self) -> usize {
         match self {
             Self::Bonsai(e) => e.layer_count(),
             Self::Qwen4(e) => e.n_layer(),
+            Self::Qwen35(e) => e.n_layer(),
         }
     }
     fn take_expert_stats(&self) -> Option<strata_engine::expert_plan::ExpertStats> {
         match self {
-            Self::Bonsai(_) => None,
+            Self::Bonsai(_) | Self::Qwen35(_) => None,
             Self::Qwen4(e) => Some(e.take_expert_stats()),
         }
     }
     fn n_expert(&self) -> usize {
         match self {
-            Self::Bonsai(_) => 0,
+            Self::Bonsai(_) | Self::Qwen35(_) => 0,
             Self::Qwen4(e) => e.n_expert(),
         }
     }
     fn expert_slots(&self) -> usize {
         match self {
-            Self::Bonsai(_) => 0,
+            Self::Bonsai(_) | Self::Qwen35(_) => 0,
             Self::Qwen4(e) => e.expert_slots(),
         }
     }
     fn take_route_counts(&self) -> Option<Vec<u64>> {
         match self {
-            Self::Bonsai(_) => None,
+            Self::Bonsai(_) | Self::Qwen35(_) => None,
             Self::Qwen4(e) => Some(e.take_route_counts()),
         }
     }
     fn adapt_from_counts(&self, counts: &[u64], max_swaps: usize) -> Result<usize, VkError> {
         match self {
-            Self::Bonsai(_) => Ok(0),
+            Self::Bonsai(_) | Self::Qwen35(_) => Ok(0),
             Self::Qwen4(e) => e.adapt_from_counts(counts, max_swaps),
         }
     }
     fn set_cpu_experts(&mut self, k: usize) -> Result<(), VkError> {
         match self {
-            Self::Bonsai(_) => Ok(()),
+            Self::Bonsai(_) | Self::Qwen35(_) => Ok(()),
             Self::Qwen4(e) => e.set_cpu_experts(k),
         }
     }
     fn cpu_pool_counts(&self) -> strata_vulkan::CpuPoolCounts {
         match self {
-            Self::Bonsai(_) => strata_vulkan::CpuPoolCounts::default(),
+            Self::Bonsai(_) | Self::Qwen35(_) => strata_vulkan::CpuPoolCounts::default(),
             Self::Qwen4(e) => e.cpu_pool_counts(),
         }
     }
@@ -369,8 +408,8 @@ impl VulkanBackedEngine {
     /// Opens the file and loads it onto the Vulkan device.
     ///
     /// # Errors
-    /// The [`Refusal`] that keeps the Vulkan engine from starting: a file other than a dense folded `qwen35`, no device, or a
-    /// failed load.
+    /// The [`Refusal`] that keeps the Vulkan engine from starting: a file outside the Vulkan architectures (dense folded
+    /// `qwen35`, `qwen35moe`/dense `qwen35`, `qwen4exp`), an unsupported option, no device, or a failed load.
     pub fn open(
         path: &Path,
         name: &str,
@@ -414,13 +453,20 @@ impl VulkanBackedEngine {
         let set = GgufSet::open(path).map_err(|e| file_err(&e))?;
         set.check_complete().map_err(|e| file_err(&e))?;
         let arch = Arch::from_gguf(&set).map_err(|e| Refusal::Architecture(e.to_string()))?;
-        let ok = arch == Arch::Qwen4Exp
-            || (arch == Arch::Qwen35 && strata_engine::hadamard::is_folded(&set));
+        let folded = strata_engine::hadamard::is_folded(&set);
+        let qwen35vk = arch == Arch::Qwen35Moe || (arch == Arch::Qwen35 && !folded);
+        let ok = arch == Arch::Qwen4Exp || (arch == Arch::Qwen35 && folded) || qwen35vk;
         if !ok {
             return Err(Refusal::Architecture(format!(
-                "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35 and qwen4exp (ADR 0047, ADR 0061)",
+                "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35 and qwen4exp (ADR 0047, ADR 0061)",
                 arch.name()
             )));
+        }
+        if qwen35vk && !matches!(options.kv, strata_vulkan::KvKind::F32) {
+            return Err(Refusal::Option(
+                "--kv on the Vulkan engine (qwen35moe/dense qwen35 currently support an f32 KV cache only)"
+                    .into(),
+            ));
         }
         let set: &'static GgufSet = Box::leak(Box::new(set));
         let mtp: Option<&'static GgufSet> = match &options.mtp_path {
@@ -624,6 +670,8 @@ impl VulkanBackedEngine {
     }
 
     fn build(&self) -> Result<Live, Refusal> {
+        let qwen35vk = self.arch == Arch::Qwen35Moe
+            || (self.arch == Arch::Qwen35 && !strata_engine::hadamard::is_folded(self.set));
         let eng = if self.arch == Arch::Qwen4Exp {
             let ceiling_bytes = self
                 .options
@@ -794,6 +842,9 @@ impl VulkanBackedEngine {
                 tracing::warn!(target: "strata::device", error = %err, "new expert slots not preloaded");
             }
             VulkanModel::Qwen4(Box::new(eng))
+        } else if qwen35vk {
+            let eng = Qwen35Vk::open(self.set, self.context).map_err(refusal)?;
+            VulkanModel::Qwen35(Box::new(eng))
         } else {
             let mut eng =
                 VkBonsai::load_kv(self.set, self.context, self.options.kv).map_err(refusal)?;
@@ -1358,6 +1409,7 @@ fn is_device_lost(msg: &str) -> bool {
 fn is_context_full(msg: &str) -> bool {
     msg.contains("leave the cache of")
         || msg.contains("leaves the cache")
+        || msg.contains("leave the context of")
         || msg.contains("exceeds the context")
         || (msg.contains("context") && msg.contains("exceeded"))
 }
