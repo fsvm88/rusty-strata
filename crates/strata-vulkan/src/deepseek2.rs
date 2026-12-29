@@ -431,6 +431,7 @@ struct MlaPipes {
     score: Pipeline,
     softmax: Pipeline,
     value: Pipeline,
+    value_merge: Pipeline,
 }
 
 /// Device MLA attention state for non-indexer models: per-layer weights and f32 latent caches plus the chunk scratch
@@ -443,9 +444,12 @@ struct DeviceMla {
     qpe: Buffer,
     qa: Buffer,
     lat: Buffer,
+    lat_part: Buffer,
     scores: Buffer,
     rope_dev: Buffer,
     rope_host: HostBuffer,
+    /// Mapped readback receiving each layer's newly written latent cache row after a device decode step.
+    row_host: HostBuffer,
     max_ctx: usize,
     nh: usize,
     nope: usize,
@@ -1140,9 +1144,10 @@ impl<'a> Deepseek2Vk<'a> {
                     prepare_q: mla_pipe(&vk, "ds2::prepare_q", 4, 16, None)?,
                     absorb: mla_pipe(&vk, "ds2::absorb", 3, 16, Some(32))?,
                     expand: mla_pipe(&vk, "ds2::expand", 3, 16, Some(32))?,
-                    score: mla_pipe(&vk, "ds2::attention_score", 4, 32, Some(32))?,
+                    score: mla_pipe(&vk, "ds2::attention_score", 4, 36, Some(32))?,
                     softmax: mla_pipe(&vk, "ds2::attention_softmax", 1, 12, Some(32))?,
-                    value: mla_pipe(&vk, "ds2::attention_value", 3, 20, None)?,
+                    value: mla_pipe(&vk, "ds2::attention_value", 4, 24, None)?,
+                    value_merge: mla_pipe(&vk, "ds2::attention_value_merge", 2, 8, None)?,
                 };
                 let lw_all = host_attn
                     .as_ref()
@@ -1201,9 +1206,11 @@ impl<'a> Deepseek2Vk<'a> {
                     qpe: b(pairs * hp.rope)?,
                     qa: b(pairs * hp.kv_lora)?,
                     lat: b(pairs * hp.kv_lora)?,
+                    lat_part: b(32 * hp.n_head * hp.kv_lora)?,
                     scores: b(pairs * max_ctx)?,
                     rope_dev: b(CHUNK * hp.rope)?,
                     rope_host: vk.host_buffer_mapped((4 * CHUNK * hp.rope) as u64)?,
+                    row_host: vk.host_readback_mapped((4 * hp.n_layer * w) as u64)?,
                     max_ctx,
                     nh: hp.n_head,
                     nope: hp.nope,
@@ -1422,6 +1429,7 @@ impl<'a> Deepseek2Vk<'a> {
         rec: &mut Recorder,
         il: usize,
         x_in: &Buffer,
+        readback: bool,
     ) -> Result<(), VkError> {
         let hp = &self.model.hp;
         let e = hp.n_embd;
@@ -1522,6 +1530,9 @@ impl<'a> Deepseek2Vk<'a> {
                     false,
                 )?;
             }
+        }
+        if readback {
+            self.record_proj_readback(dev, rec, il);
         }
         Ok(())
     }
@@ -1792,6 +1803,7 @@ impl<'a> Deepseek2Vk<'a> {
         il: usize,
         x_out: &Buffer,
         want_logits: bool,
+        readback: bool,
     ) -> Result<(), VkError> {
         let hp = &self.model.hp;
         let e = hp.n_embd;
@@ -1947,7 +1959,7 @@ impl<'a> Deepseek2Vk<'a> {
         )?;
         self.add(dev, rec, &self.work.ffn, &self.work.sh, &self.work.mixed)?;
         self.add(dev, rec, &self.work.residual, &self.work.mixed, x_out)?;
-        self.record_tail(dev, rec, il, x_out, want_logits)
+        self.record_tail(dev, rec, il, x_out, want_logits, readback)
     }
 
     /// Records the batched projections (query, latent key/value) of layer `il` for `t` token rows; copies them to the
@@ -2064,12 +2076,13 @@ impl<'a> Deepseek2Vk<'a> {
     )]
     fn record_mla_attention(
         &self,
-        _dev: &Dev,
         rec: &mut Recorder,
         il: usize,
         t: usize,
         pos0: usize,
-        cw: &ChunkWork,
+        q_in: &Buffer,
+        kv_in: &Buffer,
+        att_out: &Buffer,
     ) -> Result<(), VkError> {
         let hp = &self.model.hp;
         let ml = self
@@ -2086,7 +2099,7 @@ impl<'a> Deepseek2Vk<'a> {
             rec,
             &ml.pipes.cache_rows,
             &[
-                Bind::all(&cw.kv),
+                Bind::all(kv_in),
                 Bind::all(&wgt.kv_a_norm),
                 Bind::all(&ml.rope_dev),
                 Bind::all(cache),
@@ -2106,7 +2119,7 @@ impl<'a> Deepseek2Vk<'a> {
             rec,
             &ml.pipes.prepare_q,
             &[
-                Bind::all(&cw.q),
+                Bind::all(q_in),
                 Bind::all(&ml.rope_dev),
                 Bind::all(&ml.qn),
                 Bind::all(&ml.qpe),
@@ -2122,6 +2135,11 @@ impl<'a> Deepseek2Vk<'a> {
             &pc(&[ml.nh as u32, ml.nope as u32, ml.kl as u32, t as u32]),
             [(ml.kl as u32).div_ceil(8).max(1), ml.nh as u32, 1],
         )?;
+        let split_cells = if t == 1 {
+            ((pos0 + 1).div_ceil(64)).clamp(1, 32) as u32
+        } else {
+            1
+        };
         d(
             &self.vk,
             rec,
@@ -2141,8 +2159,9 @@ impl<'a> Deepseek2Vk<'a> {
                 pos0 as u32,
                 ml.max_ctx as u32,
                 self.attn_scale.to_bits(),
+                split_cells,
             ]),
-            [pairs, 1, 1],
+            [pairs, split_cells, 1],
         )?;
         d(
             &self.vk,
@@ -2152,25 +2171,46 @@ impl<'a> Deepseek2Vk<'a> {
             &pc(&[ml.nh as u32, pos0 as u32, ml.max_ctx as u32]),
             [pairs, 1, 1],
         )?;
+        let n_splits = if t == 1 {
+            ((pos0 + 1).div_ceil(64)).clamp(1, 32) as u32
+        } else {
+            1
+        };
         d(
             &self.vk,
             rec,
             &ml.pipes.value,
-            &[Bind::all(&ml.scores), Bind::all(cache), Bind::all(&ml.lat)],
+            &[
+                Bind::all(&ml.scores),
+                Bind::all(cache),
+                Bind::all(&ml.lat),
+                Bind::all(&ml.lat_part),
+            ],
             &pc(&[
                 ml.nh as u32,
                 ml.kl as u32,
                 w,
                 pos0 as u32,
                 ml.max_ctx as u32,
+                n_splits,
             ]),
-            [(ml.kl as u32).div_ceil(256).max(1), pairs, 1],
+            [(ml.kl as u32).div_ceil(256).max(1), pairs, n_splits],
         )?;
+        if n_splits > 1 {
+            d(
+                &self.vk,
+                rec,
+                &ml.pipes.value_merge,
+                &[Bind::all(&ml.lat_part), Bind::all(&ml.lat)],
+                &pc(&[ml.kl as u32, n_splits]),
+                [(ml.kl as u32).div_ceil(256).max(1), pairs, 1],
+            )?;
+        }
         d(
             &self.vk,
             rec,
             &ml.pipes.expand,
-            &[Bind::all(&ml.lat), Bind::all(&wgt.wv_b), Bind::all(&cw.att)],
+            &[Bind::all(&ml.lat), Bind::all(&wgt.wv_b), Bind::all(att_out)],
             &pc(&[ml.nh as u32, ml.kl as u32, ml.vd as u32, t as u32]),
             [(ml.vd as u32).div_ceil(8).max(1), ml.nh as u32, 1],
         )
@@ -2519,7 +2559,7 @@ impl<'a> Deepseek2Vk<'a> {
                 for il in 0..self.layers.len() {
                     let x_in: &Buffer = if use_x { &cw.x } else { &cw.next };
                     let x_out: &Buffer = if use_x { &cw.next } else { &cw.x };
-                    self.record_mla_attention(&dev, &mut rec, il, t, pos, cw)?;
+                    self.record_mla_attention(&mut rec, il, t, pos, &cw.q, &cw.kv, &cw.att)?;
                     self.record_ffn_chunk(
                         &dev,
                         &mut rec,
@@ -2647,11 +2687,11 @@ impl<'a> Deepseek2Vk<'a> {
         il: usize,
         x_out: &Buffer,
         want_logits: bool,
+        readback: bool,
     ) -> Result<(), VkError> {
         if il + 1 < self.layers.len() {
             dev.vk.barrier(rec);
-            self.record_projections(dev, rec, il + 1, x_out)?;
-            self.record_proj_readback(dev, rec, il + 1);
+            self.record_projections(dev, rec, il + 1, x_out, readback)?;
         } else if want_logits {
             dev.vk.barrier(rec);
             self.record_head(dev, rec, x_out)?;
@@ -2731,6 +2771,195 @@ impl<'a> Deepseek2Vk<'a> {
         Ok(())
     }
 
+    /// Fast device decode for non-indexer models with device routing/dense layers: the whole token (every layer's
+    /// projections, device MLA attention, FFN/experts and the head) is recorded in one command buffer; the new latent
+    /// cache row of each layer is copied device-to-host in that same command buffer so the host `SeqState` stays
+    /// current for slots and `state()`, with no per-layer host round trips.
+    fn step_fast_mla(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
+        let hp = self.model.hp.clone();
+        let e = hp.n_embd;
+        let pos = self.pos;
+        let x = self
+            .model
+            .embed(token)
+            .map_err(|e| err(format!("embed: {e}")))?;
+        self.host_io.x.write(0, &f32s(&x))?;
+        self.ensure_device_cache()?;
+        let table: Vec<f32> = rope_pair_cos_sin(hp.rope, pos as u32, &self.rope_scaling, None)
+            .iter()
+            .flat_map(|&(c, s)| [c, s])
+            .collect();
+        {
+            let ml = self
+                .device_mla
+                .as_mut()
+                .ok_or_else(|| err("device MLA state missing"))?;
+            ml.rope_host.write(0, &f32s(&table))?;
+        }
+        let n_layer = self.layers.len();
+        let w = self
+            .device_mla
+            .as_ref()
+            .ok_or_else(|| err("device MLA state missing"))?
+            .w;
+        let mut rec = self.vk.record()?;
+        let res = (|| -> Result<(), VkError> {
+            let dev = Dev {
+                vk: &self.vk,
+                pipes: &self.pipes,
+            };
+            self.vk.barrier(&mut rec);
+            self.vk.copy_range(
+                &mut rec,
+                Bind::all(self.host_io.x.buffer()),
+                Bind::all(&self.work.x),
+                (4 * e) as u64,
+            );
+            let ml = self
+                .device_mla
+                .as_ref()
+                .ok_or_else(|| err("device MLA state missing"))?;
+            self.vk.barrier(&mut rec);
+            self.vk.copy_range(
+                &mut rec,
+                Bind::all(ml.rope_host.buffer()),
+                Bind::all(&ml.rope_dev),
+                (4 * hp.rope) as u64,
+            );
+            self.vk.barrier(&mut rec);
+            self.record_projections(&dev, &mut rec, 0, &self.work.x, false)?;
+            let mut use_x = true;
+            for il in 0..n_layer {
+                let x_in: &Buffer = if use_x { &self.work.x } else { &self.work.next };
+                let x_out: &Buffer = if use_x { &self.work.next } else { &self.work.x };
+                self.record_mla_attention(
+                    &mut rec,
+                    il,
+                    1,
+                    pos,
+                    &self.work.q,
+                    &self.work.kv,
+                    &self.work.att,
+                )?;
+                {
+                    let ml = self
+                        .device_mla
+                        .as_ref()
+                        .ok_or_else(|| err("device MLA state missing"))?;
+                    let n = (4 * w) as u64;
+                    self.vk.barrier(&mut rec);
+                    self.vk.copy_range(
+                        &mut rec,
+                        Bind::range(&ml.caches[il], (4 * pos * w) as u64, n),
+                        Bind::range(ml.row_host.buffer(), (4 * il * w) as u64, n),
+                        n,
+                    );
+                }
+                let layer = &self.layers[il];
+                self.mv(
+                    &dev,
+                    &mut rec,
+                    &layer.wo,
+                    &self.work.att,
+                    Bind::all(&self.work.mixed),
+                )?;
+                self.add(&dev, &mut rec, x_in, &self.work.mixed, &self.work.residual)?;
+                rmsnorm(
+                    &self.vk,
+                    &mut rec,
+                    &dev.pipes.rmsnorm,
+                    &self.work.residual,
+                    &layer.ffn_norm,
+                    &self.work.norm2,
+                    e,
+                    1,
+                    hp.eps,
+                )?;
+                match &layer.ffn {
+                    FfnW::Dense(dw) => {
+                        let mut qn = None;
+                        self.mv_pre(
+                            &dev,
+                            &mut rec,
+                            &dw.gate,
+                            &self.work.norm2,
+                            Bind::all(&self.work.g),
+                            &mut qn,
+                            false,
+                        )?;
+                        self.mv_pre(
+                            &dev,
+                            &mut rec,
+                            &dw.up,
+                            &self.work.norm2,
+                            Bind::all(&self.work.u),
+                            &mut qn,
+                            false,
+                        )?;
+                        silu_mul_flat(
+                            &dev,
+                            &mut rec,
+                            &self.work.g,
+                            &self.work.u,
+                            &self.work.act,
+                            hp.n_ff,
+                        )?;
+                        let mut qa = None;
+                        self.mv_pre(
+                            &dev,
+                            &mut rec,
+                            &dw.down,
+                            &self.work.act,
+                            Bind::all(&self.work.ffn),
+                            &mut qa,
+                            true,
+                        )?;
+                        self.add(&dev, &mut rec, &self.work.residual, &self.work.ffn, x_out)?;
+                        self.record_tail(&dev, &mut rec, il, x_out, true, false)?;
+                    }
+                    FfnW::Moe { router, .. } => {
+                        let mut qn = None;
+                        self.mv_pre(
+                            &dev,
+                            &mut rec,
+                            router,
+                            &self.work.norm2,
+                            Bind::all(&self.work.router_logits),
+                            &mut qn,
+                            false,
+                        )?;
+                        self.record_moe_device(&dev, &mut rec, il, x_out, true, false)?;
+                    }
+                }
+                use_x = !use_x;
+            }
+            Ok(())
+        })();
+        let sub = res.and_then(|()| self.submit(&mut rec));
+        self.submit_failed(rec, sub)?;
+        let raw = {
+            let ml = self
+                .device_mla
+                .as_ref()
+                .ok_or_else(|| err("device MLA state missing"))?;
+            ml.row_host.read(0, n_layer * w * 4)?
+        };
+        for il in 0..n_layer {
+            let vals = bytes_f32(&raw[il * w * 4..(il + 1) * w * 4]);
+            let LayerState::Attn(cache) = &mut self.state.layers[il] else {
+                return Err(err("host state layer is not an attention cache"));
+            };
+            if cache.k.len() != pos * w {
+                return Err(err("host state and device cache disagree before step sync"));
+            }
+            cache.k.push(&vals, w);
+        }
+        self.state.pos = (pos + 1) as u32;
+        self.pos = pos + 1;
+        self.dev_cache_pos = self.pos;
+        self.read_rd(self.host_io.log_off, hp.n_vocab)
+    }
+
     /// One decode token in as few submissions as the host MLA core and router allow: one for the layer's projections,
     /// one for `wo`/norm/router (plus the next layer's projections or the head), and one for the routed experts (plus the
     /// next layer's projections or the head). The host-side buffers are persistent mapped buffers, so no per-readback
@@ -2799,8 +3028,7 @@ impl<'a> Deepseek2Vk<'a> {
                 (4 * e) as u64,
             );
             self.vk.barrier(&mut rec);
-            self.record_projections(&dev, &mut rec, 0, &self.work.x)?;
-            self.record_proj_readback(&dev, &mut rec, 0);
+            self.record_projections(&dev, &mut rec, 0, &self.work.x, true)?;
             Ok(())
         })();
         let sub = res.and_then(|()| self.submit(&mut rec));
@@ -2931,7 +3159,7 @@ impl<'a> Deepseek2Vk<'a> {
                             true,
                         )?;
                         self.add(&dev, &mut rec, &self.work.residual, &self.work.ffn, x_out)?;
-                        self.record_tail(&dev, &mut rec, il, x_out, want_logits)?;
+                        self.record_tail(&dev, &mut rec, il, x_out, want_logits, true)?;
                     }
                     FfnW::Moe { router, .. } => {
                         let mut qn = None;
@@ -2945,7 +3173,7 @@ impl<'a> Deepseek2Vk<'a> {
                             false,
                         )?;
                         if layer.device_routing {
-                            self.record_moe_device(&dev, &mut rec, il, x_out, want_logits)?;
+                            self.record_moe_device(&dev, &mut rec, il, x_out, want_logits, true)?;
                         } else {
                             let n = (4 * hp.n_expert.max(1)) as u64;
                             self.vk.barrier(&mut rec);
@@ -3112,7 +3340,7 @@ impl<'a> Deepseek2Vk<'a> {
                         &self.work.mixed,
                     )?;
                     self.add(&dev, &mut rec, &self.work.residual, &self.work.mixed, x_out)?;
-                    self.record_tail(&dev, &mut rec, il, x_out, want_logits)?;
+                    self.record_tail(&dev, &mut rec, il, x_out, want_logits, true)?;
                     Ok(())
                 })();
                 let sub = res.and_then(|()| self.submit(&mut rec));
@@ -3139,6 +3367,9 @@ impl<'a> Deepseek2Vk<'a> {
     /// [`VkError`] for an out-of-vocabulary token, a full context, or a device failure.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(&[token])?;
+        if self.chunk_prefill && self.device_mla.is_some() {
+            return self.step_fast_mla(token);
+        }
         self.run_token(token, true)
     }
 
@@ -3148,6 +3379,9 @@ impl<'a> Deepseek2Vk<'a> {
     /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
+        if self.chunk_prefill && self.device_mla.is_some() && tokens.len() == 1 {
+            return self.step_fast_mla(tokens[0]);
+        }
         if self.chunk_prefill && tokens.len() > 1 {
             let use_dev = self.device_mla.is_some();
             if use_dev {

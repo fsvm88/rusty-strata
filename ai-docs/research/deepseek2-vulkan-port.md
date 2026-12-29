@@ -381,3 +381,37 @@ Evidence (2026-12-29):
   the 1 GiB gate disables device MLA for large max_ctx/indexer models, f32 per-head weights add ~226 MB VRAM on
   V2-Lite and differ from the CPU quantised-activation path on quantised `k_b`/`v_b`, and DeepSeek-V3.2 quant
   kinds/store stay open.
+
+
+## Device MLA decode and split-cell attention (2026-12-29)
+
+`step` (and single-token `prefill`) now takes a one-command-buffer device path when chunk prefill/device routing and
+`DeviceMla` are available: embedding copy, layer 0 projections, per layer device MLA attention + FFN/experts (dense or
+device-routed MoE via `record_moe_device`/`record_tail` with `readback=false`), and the head/logits copy. There are no
+host attention readbacks per layer; each layer's new latent cache row is copied device-to-host in the same command
+buffer (`row_host` mapped buffer) and appended to the host `SeqState` after the submit, keeping `state()`/slot files
+current without a second submission.
+
+To use all CUs for the small `t = 1` grids, decode splits attention work:
+
+- `attention_score` takes an `n_blocks` push field; decode uses `ceil((pos+1)/64)` cell blocks (up to 32) over grid
+  `[pairs, n_blocks]`, prefill keeps 1.
+- `attention_softmax` is now a 256-thread workgroup with shared subgroup partial max/sum reductions (32-lane
+  strided passes over cells).
+- `attention_value` takes `n_splits`; decode uses `ceil((pos+1)/64)` splits (up to 32) into `lat_part`, then
+  `attention_value_merge` sums the partials; prefill keeps `n_splits=1` and writes `lat` directly.
+- The host-attention fallback and `run_token` still record their q/kv/router readbacks when used.
+
+Evidence (2026-12-29):
+- `cargo test -p strata-vulkan --lib deepseek2`: **8 passed** (F32 device MLA 144-token multi-chunk prefill
+  **1.31e-7**, next step and slot/restore next <2e-4; Q8_0 `k_b`/`v_b` tolerance **9.42e-2** top-1 equal; wide
+  device-routed v2/v3 decode 5.28e-7 / 1.57e-7); `cargo test -p strata-server --features vulkan --test
+  vulkan_deepseek2`: **8 passed**; clippy clean.
+- Real V2-Lite decode reset 720 steps x3: **5.378 / 5.181 / 5.161 s = 7.47 / 7.20 / 7.17 ms/token = 133.9 / 139.0 /
+  139.5 tok/s** (from 21.3 ms/46.8 tok/s host attention; HIP fast reference ~127 tok/s at short context).
+- Real V2-Lite prefill re-checked with the new softmax/attention kernels: 64 tokens x3 **0.132 / 0.131 / 0.131 s =
+  2.06 / 2.05 / 2.04 ms/token = 486.5 / 487.4 / 489.8 tok/s**; 512 tokens x3 **0.915 / 0.710 / 0.711 s = 1.79 /
+  1.39 / 1.39 ms/token = 559.4 / 720.7 / 720.4 tok/s** (parity unchanged rel **2.395e-2**, top-1 `3883`, 4 greedy
+  continuation tokens equal).
+- Open: the quantised-activation mismatch on quantised `k_b`/`v_b`, the 1 GiB device gate/indexer fallback, and
+  DeepSeek-V3.2 quant kinds/store remain.

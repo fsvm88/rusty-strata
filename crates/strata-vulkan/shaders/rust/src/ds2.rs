@@ -364,6 +364,8 @@ pub struct ScorePc {
     pub nmax: u32,
     /// Attention scale.
     pub scale: f32,
+    /// Cell blocks per pair (grid y); 1 for full-row chunks, >1 splits long decode rows over more workgroups.
+    pub n_blocks: u32,
 }
 
 /// Score pass: for each `(token, head)` pair, accumulate absorbed-query + rope-query dot products over the visible latent
@@ -404,8 +406,12 @@ pub fn attention_score(
     }
     spirv_std::arch::workgroup_memory_barrier_with_group_sync();
     let sbase = pair * pc.nmax as usize;
-    let mut cell = sub;
-    while cell < n {
+    let nb = pc.n_blocks as usize;
+    let per = n.div_ceil(nb.max(1));
+    let start = wg.y as usize * per;
+    let end = (start + per).min(n);
+    let mut cell = start + sub;
+    while cell < end {
         let row = cell * w;
         let mut a = 0.0f32;
         let mut d = lanei;
@@ -435,50 +441,89 @@ pub struct SmPc {
     pub nmax: u32,
 }
 
-/// Softmax pass over one visible score row per pair, in place in `scores[pair][nmax]`. One 32-lane workgroup per pair.
-/// Grid `[t * nh, 1, 1]`, subgroup size 32.
-#[spirv(compute(threads(32)))]
+/// Softmax pass over one visible score row per pair, in place in `scores[pair][nmax]`. One 256-thread workgroup
+/// per pair, 256-thread strided passes and shared partial max/sum reductions. Grid `[t * nh, 1, 1]`, subgroup size 32.
+#[spirv(compute(threads(256)))]
 pub fn attention_softmax(
     #[spirv(workgroup_id)] wg: UVec3,
     #[spirv(local_invocation_id)] lid: UVec3,
     #[spirv(push_constant)] pc: &SmPc,
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] scores: &mut [f32],
+    #[spirv(workgroup)] part_m: &mut [f32; 8],
+    #[spirv(workgroup)] part_s: &mut [f32; 8],
+    #[spirv(workgroup)] total_m: &mut [f32; 1],
+    #[spirv(workgroup)] total_inv: &mut [f32; 1],
 ) {
     let pair = wg.x as usize;
-    let lane = lid.x as usize;
+    let tid = lid.x;
+    let tidi = tid as usize;
+    let sub = (tid >> 5u32) as usize;
+    let lane = tid & 31u32;
     let nh = pc.nh as usize;
     let tok = pair / nh;
     let n = pc.pos0 as usize + tok + 1;
     let sbase = pair * pc.nmax as usize;
     let mut mx = -3.0e38f32;
-    let mut c = lane;
+    let mut c = tidi;
     while c < n {
         let v = unsafe { *scores.index_unchecked(sbase + c) };
         if v > mx {
             mx = v;
         }
-        c += 32;
+        c += 256;
     }
     let mx = shuffle_max(mx);
+    if lane == 0 {
+        part_m[sub] = mx;
+    }
+    spirv_std::arch::workgroup_memory_barrier_with_group_sync();
+    if tid == 0 {
+        let mut mm = part_m[0];
+        let mut i = 1usize;
+        while i < 8 {
+            let v = part_m[i];
+            if v > mm {
+                mm = v;
+            }
+            i += 1;
+        }
+        total_m[0] = mm;
+    }
+    spirv_std::arch::workgroup_memory_barrier_with_group_sync();
+    let mm = total_m[0];
     let mut sum = 0.0f32;
-    let mut c = lane;
+    let mut c = tidi;
     while c < n {
-        let e = (unsafe { *scores.index_unchecked(sbase + c) } - mx).exp();
+        let e = (unsafe { *scores.index_unchecked(sbase + c) } - mm).exp();
         unsafe {
             *scores.index_unchecked_mut(sbase + c) = e;
         }
         sum += e;
-        c += 32;
+        c += 256;
     }
     let sum = shuffle_add(sum);
-    let inv = 1.0 / sum;
-    let mut c = lane;
+    if lane == 0 {
+        part_s[sub] = sum;
+    }
+    spirv_std::arch::workgroup_memory_barrier_with_group_sync();
+    if tid == 0 {
+        let mut tot = part_s[0];
+        let mut i = 1usize;
+        while i < 8 {
+            tot += part_s[i];
+            i += 1;
+        }
+        total_inv[0] = 1.0 / tot;
+    }
+    spirv_std::arch::workgroup_memory_barrier_with_group_sync();
+    let inv = total_inv[0];
+    let mut c = tidi;
     while c < n {
         let v = unsafe { *scores.index_unchecked(sbase + c) };
         unsafe {
             *scores.index_unchecked_mut(sbase + c) = v * inv;
         }
-        c += 32;
+        c += 256;
     }
 }
 
@@ -496,11 +541,14 @@ pub struct ValPc {
     pub pos0: u32,
     /// Score row stride (`max_ctx`).
     pub nmax: u32,
+    /// Cell splits per pair (grid z); 1 writes `lat` directly.
+    pub n_splits: u32,
 }
 
-/// Weighted latent sum pass: `lat[pair][d] = sum_c weight[pair][c] * kc[c][d]` over the visible cells. One 256-thread
-/// workgroup covers 256 latent dims of one pair, threads mapped to dims so the cache reads are coalesced. Grid
-/// `[ceil(kl / 256), t * nh, 1]`.
+/// Weighted latent sum pass: `lat[pair][d] = sum_c weight[pair][c] * kc[c][d]` over the visible cells (or a partial
+/// sum into `lat_part[(pair * n_splits + split) * kl + d]` when `n_splits > 1`). One 256-thread workgroup covers 256
+/// latent dims of one `(pair, split)`, threads mapped to dims so the cache reads are coalesced. Grid
+/// `[ceil(kl / 256), pairs, n_splits]`.
 #[spirv(compute(threads(256)))]
 pub fn attention_value(
     #[spirv(workgroup_id)] wg: UVec3,
@@ -509,6 +557,7 @@ pub fn attention_value(
     #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] scores: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] kc: &[f32],
     #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] lat: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] lat_part: &mut [f32],
 ) {
     let d = wg.x as usize * 256 + lid.x as usize;
     let kl = pc.kl as usize;
@@ -521,12 +570,60 @@ pub fn attention_value(
     let n = pc.pos0 as usize + tok + 1;
     let w = pc.w as usize;
     let sbase = pair * pc.nmax as usize;
+    let splits = pc.n_splits.max(1) as usize;
+    let split = wg.z as usize;
+    let per = n.div_ceil(splits);
+    let c0 = split * per;
+    let c1 = (c0 + per).min(n);
     let mut acc = 0.0f32;
-    let mut c = 0usize;
-    while c < n {
+    let mut c = c0;
+    while c < c1 {
         acc += unsafe { *scores.index_unchecked(sbase + c) }
             * unsafe { *kc.index_unchecked(c * w + d) };
         c += 1;
+    }
+    if splits == 1 {
+        unsafe {
+            *lat.index_unchecked_mut(pair * kl + d) = acc;
+        }
+    } else {
+        unsafe {
+            *lat_part.index_unchecked_mut((pair * splits + split) * kl + d) = acc;
+        }
+    }
+}
+
+/// `attention_value_merge` parameters.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct MergePc {
+    /// Latent width.
+    pub kl: u32,
+    /// Cell splits per pair.
+    pub n_splits: u32,
+}
+
+/// Merge the per-split partial sums of decode attention into `lat[pair][d]`. Grid `[ceil(kl / 256), pairs, 1]`.
+#[spirv(compute(threads(256)))]
+pub fn attention_value_merge(
+    #[spirv(workgroup_id)] wg: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] pc: &MergePc,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] lat_part: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] lat: &mut [f32],
+) {
+    let d = wg.x as usize * 256 + lid.x as usize;
+    let kl = pc.kl as usize;
+    if d >= kl {
+        return;
+    }
+    let pair = wg.y as usize;
+    let splits = pc.n_splits.max(1) as usize;
+    let mut acc = 0.0f32;
+    let mut s = 0usize;
+    while s < splits {
+        acc += unsafe { *lat_part.index_unchecked((pair * splits + s) * kl + d) };
+        s += 1;
     }
     unsafe {
         *lat.index_unchecked_mut(pair * kl + d) = acc;
