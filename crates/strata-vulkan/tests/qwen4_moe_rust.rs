@@ -650,17 +650,6 @@ fn hc_combine_norm_q8_glsl_matches_the_two_kernels_bit_for_bit() {
     vk.free_recorder(rec);
     let r1 = floats(&vk.download(&bres1, (he * 4) as u64).unwrap());
     let r2 = floats(&vk.download(&bres2, (he * 4) as u64).unwrap());
-    let diffs: Vec<usize> = (0..he)
-        .filter(|&i| r1[i].to_bits() != r2[i].to_bits())
-        .collect();
-    eprintln!(
-        "res diffs {} first {:?} r1 {:?} r2 {:?} w {:?}",
-        diffs.len(),
-        diffs.first(),
-        diffs.first().map(|&i| r1[i]),
-        diffs.first().map(|&i| r2[i]),
-        wvals
-    );
     assert_eq!(
         r1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         r2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),

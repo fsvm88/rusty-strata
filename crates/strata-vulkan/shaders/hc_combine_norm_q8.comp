@@ -23,8 +23,6 @@ layout(set = 0, binding = 5, std430) readonly buffer BufBlock { float block_out[
 layout(set = 0, binding = 6, std430) readonly buffer BufW { float inject_w[]; };
 shared float wsum[32];
 shared float sh_scale;
-shared float shx[2048];
-shared int qs[2048];
 
 float round_even(float x) {
     const float f = floor(x);
@@ -80,6 +78,31 @@ float f16_round(float v) {
     return uintBitsToFloat(sign | obits);
 }
 
+void emit_block(float val, uint stream, uint block, uint blocks, uint lane) {
+    float amax = abs(val);
+    amax = max(amax, subgroupShuffleXor(amax, 16u));
+    amax = max(amax, subgroupShuffleXor(amax, 8u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    const float scaleq = amax / 127.0;
+    const float d = f16_round(scaleq);
+    const float inv = scaleq != 0.0 ? 1.0 / scaleq : 0.0;
+    const float qf = inv != 0.0 ? round_even(val * inv) : 0.0;
+    const uint q = uint(int(clamp(qf, -127.0, 127.0))) & 0xFFu;
+    const uint base = lane & ~3u;
+    const uint q1 = subgroupShuffle(q, base + 1u);
+    const uint q2 = subgroupShuffle(q, base + 2u);
+    const uint q3 = subgroupShuffle(q, base + 3u);
+    if ((lane & 3u) == 0u) {
+        const uint word = q | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+        qa[(stream * blocks + block) * 8u + lane / 4u] = word;
+    }
+    if (lane == 0u) {
+        da[stream * blocks + block] = d;
+    }
+}
+
 void main() {
     const uint stream = gl_WorkGroupID.x;
     const uint base = stream * pc.e;
@@ -87,13 +110,25 @@ void main() {
     const uint warp = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
     const float w = inject_w[stream];
+    const bool has0 = t < pc.e;
+    const bool has1 = t + 1024u < pc.e;
+    float upd0 = 0.0;
+    float upd1 = 0.0;
     float s = 0.0;
-    for (uint i = t; i < pc.e; i += 1024u) {
+    if (has0) {
+        const uint k = base + t;
+        const float prod0 = block_out[t] * w;
+        upd0 = x[k] + prod0;
+        x[k] = upd0;
+        s = fma(upd0, upd0, s);
+    }
+    if (has1) {
+        const uint i = t + 1024u;
         const uint k = base + i;
-        const float prod = block_out[i] * w;
-        const float upd = x[k] + prod;
-        x[k] = upd;
-        s = fma(upd, upd, s);
+        const float prod1 = block_out[i] * w;
+        upd1 = x[k] + prod1;
+        x[k] = upd1;
+        s = fma(upd1, upd1, s);
     }
     s += subgroupShuffleXor(s, 16u);
     s += subgroupShuffleXor(s, 8u);
@@ -117,40 +152,23 @@ void main() {
     }
     barrier();
     const float sc = sh_scale;
-    for (uint i = t; i < pc.e; i += 1024u) {
-        const float v = (x[base + i] * sc) * g[base + i];
-        y[base + i] = v;
-        shx[i] = v;
+    float v0 = 0.0;
+    float v1 = 0.0;
+    if (has0) {
+        const uint k = base + t;
+        v0 = (upd0 * sc) * g[k];
+        y[k] = v0;
     }
-    barrier();
+    if (has1) {
+        const uint k = base + t + 1024u;
+        v1 = (upd1 * sc) * g[k];
+        y[k] = v1;
+    }
     const uint blocks = pc.e >> 5u;
-    for (uint block = warp; block < blocks; block += 32u) {
-        const uint idx = block * 32u + lane;
-        const float val = shx[idx];
-        float amax = abs(val);
-        amax = max(amax, subgroupShuffleXor(amax, 16u));
-        amax = max(amax, subgroupShuffleXor(amax, 8u));
-        amax = max(amax, subgroupShuffleXor(amax, 4u));
-        amax = max(amax, subgroupShuffleXor(amax, 2u));
-        amax = max(amax, subgroupShuffleXor(amax, 1u));
-        const float scaleq = amax / 127.0;
-        const float d = f16_round(scaleq);
-        const float inv = scaleq != 0.0 ? 1.0 / scaleq : 0.0;
-        const float qf = inv != 0.0 ? round_even(val * inv) : 0.0;
-        qs[idx] = int(clamp(qf, -127.0, 127.0));
-        if (lane == 0u) {
-            da[stream * blocks + block] = d;
-        }
+    if (warp < blocks) {
+        emit_block(v0, stream, warp, blocks, lane);
     }
-    barrier();
-    for (uint block = warp; block < blocks; block += 32u) {
-        if (lane < 8u) {
-            uint word = 0u;
-            const uint bq = block * 32u + lane * 4u;
-            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                word |= ((uint(qs[bq + j])) & 0xFFu) << (8u * j);
-            }
-            qa[(stream * blocks + block) * 8u + lane] = word;
-        }
+    if (warp + 32u < blocks) {
+        emit_block(v1, stream, warp + 32u, blocks, lane);
     }
 }

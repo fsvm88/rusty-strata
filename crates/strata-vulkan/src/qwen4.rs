@@ -814,6 +814,8 @@ struct Pipes {
     matvec_q8_0: Pipeline,
     matvec_q8_0_split: Pipeline,
     matvec_q8_0_coalesced: Pipeline,
+    matvec_q8_0_split2: Pipeline,
+    matvec_q8_0_pair: Pipeline,
     kquant: Pipeline,
     kquant_t: Pipeline,
     kquant_slots: Option<Pipeline>,
@@ -854,6 +856,7 @@ struct Pipes {
     gdn_norm_rows: Pipeline,
     gdn_chunk: Pipeline,
     delta_head_gate: Pipeline,
+    delta_head_gate_q8: Pipeline,
     attn_split: Pipeline,
     rope: Pipeline,
     copy_rows: Pipeline,
@@ -893,6 +896,7 @@ struct Pipes {
     quant_q8_k_fast: Pipeline,
     quant_f16: Pipeline,
     sgate: Pipeline,
+    sgate_q8: Pipeline,
     silu_mul: Pipeline,
     silu_mul_q8: Pipeline,
     swiglu_quant_k: Pipeline,
@@ -1736,6 +1740,8 @@ impl<'a> Qwen4Vk<'a> {
             matvec_q8_0: glsl(&vk, "matvec_q8_0_exact", 4, 8, None)?,
             matvec_q8_0_split: glsl(&vk, "matvec_q8_0_splitk", 4, 8, Some(32))?,
             matvec_q8_0_coalesced: glsl(&vk, "matvec_q8_0_coalesced", 4, 8, None)?,
+            matvec_q8_0_split2: glsl(&vk, "matvec_q8_0_splitk2", 6, 16, Some(32))?,
+            matvec_q8_0_pair: glsl(&vk, "matvec_q8_0_pair", 6, 16, None)?,
             kquant: glsl(&vk, "kquant_matvec", 5, 16, None)?,
             kquant_t: glsl(&vk, "kquant_matvec_t", 5, 16, None)?,
             kquant_slots: if vk.buffer_device_address() {
@@ -1788,6 +1794,7 @@ impl<'a> Qwen4Vk<'a> {
             gdn_norm_rows: glsl(&vk, "gdn_norm_rows", 2, 16, None)?,
             gdn_chunk: glsl(&vk, "gdn_chunk", 5, 20, None)?,
             delta_head_gate: glsl(&vk, "delta_head_gate", 4, 8, None)?,
+            delta_head_gate_q8: glsl(&vk, "delta_head_gate_q8", 6, 8, Some(32))?,
             attn_split: glsl(&vk, "attn_split", 3, 12, None)?,
             rope: glsl(&vk, "rope_neox", 3, 24, None)?,
             copy_rows: glsl(&vk, "copy_rows", 2, 12, None)?,
@@ -1833,6 +1840,7 @@ impl<'a> Qwen4Vk<'a> {
             quant_q8_k_fast: glsl(&vk, "quant_q8_k_fast", 3, 16, Some(32))?,
             quant_f16: glsl(&vk, "quant_f16", 3, 16, None)?,
             sgate: glsl(&vk, "sigmoid_gate", 2, 4, None)?,
+            sgate_q8: glsl(&vk, "sigmoid_gate_q8", 4, 4, Some(32))?,
             silu_mul: rust(&vk, "silu_mul", 3, 4, None)?,
             silu_mul_q8: glsl(&vk, "silu_mul_q8", 5, 4, Some(32))?,
             swiglu_quant_k: rust(&vk, "q8k::swiglu_quant_k_exp", 5, 16, None)?,
@@ -5587,32 +5595,65 @@ impl<'a> Qwen4Vk<'a> {
                         &self.sc.act_d2,
                     )?
                 };
-                for (m, out) in [
-                    (qkv_r, &self.sc.qkv),
-                    (gate.as_ref(), &self.sc.z),
-                    (beta.as_ref(), &self.sc.beta),
-                    (alpha.as_ref(), &self.sc.alpha),
-                ] {
-                    if let Some(fmt) = pre
-                        && m.cols == qkv_r.cols
-                        && act_fmt(m.kind) == Some(fmt)
-                    {
-                        self.mv_ref_preq(
-                            rec,
-                            &m,
-                            Bind::all(out),
-                            &self.sc.act_q2,
-                            &self.sc.act_d2,
-                            fmt,
-                            false,
-                        )?;
-                    } else {
-                        self.mv_ref(rec, &m, &self.sc.cur, Bind::all(out))?;
+                let gate_r = gate.as_ref();
+                let beta_r = beta.as_ref();
+                let alpha_r = alpha.as_ref();
+                if pre == Some(ActFmt::Q8_0)
+                    && [qkv_r, gate_r, beta_r, alpha_r]
+                        .iter()
+                        .all(|m| m.kind == WKind::Q8_0 && m.cols == qkv_r.cols)
+                {
+                    self.mv_ref_preq_pair(
+                        rec,
+                        &qkv_r,
+                        Bind::all(&self.sc.qkv),
+                        &gate_r,
+                        Bind::all(&self.sc.z),
+                        &self.sc.act_q2,
+                        &self.sc.act_d2,
+                        ActFmt::Q8_0,
+                        false,
+                    )?;
+                    self.mv_ref_preq_pair(
+                        rec,
+                        &beta_r,
+                        Bind::all(&self.sc.beta),
+                        &alpha_r,
+                        Bind::all(&self.sc.alpha),
+                        &self.sc.act_q2,
+                        &self.sc.act_d2,
+                        ActFmt::Q8_0,
+                        false,
+                    )?;
+                } else {
+                    for (m, out) in [
+                        (qkv_r, &self.sc.qkv),
+                        (gate_r, &self.sc.z),
+                        (beta_r, &self.sc.beta),
+                        (alpha_r, &self.sc.alpha),
+                    ] {
+                        if let Some(fmt) = pre
+                            && m.cols == qkv_r.cols
+                            && act_fmt(m.kind) == Some(fmt)
+                        {
+                            self.mv_ref_preq(
+                                rec,
+                                &m,
+                                Bind::all(out),
+                                &self.sc.act_q2,
+                                &self.sc.act_d2,
+                                fmt,
+                                false,
+                            )?;
+                        } else {
+                            self.mv_ref(rec, &m, &self.sc.cur, Bind::all(out))?;
+                        }
                     }
                 }
                 self.vk.barrier(rec);
                 let nv = hp.linear.n_v_heads;
                 let conv_dim = hp.linear.conv_dim();
+                let value_dim = hp.linear.value_dim();
                 let kernel = hp.linear.conv_kernel;
                 let mut push = Vec::new();
                 push.extend_from_slice(&(nv as u32).to_le_bytes());
@@ -5682,20 +5723,53 @@ impl<'a> Qwen4Vk<'a> {
                 let mut push = Vec::new();
                 push.extend_from_slice(&0u32.to_le_bytes());
                 push.extend_from_slice(&eps.to_bits().to_le_bytes());
-                run(
-                    &self.vk,
-                    rec,
-                    &self.pipes.delta_head_gate,
-                    &[
-                        Bind::all(&self.sc.delta_out),
-                        Bind::all(&self.sc.z),
-                        Bind::all(norm),
-                        Bind::all(&self.sc.normed),
-                    ],
-                    &push,
-                    [nv as u32, 1, 1],
-                )?;
-                self.mv(rec, out, &self.sc.normed, Bind::all(&self.sc.mixed))?;
+                let out_ref = out.as_ref();
+                if self.cpu.hp.n_embd >= 1024
+                    && out_ref.kind == WKind::Q8_0
+                    && out_ref.cols == value_dim
+                    && value_dim.is_multiple_of(32)
+                    && nv * hp.linear.head_dim == value_dim
+                {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.delta_head_gate_q8,
+                        &[
+                            Bind::all(&self.sc.delta_out),
+                            Bind::all(&self.sc.z),
+                            Bind::all(norm),
+                            Bind::all(&self.sc.normed),
+                            Bind::all(&self.sc.act_q2),
+                            Bind::all(&self.sc.act_d2),
+                        ],
+                        &push,
+                        [nv as u32, 1, 1],
+                    )?;
+                    self.mv_ref_preq(
+                        rec,
+                        &out_ref,
+                        Bind::all(&self.sc.mixed),
+                        &self.sc.act_q2,
+                        &self.sc.act_d2,
+                        ActFmt::Q8_0,
+                        true,
+                    )?;
+                } else {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.delta_head_gate,
+                        &[
+                            Bind::all(&self.sc.delta_out),
+                            Bind::all(&self.sc.z),
+                            Bind::all(norm),
+                            Bind::all(&self.sc.normed),
+                        ],
+                        &push,
+                        [nv as u32, 1, 1],
+                    )?;
+                    self.mv(rec, out, &self.sc.normed, Bind::all(&self.sc.mixed))?;
+                }
             }
             MixerW::Attn {
                 q,
@@ -5727,26 +5801,57 @@ impl<'a> Qwen4Vk<'a> {
                         &self.sc.act_d2,
                     )?
                 };
-                for (m, out) in [
-                    (q_r, &self.sc.qfull),
-                    (k.as_ref(), &self.sc.kraw),
-                    (v.as_ref(), &self.sc.vraw),
-                ] {
-                    if let Some(fmt) = pre
-                        && m.cols == q_r.cols
-                        && act_fmt(m.kind) == Some(fmt)
-                    {
-                        self.mv_ref_preq(
-                            rec,
-                            &m,
-                            Bind::all(out),
-                            &self.sc.act_q2,
-                            &self.sc.act_d2,
-                            fmt,
-                            false,
-                        )?;
-                    } else {
-                        self.mv_ref(rec, &m, &self.sc.cur, Bind::all(out))?;
+                let k_r = k.as_ref();
+                let v_r = v.as_ref();
+                if pre == Some(ActFmt::Q8_0)
+                    && q_r.kind == WKind::Q8_0
+                    && k_r.kind == WKind::Q8_0
+                    && v_r.kind == WKind::Q8_0
+                    && k_r.cols == q_r.cols
+                    && v_r.cols == q_r.cols
+                {
+                    self.mv_ref_preq(
+                        rec,
+                        &q_r,
+                        Bind::all(&self.sc.qfull),
+                        &self.sc.act_q2,
+                        &self.sc.act_d2,
+                        ActFmt::Q8_0,
+                        false,
+                    )?;
+                    self.mv_ref_preq_pair(
+                        rec,
+                        &k_r,
+                        Bind::all(&self.sc.kraw),
+                        &v_r,
+                        Bind::all(&self.sc.vraw),
+                        &self.sc.act_q2,
+                        &self.sc.act_d2,
+                        ActFmt::Q8_0,
+                        false,
+                    )?;
+                } else {
+                    for (m, out) in [
+                        (q_r, &self.sc.qfull),
+                        (k_r, &self.sc.kraw),
+                        (v_r, &self.sc.vraw),
+                    ] {
+                        if let Some(fmt) = pre
+                            && m.cols == q_r.cols
+                            && act_fmt(m.kind) == Some(fmt)
+                        {
+                            self.mv_ref_preq(
+                                rec,
+                                &m,
+                                Bind::all(out),
+                                &self.sc.act_q2,
+                                &self.sc.act_d2,
+                                fmt,
+                                false,
+                            )?;
+                        } else {
+                            self.mv_ref(rec, &m, &self.sc.cur, Bind::all(out))?;
+                        }
                     }
                 }
                 self.vk.barrier(rec);
@@ -6131,15 +6236,45 @@ impl<'a> Qwen4Vk<'a> {
                     }
                 }
                 let push = qhd.to_le_bytes().to_vec();
-                run(
-                    &self.vk,
-                    rec,
-                    &self.pipes.sgate,
-                    &[Bind::all(&self.sc.attn), Bind::all(&self.sc.gate_attn)],
-                    &push,
-                    [qhd.div_ceil(64).max(1), 1, 1],
-                )?;
-                self.mv(rec, o, &self.sc.attn, Bind::all(&self.sc.mixed))?;
+                let o_ref = o.as_ref();
+                if self.cpu.hp.n_embd >= 1024
+                    && o_ref.kind == WKind::Q8_0
+                    && o_ref.cols == qhd as usize
+                    && qhd.is_multiple_of(32)
+                {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.sgate_q8,
+                        &[
+                            Bind::all(&self.sc.attn),
+                            Bind::all(&self.sc.gate_attn),
+                            Bind::all(&self.sc.act_q2),
+                            Bind::all(&self.sc.act_d2),
+                        ],
+                        &push,
+                        [qhd.div_ceil(64).max(1), 1, 1],
+                    )?;
+                    self.mv_ref_preq(
+                        rec,
+                        &o_ref,
+                        Bind::all(&self.sc.mixed),
+                        &self.sc.act_q2,
+                        &self.sc.act_d2,
+                        ActFmt::Q8_0,
+                        true,
+                    )?;
+                } else {
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.sgate,
+                        &[Bind::all(&self.sc.attn), Bind::all(&self.sc.gate_attn)],
+                        &push,
+                        [qhd.div_ceil(64).max(1), 1, 1],
+                    )?;
+                    self.mv(rec, o, &self.sc.attn, Bind::all(&self.sc.mixed))?;
+                }
             }
         }
         let next_ple_runs =
@@ -6165,12 +6300,21 @@ impl<'a> Qwen4Vk<'a> {
             Some((&self.sc.mixed, &self.sc.inject_a, fused_hc)),
         )?;
         let l = &self.w.layers[il];
-        self.mv(
+        // The router projection and the shared-expert gate scalar both read `cur`; issue them together so the
+        // single-workgroup scalar rides with the router matvec instead of sitting in the expert stage.
+        self.mv_f32_nb(
             rec,
             &l.moe.router,
             &self.sc.cur,
             Bind::all(&self.sc.router_logits),
         )?;
+        self.mv_f32_nb(
+            rec,
+            &l.moe.sh_gate_inp,
+            &self.sc.cur,
+            Bind::all(&self.sc.shared_z),
+        )?;
+        self.vk.barrier(rec);
         let mut rpush = Vec::new();
         for w in [hp.n_expert as u32, hp.n_expert_used as u32, 1u32, 0u32] {
             rpush.extend_from_slice(&w.to_le_bytes());
@@ -6382,6 +6526,66 @@ impl<'a> Qwen4Vk<'a> {
                 "f32 weights take no quantised activation".into(),
             )),
         }
+    }
+
+    /// Two decode Q8_0 matvecs of the same column count sharing one already-quantised Q8_0 activation: in one paired
+    /// dispatch when both matrices take the same kernel variant (`matvec_q8_0_splitk2` for the small-row split-K path,
+    /// `matvec_q8_0_pair` for the coalesced path), each output bit-identical to a single [`Self::mv_ref_preq`] call;
+    /// otherwise the two calls are emitted as before.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "recorder, both matrices and outputs, quantised activation, format and barrier flag are in scope"
+    )]
+    fn mv_ref_preq_pair(
+        &self,
+        rec: &mut Recorder,
+        m0: &MatRef<'_>,
+        y0: Bind<'_>,
+        m1: &MatRef<'_>,
+        y1: Bind<'_>,
+        q: &Buffer,
+        d: &Buffer,
+        fmt: ActFmt,
+        bar: bool,
+    ) -> Result<(), VkError> {
+        if fmt == ActFmt::Q8_0
+            && m0.kind == WKind::Q8_0
+            && m1.kind == WKind::Q8_0
+            && m0.cols == m1.cols
+        {
+            let nb = m0.cols / 32;
+            let both_split = m0.rows <= 512 && m1.rows <= 512 && nb >= 64;
+            let both_coal = m0.rows > 512 && m1.rows > 512;
+            if both_split || both_coal {
+                let rows0 = m0.rows as u32;
+                let rows1 = m1.rows as u32;
+                let mut push = Vec::with_capacity(16);
+                for v in [rows0, rows1, nb as u32, 0] {
+                    push.extend_from_slice(&v.to_le_bytes());
+                }
+                let w0 = Bind::range(m0.buffer, m0.offset, m0.len);
+                let w1 = Bind::range(m1.buffer, m1.offset, m1.len);
+                let (pipe, grid) = if both_split {
+                    (&self.pipes.matvec_q8_0_split2, [rows0 + rows1, 1, 1])
+                } else {
+                    (
+                        &self.pipes.matvec_q8_0_pair,
+                        [(rows0 + rows1).div_ceil(8).max(1), 1, 1],
+                    )
+                };
+                return run_b(
+                    &self.vk,
+                    rec,
+                    pipe,
+                    &[w0, w1, Bind::all(q), Bind::all(d), y0, y1],
+                    &push,
+                    grid,
+                    bar,
+                );
+            }
+        }
+        self.mv_ref_preq(rec, m0, y0, q, d, fmt, false)?;
+        self.mv_ref_preq(rec, m1, y1, q, d, fmt, bar)
     }
 
     fn mv_ref(
@@ -7969,28 +8173,32 @@ impl<'a> Qwen4Vk<'a> {
                 )?;
             }
             if let Some((inj, dst)) = inject {
-                // The inject projection reads the same quantised activation as the down projection; dispatch it
-                // ahead of down without a barrier of its own (the down matvec's barrier publishes both).
-                self.mv_ref_preq(
+                // The inject projection shares the quantised activation with the down projection; the paired kernel
+                // reads the activation words once for both matrices and one barrier publishes both outputs.
+                let inj_ref = inj.as_ref();
+                self.mv_ref_preq_pair(
                     rec,
-                    &inj.as_ref(),
+                    &down_ref,
+                    Bind::all(&self.sc.lo),
+                    &inj_ref,
                     Bind::all(dst),
                     &self.sc.act_q2,
                     &self.sc.act_d2,
                     ActFmt::Q8_0,
-                    false,
+                    true,
                 )?;
                 early_inject = true;
+            } else {
+                self.mv_ref_preq(
+                    rec,
+                    &down_ref,
+                    Bind::all(&self.sc.lo),
+                    &self.sc.act_q2,
+                    &self.sc.act_d2,
+                    ActFmt::Q8_0,
+                    true,
+                )?;
             }
-            self.mv_ref_preq(
-                rec,
-                &down_ref,
-                Bind::all(&self.sc.lo),
-                &self.sc.act_q2,
-                &self.sc.act_d2,
-                ActFmt::Q8_0,
-                true,
-            )?;
             cached = Some(ActFmt::Q8_0);
         } else {
             if let Some((block_out, inject_vals, _)) = combine {
@@ -8861,29 +9069,16 @@ impl<'a> Qwen4Vk<'a> {
             let sfmt = act_fmt(sh_gate_r.kind).unwrap_or(ActFmt::Q8_0);
             gate_run(rec, false)?;
             up_run(rec, false)?;
-            self.mv_ref_preq(
+            self.mv_ref_preq_pair(
                 rec,
                 &sh_gate_r,
                 Bind::all(&self.sc.sh_ff_gate),
-                &self.sc.cur_sh_q,
-                &self.sc.cur_sh_d,
-                sfmt,
-                false,
-            )?;
-            self.mv_ref_preq(
-                rec,
                 &sh_up_r,
                 Bind::all(&self.sc.sh_ff_up),
                 &self.sc.cur_sh_q,
                 &self.sc.cur_sh_d,
                 sfmt,
                 false,
-            )?;
-            self.mv_f32_nb(
-                rec,
-                &sm.sh_gate_inp,
-                &self.sc.cur,
-                Bind::all(&self.sc.shared_z),
             )?;
             self.vk.barrier(rec);
             run_nb(
@@ -9107,30 +9302,23 @@ impl<'a> Qwen4Vk<'a> {
             } else {
                 (&self.sc.act_q2, &self.sc.act_d2)
             };
-            self.mv_ref_preq(
+            self.mv_ref_preq_pair(
                 rec,
                 &gate_r,
                 Bind::all(&self.sc.ff_gate),
+                &up_r,
+                Bind::all(&self.sc.ff_up),
                 sq,
                 sd,
                 fmt,
                 false,
             )?;
-            self.mv_ref_preq(rec, &up_r, Bind::all(&self.sc.ff_up), sq, sd, fmt, false)?;
             done = true;
         }
         if !done {
             self.mv_ref(rec, &gate_r, &self.sc.cur, Bind::all(&self.sc.ff_gate))?;
             self.mv_ref(rec, &up_r, &self.sc.cur, Bind::all(&self.sc.ff_up))?;
         }
-        // The shared-expert gate projection reads `cur` and only feeds `moe_combine`; it rides with gate/up here.
-        let shared_z_early = self.mv_f32_nb(
-            rec,
-            &m.sh_gate_inp,
-            &self.sc.cur,
-            Bind::all(&self.sc.shared_z),
-        );
-        shared_z_early?;
         self.vk.barrier(rec);
         let push = (hp.n_ff_shexp as u32).to_le_bytes().to_vec();
         let sh_down_r = m.sh_down.as_ref();

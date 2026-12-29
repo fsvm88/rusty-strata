@@ -13,7 +13,7 @@ layout(push_constant) uniform Pc { uint n; uint _p0; uint _p1; float scale; } pc
 layout(set = 0, binding = 0, std430) buffer BufY { float y[]; };
 layout(set = 0, binding = 1, std430) writeonly buffer BufQa { uint qa[]; };
 layout(set = 0, binding = 2, std430) writeonly buffer BufDa { float da[]; };
-shared int qs[256];
+
 
 float round_even(float x) {
     const float f = floor(x);
@@ -87,18 +87,15 @@ void main() {
     const float d = f16_round(scaleq);
     const float inv = scaleq != 0.0 ? 1.0 / scaleq : 0.0;
     const float qf = inv != 0.0 ? round_even(sv * inv) : 0.0;
-    const int qi = int(clamp(qf, -127.0, 127.0));
-    qs[t] = qi;
-    barrier();
+    const uint q = uint(int(clamp(qf, -127.0, 127.0))) & 0xFFu;
+    const uint qb = lane & ~3u;
+    const uint q1 = subgroupShuffle(q, qb + 1u);
+    const uint q2 = subgroupShuffle(q, qb + 2u);
+    const uint q3 = subgroupShuffle(q, qb + 3u);
+    if ((lane & 3u) == 0u) {
+        qa[sub * 8u + lane / 4u] = q | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+    }
     if (lane == 0u) {
         da[sub] = d;
-    }
-    if (lane < 8u) {
-        uint word = 0u;
-        const uint base = sub * 32u + lane * 4u;
-        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-            word |= ((uint(qs[base + j])) & 0xFFu) << (8u * j);
-        }
-        qa[sub * 8u + lane] = word;
     }
 }

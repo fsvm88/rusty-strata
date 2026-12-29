@@ -1,0 +1,100 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// Two Q8_0 matrices in one coalesced dispatch: row `r` below `rows0` reads `w0` and writes `y0[r]`, the rest read `w1`
+// and write `y1[r - rows0]`, with the mapping and reduction order of `matvec_q8_0_coalesced` (bit-identical outputs,
+// one 8-lane subgroup per row). Bindings w0, w1, xq, xd, y0, y1; push { rows0, rows1, nb, 0 }; grid
+// [ceil((rows0 + rows1) / 8), 1, 1].
+layout(local_size_x = 64) in;
+const uint AHEAD = 8u;
+layout(push_constant) uniform Pc { uint rows0; uint rows1; uint nb; uint pad; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW0 { int w0[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufW1 { int w1[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufQ { int xq[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufD { float xd[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufY0 { float y0[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer BufY1 { float y1[]; };
+shared float red[64];
+
+void main() {
+    const uint tin = gl_LocalInvocationID.x;
+    const uint row_in_wg = tin >> 3u;
+    const uint l = tin & 7u;
+    const uint g = gl_WorkGroupID.x * 8u + row_in_wg;
+    const uint total = pc.rows0 + pc.rows1;
+    const bool in_row = g < total;
+    const bool use0 = g < pc.rows0;
+    const uint r = use0 ? g : g - pc.rows0;
+    const uint nb = pc.nb;
+    const uint sbase = r * nb * 9u;
+    const uint wbase = sbase + nb;
+    precise float a = 0.0;
+    if (in_row) {
+        uint b = 0u;
+        if (use0) {
+            for (; b + AHEAD <= nb; b += AHEAD) {
+                uint words[AHEAD];
+                uint scales[AHEAD];
+                int xwords[AHEAD];
+                float xscales[AHEAD];
+                [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+                    scales[k] = uint(w0[sbase + b + k]);
+                    words[k] = uint(w0[wbase + (b + k) * 8u + l]);
+                    xwords[k] = xq[(b + k) * 8u + l];
+                    xscales[k] = xd[b + k];
+                }
+                [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+                    precise float d = uintBitsToFloat(scales[k]) * xscales[k];
+                    const int s = dotPacked4x8EXT(int(words[k]), xwords[k]);
+                    a = fma(d, float(s), a);
+                }
+            }
+            for (; b < nb; ++b) {
+                precise float d = uintBitsToFloat(uint(w0[sbase + b])) * xd[b];
+                const int s = dotPacked4x8EXT(w0[wbase + b * 8u + l], xq[b * 8u + l]);
+                a = fma(d, float(s), a);
+            }
+        } else {
+            for (; b + AHEAD <= nb; b += AHEAD) {
+                uint words[AHEAD];
+                uint scales[AHEAD];
+                int xwords[AHEAD];
+                float xscales[AHEAD];
+                [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+                    scales[k] = uint(w1[sbase + b + k]);
+                    words[k] = uint(w1[wbase + (b + k) * 8u + l]);
+                    xwords[k] = xq[(b + k) * 8u + l];
+                    xscales[k] = xd[b + k];
+                }
+                [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+                    precise float d = uintBitsToFloat(scales[k]) * xscales[k];
+                    const int s = dotPacked4x8EXT(int(words[k]), xwords[k]);
+                    a = fma(d, float(s), a);
+                }
+            }
+            for (; b < nb; ++b) {
+                precise float d = uintBitsToFloat(uint(w1[sbase + b])) * xd[b];
+                const int s = dotPacked4x8EXT(w1[wbase + b * 8u + l], xq[b * 8u + l]);
+                a = fma(d, float(s), a);
+            }
+        }
+    }
+    red[tin] = a;
+    barrier();
+    if (in_row && l == 0u) {
+        const uint o = row_in_wg * 8u;
+        precise float s04 = red[o] + red[o + 4u];
+        precise float s26 = red[o + 2u] + red[o + 6u];
+        precise float s15 = red[o + 1u] + red[o + 5u];
+        precise float s37 = red[o + 3u] + red[o + 7u];
+        precise float even = s04 + s26;
+        precise float odd = s15 + s37;
+        const float sum = even + odd;
+        if (use0) {
+            y0[g] = sum;
+        } else {
+            y1[r] = sum;
+        }
+    }
+}

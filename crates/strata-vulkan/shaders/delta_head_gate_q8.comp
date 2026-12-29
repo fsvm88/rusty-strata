@@ -1,0 +1,111 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : enable
+// `delta_head_gate` plus Q8_0 quantisation of its output: same gated head norm (head dimension 128, one 128-thread
+// workgroup per value head), followed by one warp per 32-value Q8_0 block of the produced row (the same max, scale,
+// rounding and word packing as `quant_q8_0_fast`, bit-identical). Bindings o, z, norm, outv, qa, da; push { silu, eps }.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Pc { uint silu; float eps; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufO { float o[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufZ { float z[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufN { float norm[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufR { float outv[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufQa { uint qa[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer BufDa { float da[]; };
+shared float red[128];
+
+float round_even(float x) {
+    const float f = floor(x);
+    const float d = x - f;
+    if (d > 0.5) {
+        return f + 1.0;
+    } else if (d < 0.5) {
+        return f;
+    } else if ((int(f) & 1) == 0) {
+        return f;
+    }
+    return f + 1.0;
+}
+
+float f16_round(float v) {
+    const uint bits = floatBitsToUint(v);
+    const uint sign = bits & 0x80000000u;
+    const uint abs = bits & 0x7FFFFFFFu;
+    const int exp = int((abs >> 23u) & 0xFFu);
+    const uint man = abs & 0x007FFFFFu;
+    if (exp == 0xFF) {
+        if (man != 0u) {
+            return v;
+        }
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    const int e = exp - 127 + 15;
+    if (e >= 0x1F) {
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    if (e <= 0) {
+        if (e < -10) {
+            return uintBitsToFloat(sign);
+        }
+        const uint m = man | 0x00800000u;
+        const uint shift = uint(14 - e);
+        const uint half_ = m >> shift;
+        const uint rem = m & ((1u << shift) - 1u);
+        const uint halfway = 1u << (shift - 1u);
+        const bool up = rem > halfway || (rem == halfway && (half_ & 1u) == 1u);
+        const uint h = half_ + (up ? 1u : 0u);
+        const float val = float(h) * 5.9604645e-08;
+        return uintBitsToFloat(sign | floatBitsToUint(val));
+    }
+    const uint half_ = (uint(e) << 10u) | (man >> 13u);
+    const uint rem = man & 0x1FFFu;
+    const bool up = rem > 0x1000u || (rem == 0x1000u && (half_ & 1u) == 1u);
+    const uint h = half_ + (up ? 1u : 0u);
+    if (h >= 0x7C00u) {
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    const uint obits = (((h >> 10u) + 127u - 15u) << 23u) | ((h & 0x3FFu) << 13u);
+    return uintBitsToFloat(sign | obits);
+}
+
+void main() {
+    const uint j = gl_LocalInvocationID.x;
+    const uint head = gl_WorkGroupID.x;
+    const uint idx = head * 128u + j;
+    const float v = o[idx];
+    red[j] = v * v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (j < s) { red[j] = red[j] + red[j + s]; }
+        barrier();
+    }
+    const float scale = 1.0 / sqrt(red[0] / 128.0 + pc.eps);
+    const float zv = z[idx];
+    const float sg = 1.0 / (1.0 + exp(-zv));
+    const float act = pc.silu != 0u ? zv / (1.0 + exp(-zv)) : sg;
+    const float out_val = ((v * scale) * norm[j]) * act;
+    outv[idx] = out_val;
+    const uint lane = j & 31u;
+    float amax = abs(out_val);
+    amax = max(amax, subgroupShuffleXor(amax, 16u));
+    amax = max(amax, subgroupShuffleXor(amax, 8u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    const float scaleq = amax / 127.0;
+    const float inv = scaleq != 0.0 ? 1.0 / scaleq : 0.0;
+    const float qf = inv != 0.0 ? round_even(out_val * inv) : 0.0;
+    const uint q = uint(int(clamp(qf, -127.0, 127.0))) & 0xFFu;
+    const uint qb = lane & ~3u;
+    const uint q1 = subgroupShuffle(q, qb + 1u);
+    const uint q2 = subgroupShuffle(q, qb + 2u);
+    const uint q3 = subgroupShuffle(q, qb + 3u);
+    const uint block = idx >> 5u;
+    if ((lane & 3u) == 0u) {
+        qa[block * 8u + lane / 4u] = q | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+    }
+    if (lane == 0u) {
+        da[block] = f16_round(scaleq);
+    }
+}
