@@ -84,6 +84,7 @@ pub fn cache_rows(
     let mut s = 0.0f32;
     let mut i = tid as usize;
     while i < kl {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let v = unsafe { *kv.index_unchecked(kbase + i) };
         s += v * v;
         i += 256;
@@ -104,8 +105,11 @@ pub fn cache_rows(
     let cbase = (pc.pos0 as usize + tok) * w;
     let mut i = tid as usize;
     while i < kl {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let v = unsafe { *kv.index_unchecked(kbase + i) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let g = unsafe { *norm.index_unchecked(i) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         unsafe {
             *kc.index_unchecked_mut(cbase + i) = (v * scale) * g;
         }
@@ -115,10 +119,15 @@ pub fn cache_rows(
     let tbase = tok * rp;
     let mut p = tid as usize;
     while p < half {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let c = unsafe { *table.index_unchecked(tbase + 2 * p) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let s = unsafe { *table.index_unchecked(tbase + 2 * p + 1) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let x0 = unsafe { *kv.index_unchecked(kbase + kl + 2 * p) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let x1 = unsafe { *kv.index_unchecked(kbase + kl + 2 * p + 1) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         unsafe {
             *kc.index_unchecked_mut(cbase + kl + 2 * p) = x0.mul_add(c, -(x1 * s));
             *kc.index_unchecked_mut(cbase + kl + 2 * p + 1) = x0.mul_add(s, x1 * c);
@@ -165,6 +174,7 @@ pub fn prepare_q(
     let tbase = tok * rp;
     let mut i = lid.x as usize;
     while i < nope {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         unsafe {
             *qn.index_unchecked_mut(nbase + i) = *q.index_unchecked(qbase + i);
         }
@@ -173,10 +183,15 @@ pub fn prepare_q(
     let half = rp / 2;
     let mut p = lid.x as usize;
     while p < half {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let c = unsafe { *table.index_unchecked(tbase + 2 * p) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let s = unsafe { *table.index_unchecked(tbase + 2 * p + 1) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let x0 = unsafe { *q.index_unchecked(qbase + nope + 2 * p) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let x1 = unsafe { *q.index_unchecked(qbase + nope + 2 * p + 1) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         unsafe {
             *qpe.index_unchecked_mut(pbase + 2 * p) = x0.mul_add(c, -(x1 * s));
             *qpe.index_unchecked_mut(pbase + 2 * p + 1) = x0.mul_add(s, x1 * c);
@@ -232,15 +247,19 @@ pub fn absorb(
     let mut w2 = 0.0f32;
     let mut w3 = 0.0f32;
     if c0 < nope {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         w0 = unsafe { *wk.index_unchecked(kbase + c0) };
     }
     if c1 < nope {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         w1 = unsafe { *wk.index_unchecked(kbase + c1) };
     }
     if c2 < nope {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         w2 = unsafe { *wk.index_unchecked(kbase + c2) };
     }
     if c3 < nope {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         w3 = unsafe { *wk.index_unchecked(kbase + c3) };
     }
     let mut tok = 0u32;
@@ -249,19 +268,24 @@ pub fn absorb(
         let xbase = pair * nope;
         let mut dot = 0.0f32;
         if c0 < nope {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
             dot += w0 * unsafe { *qn.index_unchecked(xbase + c0) };
         }
         if c1 < nope {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
             dot += w1 * unsafe { *qn.index_unchecked(xbase + c1) };
         }
         if c2 < nope {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
             dot += w2 * unsafe { *qn.index_unchecked(xbase + c2) };
         }
         if c3 < nope {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
             dot += w3 * unsafe { *qn.index_unchecked(xbase + c3) };
         }
         let dot = shuffle_add(dot);
         if lane == 0 {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
             unsafe {
                 *qa.index_unchecked_mut(pair * kl + row) = dot;
             }
@@ -310,6 +334,7 @@ pub fn expand(
         let row = row0 + r;
         let mut v = 0.0f32;
         if row < vd && c < kl {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
             v = unsafe { *wv.index_unchecked(wbase + row * kl + c) };
         }
         ws[idx] = v;
@@ -331,11 +356,13 @@ pub fn expand(
         let mut dot = 0.0f32;
         let mut c = lane as usize;
         while c < kl {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
             dot += ws[wsbase + c] * unsafe { *lat.index_unchecked(xbase + c) };
             c += 32;
         }
         let dot = shuffle_add(dot);
         if lane == 0 {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
             unsafe {
                 *att.index_unchecked_mut(pair * vd + row) = dot;
             }
@@ -396,11 +423,13 @@ pub fn attention_score(
     let n = pc.pos0 as usize + tok + 1;
     let mut i = tid as usize;
     while i < kl {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         qs[i] = unsafe { *qa.index_unchecked(pair * kl + i) };
         i += 256;
     }
     let mut i = tid as usize;
     while i < rp {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         qs[kl + i] = unsafe { *qpe.index_unchecked(pair * rp + i) };
         i += 256;
     }
@@ -416,11 +445,13 @@ pub fn attention_score(
         let mut a = 0.0f32;
         let mut d = lanei;
         while d < w {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
             a += qs[d] * unsafe { *kc.index_unchecked(row + d) };
             d += 32;
         }
         let a = shuffle_add(a);
         if lane == 0 {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
             unsafe {
                 *scores.index_unchecked_mut(sbase + cell) = a * pc.scale;
             }
@@ -466,6 +497,7 @@ pub fn attention_softmax(
     let mut mx = -3.0e38f32;
     let mut c = tidi;
     while c < n {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let v = unsafe { *scores.index_unchecked(sbase + c) };
         if v > mx {
             mx = v;
@@ -494,7 +526,9 @@ pub fn attention_softmax(
     let mut sum = 0.0f32;
     let mut c = tidi;
     while c < n {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let e = (unsafe { *scores.index_unchecked(sbase + c) } - mm).exp();
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         unsafe {
             *scores.index_unchecked_mut(sbase + c) = e;
         }
@@ -519,7 +553,9 @@ pub fn attention_softmax(
     let inv = total_inv[0];
     let mut c = tidi;
     while c < n {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let v = unsafe { *scores.index_unchecked(sbase + c) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         unsafe {
             *scores.index_unchecked_mut(sbase + c) = v * inv;
         }
@@ -578,15 +614,19 @@ pub fn attention_value(
     let mut acc = 0.0f32;
     let mut c = c0;
     while c < c1 {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         acc += unsafe { *scores.index_unchecked(sbase + c) }
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
             * unsafe { *kc.index_unchecked(c * w + d) };
         c += 1;
     }
     if splits == 1 {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         unsafe {
             *lat.index_unchecked_mut(pair * kl + d) = acc;
         }
     } else {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         unsafe {
             *lat_part.index_unchecked_mut((pair * splits + split) * kl + d) = acc;
         }
@@ -622,9 +662,11 @@ pub fn attention_value_merge(
     let mut acc = 0.0f32;
     let mut s = 0usize;
     while s < splits {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         acc += unsafe { *lat_part.index_unchecked((pair * splits + s) * kl + d) };
         s += 1;
     }
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
     unsafe {
         *lat.index_unchecked_mut(pair * kl + d) = acc;
     }

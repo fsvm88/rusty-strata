@@ -178,11 +178,13 @@ pub fn attention_sink_window_fast(
     let i0 = if d0 < hd { d0 } else { 0 };
     let i1 = if d1 < hd { d1 } else { 0 };
     let q0 = if d0 < hd {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         unsafe { *q.index_unchecked(qb + i0) }
     } else {
         0.0
     };
     let q1 = if d1 < hd {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         unsafe { *q.index_unchecked(qb + i1) }
     } else {
         0.0
@@ -190,6 +192,7 @@ pub fn attention_sink_window_fast(
     let scale = f32::from_bits(pc.scale);
     let q0 = q0 * scale;
     let q1 = q1 * scale;
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
     let mut m = unsafe { *sinks.index_unchecked(h as usize) };
     let mut sum = 1.0f32;
     let mut acc0 = 0.0f32;
@@ -198,9 +201,13 @@ pub fn attention_sink_window_fast(
     let mut row = lo as usize * kvs + base;
     let row_end = ncell as usize * kvs + base;
     while row < row_end {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let k0 = unsafe { *kc.index_unchecked(row + i0) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let k1 = unsafe { *kc.index_unchecked(row + i1) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let v0 = unsafe { *vc.index_unchecked(row + i0) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let v1 = unsafe { *vc.index_unchecked(row + i1) };
         let mut a = q0 * k0 + q1 * k1;
         a += spirv_std::arch::subgroup_shuffle_xor(a, 16);
@@ -224,11 +231,13 @@ pub fn attention_sink_window_fast(
         row += kvs;
     }
     if d0 < hd {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         unsafe {
             *out.index_unchecked_mut(qb + i0) = acc0 / sum;
         }
     }
     if d1 < hd {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         unsafe {
             *out.index_unchecked_mut(qb + i1) = acc1 / sum;
         }
@@ -278,11 +287,13 @@ pub fn attention_sink_window_split(
     let i0 = if d0 < hd { d0 } else { 0 };
     let i1 = if d1 < hd { d1 } else { 0 };
     let q0 = if d0 < hd {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         unsafe { *q.index_unchecked(qb + i0) }
     } else {
         0.0
     };
     let q1 = if d1 < hd {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         unsafe { *q.index_unchecked(qb + i1) }
     } else {
         0.0
@@ -299,9 +310,13 @@ pub fn attention_sink_window_split(
     let mut row = (lo as usize + sub) * kvs + base;
     let row_end = ncell as usize * kvs + base;
     while row < row_end {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let k0 = unsafe { *kc.index_unchecked(row + i0) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let k1 = unsafe { *kc.index_unchecked(row + i1) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let v0 = unsafe { *vc.index_unchecked(row + i0) };
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let v1 = unsafe { *vc.index_unchecked(row + i1) };
         let mut a = q0 * k0 + q1 * k1;
         a += spirv_std::arch::subgroup_shuffle_xor(a, 16);
@@ -332,6 +347,7 @@ pub fn attention_sink_window_split(
     part_a[sub * 64 + 32 + lanei] = acc1;
     barrier_wg();
     if tid == 0 {
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
         let sink = unsafe { *sinks.index_unchecked(h as usize) };
         let mut mm = sink;
         let mut i = 0usize;
@@ -362,6 +378,7 @@ pub fn attention_sink_window_split(
                 a += part_a[i * 64 + d0] * scales[i];
                 i += 1;
             }
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
             unsafe {
                 *out.index_unchecked_mut(qb + d0) = a * inv;
             }
@@ -373,6 +390,7 @@ pub fn attention_sink_window_split(
                 a += part_a[i * 64 + d1] * scales[i];
                 i += 1;
             }
+    // SAFETY: every index is bounded by the host-validated launch dimensions and buffer sizes.
             unsafe {
                 *out.index_unchecked_mut(qb + d1) = a * inv;
             }

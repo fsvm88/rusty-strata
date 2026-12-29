@@ -52,3 +52,5 @@ crates/strata-vulkan/src/lib.rs   the native Vulkan layer calls the API through 
 crates/strata-vulkan/src/experts.rs   `unsafe impl Send` for the offload's Vulkan handles, only reached through the `Mutex` around them (`MatvecOffload` needs `Send + Sync`; SAFETY comment at the impl)
 crates/strata-vulkan/src/offload.rs   `unsafe impl Send` for the offload's Vulkan handles, only reached through the `Mutex` around them (`MatvecOffload` needs `Send + Sync`; SAFETY comment at the impl)
 crates/strata-vulkan/shaders/rust/src/qsa_select.rs   the QSA radix-select histogram's workgroup atomic add (index bounded by HISTS * 256; SAFETY comment at the block)
+crates/strata-vulkan/shaders/rust/src/ds2.rs   rust-gpu IndexUnchecked loads/stores in the device MLA kernels (every index is bounded by the host-validated launch dimensions and buffer sizes; SAFETY comment at each block)
+crates/strata-vulkan/shaders/rust/src/gptoss.rs   rust-gpu IndexUnchecked loads/stores in the fast attention kernels (every index is bounded by the host-validated launch dimensions and buffer sizes; SAFETY comment at each block)
