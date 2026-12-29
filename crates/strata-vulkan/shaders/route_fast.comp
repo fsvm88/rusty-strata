@@ -1,0 +1,148 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// Fast single-token router for production Qwen4 (n_expert <= 256, top-k <= 8): 256 threads (one per expert) compute
+// the softmax with warp-shuffle max/sum, then pick the top-k with k rounds of warp-shuffle max (strict >, lower
+// expert index on ties, NaN logits ignored so a non-finite row selects expert 0 with weight 0). The selected set is
+// kept in shared memory and excluded from later rounds, matching the CPU's sequential argmax order. Same bindings and
+// 16-byte push constant as `route::route`: logits, probs, ids, wts; grid [1,1,1], subgroup size 32 enforced.
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n; uint k; uint norm; uint _p0; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufLg { float lg[]; };
+layout(set = 0, binding = 1, std430) buffer BufProbs { float probs[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufIds { uint ids[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufWts { float wts[]; };
+shared float wmax[8];
+shared float wsum[8];
+shared float wsel[8];
+shared uint widx[8];
+shared float sh_max;
+shared float sh_inv;
+shared uint seli[8];
+shared float selv[8];
+
+float exp_ggml(float x) {
+    const float n = x * 1.4426950 >= 0.0
+        ? floor(x * 1.4426950 + 0.5)
+        : ceil(x * 1.4426950 - 0.5);
+    float b = -n * 0.69314575 + x;
+    b = -n * 1.4286068e-6 + b;
+    if (abs(n) > 126.0) {
+        return exp(x);
+    }
+    const float k = uintBitsToFloat(uint(int(n) + 127) << 23u);
+    const float u = b * b;
+    const float t1 = 0.00824739 * b + 0.041899767;
+    const float t2 = 0.16668396 * b + 0.49999127;
+    const float j = (t1 * u + t2) * u + 0.9999994 * b;
+    return j * k + k;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint warp = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const float lv = t < pc.n ? lg[t] : -3.0e38;
+    float mx = lv;
+    mx = max(mx, subgroupShuffleXor(mx, 16u));
+    mx = max(mx, subgroupShuffleXor(mx, 8u));
+    mx = max(mx, subgroupShuffleXor(mx, 4u));
+    mx = max(mx, subgroupShuffleXor(mx, 2u));
+    mx = max(mx, subgroupShuffleXor(mx, 1u));
+    if (lane == 0u) {
+        wmax[warp] = mx;
+    }
+    barrier();
+    if (t == 0u) {
+        float mm = wmax[0];
+        [[unroll]] for (uint w = 1u; w < 8u; ++w) {
+            mm = max(mm, wmax[w]);
+        }
+        sh_max = mm;
+    }
+    barrier();
+    float e = 0.0;
+    if (t < pc.n) {
+        e = exp_ggml(lv - sh_max);
+        probs[t] = e;
+    }
+    float sum = e;
+    sum += subgroupShuffleXor(sum, 16u);
+    sum += subgroupShuffleXor(sum, 8u);
+    sum += subgroupShuffleXor(sum, 4u);
+    sum += subgroupShuffleXor(sum, 2u);
+    sum += subgroupShuffleXor(sum, 1u);
+    if (lane == 0u) {
+        wsum[warp] = sum;
+    }
+    barrier();
+    if (t == 0u) {
+        float s = wsum[0];
+        [[unroll]] for (uint w = 1u; w < 8u; ++w) {
+            s += wsum[w];
+        }
+        sh_inv = 1.0 / s;
+    }
+    barrier();
+    const float p = e * sh_inv;
+    if (t < pc.n) {
+        probs[t] = p;
+    }
+    for (uint s = 0u; s < pc.k; ++s) {
+        bool valid = t < pc.n && p == p;
+        for (uint q = 0u; q < s; ++q) {
+            if (seli[q] == t) {
+                valid = false;
+            }
+        }
+        float cv = valid ? p : -1.0;
+        uint ci = valid ? t : 0xFFFFFFFFu;
+        [[unroll]] for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float ov = subgroupShuffleXor(cv, off);
+            const uint oi = subgroupShuffleXor(ci, off);
+            if (ov > cv || (ov == cv && oi < ci)) {
+                cv = ov;
+                ci = oi;
+            }
+        }
+        if (lane == 0u) {
+            wsel[warp] = cv;
+            widx[warp] = ci;
+        }
+        barrier();
+        if (t == 0u) {
+            float bv = wsel[0];
+            uint bi = widx[0];
+            [[unroll]] for (uint w = 1u; w < 8u; ++w) {
+                const float ov = wsel[w];
+                const uint oi = widx[w];
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (bi == 0xFFFFFFFFu) {
+                seli[s] = 0u;
+                selv[s] = 0.0;
+            } else {
+                seli[s] = bi;
+                selv[s] = bv;
+            }
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        float sumw = 0.0;
+        for (uint s = 0u; s < pc.k; ++s) {
+            sumw += selv[s];
+        }
+        const float d = max(sumw, 6.1035156e-5);
+        for (uint s = 0u; s < pc.k; ++s) {
+            ids[s] = seli[s];
+            wts[s] = pc.norm != 0u ? selv[s] / d : selv[s];
+        }
+    }
+}

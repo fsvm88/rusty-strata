@@ -11,7 +11,7 @@
 )]
 mod common;
 use common::{Rng, buf, device, floats, pc};
-use strata_vulkan::{Bind, Buffer, Vulkan};
+use strata_vulkan::{Bind, Buffer, Vulkan, shader};
 
 fn run(vk: &Vulkan, name: &str, bufs: &[&Buffer], push: &[u8], groups: [u32; 3]) -> Vec<Vec<f32>> {
     let spv = strata_vulkan::rust_shader(name).unwrap_or_else(|| panic!("rust shader {name}"));
@@ -108,6 +108,91 @@ fn tied_logits(rng: &mut Rng, n: usize) -> Vec<f32> {
     lg[5] = 4.0;
     lg[n - 1] = 4.0;
     lg
+}
+
+#[test]
+fn route_fast_matches_cpu() {
+    let Some(vk) = device() else { return };
+    let Some(spv) = shader("route_fast") else {
+        return;
+    };
+    let pipe = vk.pipeline(spv, 4, 16, Some(32)).unwrap();
+    let mut rng = Rng(311);
+    let cases = [
+        (256usize, 8usize, true, false),
+        (256, 8, true, true),
+        (17, 1, false, false),
+        (8, 4, true, true),
+    ];
+    for &(n, k, norm, ties) in &cases {
+        let lg = if ties {
+            tied_logits(&mut rng, n)
+        } else {
+            rng.vec(n, 2.0)
+        };
+        let blg = buf(&vk, &lg);
+        let bprobs = vk.buffer((n * 4) as u64).unwrap();
+        let bids = vk.buffer((k * 4) as u64).unwrap();
+        let bwts = vk.buffer((k * 4) as u64).unwrap();
+        let push = pc(&[n as u32, k as u32, u32::from(norm), 0]);
+        let binds = [
+            Bind::all(&blg),
+            Bind::all(&bprobs),
+            Bind::all(&bids),
+            Bind::all(&bwts),
+        ];
+        let mut rec = vk.record().unwrap();
+        vk.dispatch(&mut rec, &pipe, &binds, &push, [1, 1, 1])
+            .unwrap();
+        vk.finish(&rec).unwrap();
+        vk.submit(&rec).unwrap();
+        vk.free_recorder(rec);
+        let probs = floats(&vk.download(&bprobs, (n * 4) as u64).unwrap());
+        let ids_raw = vk.download(&bids, (k * 4) as u64).unwrap();
+        let got_ids: Vec<u32> = ids_raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let wts = floats(&vk.download(&bwts, (k * 4) as u64).unwrap());
+        let (probs_ref, ids, wts_ref) = route_cpu(&lg, n, k, norm);
+        assert_eq!(got_ids, ids, "fast ids n={n} k={k} ties={ties}");
+        assert_close(&probs, &probs_ref, 2e-5, "fast probs");
+        assert_close(&wts, &wts_ref, 2e-5, "fast wts");
+        for b in [blg, bprobs, bids, bwts] {
+            vk.free_buffer(b);
+        }
+    }
+    // Non-finite row selects expert 0 with weight 0.
+    let n = 8usize;
+    let k = 4usize;
+    let lg = vec![f32::NAN; n];
+    let blg = buf(&vk, &lg);
+    let bprobs = vk.buffer((n * 4) as u64).unwrap();
+    let bids = vk.buffer((k * 4) as u64).unwrap();
+    let bwts = vk.buffer((k * 4) as u64).unwrap();
+    let push = pc(&[n as u32, k as u32, 1, 0]);
+    let binds = [
+        Bind::all(&blg),
+        Bind::all(&bprobs),
+        Bind::all(&bids),
+        Bind::all(&bwts),
+    ];
+    let mut rec = vk.record().unwrap();
+    vk.dispatch(&mut rec, &pipe, &binds, &push, [1, 1, 1])
+        .unwrap();
+    vk.finish(&rec).unwrap();
+    vk.submit(&rec).unwrap();
+    vk.free_recorder(rec);
+    let ids = vk.download(&bids, (k * 4) as u64).unwrap();
+    let wts = floats(&vk.download(&bwts, (k * 4) as u64).unwrap());
+    assert!(ids.iter().all(|&b| b == 0), "fast non-finite ids");
+    assert!(wts.iter().all(|&x| x == 0.0), "fast non-finite wts");
+    for b in [blg, bprobs, bids, bwts] {
+        vk.free_buffer(b);
+    }
+    vk.free_pipeline(pipe);
 }
 
 #[test]

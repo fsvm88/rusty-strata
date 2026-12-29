@@ -824,6 +824,7 @@ struct Pipes {
     gemm_f32: Pipeline,
     gemm_f32_coop: Pipeline,
     route: Pipeline,
+    route_fast: Pipeline,
     route_t: Pipeline,
     rmsnorm: Pipeline,
     round_act: Pipeline,
@@ -1700,6 +1701,7 @@ impl<'a> Qwen4Vk<'a> {
             gemm_f32: glsl(&vk, "gemm_f32_tile", 3, 12, None)?,
             gemm_f32_coop: glsl(&vk, "gemm_f32_coop", 3, 12, Some(32))?,
             route: rust(&vk, "route::route", 4, 16, None)?,
+            route_fast: glsl(&vk, "route_fast", 4, 16, Some(32))?,
             route_t: rust(&vk, "route::route_t", 4, 16, None)?,
             rmsnorm: glsl(&vk, "rmsnorm", 3, 12, None)?,
             round_act: rust(&vk, "round_act::round_act", 2, 16, None)?,
@@ -5976,10 +5978,16 @@ impl<'a> Qwen4Vk<'a> {
         for w in [hp.n_expert as u32, hp.n_expert_used as u32, 1u32, 0u32] {
             rpush.extend_from_slice(&w.to_le_bytes());
         }
+        let route_pipe =
+            if self.cpu.hp.n_embd >= 1024 && hp.n_expert <= 256 && hp.n_expert_used <= 8 {
+                &self.pipes.route_fast
+            } else {
+                &self.pipes.route
+            };
         run(
             &self.vk,
             rec,
-            &self.pipes.route,
+            route_pipe,
             &[
                 Bind::all(&self.sc.router_logits),
                 Bind::all(&self.sc.route_probs),
