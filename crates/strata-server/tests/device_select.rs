@@ -95,6 +95,38 @@ fn vulkan_refuses_other_architectures_by_name() {
     assert!(r.to_string().contains("Vulkan"), "{r}");
 }
 
+// Queue item 9: gpt-oss has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
+#[test]
+fn vulkan_gptoss_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
+    let d = tempfile::tempdir().unwrap();
+    let p = header_only(d.path(), "gpt-oss");
+    let hook: Vec<String> = Vec::new();
+    let r = reason(choose(
+        &request(DeviceKind::Vulkan, &p, &hook),
+        Probe::Absent,
+    ));
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter, "{r:?}");
+    } else {
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    }
+    for kv in [KvFormat::F16, KvFormat::Int8, KvFormat::Q4, KvFormat::K8V4] {
+        let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+        spec.kv = kv;
+        let r = reason(choose(&spec, Probe::Absent));
+        assert!(matches!(r, Refusal::Option(_)), "{kv:?}: {r:?}");
+        let text = r.to_string();
+        assert!(text.contains("--kv") && text.contains("f32"), "{text}");
+    }
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.expert_cache_mib = Some(64);
+    let r = reason(choose(&spec, Probe::Absent));
+    assert!(
+        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
+        "{r:?}"
+    );
+}
+
 // Queue item 7: dense qwen3 has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
 #[test]
 fn vulkan_qwen3_dense_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
@@ -524,15 +556,45 @@ fn auto_on_dense_llama_falls_back_and_names_the_device_architectures() {
 // covers S17e-R011
 #[test]
 fn gpt_oss_has_no_device_path_and_auto_names_why() {
-    // MXFP4 has no device kernel and the window/sink attention is not on the device: the refusal names the architecture
+    // gpt-oss still has no wgpu path; the refusal names the architecture for `gpu`
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "gpt-oss");
     let hook: Vec<String> = Vec::new();
-    for kind in [DeviceKind::Auto, DeviceKind::Gpu] {
-        let r = reason(choose(&request(kind, &p, &hook), Probe::Real));
-        assert!(matches!(r, Refusal::Architecture(_)), "{kind:?}: {r:?}");
-        assert!(r.to_string().contains("gpt-oss has no device path"), "{r}");
+    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Real));
+    assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
+    assert!(r.to_string().contains("gpt-oss has no device path"), "{r}");
+    // `auto` reaches Vulkan (absent adapter) and then wgpu (architecture refusal), which is the final reason
+    let choice = choose(&request(DeviceKind::Auto, &p, &hook), Probe::Absent).unwrap();
+    let Choice::Cpu {
+        reason: Some(last),
+        skipped,
+        ..
+    } = choice
+    else {
+        panic!("expected a CPU fallback");
+    };
+    if cfg!(feature = "vulkan") {
+        let v = skipped
+            .iter()
+            .find(|s| s.backend == "vulkan")
+            .expect("vulkan skipped");
+        assert_eq!(v.reason, Refusal::NoAdapter);
+    } else {
+        let v = skipped
+            .iter()
+            .find(|s| s.backend == "vulkan")
+            .expect("vulkan skipped");
+        assert!(
+            matches!(v.reason, Refusal::NotBuiltVulkan),
+            "{:?}",
+            v.reason
+        );
     }
+    assert!(matches!(last, Refusal::Architecture(_)), "{last:?}");
+    assert!(
+        last.to_string().contains("gpt-oss has no device path"),
+        "{last}"
+    );
     // `hip` is refused too (by the HIP engine's own architecture check once the file is opened, or earlier); never chosen
     let hip = choose(&request(DeviceKind::Hip, &p, &hook), Probe::Real);
     assert!(hip.is_err(), "hip must not take gpt-oss");

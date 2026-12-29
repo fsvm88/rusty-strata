@@ -15,6 +15,7 @@ pub mod attention_cells;
 pub mod bias;
 pub mod attention_f16;
 pub mod attention_quant;
+pub mod gptoss;
 pub mod hc;
 pub mod moe;
 pub mod ple;

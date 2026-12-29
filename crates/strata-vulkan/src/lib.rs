@@ -16,6 +16,7 @@ pub mod offload;
 #[cfg(test)]
 mod offload_fault_tests;
 pub use offload::VkOffload;
+mod gptoss;
 mod mixtral;
 mod plan;
 mod qwen2;
@@ -23,6 +24,7 @@ mod qwen3;
 mod qwen35;
 pub mod qwen4;
 mod weights;
+pub use gptoss::GptOssVk;
 pub use mixtral::MixtralVk;
 pub use qwen2::Qwen2Vk;
 pub use qwen3::Qwen3Vk;
