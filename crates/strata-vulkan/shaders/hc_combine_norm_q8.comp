@@ -22,7 +22,6 @@ layout(set = 0, binding = 4, std430) writeonly buffer BufDa { float da[]; };
 layout(set = 0, binding = 5, std430) readonly buffer BufBlock { float block_out[]; };
 layout(set = 0, binding = 6, std430) readonly buffer BufW { float inject_w[]; };
 shared float wsum[32];
-shared float sh_scale;
 
 float round_even(float x) {
     const float f = floor(x);
@@ -139,19 +138,15 @@ void main() {
         wsum[warp] = s;
     }
     barrier();
-    if (warp == 0u) {
-        float v = wsum[lane];
-        v += subgroupShuffleXor(v, 16u);
-        v += subgroupShuffleXor(v, 8u);
-        v += subgroupShuffleXor(v, 4u);
-        v += subgroupShuffleXor(v, 2u);
-        v += subgroupShuffleXor(v, 1u);
-        if (lane == 0u) {
-            sh_scale = inversesqrt(v / float(pc.e) + pc.eps);
-        }
-    }
-    barrier();
-    const float sc = sh_scale;
+    // Every warp repeats the 32-value reduction and broadcasts lane 0's exact scale with a shuffle, so no second
+    // workgroup barrier or shared scale is needed.
+    float v = wsum[lane];
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    const float sc = subgroupShuffle(inversesqrt(v / float(pc.e) + pc.eps), 0u);
     float v0 = 0.0;
     float v1 = 0.0;
     if (has0) {
