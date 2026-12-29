@@ -1,9 +1,11 @@
 # `gpt-oss` on the native Vulkan engine (queue item 9)
 
-Status: **done on synthetic files 2026-12-29** (F32 and MXFP4 experts); the real `gpt-oss-20b-MXFP4.gguf` file
-has been fetched to `/var/lib/strata/Strata-data/models/gpt-oss-20b/`, and real-file parity/speed is the next
-gate (the server tokenizer's gpt-4o pre-tokenizer is not built, S17e-R012, so real-file work is engine-level or
-needs that pre-tokenizer).
+Status: **done on synthetic files 2026-12-29** (F32 and MXFP4 experts) and **real-file engine parity/speed run
+on `gpt-oss-20b-MXFP4.gguf` 2026-12-29** (24 layers, width 2880, 64 query / 8 KV heads of 64, 32 experts top-4,
+window 128; file at `/var/lib/strata/Strata-data/models/gpt-oss-20b/`). RoPE scaling in the real file is now
+handled through `rope_pair_cos_sin`; the server tokenizer's gpt-4o pre-tokenizer is still not built (S17e-R012),
+so the real-file run is engine-level, and Vulkan decode is ~30 tok/s against HIP's ~77-100+ tok/s (speed gap
+open).
 
 ## What differs from the earlier MoE engines
 
@@ -63,10 +65,24 @@ GGUF blocks: one E8M0 scale byte + 16 nibble bytes per 32 values).
   `device_select` test): **594 s, 2,868 default tests passed (194 skipped), 1,072 device tests passed (8 skipped),
   760/780 requirements**.
 
+## Real-file evidence (`gpt-oss-20b-MXFP4.gguf`, 12,109,566,624 bytes, seed prompt `[760, 6511, 314, 9338, 369]`)
+
+- `crates/strata-vulkan/tests/gptoss_real.rs` (`--ignored`, `--release`): `gptoss_real_matches_cpu_and_measures`
+  - Vulkan open 8.69 s; 5-token prefill vs CPU last logits: **rel 2.820e-2 of the row max** (real-file float-order
+    noise floor on this model not separately measured), **top-1 equal** (`13`), 4 greedy continuation tokens equal
+    between CPU and Vulkan; Vulkan prefill 84.3 ms (59.3 tok/s) vs CPU 279.6 ms (17.9 tok/s)
+  - `gptoss_real_decode_speed`, 300-token workload (~10 s) repeated 3x after 8-token warmup at context 916, f32 KV:
+    **10.02 / 9.61 / 9.91 s = 29.93 / 31.21 / 30.26 tok/s** (33.41 / 32.04 / 33.05 ms/token); open 9.08 s in
+    that run. HIP's fast-mode gpt-oss-20b reference is ~77-124 tok/s depending on context (ADR 0031/0032), so the
+    Vulkan decode speed gap is open (one-workgroup-per-head/token attention, per-expert group launches and host
+    item-table setup are the visible levers; unprofiled).
+- Synthetic evidence above and the full CI green figures remain valid after adding `rope_pair_cos_sin` support for
+  the real file's RoPE scaling; focused gptoss lib 7 / server 6 tests and clippy re-run after that change.
+
 ## Open
 
-- Real-file `gpt-oss-20b-MXFP4.gguf` parity/speed (file now fetched; engine-level run not yet done; server tokenizer
-  needs the gpt-4o pre-tokenizer not built, S17e-R012).
-- f32 KV only; resident experts with no cache; no device mark/rewind (lookup drafts use slot snapshots).
-- Router uses the shared `route_fast`/`route_t` softmax-all + top-k + renormalise order; parity on the real file is
-  the check for whether a gpt-oss-specific selected-only softmax kernel is needed.
+- Vulkan real-file decode speed (~30 tok/s vs HIP ~77-124 tok/s) and prefill speed on long prompts; resident
+  experts with no cache; server real-file requests need the gpt-4o pre-tokenizer (S17e-R012).
+- f32 KV only; no device mark/rewind (lookup drafts use slot snapshots).
+- Router uses the shared `route_fast`/`route_t` softmax-all + top-k + renormalise order; the real-file logits are
+  within 2.82e-2 of the CPU row max with equal top-1/greedy tokens, not a CPU bit-identity check.

@@ -8,13 +8,13 @@ use std::marker::PhantomData;
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::gptoss::{GptOss, GptOssHparams};
 use strata_engine::model::{LayerState, SeqState};
-use strata_engine::rope::RopeScalingType;
+use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::qwen35::{
     ActScratch, Dev, Mat, PAD_ROWS, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm,
-    rope_pairs, vec_f32, zero,
+    vec_f32, zero,
 };
 use crate::weights::{PreparedKind, WKind, prep_rows};
 use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
@@ -352,7 +352,7 @@ struct GptOssLayer<'a> {
     n_head: usize,
     n_head_kv: usize,
     head_dim: usize,
-    rope_base: f32,
+    rope_scaling: RopeScaling,
     max_ctx: usize,
     pos: usize,
     _set: PhantomData<&'a GgufSet>,
@@ -415,6 +415,7 @@ impl<'a> GptOssLayer<'a> {
         vk: &Vulkan,
         set: &'a GgufSet,
         hp: &GptOssHparams,
+        rope_scaling: RopeScaling,
         il: usize,
         max_ctx: usize,
     ) -> Result<Self, VkError> {
@@ -521,7 +522,7 @@ impl<'a> GptOssLayer<'a> {
             n_head: nh,
             n_head_kv: nkv,
             head_dim: hd,
-            rope_base: hp.rope_base,
+            rope_scaling,
             max_ctx,
             pos: 0,
             _set: PhantomData,
@@ -944,12 +945,14 @@ impl<'a> GptOssLayer<'a> {
         dev.vk.upload(&self.cs.x, &f32s(x))?;
         let mut table = Vec::with_capacity(t * self.head_dim);
         for i in 0..t {
-            table.extend_from_slice(&rope_pairs(
+            for (c, s) in rope_pair_cos_sin(
                 self.head_dim,
                 (self.pos + i) as u32,
-                self.rope_base,
+                &self.rope_scaling,
                 None,
-            ));
+            ) {
+                table.extend_from_slice(&[c, s]);
+            }
         }
         dev.vk.upload(&self.cs.cs, &f32s(&table))?;
         let mut rec = dev.vk.record()?;
@@ -1026,9 +1029,7 @@ impl<'a> GptOssVk<'a> {
                 hp.expert_weights_scale
             )));
         }
-        if model.rope_scaling().kind != RopeScalingType::None {
-            return Err(err("rope scaling is not implemented for gpt-oss on Vulkan"));
-        }
+        let rope_scaling = model.rope_scaling();
         let vk = Vulkan::new()?;
         let e = hp.n_embd;
         let pipes = Pipes::load(&vk, false, true, true, e)?;
@@ -1036,7 +1037,7 @@ impl<'a> GptOssVk<'a> {
         let output = load_mat(&vk, set, "output.weight", e, hp.n_vocab, GptRole::Matrix)?;
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
-            layers.push(GptOssLayer::load(&vk, set, &hp, il, max_ctx)?);
+            layers.push(GptOssLayer::load(&vk, set, &hp, rope_scaling, il, max_ctx)?);
         }
         let head_x = zero(&vk, 4 * e as u64)?;
         let head_normed = zero(&vk, 4 * e as u64)?;
