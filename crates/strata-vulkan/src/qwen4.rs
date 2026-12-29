@@ -1153,6 +1153,35 @@ fn run(
     Ok(())
 }
 
+/// Records a dispatch without the trailing memory barrier, for independent work recorded back to back; the caller
+/// must emit a barrier before any later dispatch reads its output.
+fn run_nb(
+    vk: &Vulkan,
+    rec: &mut Recorder,
+    pipe: &Pipeline,
+    binds: &[Bind<'_>],
+    push: &[u8],
+    groups: [u32; 3],
+) -> Result<(), VkError> {
+    vk.dispatch(rec, pipe, binds, push, groups)
+}
+
+fn run_b(
+    vk: &Vulkan,
+    rec: &mut Recorder,
+    pipe: &Pipeline,
+    binds: &[Bind<'_>],
+    push: &[u8],
+    groups: [u32; 3],
+    bar: bool,
+) -> Result<(), VkError> {
+    vk.dispatch(rec, pipe, binds, push, groups)?;
+    if bar {
+        vk.barrier(rec);
+    }
+    Ok(())
+}
+
 fn round_mode(ty: GgmlType) -> Option<u32> {
     match ty {
         GgmlType::F16 => Some(0),
@@ -5450,11 +5479,13 @@ impl<'a> Qwen4Vk<'a> {
                             &self.sc.act_q2,
                             &self.sc.act_d2,
                             fmt,
+                            false,
                         )?;
                     } else {
                         self.mv_ref(rec, &m, &self.sc.cur, Bind::all(out))?;
                     }
                 }
+                self.vk.barrier(rec);
                 let nv = hp.linear.n_v_heads;
                 let conv_dim = hp.linear.conv_dim();
                 let kernel = hp.linear.conv_kernel;
@@ -5583,11 +5614,13 @@ impl<'a> Qwen4Vk<'a> {
                             &self.sc.act_q2,
                             &self.sc.act_d2,
                             fmt,
+                            false,
                         )?;
                     } else {
                         self.mv_ref(rec, &m, &self.sc.cur, Bind::all(out))?;
                     }
                 }
+                self.vk.barrier(rec);
                 let mut push = Vec::new();
                 for w in [nh as u32, hd as u32, 1u32] {
                     push.extend_from_slice(&w.to_le_bytes());
@@ -6080,6 +6113,7 @@ impl<'a> Qwen4Vk<'a> {
         q: &Buffer,
         d: &Buffer,
         fmt: ActFmt,
+        bar: bool,
     ) -> Result<(), VkError> {
         if act_fmt(m.kind) != Some(fmt) {
             return Err(VkError::new(
@@ -6094,31 +6128,34 @@ impl<'a> Qwen4Vk<'a> {
                 push.extend_from_slice(&(nb as u32).to_le_bytes());
                 let w = Bind::range(m.buffer, m.offset, m.len);
                 if m.rows <= 512 && nb >= 64 {
-                    run(
+                    run_b(
                         &self.vk,
                         rec,
                         &self.pipes.matvec_q8_0_split,
                         &[w, Bind::all(q), Bind::all(d), y],
                         &push,
                         [m.rows as u32, 1, 1],
+                        bar,
                     )
                 } else if m.rows > 512 {
-                    run(
+                    run_b(
                         &self.vk,
                         rec,
                         &self.pipes.matvec_q8_0_coalesced,
                         &[w, Bind::all(q), Bind::all(d), y],
                         &push,
                         [(m.rows as u32).div_ceil(8).max(1), 1, 1],
+                        bar,
                     )
                 } else {
-                    run(
+                    run_b(
                         &self.vk,
                         rec,
                         &self.pipes.matvec_q8_0,
                         &[w, Bind::all(q), Bind::all(d), y],
                         &push,
                         [(m.rows as u32).div_ceil(64).max(1), 1, 1],
+                        bar,
                     )
                 }
             }
@@ -6129,13 +6166,14 @@ impl<'a> Qwen4Vk<'a> {
                 push.extend_from_slice(&kind.to_le_bytes());
                 push.extend_from_slice(&0u32.to_le_bytes());
                 let w = Bind::range(m.buffer, m.offset, m.len);
-                run(
+                run_b(
                     &self.vk,
                     rec,
                     &self.pipes.kquant,
                     &[w, Bind::all(q), Bind::all(d), y, Bind::all(&self.sc.kvt)],
                     &push,
                     [(m.rows as u32).div_ceil(8).max(1), 1, 1],
+                    bar,
                 )
             }
             WKind::F32 => Err(VkError::new(
@@ -7644,6 +7682,7 @@ impl<'a> Qwen4Vk<'a> {
             && e.is_multiple_of(32)
             && inj_ref.is_none_or(|ir| ir.kind == WKind::Q8_0 && ir.cols == down_ref.cols);
         let mut cached = None;
+        let mut early_inject = false;
         if fused_q8 {
             run(
                 &self.vk,
@@ -7659,6 +7698,20 @@ impl<'a> Qwen4Vk<'a> {
                 &push,
                 [hc as u32, 1, 1],
             )?;
+            if let Some((inj, dst)) = inject {
+                // The inject projection reads the same quantised activation as the down projection; dispatch it
+                // ahead of down without a barrier of its own (the down matvec's barrier publishes both).
+                self.mv_ref_preq(
+                    rec,
+                    &inj.as_ref(),
+                    Bind::all(dst),
+                    &self.sc.act_q2,
+                    &self.sc.act_d2,
+                    ActFmt::Q8_0,
+                    false,
+                )?;
+                early_inject = true;
+            }
             self.mv_ref_preq(
                 rec,
                 &down_ref,
@@ -7666,6 +7719,7 @@ impl<'a> Qwen4Vk<'a> {
                 &self.sc.act_q2,
                 &self.sc.act_d2,
                 ActFmt::Q8_0,
+                true,
             )?;
             cached = Some(ActFmt::Q8_0);
         } else {
@@ -7708,6 +7762,7 @@ impl<'a> Qwen4Vk<'a> {
                     &self.sc.act_q2,
                     &self.sc.act_d2,
                     fmt,
+                    true,
                 )?;
                 cached = Some(fmt);
             }
@@ -7741,6 +7796,7 @@ impl<'a> Qwen4Vk<'a> {
                 &self.sc.act_q,
                 &self.sc.act_d,
                 ActFmt::Q8_0,
+                true,
             )?;
         } else {
             run(
@@ -7770,7 +7826,7 @@ impl<'a> Qwen4Vk<'a> {
             &push,
             [(e as u32).div_ceil(64).max(1), 1, 1],
         )?;
-        if let Some((inj, dst)) = inject {
+        if !early_inject && let Some((inj, dst)) = inject {
             let ir = inj.as_ref();
             if let Some(fmt) = cached
                 && ir.cols == down_ref.cols
@@ -7782,6 +7838,7 @@ impl<'a> Qwen4Vk<'a> {
                     &self.sc.act_q2,
                     &self.sc.act_d2,
                     fmt,
+                    true,
                 )?;
             } else {
                 self.mv_ref(rec, &ir, &self.sc.xn, Bind::all(dst))?;
@@ -8245,6 +8302,7 @@ impl<'a> Qwen4Vk<'a> {
                     &self.sc.act_q2,
                     &self.sc.act_d2,
                     fmt,
+                    true,
                 )?;
                 self.mv_ref_preq(
                     rec,
@@ -8253,6 +8311,7 @@ impl<'a> Qwen4Vk<'a> {
                     &self.sc.act_q2,
                     &self.sc.act_d2,
                     fmt,
+                    true,
                 )?;
             } else {
                 self.mv_ref(rec, &gate, &self.sc.cur, Bind::all(&self.sc.ff_gate))?;
@@ -8288,6 +8347,7 @@ impl<'a> Qwen4Vk<'a> {
                     &self.sc.act_q,
                     &self.sc.act_d,
                     ActFmt::Q8K,
+                    true,
                 )?;
             } else {
                 let push = (hp.n_ff_exp as u32).to_le_bytes().to_vec();
@@ -8442,7 +8502,7 @@ impl<'a> Qwen4Vk<'a> {
             p
         };
         let tabs = self.slot_tabs.borrow();
-        run(
+        run_nb(
             &self.vk,
             rec,
             pipe,
@@ -8625,6 +8685,7 @@ impl<'a> Qwen4Vk<'a> {
                 &self.sc.act_q2,
                 &self.sc.act_d2,
                 fmt,
+                false,
             )?;
             self.mv_ref_preq(
                 rec,
@@ -8633,6 +8694,7 @@ impl<'a> Qwen4Vk<'a> {
                 &self.sc.act_q2,
                 &self.sc.act_d2,
                 fmt,
+                false,
             )?;
             done = true;
         }
@@ -8640,6 +8702,7 @@ impl<'a> Qwen4Vk<'a> {
             self.mv_ref(rec, &gate_r, &self.sc.cur, Bind::all(&self.sc.ff_gate))?;
             self.mv_ref(rec, &up_r, &self.sc.cur, Bind::all(&self.sc.ff_up))?;
         }
+        self.vk.barrier(rec);
         let push = (hp.n_ff_shexp as u32).to_le_bytes().to_vec();
         let sh_down_r = m.sh_down.as_ref();
         if self.cpu.hp.n_embd >= 1024
@@ -8668,6 +8731,7 @@ impl<'a> Qwen4Vk<'a> {
                 &self.sc.act_q,
                 &self.sc.act_d,
                 ActFmt::Q8_0,
+                true,
             )?;
         } else {
             run(
