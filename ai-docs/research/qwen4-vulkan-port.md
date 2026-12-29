@@ -252,6 +252,31 @@ below was written before the port; the current state is in this block and in `vu
     split-K reduction keep their synthetic-exact gates (production only for the Q8_K shader). Full `scripts/ci.sh` green
     after these three commits: **512 s, 2,808 default + 1,051 device tests, 760/780 requirements** (the previous 511 s
     decode-pass run covered through `57a8866e`).
+  - **Decode overlap pass, 2026-12-29 (`11319797`..`85639e66`):** overlap independent decode matvecs; overlap
+    gates/conv and attention norms/rope; interleave shared and routed expert dispatches; fuse HC gate + Q8_0
+    quantisation in rust-gpu (`hc::hc_gate_q8`, bit-identical to `hc_gate` + `quant_q8_0_fast` in
+    `tests/qwen4_moe_rust.rs`), prequantise the FFN input beside `route_fast`, reuse pooled command buffers/fences;
+    separate shared/routed expert scratch stages and single-submit mapped logits readback; overlap next-layer prefix
+    recording with expert submissions through a binary semaphore; keep half the expert cache dynamic during decode
+    (50% profile pin instead of 95%); fence-free chained expert submit and fused head gate Q8 quant. Steady
+    300-token decode (tokens 10..309, ctx 512, f32 KV, `q5xl-profile.bin`, 3x) reads **14.7-14.8 ms/token
+    (67.6-68.1 tok/s) at 8,192 MiB** (306.8 hits / 13.2 misses per token, 29.2 MiB staged) and **14.4-14.5 ms/token
+    (69.0-69.4 tok/s) at 9,216 MiB** (308.6 hits / 11.4 misses, 25.2 MiB; device 13,105,579,840 bytes), from
+    17.6 ms/56.7-57.0 and 16.9-17.0 ms/58.8-59.0 at the start of the pass. That is within ~1% of HIP's ~69.5 tok/s
+    server figure (14.4 ms) but still behind the 81.9-86 tok/s parity harness (~11.6-12.2 ms); the remaining listed
+    gaps are per-layer route readback, host staging bandwidth (~2.2 ms/token for 25 MiB into the BAR staging
+    buffer), the asynchronous CPU pool and dispatch floors. Parity unchanged: 5 teacher-forced tokens top-1 5/5,
+    rel 2.213e-2, 8.357e-2, 4.450e-2, 4.653e-2, 4.921e-2. 8,192-token prefill re-checked: 4.512-4.534 s =
+    1,806-1,815 tok/s, device 13,327,209,280 bytes under cap. Tried and reverted: 32-thread/4-row warp-shuffle
+    coalesced Q8_0 (17.6-17.9 ms vs 17.6), warp-shuffle K-quant/f32 reductions with a 16-lane slot kernel (17.8 ms),
+    coalesced routing for small rows (18.3-18.5 ms, token sequence drift), coalesced split-K variants (21.7 and
+    18.1 ms), serial top-k `route_fast` (29.4 ms; the single-barrier double-buffered variant was neutral), packed
+    per-matrix expert slot offsets (no saving: layers 32-39 gate/up are Q6_K like down, so the 256-byte aligned max
+    stride stays 860,416 bytes), 64 KiB chunked host staging copies (15.1 vs 14.6 ms; fewer larger copies are faster)
+    and a rust-gpu `moe_combine_hc` fusion (1-ulp differences from the two kernels even with an explicit non-FMA
+    multiply; not wired). Full `scripts/ci.sh` green after the pass: **568 s: 2,809 default tests passed (195 skipped
+    in that run: 194 plus one temporary ignored probe removed afterwards), 1,051 device tests passed (8 skipped),
+    760/780 requirements**.
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
@@ -301,8 +326,10 @@ below was written before the port; the current state is in this block and in `vu
 - **Open before item 1 can close (honest list):** prefill is at HIP parity on the 8k prompt (1,805-1,814 tok/s against
   HIP's 1,740-1,768, after the 2026-12-29 prompt pass; 2,060 tokens 1,347 tok/s; the 64k run was not repeated after
   that pass), while **decode** is still below HIP: the steady 300-token workload (ctx 512, 8,192 MiB cache, f32 KV)
-  improved from 46.2-47.6 tok/s to **55.1-55.3 tok/s** (17.3 ms at a 9,216 MiB budget, 57.6-57.7 tok/s) in the
-  2026-12-29 decode pass, against HIP's ~69.5 server / 81.9-86 parity-harness figures. The HIP diff above lists the
+  improved from 46.2-47.6 tok/s to 55.1-55.3 tok/s (17.3 ms at a 9,216 MiB budget, 57.6-57.7 tok/s) in the
+  2026-12-29 decode pass, and after the 2026-12-29 decode overlap pass to **67.6-68.1 tok/s at 8,192 MiB** and
+  **69.0-69.4 tok/s at 9,216 MiB** (14.4-14.5 ms), level with HIP's ~69.5 server figure but still behind the
+  81.9-86 tok/s parity harness (~11.6-12.2 ms). The HIP diff above lists the
   open mechanisms: per-layer id readback and HIP-style next-layer staging prefetch (the current chunk overlap hides the
   staging of a mixed-resident layer behind its phase-0 compute; a side queue or next-layer prefetch is still absent),
   Q8_1 mmvq/Q6_K wave/row16, fused HC/shared epilogues and pair/triple launches, and the unoverlapped CPU pool (slower
