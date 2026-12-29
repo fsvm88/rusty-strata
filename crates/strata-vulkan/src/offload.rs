@@ -102,13 +102,23 @@ pub struct VkOffload {
     experts: Option<Mutex<Store>>,
 }
 
-/// The stored blocks of a matrix as the shader reads them.
-fn repack(data: &[u8]) -> Vec<u8> {
+/// The stored blocks of a matrix as the shaders read them: per row, `cols / 32` f32 scale bits followed by the
+/// packed int8 words (eight per block, so each row starts aligned and the words of a block are contiguous).
+fn repack(data: &[u8], cols: usize) -> Vec<u8> {
+    let nb = cols / 32;
+    let rows = data.len() / BLOCK / nb.max(1);
     let mut out = Vec::with_capacity(data.len() / BLOCK * PACKED_WORDS * 4);
-    for block in data.as_chunks::<BLOCK>().0 {
-        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-        out.extend_from_slice(&d.to_le_bytes());
-        out.extend_from_slice(&block[2..]);
+    let mut at = 0usize;
+    for _ in 0..rows {
+        let row = &data[at..at + nb * BLOCK];
+        at += nb * BLOCK;
+        for block in row.as_chunks::<BLOCK>().0 {
+            let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for block in row.as_chunks::<BLOCK>().0 {
+            out.extend_from_slice(&block[2..]);
+        }
     }
     out
 }
@@ -194,7 +204,7 @@ impl VkOffload {
         for (tensor, rows, cols, data) in found {
             #[cfg(test)]
             fault(Fault::LoadAlloc)?;
-            let packed = repack(data);
+            let packed = repack(data, cols);
             let weights = vk.buffer(packed.len() as u64)?;
             vk.upload(&weights, &packed)
                 .map_err(|e| VkError::new(format!("{tensor}: {e}")))?;

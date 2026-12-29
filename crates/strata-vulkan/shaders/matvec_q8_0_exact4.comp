@@ -17,33 +17,37 @@ void main() {
     const uint r = gl_WorkGroupID.y * 64u + gl_LocalInvocationID.x;
     if (r >= pc.rows) { return; }
     const uint t0 = pc.first + gl_WorkGroupID.x * K;
+    const uint sbase = r * pc.nb * 9u;
+    const uint wbase = sbase + pc.nb;
     precise float a[K * 8u];
     [[unroll]] for (uint l = 0u; l < K * 8u; ++l) { a[l] = 0.0; }
     uint b = 0u;
     for (; b + AHEAD <= pc.nb; b += AHEAD) {
-        int words[AHEAD * 9u];
-        const uint from = (r * pc.nb + b) * 9u;
-        [[unroll]] for (uint j = 0u; j < AHEAD * 9u; ++j) { words[j] = w[from + j]; }
+        uint scales[AHEAD];
+        int words[AHEAD * 8u];
+        [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+            scales[k] = uint(w[sbase + b + k]);
+        }
+        const uint from = wbase + b * 8u;
+        [[unroll]] for (uint j = 0u; j < AHEAD * 8u; ++j) { words[j] = w[from + j]; }
         [[unroll]] for (uint t = 0u; t < K; ++t) {
             const uint at = (t0 + t) * pc.nb + b;
             [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
-                precise float d = intBitsToFloat(words[k * 9u]) * xd[at + k];
+                precise float d = uintBitsToFloat(scales[k]) * xd[at + k];
                 [[unroll]] for (uint l = 0u; l < 8u; ++l) {
-                    const int s = dotPacked4x8EXT(words[k * 9u + 1u + l], xq[(at + k) * 8u + l]);
+                    const int s = dotPacked4x8EXT(words[k * 8u + l], xq[(at + k) * 8u + l]);
                     a[t * 8u + l] = fma(d, float(s), a[t * 8u + l]);
                 }
             }
         }
     }
     for (; b < pc.nb; ++b) {
-        int words[9];
-        const uint from = (r * pc.nb + b) * 9u;
-        [[unroll]] for (uint j = 0u; j < 9u; ++j) { words[j] = w[from + j]; }
+        precise float dbase = uintBitsToFloat(uint(w[sbase + b]));
         [[unroll]] for (uint t = 0u; t < K; ++t) {
             const uint at = (t0 + t) * pc.nb + b;
-            precise float d = intBitsToFloat(words[0]) * xd[at];
+            precise float d = dbase * xd[at];
             [[unroll]] for (uint l = 0u; l < 8u; ++l) {
-                const int s = dotPacked4x8EXT(words[1u + l], xq[at * 8u + l]);
+                const int s = dotPacked4x8EXT(w[wbase + b * 8u + l], xq[at * 8u + l]);
                 a[t * 8u + l] = fma(d, float(s), a[t * 8u + l]);
             }
         }

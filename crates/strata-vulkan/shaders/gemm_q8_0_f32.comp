@@ -49,10 +49,11 @@ void main() {
             sx[lr * BK + half_ * 16u + i] = 0.0;
         }
         if (wrow < pc.nrows) {
-            const uint at = (wrow * blocks_k + ks) * 9u;
-            const float d = uintBitsToFloat(w[at]);
+            const uint rowbase = wrow * blocks_k * 9u;
+            const float d = uintBitsToFloat(w[rowbase + ks]);
+            const uint wbase = rowbase + blocks_k + ks * 8u + half_ * 4u;
             [[unroll]] for (uint wi = 0u; wi < 4u; ++wi) {
-                const uint word = w[at + 1u + half_ * 4u + wi];
+                const uint word = w[wbase + wi];
                 [[unroll]] for (uint b = 0u; b < 4u; ++b) {
                     int q = int((word >> (8u * b)) & 0xFFu);
                     if (q >= 128) {

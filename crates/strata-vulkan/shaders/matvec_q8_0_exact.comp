@@ -19,27 +19,32 @@ void main() {
     if (r >= pc.rows) { return; }
     const uint t = gl_WorkGroupID.y;
     const uint first = t * pc.nb; // the activation's first block
+    const uint sbase = r * pc.nb * 9u;
+    const uint wbase = sbase + pc.nb;
     precise float a[8];
     for (int l = 0; l < 8; ++l) { a[l] = 0.0; }
     // a row's blocks are read several at a time: one thread walking them one by one is bound by the memory latency of each load
     uint b = 0u;
     for (; b + AHEAD <= pc.nb; b += AHEAD) {
-        uint words[AHEAD * 9u];
-        const uint from = (r * pc.nb + b) * 9u;
-        [[unroll]] for (uint j = 0u; j < AHEAD * 9u; ++j) { words[j] = uint(w[from + j]); }
+        uint scales[AHEAD];
+        uint words[AHEAD * 8u];
         [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
-            precise float d = uintBitsToFloat(words[k * 9u]) * xd[first + b + k];
+            scales[k] = uint(w[sbase + b + k]);
+        }
+        const uint from = wbase + b * 8u;
+        [[unroll]] for (uint j = 0u; j < AHEAD * 8u; ++j) { words[j] = uint(w[from + j]); }
+        [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
+            precise float d = uintBitsToFloat(scales[k]) * xd[first + b + k];
             [[unroll]] for (uint l = 0u; l < 8u; ++l) {
-                const int s = dotPacked4x8EXT(int(words[k * 9u + 1u + l]), xq[(first + b + k) * 8u + l]);
+                const int s = dotPacked4x8EXT(int(words[k * 8u + l]), xq[(first + b + k) * 8u + l]);
                 a[l] = fma(d, float(s), a[l]);
             }
         }
     }
     for (; b < pc.nb; ++b) {
-        const uint at = (r * pc.nb + b) * 9u;
-        precise float d = intBitsToFloat(w[at]) * xd[first + b];
+        precise float d = uintBitsToFloat(uint(w[sbase + b])) * xd[first + b];
         for (uint l = 0u; l < 8u; ++l) {
-            const int s = dotPacked4x8EXT(w[at + 1u + l], xq[(first + b) * 8u + l]);
+            const int s = dotPacked4x8EXT(int(w[wbase + b * 8u + l]), xq[(first + b) * 8u + l]);
             a[l] = fma(d, float(s), a[l]);
         }
     }

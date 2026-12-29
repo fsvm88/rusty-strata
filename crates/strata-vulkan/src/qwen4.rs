@@ -1341,6 +1341,8 @@ fn prep_rows(
         .tensor_data(name)
         .map_err(|e| VkError::new(format!("{name}: {e}")))?;
     if ty == GgmlType::Q8_0 {
+        // Aligned per-row layout: `nb` f32 scale bits, then `nb * 8` int8 words, so a block's words are contiguous and
+        // 32-byte aligned for the production column widths (multiples of 256).
         let nb = cols / 32;
         let mut words = Vec::with_capacity(rows * nb * 9);
         for r in 0..rows {
@@ -1349,9 +1351,12 @@ fn prep_rows(
                 return Err(VkError::new(format!("{name}: data ends before row {r}")));
             }
             for b in 0..nb {
-                let blk = &data[from + b * 34..from + b * 34 + 34];
+                let blk = &data[from + b * 34..from + b * 34 + 2];
                 let d = strata_gguf::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
                 words.push(d.to_bits());
+            }
+            for b in 0..nb {
+                let blk = &data[from + b * 34..from + b * 34 + 34];
                 for w in 0..8 {
                     words.push(u32::from_le_bytes([
                         blk[2 + w * 4],

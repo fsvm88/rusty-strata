@@ -35,9 +35,11 @@ fn q8_gemm_matches_scalar_for_partial_tiles() {
         let mut w = Vec::with_capacity(nrows * nb * 9 * 4);
         let mut deq = vec![0f32; nrows * cols];
         for r in 0..nrows {
+            let mut scales = Vec::with_capacity(nb);
+            let mut row_words = Vec::with_capacity(nb * 32);
             for b in 0..nb {
                 let scale = 0.002 + 0.01 * (rng.next() % 1000) as f32 / 1000.0;
-                w.extend_from_slice(&scale.to_bits().to_le_bytes());
+                scales.push(scale);
                 let mut qs = [0i8; 32];
                 for (k, q) in qs.iter_mut().enumerate() {
                     *q = ((rng.next() % 255) as i32 - 127) as i8;
@@ -48,9 +50,13 @@ fn q8_gemm_matches_scalar_for_partial_tiles() {
                     for j in 0..4 {
                         word |= u32::from(qs[4 * k + j] as u8) << (8 * j);
                     }
-                    w.extend_from_slice(&word.to_le_bytes());
+                    row_words.extend_from_slice(&word.to_le_bytes());
                 }
             }
+            for scale in scales {
+                w.extend_from_slice(&scale.to_bits().to_le_bytes());
+            }
+            w.extend_from_slice(&row_words);
         }
         let xvals: Vec<f32> = (0..rows * cols)
             .map(|_| ((rng.next() % 2001) as f32 - 1000.0) / 300.0)
@@ -116,11 +122,13 @@ fn q8_coop_gemm_matches_f16_rounded_reference() {
         let mut wscale = vec![0f32; nrows * nb];
         let mut wq = vec![0i8; nrows * cols];
         for r in 0..nrows {
+            let mut scales = Vec::with_capacity(nb);
+            let mut row_words = Vec::with_capacity(nb * 32);
             for b in 0..nb {
                 let raw = 0.05 + 0.2 * (rng.next() % 1000) as f32 / 1000.0;
                 let scale = strata_gguf::f16_to_f32(strata_gguf::f32_to_f16(raw));
                 wscale[r * nb + b] = scale;
-                w.extend_from_slice(&scale.to_bits().to_le_bytes());
+                scales.push(scale);
                 let mut qs = [0i8; 32];
                 for (k, q) in qs.iter_mut().enumerate() {
                     *q = ((rng.next() % 255) as i32 - 127) as i8;
@@ -131,9 +139,13 @@ fn q8_coop_gemm_matches_f16_rounded_reference() {
                     for j in 0..4 {
                         word |= u32::from(qs[4 * k + j] as u8) << (8 * j);
                     }
-                    w.extend_from_slice(&word.to_le_bytes());
+                    row_words.extend_from_slice(&word.to_le_bytes());
                 }
             }
+            for scale in scales {
+                w.extend_from_slice(&scale.to_bits().to_le_bytes());
+            }
+            w.extend_from_slice(&row_words);
         }
         let mut xf16 = Vec::new();
         let mut xd = Vec::new();

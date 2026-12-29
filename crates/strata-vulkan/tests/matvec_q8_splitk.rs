@@ -37,12 +37,20 @@ fn splitk_q8_matvec_matches_exact_within_rounding() {
     let nb = cols / 32;
     // Repacked Q8_0 weights: 9 words per block (f32 scale bits + 32 int8 bytes), random quant values.
     let mut w = Vec::with_capacity(rows * nb * 9 * 4);
-    for _ in 0..rows * nb {
-        let scale = 0.002 + 0.01 * (rng.next() % 1000) as f32 / 1000.0;
-        w.extend_from_slice(&scale.to_bits().to_le_bytes());
-        for _ in 0..8 {
-            w.extend_from_slice(&(rng.next() as u32).to_le_bytes());
+    for _ in 0..rows {
+        let mut scales = Vec::with_capacity(nb);
+        let mut row_words = Vec::with_capacity(nb * 32);
+        for _ in 0..nb {
+            let scale = 0.002 + 0.01 * (rng.next() % 1000) as f32 / 1000.0;
+            scales.push(scale);
+            for _ in 0..8 {
+                row_words.extend_from_slice(&(rng.next() as u32).to_le_bytes());
+            }
         }
+        for scale in scales {
+            w.extend_from_slice(&scale.to_bits().to_le_bytes());
+        }
+        w.extend_from_slice(&row_words);
     }
     let bw = vk.buffer(w.len() as u64).unwrap();
     vk.upload(&bw, &w).unwrap();

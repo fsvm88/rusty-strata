@@ -47,11 +47,12 @@ void main() {
         const uint sb_at = (t >> 2u) * STRIDE + wsub * 16u;
         if (wr < pc.N) {
             const uint blk = ks * 2u + (wsub >> 1u);
-            const uint at = (wr * blocks_k + blk) * 9u;
-            const float d = uintBitsToFloat(uint(w[at]));
+            const uint rowbase = wr * blocks_k * 9u;
+            const float d = uintBitsToFloat(uint(w[rowbase + blk]));
             const uint w0 = wsub & 1u;
+            const uint wbase = rowbase + blocks_k + blk * 8u + w0 * 4u;
             [[unroll]] for (uint l = 0u; l < 4u; ++l) {
-                const uint word = uint(w[at + 1u + w0 * 4u + l]);
+                const uint word = uint(w[wbase + l]);
                 [[unroll]] for (uint b = 0u; b < 4u; ++b) {
                     int q = int((word >> (8u * b)) & 0xFFu);
                     if (q >= 128) {

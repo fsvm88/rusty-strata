@@ -18,6 +18,8 @@ void main() {
     const uint t = gl_WorkGroupID.y;
     const bool in_row = r < pc.rows;
     const uint first = t * pc.nb;
+    const uint sbase = r * pc.nb * 9u;
+    const uint wbase = sbase + pc.nb;
     precise float a = 0.0;
     if (in_row) {
         uint b = 0u;
@@ -27,9 +29,8 @@ void main() {
             int xwords[AHEAD];
             float xscales[AHEAD];
             [[unroll]] for (uint k = 0u; k < AHEAD; ++k) {
-                const uint at = (r * pc.nb + b + k) * 9u;
-                scales[k] = uint(w[at]);
-                words[k] = uint(w[at + 1u + l]);
+                scales[k] = uint(w[sbase + b + k]);
+                words[k] = uint(w[wbase + (b + k) * 8u + l]);
                 xwords[k] = xq[(first + b + k) * 8u + l];
                 xscales[k] = xd[first + b + k];
             }
@@ -40,9 +41,8 @@ void main() {
             }
         }
         for (; b < pc.nb; ++b) {
-            const uint at = (r * pc.nb + b) * 9u;
-            precise float d = uintBitsToFloat(uint(w[at])) * xd[first + b];
-            const int s = dotPacked4x8EXT(w[at + 1u + l], xq[(first + b) * 8u + l]);
+            precise float d = uintBitsToFloat(uint(w[sbase + b])) * xd[first + b];
+            const int s = dotPacked4x8EXT(w[wbase + b * 8u + l], xq[(first + b) * 8u + l]);
             a = fma(d, float(s), a);
         }
     }
