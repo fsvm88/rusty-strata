@@ -1,7 +1,7 @@
 //! The native Vulkan engine as a server engine (ADR 0047, queue item 3): the dense Hadamard-folded `qwen35` family (Ternary
 //! Bonsai) on `strata_vulkan::VkBonsai`, `qwen4exp` on `Qwen4Vk`, `qwen35moe`/dense `qwen35` on `Qwen35Vk`, `qwen3moe`
 //! and dense `qwen3` on `Qwen3Vk`, `qwen2moe` on `Qwen2Vk`, `mixtral` on `MixtralVk` and `gpt-oss` on
-//! `GptOssVk`, built only
+//! `GptOssVk` and `deepseek2` on `Deepseek2Vk`, built only
 //! with the `vulkan` feature. Plain generation and prompt-lookup drafts through the shared request path (`device_seq.rs`);
 //! sessions are the CPU engine's own `qwen35` slot kind, so slots move between engines. The policy that chooses it is
 //! `device.rs`. The MTP draft head of a Bonsai file and a per-row rewind of verify windows (ADR 0047). Not built: `/v1/vram`
@@ -20,7 +20,9 @@ use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
-use strata_vulkan::{GptOssVk, MixtralVk, Qwen2Vk, Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai, VkError};
+use strata_vulkan::{
+    Deepseek2Vk, GptOssVk, MixtralVk, Qwen2Vk, Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai, VkError,
+};
 
 use crate::device::Refusal;
 use crate::device_seq::{
@@ -79,6 +81,7 @@ enum VulkanModel {
     Qwen2(Box<Qwen2Vk<'static>>),
     Mixtral(Box<MixtralVk<'static>>),
     GptOss(Box<GptOssVk<'static>>),
+    Deepseek2(Box<Deepseek2Vk<'static>>),
 }
 
 impl VulkanModel {
@@ -91,6 +94,7 @@ impl VulkanModel {
             Self::Qwen2(e) => e.step(token),
             Self::Mixtral(e) => e.step(token),
             Self::GptOss(e) => e.step(token),
+            Self::Deepseek2(e) => e.step(token),
         }
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<(), VkError> {
@@ -120,6 +124,10 @@ impl VulkanModel {
                 e.prefill(tokens)?;
                 Ok(())
             }
+            Self::Deepseek2(e) => {
+                e.prefill(tokens)?;
+                Ok(())
+            }
         }
     }
     fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), VkError> {
@@ -130,7 +138,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => Err(VkError::new(
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => Err(VkError::new(
                 "only qwen4exp has a residual stream for the MTP draft head".into(),
             )),
         }
@@ -143,7 +152,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => Err(VkError::new(
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => Err(VkError::new(
                 "only qwen4exp has a residual stream for the MTP draft head".into(),
             )),
         }
@@ -193,6 +203,13 @@ impl VulkanModel {
                 }
                 Ok(rows)
             }
+            Self::Deepseek2(e) => {
+                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
+                for &t in tokens {
+                    rows.extend(e.step(t)?);
+                }
+                Ok(rows)
+            }
         }
     }
     fn prefill_piece(&self) -> usize {
@@ -204,6 +221,7 @@ impl VulkanModel {
             Self::Qwen2(e) => e.chunk_rows(),
             Self::Mixtral(e) => e.chunk_rows(),
             Self::GptOss(e) => e.chunk_rows(),
+            Self::Deepseek2(e) => e.chunk_rows(),
         }
     }
     fn window_piece(&self) -> usize {
@@ -214,7 +232,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => usize::MAX,
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => usize::MAX,
         }
     }
     fn reset(&mut self) -> Result<(), VkError> {
@@ -226,6 +245,7 @@ impl VulkanModel {
             Self::Qwen2(e) => e.reset(),
             Self::Mixtral(e) => e.reset(),
             Self::GptOss(e) => e.reset(),
+            Self::Deepseek2(e) => e.reset(),
         }
     }
     fn mark(&self) -> bool {
@@ -236,7 +256,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => false,
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => false,
         }
     }
     fn rollback(&mut self) -> Result<(), VkError> {
@@ -252,6 +273,9 @@ impl VulkanModel {
             Self::Qwen2(_) => Err(VkError::new("qwen2moe has no device rollback point".into())),
             Self::Mixtral(_) => Err(VkError::new("mixtral has no device rollback point".into())),
             Self::GptOss(_) => Err(VkError::new("gpt-oss has no device rollback point".into())),
+            Self::Deepseek2(_) => Err(VkError::new(
+                "deepseek2 has no device rollback point".into(),
+            )),
         }
     }
     fn rewind_rows(&mut self, rows: usize) -> Result<bool, VkError> {
@@ -262,7 +286,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => Ok(false),
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => Ok(false),
         }
     }
     fn mtp_len(&self) -> usize {
@@ -273,7 +298,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => 0,
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => 0,
         }
     }
     fn mtp_ready(&self) -> bool {
@@ -284,7 +310,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => false,
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => false,
         }
     }
     fn mtp_propose(&mut self, next: u32, max_draft: usize) -> Result<Vec<u32>, VkError> {
@@ -295,7 +322,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => Ok(Vec::new()),
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => Ok(Vec::new()),
         }
     }
     fn slot_bytes(&self, history: &[u32], logits: &[f32]) -> Result<Vec<u8>, VkError> {
@@ -307,6 +335,7 @@ impl VulkanModel {
             Self::Qwen2(e) => e.slot_bytes(history, logits),
             Self::Mixtral(e) => e.slot_bytes(history, logits),
             Self::GptOss(e) => e.slot_bytes(history, logits),
+            Self::Deepseek2(e) => e.slot_bytes(history, logits),
         }
     }
     fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), VkError> {
@@ -318,6 +347,7 @@ impl VulkanModel {
             Self::Qwen2(e) => e.load_slot(bytes),
             Self::Mixtral(e) => e.load_slot(bytes),
             Self::GptOss(e) => e.load_slot(bytes),
+            Self::Deepseek2(e) => e.load_slot(bytes),
         }
     }
     fn slot_encoder(
@@ -384,6 +414,15 @@ impl VulkanModel {
                     Slot::encode_gptoss(&id, &ids, &state, &logits)
                 }))
             }
+            Self::Deepseek2(e) => {
+                let id = e.model_id();
+                let state = e.state()?;
+                let ids = history.to_vec();
+                let logits = logits.to_vec();
+                Ok(Box::new(move || {
+                    Slot::encode_deepseek2(&id, &ids, &state, &logits)
+                }))
+            }
         }
     }
     fn slot_bytes_estimate(&self) -> usize {
@@ -395,6 +434,7 @@ impl VulkanModel {
             Self::Qwen2(e) => e.slot_bytes_estimate(),
             Self::Mixtral(e) => e.slot_bytes_estimate(),
             Self::GptOss(e) => e.slot_bytes_estimate(),
+            Self::Deepseek2(e) => e.slot_bytes_estimate(),
         }
     }
     fn kv_usage(&self) -> KvUsage {
@@ -427,6 +467,10 @@ impl VulkanModel {
                 device: Some(e.kv_bytes() as u64),
                 host: None,
             },
+            Self::Deepseek2(e) => KvUsage {
+                device: Some(e.kv_bytes() as u64),
+                host: None,
+            },
         }
     }
     fn vocab(&self) -> usize {
@@ -438,6 +482,7 @@ impl VulkanModel {
             Self::Qwen2(e) => e.vocab(),
             Self::Mixtral(e) => e.vocab(),
             Self::GptOss(e) => e.vocab(),
+            Self::Deepseek2(e) => e.vocab(),
         }
     }
     fn layer_count(&self) -> usize {
@@ -449,6 +494,7 @@ impl VulkanModel {
             Self::Qwen2(e) => e.n_layer(),
             Self::Mixtral(e) => e.n_layer(),
             Self::GptOss(e) => e.n_layer(),
+            Self::Deepseek2(e) => e.n_layer(),
         }
     }
     fn take_expert_stats(&self) -> Option<strata_engine::expert_plan::ExpertStats> {
@@ -458,7 +504,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => None,
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => None,
             Self::Qwen4(e) => Some(e.take_expert_stats()),
         }
     }
@@ -469,7 +516,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => 0,
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => 0,
             Self::Qwen4(e) => e.n_expert(),
         }
     }
@@ -480,7 +528,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => 0,
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => 0,
             Self::Qwen4(e) => e.expert_slots(),
         }
     }
@@ -491,7 +540,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => None,
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => None,
             Self::Qwen4(e) => Some(e.take_route_counts()),
         }
     }
@@ -502,7 +552,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => Ok(0),
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => Ok(0),
             Self::Qwen4(e) => e.adapt_from_counts(counts, max_swaps),
         }
     }
@@ -513,7 +564,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => Ok(()),
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => Ok(()),
             Self::Qwen4(e) => e.set_cpu_experts(k),
         }
     }
@@ -524,7 +576,8 @@ impl VulkanModel {
             | Self::Qwen3(_)
             | Self::Qwen2(_)
             | Self::Mixtral(_)
-            | Self::GptOss(_) => strata_vulkan::CpuPoolCounts::default(),
+            | Self::GptOss(_)
+            | Self::Deepseek2(_) => strata_vulkan::CpuPoolCounts::default(),
             Self::Qwen4(e) => e.cpu_pool_counts(),
         }
     }
@@ -623,7 +676,7 @@ impl VulkanBackedEngine {
     ///
     /// # Errors
     /// The [`Refusal`] that keeps the Vulkan engine from starting: a file outside the Vulkan architectures (dense folded
-    /// `qwen35`, `qwen35moe`/dense `qwen35`, `qwen3moe`/dense `qwen3`, `qwen2moe`, `mixtral`, `gpt-oss`, `qwen4exp`), an unsupported
+    /// `qwen35`, `qwen35moe`/dense `qwen35`, `qwen3moe`/dense `qwen3`, `qwen2moe`, `mixtral`, `gpt-oss`, `deepseek2`, `qwen4exp`), an unsupported
     /// option, no device, or a failed load.
     pub fn open(
         path: &Path,
@@ -674,24 +727,26 @@ impl VulkanBackedEngine {
         let qwen2vk = arch == Arch::Qwen2Moe;
         let mixtralvk = arch == Arch::Mixtral;
         let gptossvk = arch == Arch::GptOss;
+        let deepseek2vk = arch == Arch::Deepseek2;
         let ok = arch == Arch::Qwen4Exp
             || (arch == Arch::Qwen35 && folded)
             || qwen35vk
             || qwen3vk
             || qwen2vk
             || mixtralvk
-            || gptossvk;
+            || gptossvk
+            || deepseek2vk;
         if !ok {
             return Err(Refusal::Architecture(format!(
-                "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss and qwen4exp (ADR 0047, ADR 0061)",
+                "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2 and qwen4exp (ADR 0047, ADR 0061)",
                 arch.name()
             )));
         }
-        if (qwen35vk || qwen3vk || qwen2vk || mixtralvk || gptossvk)
+        if (qwen35vk || qwen3vk || qwen2vk || mixtralvk || gptossvk || deepseek2vk)
             && !matches!(options.kv, strata_vulkan::KvKind::F32)
         {
             return Err(Refusal::Option(
-                "--kv on the Vulkan engine (qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral and gpt-oss currently support an f32 KV cache only)"
+                "--kv on the Vulkan engine (qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss and deepseek2 currently support an f32 KV cache only)"
                     .into(),
             ));
         }
@@ -1084,6 +1139,9 @@ impl VulkanBackedEngine {
         } else if self.arch == Arch::GptOss {
             let eng = GptOssVk::open(self.set, self.context).map_err(refusal)?;
             VulkanModel::GptOss(Box::new(eng))
+        } else if self.arch == Arch::Deepseek2 {
+            let eng = Deepseek2Vk::open(self.set, self.context).map_err(refusal)?;
+            VulkanModel::Deepseek2(Box::new(eng))
         } else {
             let mut eng =
                 VkBonsai::load_kv(self.set, self.context, self.options.kv).map_err(refusal)?;

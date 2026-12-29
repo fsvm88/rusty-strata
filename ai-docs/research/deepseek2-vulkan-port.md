@@ -1,0 +1,94 @@
+# `deepseek2` / `deepseek32` on the native Vulkan engine (queue items 10 and 11)
+
+Status: **item 10 (`deepseek2`) done 2026-12-29 on synthetic and real-file engine runs; item 11 (`deepseek32`) queued.**
+CPU engine `strata-engine/src/deepseek2.rs` (S17f/S17g) is the oracle; HIP `deepseek2.rs`/`mla.rs` is the arithmetic
+reference; real files fetched: `DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf` (10.36 GB, legacy `attn_kv_b` layout)
+and `DeepSeek-V3.2-UD-TQ1_0.gguf` (161.28 GB, `deepseek2` arch key with IQ1_S etc., no indexer tensors per S17f-U4).
+
+## Graph differences from the earlier MoE engines
+
+- **MLA attention (absorbed form):** query is `wq_b . rms(wq_a . x)` (`wq . x` in the lite variant, `q_lora == 0`),
+  `nope + rope` wide per head. Key/value input `wkv_a_mqa . x` splits into latent `c` (`kv_lora`, RMS-normed with
+  `attn_kv_a_norm`) and rotary `k_pe` (`rope`). The query `nope` part is absorbed per head by `attn_k_b[h]`
+  (`nope -> kv_lora`); attention scores `[q_abs, q_pe]` against cached `[c, k_pe]` rows with one KV head, softmax
+  with `mscale`-adjusted scale (`1/sqrt(nope+rope)` with llama.cpp YaRN pre-scaling), weights the cached latents,
+  then each head expands the latent result with `attn_v_b[h]` (`kv_lora -> v_dim`) before `attn_output`.
+- **RoPE:** NORM pairing over the `rope` tail of each query head and `k_pe` (not the full head); YaRN/frequency
+  scaling through `RopeScaling` and `yarn_log_mul`; `mscale` in the score scale.
+- **FFN:** first `leading_dense_block_count` layers are dense SwiGLU; the rest are a routed MoE plus a shared expert
+  (`expert_shared_count * expert_feed_forward_length` wide), outputs added.
+- **Routing:** `expert_gating_func` 1 (softmax, V2) or 2 (sigmoid, V3), optional selection bias `exp_probs_b.bias`
+  (selection only), expert groups (`group_count`, `group_used_count`: group score is the sum of its two best
+  selection scores, best groups keep only their experts), top `expert_used_count`, weights from unbiased probabilities,
+  optional normalisation (floor `6.1035e-5`) and `expert_weights_scale`.
+- Legacy files (`attn_kv_b.weight` instead of split `attn_k_b`/`attn_v_b`, no `*_mla` keys, real Coder-V2-Lite
+  Q4_K_M with Q5_0 experts): split at load; key half dequantised once to F32, value half stored per head.
+- `deepseek32` (item 11): the same graph plus the lightning indexer (`indexer.{proj,attn_k,attn_q_b,k_norm}`,
+  2 heads of 64, top-k 3 in the synthetic fixture): indexer query/key keys appended to the cache row, indexer scores
+  select sparse attention cells. `deepseek32` also uses V3 sigmoid routing without expert groups.
+
+## Planned slices
+
+- **D0 (synthetic V2/V3/lite F32):** new `crates/strata-vulkan/src/deepseek2.rs` (`Deepseek2Vk`) on shared
+  `Pipes`/`ActScratch`; MLA absorbed attention with per-head `k_b`/`v_b` matrices, NORM rope over the rotated tail
+  (`rope_norm_at` rust-gpu kernel), f32 latent cache, dense lead layers, routed MoE + shared expert, V2/V3 routing,
+  chunk prefill + decode, CPU parity against `tiny_deepseek2_opts` (V2, V3, lite, legacy_kv_b, wide_mla).
+- **D1 (RoPE scale + routing kernel):** `rope_pair_cos_sin` table with `RopeScaling`/YaRN and `yarn_log_mul` score
+  `mscale`; rust-gpu route kernel (or extension of shared `route` kernels) for gating func, selection bias, groups,
+  unbiased weights, normalisation and weight scale; shared expert batched SwiGLU.
+- **D2 (deepseek32):** lightning indexer projections, key cache extension, indexer top-k cell selection kernel and
+  sparse MLA attention; CPU parity against `tiny_deepseek2_opts { dsa: true }`.
+- **D3 (server/slots):** `VulkanModel::Deepseek2` for `Arch::Deepseek2`/`Deepseek32` with f32 latent KV, slots
+  (`Slot::encode_deepseek2`/`into_deepseek2`), lazy load, sessions/lookup snapshots, typed context overflow,
+  `device_select`, synthetic server tests; real-file engine runs on the fetched V2-Lite Q4_K_M (legacy) and
+  V3.2 UD-TQ1_0 files (`deepseek2`, IQ1_S/IQ4_NL/etc. mix needs the corresponding matrix kinds; TQ1_0 is a
+  ternary packed type whose Vulkan support must be checked before the V3.2 real run).
+
+## Open questions at implementation start
+
+- Matrix kinds for the real files: DeepSeek-Coder-V2-Lite Q4_K_M has Q5_0 (CPU-only? Vulkan weights currently supports
+  F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL; Q5_0 needs a kernel or dequant fallback), V3.2 UD-TQ1_0 mixes
+  IQ1_S/IQ2_XXS/IQ3_XXS/... and TQ1_0; native Vulkan kernels for those are not built yet (the synthetic F32 fixture
+  comes first).
+- Device memory for V3.2 (161 GB) on 16 GB VRAM: needs the Qwen4 expert store/LRU or a CPU-pool path; the synthetic
+  engine is all-resident first and the real-file run is gated on the store.
+- `mscale`/YaRN exact host f64 vs device f32 score scale; compare against the CPU oracle on a YaRN synthetic case.
+
+
+## Implemented (items D0 + D3, 2026-12-29)
+
+`crates/strata-vulkan/src/deepseek2.rs` (`Deepseek2Vk`) follows the exact host-stateful split of the HIP reference
+(ADR 0033/S24): the device runs the RMS norms, query (`wq_b . rms(wq_a . x)` or the lite `wq . x`), latent
+`attn_kv_a_mqa` projection, `wo`, dense lead FFN and the routed + shared experts through the shared `Pipes`/`ActScratch`
+kernels; the stateful MLA core and routing stay on the host and call the CPU engine's own
+`Deepseek2::attend_projected` / `Deepseek2::route_logits`, so the f32 latent cache, NORM RoPE with `RopeScaling`/YaRN
+and `mscale`, absorbed per-head `k_b`/`v_b`, grouped/bias/normalised/weight-scaled routing are exact by construction.
+Matrix kinds: F32/F16/BF16, Q8_0, Q5_0 (via the shared repack to signed-int8 Q8_0 layout in `weights.rs`) and
+Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL. Prefill and decode are a sequential token loop today (one device submission for the
+projections + one for `wo`/norm + one for the FFN per layer, with a host readback for the MLA core and router per MoE
+layer); no batched chunk path yet. Slots use the CPU `Slot::encode_deepseek2`/`into_deepseek2` kind; the server
+`VulkanModel::Deepseek2` serves `Arch::Deepseek2` with f32 KV only, lazy load, repeat sessions, slots/resave,
+lookup snapshots and typed context overflow; `deepseek32` is refused until item 11.
+
+Evidence (synthetic `tiny_deepseek2_opts`, 2026-12-29):
+- `cargo test -p strata-vulkan --lib deepseek2`: **3 passed**. V2/V3/lite decode worst rel **1.05e-6 / 7.56e-7 /
+  3.10e-6**, greedy equal; V3 prefill/slot round trip and resave identical; bad-token/context/empty/indexer refusals.
+- `cargo test -p strata-server --features vulkan --test vulkan_deepseek2 --test device_select`: **6 passed** server
+  tests (CPU greedy parity, context-full, lazy load, slots/resave, repeat reuse, lookup drafts) and **35 passed**
+  `device_select` tests (f32 KV only, qwen4-only options refused, other architecture reason updated).
+
+Real-file engine run (`STRATA_REAL_DEEPSEEK2=.../dsv2-lite/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf`, legacy
+`attn_kv_b`, ctx 2048, f32 KV, `tests/moe_real.rs`):
+- `STRATA_REAL_TOKENS=760,6511,314,9338`: prefill **rel 1.851e-2** of row max, top-1 **3883** equal, **4 greedy
+  continuation tokens equal**; calibrated **46.84 ms/token** -> 213 steps/run, 3x **10.780 / 12.507 / 15.852 s =
+  50.61 / 58.72 / 74.42 ms/token (19.76 / 17.03 / 13.44 tok/s)**.
+- The shared 5-token default prompt (`760,6511,314,9338,369`) hits a near tie: CPU top-1 `1758` (**8.607**) over
+  `5915` (**8.390**, gap 0.217); Vulkan gives `5915` **8.599** over `1758` **8.562** at rel **3.569e-2**, so the top-1
+  flips on quantisation noise. Shorter prompts 1/2/3 tokens (`760`; `760,6511`; `760,6511,314`) match top-1 and 4
+  greedy tokens with rel 2.347e-2 / 3.940e-2 / 3.632e-2. This is recorded honestly, not hidden by a looser assertion.
+- DeepSeek-V3.2 (`deepseek32/DeepSeek-V3.2-UD-TQ1_0.gguf`, 161.28 GB) is not runnable yet: it needs the IQ1_S /
+  IQ2_XXS / IQ3_XXS / TQ1_0 family and a resident store/LRU for the 16 GB card (plus item 11 indexer).
+
+Open for item 10: batched piece prefill and device MLA/route kernels to cut the ~47-74 ms/token host round trips
+(HIP real V2-Lite measured ~34 tok/s decode, ~80 tok/s prefill); DeepSeek-V3.2 quant kernels and expert store;
+f32 KV only; no device mark. Next: item 11 `Vulkan-Deepseek32` (lightning indexer on the same engine).

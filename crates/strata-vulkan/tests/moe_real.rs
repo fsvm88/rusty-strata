@@ -155,3 +155,10 @@ real_test!(
     strata_engine::model::Qwen35Moe,
     strata_vulkan::Qwen35Vk
 );
+real_test!(
+    deepseek2_real_matches_cpu,
+    "STRATA_REAL_DEEPSEEK2",
+    "deepseek2",
+    strata_engine::deepseek2::Deepseek2,
+    strata_vulkan::Deepseek2Vk
+);
