@@ -13,11 +13,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use strata_testkit::require;
 
-/// The backends of `auto` in their order, and whether this build has them.
-const ORDER: [(&str, bool); 2] = [
-    ("hip", cfg!(feature = "hip")),
-    ("vulkan", cfg!(feature = "vulkan")),
-];
+/// The backends of `auto` in their order, and whether this build has them (Vulkan only since item 2).
+const ORDER: [(&str, bool); 1] = [("vulkan", cfg!(feature = "vulkan"))];
 
 /// `strata serve` with its model loaded; killed at the end of the test, also of one that fails.
 struct Server {
@@ -115,7 +112,7 @@ impl Server {
         assert_eq!(h["device"], "cpu", "{h}");
         assert!(h["offload"].is_null() && h["expert_store"].is_null(), "{h}");
         let skipped = self.lines(&["strata::device", "INFO", "skipped"]);
-        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert_eq!(skipped.len(), ORDER.len(), "{skipped:?}");
         for (line, (name, _)) in skipped.iter().zip(ORDER) {
             assert!(line.contains(&format!("{name}: ")), "{name}: {skipped:?}");
         }
@@ -182,10 +179,7 @@ fn a_hidden_card_fails_these_tests_when_it_is_required() {
 fn a_skipped_vulkan_is_named_once() {
     let dir = tempfile::tempdir().unwrap();
     let model = support::tiny_nemochonk(dir.path(), "q8.gguf", true);
-    let hidden = [
-        ("HIP_VISIBLE_DEVICES", "-1"),
-        ("VK_DRIVER_FILES", "/nonexistent.json"),
-    ];
+    let hidden = [("VK_DRIVER_FILES", "/nonexistent.json")];
     let s = Server::start_with(dir.path(), &model, &["--device", "auto"], &hidden);
     s.assert_on_the_cpu();
     let line = s.lines(&["skipped vulkan: "]).remove(0);
@@ -271,7 +265,7 @@ fn serve_auto_with_an_option_the_offload_refuses_is_the_cpu_engine() {
 
 // covers S27-R011: with a backend to try, `serve` says which one serves; its threads are those of an offload (S27-R015),
 // because they are fixed before the load
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 #[test]
 fn serve_auto_names_what_serves_and_has_the_threads_of_an_offload() {
     use strata_cli::cpuset::{detect, offload_defaults};
@@ -309,7 +303,7 @@ fn bench_auto_names_the_engine_that_ran() {
 }
 
 /// What a report says of the store: its state, its experts and whether its size was left to the server.
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 fn store_of(v: &Value) -> (&str, Option<u64>, Option<bool>) {
     let s = &v["expert_store"];
     assert_eq!(s["mib"].is_u64(), s["experts"].is_u64(), "{v}");
@@ -319,7 +313,7 @@ fn store_of(v: &Value) -> (&str, Option<u64>, Option<bool>) {
 
 // covers S27-R018, S14-R023: `bench` has the store that `serve` would have, and says how large it was: 24 experts are all of this
 // file's
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 #[test]
 fn bench_and_tune_take_the_size_of_the_store_and_report_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -389,7 +383,7 @@ fn bench_auto_on_the_cpu_says_what_it_tried() {
 }
 
 // covers S27-R011, S14-R024
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 #[test]
 fn tune_auto_names_the_engine_that_ran() {
     let dir = tempfile::tempdir().unwrap();
@@ -405,103 +399,10 @@ fn tune_auto_names_the_engine_that_ran() {
     assert_eq!(v["candidates"][0]["engine"], want, "{v}");
 }
 
-// covers S27-R011: a HIP runtime that was opened keeps memory of the card until the process ends. So it stays closed when the
-// matrices cannot fit: by the budget always, by the kernel's counters under `auto` alone, because HIP can offer more than they
-// show (an APU) and a load by name is not to be refused for it. The card is hidden from HIP here, so an open has its own error
-#[cfg(feature = "hip")]
+// covers S27-R011: auto serves on Vulkan (the only offload backend since item 2)
+#[cfg(feature = "vulkan")]
 #[test]
-fn hip_is_opened_only_when_the_matrices_may_fit() {
-    const OPENED: &str = "no AMD GPU visible";
-    const TOO_BIG: &str = "the dense matrices need";
-    let hidden = [("HIP_VISIBLE_DEVICES", "-1")];
-    let dir = tempfile::tempdir().unwrap();
-    let model = support::tiny_nemochonk(dir.path(), "q8.gguf", true);
-    let budget = "device.vram_budget_mib=1";
-    // more than any card has
-    let reserve = "device.vram_reserve_mib=1048576";
-    let counters = strata_testkit::vram::sysfs_free().is_some();
-    if !counters {
-        eprintln!("SKIP: no amdgpu counters: the reserve is not checked before the open");
-    }
-    let by_counters = if counters { TOO_BIG } else { OPENED };
-    for (sets, by_auto, by_name) in [
-        (&["device.vram_reserve_mib=0"][..], OPENED, OPENED),
-        (&[budget], TOO_BIG, TOO_BIG),
-        (&[reserve], by_counters, OPENED),
-    ] {
-        let sets: Vec<&str> = sets.iter().flat_map(|s| ["--set", *s]).collect();
-        let args = [&["--device", "auto"][..], &sets].concat();
-        // Vulkan is hidden too, or it would serve in place of HIP
-        let env = [hidden[0], ("VK_DRIVER_FILES", "/nonexistent.json")];
-        let s = Server::start_with(dir.path(), &model, &args, &env);
-        s.assert_on_the_cpu();
-        let why = s.lines(&["skipped hip: "]);
-        assert!(why[0].contains(by_auto), "auto, {sets:?}: {why:?}");
-
-        let model = model.to_str().unwrap();
-        let args = [&["serve", "--model", model, "--device", "hip"][..], &sets].concat();
-        let run = support::strata_with(dir.path(), &args, &hidden);
-        assert_eq!(run.code, 1, "{}", run.stderr);
-        let said = run.stderr.contains(by_name);
-        assert!(said, "by name, {sets:?}: {by_name}: {}", run.stderr);
-    }
-}
-
-// covers S27-R011: opening HIP costs a process 200 MiB of the card, for as long as it lives. The check before the open counts them,
-// so a card that has room for the matrices alone goes to the next backend with nothing spent
-#[cfg(feature = "hip")]
-#[test]
-fn hip_is_not_opened_when_its_runtime_does_not_fit_beside_the_matrices() {
-    use strata_testkit::vram::{MIB, sysfs_free};
-    const OPENED: &str = "no AMD GPU visible";
-    if sysfs_free().is_none() {
-        eprintln!("SKIP: no amdgpu counters");
-        return;
-    }
-    let hidden = [
-        ("HIP_VISIBLE_DEVICES", "-1"),
-        ("VK_DRIVER_FILES", "/nonexistent.json"),
-    ];
-    let dir = tempfile::tempdir().unwrap();
-    let model = support::tiny_nemochonk(dir.path(), "q8.gguf", true);
-    let skipped_with = |reserve: u64| {
-        let reserve = format!("device.vram_reserve_mib={reserve}");
-        let args = ["--device", "auto", "--set", &reserve];
-        let s = Server::start_with(dir.path(), &model, &args, &hidden);
-        s.lines(&["skipped hip: "]).remove(0)
-    };
-    let refused = skipped_with(1 << 20);
-    let need: u64 = refused
-        .split_once("the dense matrices need ")
-        .and_then(|(_, s)| s.split_once(" MiB"))
-        .map(|(n, _)| n.parse().unwrap())
-        .unwrap_or_else(|| panic!("no size: {refused}"));
-    // the desktop moves too: a try counts when the card was the same before and after it
-    let steady = |beside: u64| {
-        for _ in 0..10 {
-            let before = sysfs_free().unwrap() / MIB;
-            let line = skipped_with(before - need - beside);
-            if before.abs_diff(sysfs_free().unwrap() / MIB) <= 30 {
-                return Some(line);
-            }
-        }
-        eprintln!("SKIP: the card's free memory does not stand still");
-        None
-    };
-    // half of what the runtime takes is left beside the matrices
-    if let Some(line) = steady(100) {
-        assert!(!line.contains(OPENED), "opened for nothing: {line}");
-        assert!(line.contains("runtime"), "whose memory: {line}");
-    }
-    if let Some(line) = steady(300) {
-        assert!(line.contains(OPENED), "not tried: {line}");
-    }
-}
-
-// covers S27-R011: a machine whose HIP does not open the card
-#[cfg(all(feature = "hip", feature = "vulkan"))]
-#[test]
-fn vulkan_serves_when_hip_is_not_there() {
+fn auto_serves_on_vulkan() {
     let dir = tempfile::tempdir().unwrap();
     let model = support::tiny_nemochonk(dir.path(), "q8.gguf", true);
     let named = ["--device", "vulkan", BUDGET[0], BUDGET[1]];
@@ -509,13 +410,11 @@ fn vulkan_serves_when_hip_is_not_there() {
         require::not_loaded("vulkan", &e);
         return;
     }
-    let env = [("HIP_VISIBLE_DEVICES", "-1")];
     let args = ["--device", "auto", "--set", "device.vram_budget_mib=256"];
-    let s = Server::start_with(dir.path(), &model, &args, &env);
+    let s = Server::start_with(dir.path(), &model, &args, &[]);
     assert_eq!(s.health["device"], "vulkan", "{}", s.health);
     assert_eq!(s.health["offload"], "matvec", "{}", s.health);
     let skipped = s.lines(&["INFO", "skipped"]);
-    assert_eq!(skipped.len(), 1, "{skipped:?}");
-    assert!(skipped[0].contains("hip: "), "{skipped:?}");
+    assert_eq!(skipped.len(), 0, "{skipped:?}");
     assert_eq!(s.lines(&["strata::device", "WARN"]), [""; 0]);
 }

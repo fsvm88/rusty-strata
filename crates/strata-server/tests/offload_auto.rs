@@ -29,27 +29,9 @@ use strata_server::{ServerConfig, router};
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
-#[cfg(feature = "hip")]
-fn hip_backend_built() -> bool {
-    strata_hip::Hip::is_built()
-}
-
-#[cfg(not(feature = "hip"))]
-fn hip_backend_built() -> bool {
-    false
-}
-
-/// The backends of `auto` in their order, and whether this build has their actual backend.
-fn order() -> [(&'static str, DeviceKind, bool); 2] {
-    [
-        ("hip", DeviceKind::Hip, hip_backend_built()),
-        ("vulkan", DeviceKind::Vulkan, cfg!(feature = "vulkan")),
-    ]
-}
-
-fn assert_missing_hipcc(text: &str) {
-    assert!(text.contains("hipcc"), "{text}");
-    assert!(!text.contains("--features hip"), "{text}");
+/// The backends of `auto` in their order, and whether this build has their actual backend: Vulkan only since item 2.
+fn order() -> [(&'static str, DeviceKind, bool); 1] {
+    [("vulkan", DeviceKind::Vulkan, cfg!(feature = "vulkan"))]
 }
 
 /// Held by every test that loads a model: the registry of offloads is the process's, so another test's products would reach this
@@ -627,9 +609,9 @@ fn names(auto: &AutoOffload) -> Vec<&'static str> {
     auto.backends.iter().map(|b| b.device).collect()
 }
 
-// covers S27-R011: HIP before Vulkan, those that are built; the others are skipped by name
+// covers S27-R011: only Vulkan is tried, skipped by name when this build has no backend
 #[test]
-fn auto_tries_the_backends_that_are_built_hip_first() {
+fn auto_tries_the_backends_that_are_built() {
     let file = fixture("order");
     let auto = for_auto(&asks(DeviceKind::Auto, &file.0)).expect("a nemochonk file");
     let built = |want: bool| {
@@ -643,12 +625,8 @@ fn auto_tries_the_backends_that_are_built_hip_first() {
     assert_eq!(skipped, built(false).collect::<Vec<_>>());
     for s in &auto.skipped {
         let text = s.to_string();
-        if s.backend == "hip" && cfg!(feature = "hip") && !hip_backend_built() {
-            assert_missing_hipcc(&text);
-        } else {
-            let feature = format!("--features {}", s.backend);
-            assert!(text.contains(&feature), "{text}");
-        }
+        let feature = format!("--features {}", s.backend);
+        assert!(text.contains(&feature), "{text}");
     }
 }
 
@@ -732,7 +710,7 @@ fn an_option_the_offload_does_not_have_skips_the_backends() {
         let auto = for_auto(&req).unwrap_or_else(|| panic!("{key}: not for auto"));
         assert_eq!(names(&auto), [""; 0], "{key}");
         let skipped: Vec<_> = auto.skipped.iter().map(|s| s.backend).collect();
-        assert_eq!(skipped, ["hip", "vulkan"], "{key}");
+        assert_eq!(skipped, ["vulkan"], "{key}");
         for (s, (name, _, _)) in auto.skipped.iter().zip(order()) {
             assert!(s.to_string().contains(key), "{name}: {key}: {s}");
         }
@@ -747,10 +725,10 @@ fn a_bad_profile_is_refused_before_an_explicit_backend() {
     let profile = dir.path().join("broken.strp");
     std::fs::write(&profile, b"not an STRP profile").unwrap();
     let req = DeviceRequest {
-        kind: DeviceKind::Hip,
+        kind: DeviceKind::Vulkan,
         expert_cache_mib: Some(64),
         expert_profile: Some(&profile),
-        ..asks(DeviceKind::Hip, &file.0)
+        ..asks(DeviceKind::Vulkan, &file.0)
     };
     let error = for_request(&req)
         .map(|_| ())
@@ -775,7 +753,7 @@ fn a_bad_profile_skips_auto_backends_before_a_load() {
     };
     let auto = for_auto(&req).expect("a nemochonk file");
     assert!(auto.backends.is_empty());
-    assert_eq!(auto.skipped.len(), 2);
+    assert_eq!(auto.skipped.len(), 1);
     for skipped in &auto.skipped {
         let text = skipped.to_string();
         assert!(text.contains("device.expert_profile"), "{text}");
@@ -808,7 +786,7 @@ fn a_profile_needs_a_store_but_not_its_size() {
             assert_eq!(auto.backends.len(), built, "{cache:?} {governor:?}");
             continue;
         };
-        assert_eq!(auto.skipped.len(), 2, "{cache:?} {governor:?}");
+        assert_eq!(auto.skipped.len(), 1, "{cache:?} {governor:?}");
         for s in &auto.skipped {
             let text = s.to_string();
             assert!(text.contains("device.expert_profile_save"), "{text}");
@@ -822,10 +800,10 @@ fn a_profile_needs_a_store_but_not_its_size() {
 fn profile_save_interval_errors_name_the_option() {
     let file = fixture("profile-interval");
     let req = DeviceRequest {
-        kind: DeviceKind::Hip,
+        kind: DeviceKind::Vulkan,
         expert_cache_mib: Some(64),
         expert_profile_save_every: Some(0.0),
-        ..asks(DeviceKind::Hip, &file.0)
+        ..asks(DeviceKind::Vulkan, &file.0)
     };
     let error = for_request(&req)
         .map(|_| ())
@@ -927,14 +905,10 @@ fn choose_falls_back_to_the_cpu_and_names_the_backends_it_tried() {
         Err(e) => panic!("auto refused: {e}"),
     };
     let tried: Vec<_> = skipped.iter().map(|s| s.backend).collect();
-    assert_eq!(tried, ["hip", "vulkan"]);
-    assert_eq!(skipped[1].reason, reason);
+    assert_eq!(tried, ["vulkan"]);
+    assert_eq!(skipped[0].reason, reason);
     for (s, (name, _, built)) in skipped.iter().zip(order()) {
         let text = s.to_string();
-        if !built && name == "hip" && cfg!(feature = "hip") {
-            assert_missing_hipcc(&text);
-            continue;
-        }
         let part = if built {
             "Q8_0".to_owned()
         } else {
@@ -957,7 +931,7 @@ fn choose_on_a_machine_without_a_card_is_the_cpu() {
     assert!(matches!(choice, Ok(Choice::Cpu { .. })));
 }
 
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 mod device {
     use super::*;
     use strata_server::offload_device::for_request;
@@ -1149,7 +1123,7 @@ mod device {
             vram_budget_mib: Some(1),
             ..asks(DeviceKind::Auto, &file.0)
         });
-        // what the HIP runtime keeps of the opens above; these loads do not open it (tested with the CLI)
+        // what a device runtime keeps of the opens above; these loads do not open HIP
         let before = own();
         for load in 0..3 {
             let (text, log) = logged(|| reply(&e));
@@ -1157,7 +1131,7 @@ mod device {
             assert_eq!(serves(&e), "cpu");
             wait_for_own(before, &format!("load {load}"));
             let skipped = skips(&log);
-            assert_eq!(skipped.len(), 2, "{log:?}");
+            assert_eq!(skipped.len(), 1, "{log:?}");
             for name in &able {
                 let line = skipped.iter().find(|l| l.contains(&format!("{name}: ")));
                 let line = line.unwrap_or_else(|| panic!("{name}: {skipped:?}"));
@@ -1166,194 +1140,6 @@ mod device {
             assert_eq!(warnings(&log).len(), 1, "{log:?}");
             assert!(e.unload());
         }
-    }
-
-    // covers S27-R011: HIP by its name is opened whatever the counters say, so this is a refusal after the open. The runtime then
-    // keeps memory until the process ends, also with every device closed: 198 MiB after the first open and 286 from the fourth
-    // on (RX 9070 XT, HIP 10.2). A refused load adds nothing to that
-    #[cfg(feature = "hip")]
-    #[test]
-    fn a_hip_load_refused_after_the_open_leaves_only_the_runtimes_memory() {
-        let _alone = ALONE.blocking_lock();
-        if !strata_hip::Hip::is_built() {
-            eprintln!("SKIP: the HIP backend is not built");
-            return;
-        }
-        if strata_hip::Hip::open().is_err() {
-            require::missing("hip", "no HIP device");
-            return;
-        }
-        let file = fixture("refused");
-        let req = DeviceRequest {
-            vram_reserve_mib: 1 << 20,
-            ..asks(DeviceKind::Hip, &file.0)
-        };
-        let e = CpuEngine::open_lazy(&file.0, "m", 256)
-            .unwrap()
-            .with_auto_offload(AutoOffload {
-                backends: vec![for_request(&req).unwrap().unwrap()],
-                skipped: Vec::new(),
-            });
-        let mut before = own();
-        for load in 0..8 {
-            e.load().unwrap();
-            assert_eq!(serves(&e), "cpu");
-            assert!(e.unload());
-            if load == 3 {
-                before = own();
-                let kept = before[1] / MIB;
-                assert!((1..400).contains(&kept), "{kept} MiB");
-            }
-        }
-        wait_for_own(before, "four more loads");
-    }
-
-    /// Both backends serve `path` on this machine, and the HIP runtime has all it keeps of the card: it grows with the first four
-    /// opens of a process.
-    #[cfg(all(feature = "hip", feature = "vulkan"))]
-    fn both_after_the_first_opens(path: &Path) -> bool {
-        let able = able(path);
-        if able != ["hip", "vulkan"] {
-            eprintln!("SKIP: only {able:?}");
-            return false;
-        }
-        for _ in 0..4 {
-            strata_hip::Hip::open().unwrap();
-        }
-        true
-    }
-
-    // covers S27-R011: the check before the open counts what the HIP runtime takes of the card, once a process: here it has it already,
-    // so a model that was unloaded comes back to a card with room for little more than its matrices
-    #[cfg(all(feature = "hip", feature = "vulkan"))]
-    #[test]
-    fn hip_under_pressure_is_not_charged_twice_for_its_runtime() {
-        let _alone = ALONE.blocking_lock();
-        let file = fixture("twice");
-        if !both_after_the_first_opens(&file.0) || sysfs_free().is_none() {
-            return;
-        }
-        let said = load(&DeviceRequest {
-            vram_reserve_mib: 1 << 20,
-            ..asks(DeviceKind::Hip, &file.0)
-        });
-        let said = said.expect_err("no room");
-        let need: u64 = said
-            .split_once("the dense matrices need ")
-            .and_then(|(_, s)| s.split_once(" MiB"))
-            .map(|(n, _)| n.parse().unwrap())
-            .unwrap_or_else(|| panic!("no size: {said}"));
-        let mut said = Vec::new();
-        for _ in 0..5 {
-            let free = sysfs_free().unwrap() / MIB;
-            let e = auto_engine(&DeviceRequest {
-                vram_reserve_mib: free - need - 100,
-                ..asks(DeviceKind::Auto, &file.0)
-            });
-            let (loaded, log) = logged(|| e.load());
-            loaded.unwrap();
-            if serves(&e) == "hip" {
-                return;
-            }
-            // the desktop may have taken the difference meanwhile
-            said.push(skips(&log)[0].clone());
-        }
-        panic!("never on HIP: {said:#?}");
-    }
-
-    // covers S27-R011: a load that fails late, with everything on the card, before the next backend's
-    #[cfg(all(feature = "hip", feature = "vulkan"))]
-    #[test]
-    fn a_load_that_fails_late_makes_room_for_the_next_backend() {
-        let _alone = ALONE.blocking_lock();
-        let file = fixture("late");
-        if !both_after_the_first_opens(&file.0) {
-            return;
-        }
-        let before = own();
-        let mut auto = for_auto(&asks(DeviceKind::Auto, &file.0)).unwrap();
-        assert_eq!(names(&auto), ["hip", "vulkan"]);
-        let real = auto.backends[0].factory.clone();
-        let loads = Arc::new(AtomicU64::new(0));
-        let loaded = loads.clone();
-        auto.backends[0].factory = Arc::new(move |set| {
-            drop(real(set)?);
-            loaded.fetch_add(1, Ordering::Relaxed);
-            Err("too late".into())
-        });
-        let e = CpuEngine::open_lazy(&file.0, "m", 256)
-            .unwrap()
-            .with_auto_offload(auto);
-        assert_eq!(reply(&e), cpu_text(&file.0));
-        assert_eq!(serves(&e), "vulkan");
-        assert_eq!(e.offload_stats().unwrap().failed_calls, 0);
-        assert_eq!(loads.load(Ordering::Relaxed), 1, "HIP did not load");
-        wait_for_own([u64::MAX / 2, before[1]], "HIP after its failed load");
-    }
-
-    // covers S27-R011: Vulkan's fit check counts what a failed HIP attempt keeps of the card in the same process. The runtime's 198
-    // to 286 MiB are as small as the desktop's own changes, so the attempt here keeps more
-    #[cfg(all(feature = "hip", feature = "vulkan"))]
-    #[test]
-    fn vulkan_under_pressure_of_a_failed_hip_attempt_counts_what_it_keeps() {
-        const KEPT_MIB: u64 = 1400;
-        const BELOW_MIB: u64 = 1000;
-        let _alone = ALONE.blocking_lock();
-        let file = fixture("kept");
-        if !both_after_the_first_opens(&file.0) {
-            return;
-        }
-        let Some(before) = sysfs_free().filter(|&f| f >= 3 * GIB) else {
-            eprintln!("SKIP: no amdgpu counters or less than 3 GiB free");
-            return;
-        };
-        let mut auto = for_auto(&DeviceRequest {
-            vram_reserve_mib: before / MIB - BELOW_MIB,
-            ..asks(DeviceKind::Auto, &file.0)
-        })
-        .unwrap();
-        assert_eq!(names(&auto), ["hip", "vulkan"]);
-        let keeps = Arc::new(AtomicBool::new(false));
-        let kept = Arc::new(Mutex::new(None));
-        let (keep, slot) = (keeps.clone(), kept.clone());
-        auto.backends[0].factory = Arc::new(move |_| {
-            if keep.load(Ordering::Relaxed) {
-                let hip = strata_hip::Hip::open().unwrap();
-                let buffer = hip.alloc((KEPT_MIB * MIB) as usize).unwrap();
-                *slot.lock().unwrap() = Some((buffer, hip));
-            }
-            Err("failed after the open".into())
-        });
-        let e = CpuEngine::open_lazy(&file.0, "m", 256)
-            .unwrap()
-            .with_auto_offload(auto);
-        let want = cpu_text(&file.0);
-        for (keep, device) in [(false, "vulkan"), (true, "cpu"), (false, "vulkan")] {
-            keeps.store(keep, Ordering::Relaxed);
-            let (text, log) = logged(|| reply(&e));
-            assert_eq!(text, want);
-            assert_eq!(serves(&e), device, "HIP keeps memory: {keep}: {log:?}");
-            let skipped = skips(&log);
-            assert!(skipped[0].contains("failed after the open"), "{skipped:?}");
-            if keep {
-                assert_eq!(skipped.len(), 2, "{log:?}");
-                assert!(skipped[1].contains("vulkan: "), "{skipped:?}");
-                assert!(skipped[1].contains("MiB are available"), "{skipped:?}");
-            }
-            assert!(e.unload());
-            drop(kept.lock().unwrap().take());
-            wait_for_free(|| sysfs_free().unwrap(), before - 300 * MIB);
-        }
-    }
-
-    #[cfg(feature = "hip")]
-    #[test]
-    fn hold_hip_memory_for_another_process() {
-        if !strata_hip::Hip::is_built() {
-            eprintln!("SKIP: the HIP backend is not built");
-            return;
-        }
-        common::vram::hold_hip_memory();
     }
 
     #[cfg(feature = "vulkan")]
@@ -1385,11 +1171,7 @@ mod device {
             expert_cache_mib: Some(64),
             ..asks(DeviceKind::Auto, &file.0)
         });
-        let hold = if cfg!(feature = "vulkan") {
-            "device::hold_vulkan_memory_for_another_process"
-        } else {
-            "device::hold_hip_memory_for_another_process"
-        };
+        let hold = "device::hold_vulkan_memory_for_another_process";
         for round in 0..2 {
             let other = Holder::start(hold, OTHER_MIB * MIB);
             assert_eq!(reply(&e), want);

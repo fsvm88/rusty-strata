@@ -1,11 +1,13 @@
-//! `--device hip|vulkan` for an architecture whose device path is a matvec offload under the CPU engine (spec S27-R009, ADR 0058
+//! `--device vulkan` for an architecture whose device path is a matvec offload under the CPU engine (spec S27-R009, ADR 0058
 //! "Interim stage I1"): today `nemochonk` only. The server runs the CPU engine's request path; the device holds the dense matrices.
+//! The per-architecture HIP offload was retired once Vulkan reached parity (queue item 2); the HIP crate remains for other paths
+//! until the final HIP/wgpu retirement.
 
 use std::sync::Arc;
 
 use strata_engine::nemochonk::expert_total;
 use strata_engine::offload::MatvecOffload;
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 use strata_gguf::GgmlType;
 use strata_gguf::GgufSet;
 
@@ -19,7 +21,7 @@ pub type OffloadFactory =
 
 /// The offload a request asks for.
 pub struct Offload {
-    /// `hip` or `vulkan`.
+    /// Backend name (`vulkan`; mock backends use their own names in tests).
     pub device: &'static str,
     /// Run at every load of the model.
     pub factory: OffloadFactory,
@@ -40,11 +42,16 @@ fn takes(path: &std::path::Path) -> bool {
 /// # Errors
 /// An option the offload path does not have, a bad profile, or a build without that device.
 pub fn for_request(req: &DeviceRequest<'_>) -> Result<Option<Offload>, Refusal> {
-    if !matches!(req.kind, DeviceKind::Hip | DeviceKind::Vulkan) {
+    if req.kind == DeviceKind::Hip && takes(req.path) {
+        return Err(Refusal::Offload(
+            "nemochonk on HIP is retired; use --device vulkan or --device auto".into(),
+        ));
+    }
+    if req.kind != DeviceKind::Vulkan {
         // Preserve the old no-probe path for CPU/GPU/auto unless a profile key needs a named refusal.
         if req.kind != DeviceKind::Auto && profile_requested(req) && takes(req.path) {
             return Err(Refusal::Option(
-                "device.expert_profile, device.expert_profile_save and device.expert_profile_save_every need --device hip or --device vulkan for nemochonk"
+                "device.expert_profile, device.expert_profile_save and device.expert_profile_save_every need --device vulkan for nemochonk"
                     .into(),
             ));
         }
@@ -157,26 +164,9 @@ fn prepare_request<'a>(
     options: &ProfileOptions,
 ) -> Result<PreparedProfile<'a>, String> {
     match kind {
-        DeviceKind::Hip => prepare_hip(set, options),
         DeviceKind::Vulkan => prepare_vulkan(set, options),
         _ => prepare(set, options),
     }
-}
-
-#[cfg(feature = "hip")]
-fn prepare_hip<'a>(
-    set: &'a GgufSet,
-    options: &ProfileOptions,
-) -> Result<PreparedProfile<'a>, String> {
-    crate::offload_profile::prepare_for_backend(set, options, &strata_hip::offload::EXPERT_KINDS)
-}
-
-#[cfg(not(feature = "hip"))]
-fn prepare_hip<'a>(
-    set: &'a GgufSet,
-    options: &ProfileOptions,
-) -> Result<PreparedProfile<'a>, String> {
-    prepare(set, options)
 }
 
 #[cfg(feature = "vulkan")]
@@ -230,11 +220,11 @@ fn no_warm_start(device: &str, why: &str) {
     tracing::warn!(target: "strata::device", "{device}: {why}; the model loads without the warm start");
 }
 
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 const NO_STORE: &str = "no expert store could be allocated for the warm start";
 
 /// The warm start of a load failed for `why`: an error when the size of the store was asked for.
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 fn cold_start(device: &str, ask: StoreAsk, why: impl std::fmt::Display) -> Result<(), String> {
     let why = format!("device.expert_profile: {why}");
     if ask != StoreAsk::Auto {
@@ -281,13 +271,14 @@ fn backend(req: &DeviceRequest<'_>) -> Result<Offload, Refusal> {
         StoreGuard::new(Policy::default(), reserve, most)
     });
     match req.kind {
-        DeviceKind::Hip => hip(reserve, cap, ask, guard, profile),
-        _ => vulkan(reserve, cap, ask, guard, profile),
+        DeviceKind::Vulkan => vulkan(reserve, cap, ask, guard, profile),
+        _ => Err(Refusal::NotBuiltVulkan),
     }
 }
 
-/// The backends of `auto` in the order they are tried (the user's decision, S27-R011).
-const AUTO: [DeviceKind; 2] = [DeviceKind::Hip, DeviceKind::Vulkan];
+/// The backends of `auto` in the order they are tried: Vulkan only, then the CPU engine (queue item 2 retired the
+/// nemochonk HIP offload after Vulkan reached parity).
+const AUTO: [DeviceKind; 1] = [DeviceKind::Vulkan];
 
 /// What `--device auto` tries at each load of a model that a matvec offload can serve (S27-R011).
 pub struct AutoOffload {
@@ -335,11 +326,6 @@ pub fn for_auto(req: &DeviceRequest<'_>) -> Option<AutoOffload> {
     };
     for kind in AUTO {
         match backend(&DeviceRequest { kind, ..*req }) {
-            #[cfg(feature = "hip")]
-            Ok(offload) if kind == DeviceKind::Hip => {
-                let reserve = req.vram_reserve_mib.saturating_mul(1 << 20);
-                auto.backends.push(hip_if_room(offload, reserve));
-            }
             Ok(offload) => auto.backends.push(offload),
             Err(reason) => auto.skipped.push(Skipped {
                 backend: kind.name(),
@@ -352,14 +338,14 @@ pub fn for_auto(req: &DeviceRequest<'_>) -> Option<AutoOffload> {
 
 /// What the store is allocated by: the memory it leaves free, and the free memory that bounds it already at the load. With a
 /// guard that is none: the load may come at a time of pressure, and the store outlives it.
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 fn store_room(guard: Option<&StoreGuard>, reserve: u64, free: Option<u64>) -> (u64, Option<u64>) {
     guard.map_or((reserve, free), |g| (g.store_reserve(), None))
 }
 
 /// `ask`, but no store when its size is to come from the free memory and nothing says what the other programs hold (`seen`: the
 /// free memory by a figure that counts them).
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 fn store_by_figure(ask: StoreAsk, seen: Option<u64>) -> StoreAsk {
     if ask == StoreAsk::Auto && seen.is_none() {
         StoreAsk::Off
@@ -369,7 +355,7 @@ fn store_by_figure(ask: StoreAsk, seen: Option<u64>) -> StoreAsk {
 }
 
 /// The store that `ask` comes to for this file on this card, and one line when it is none for a reason of theirs.
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 fn store_here(
     device: &str,
     ask: StoreAsk,
@@ -391,7 +377,7 @@ fn store_here(
 
 /// The bound of the expert store at the load: what `ask` says at most, what is `free` now (`None`: no bound) beside the reserve,
 /// and what the budget `cap` leaves after the matrices. The store looks at the free memory again when it allocates.
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 fn store_bound(
     device: &str,
     ask: StoreAsk,
@@ -429,7 +415,7 @@ fn store_bound(
 
 /// One warning when the matrices ended with less than the reserve free: another program took memory during the load, or the load
 /// took more than it counted. What is loaded stays.
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 fn warn_below_reserve(device: &str, free: Option<u64>, reserve: u64) {
     if let Some(free) = free.filter(|&f| f < reserve) {
         tracing::warn!(target: "strata::device",
@@ -440,7 +426,7 @@ fn warn_below_reserve(device: &str, free: Option<u64>, reserve: u64) {
 
 /// The most bytes `ask` allows, when a store can take the file's expert stacks: they have one kind in all blocks (a
 /// store's slots have one shape) and `takes` has it. Else 0, and one line in the log: a warning when a size was asked for.
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 fn store_for_kinds(device: &str, ask: StoreAsk, set: &GgufSet, takes: &[GgmlType]) -> u64 {
     if ask == StoreAsk::Off {
         return 0;
@@ -474,131 +460,6 @@ fn store_for_kinds(device: &str, ask: StoreAsk, set: &GgufSet, takes: &[GgmlType
         }
     }
     0
-}
-
-#[cfg(feature = "hip")]
-fn hip(
-    reserve: u64,
-    cap: Option<u64>,
-    ask: StoreAsk,
-    guard: Option<StoreGuard>,
-    profile: ProfileOptions,
-) -> Result<Offload, Refusal> {
-    if !strata_hip::Hip::is_built() {
-        return Err(Refusal::NotBuiltHip);
-    }
-    hip_with(open_hip, reserve, cap, ask, guard, profile)
-}
-
-/// What the HIP runtime takes of the card at a process's first open and keeps to its end (198 MiB measured, S27-R011).
-#[cfg(feature = "hip")]
-const HIP_RUNTIME: u64 = 200 << 20;
-
-/// `offload`, on HIP, for `auto`: not tried when by the kernel's counters no card has room for the matrices beside the reserve
-/// and, before this process's first open, [`HIP_RUNTIME`]: the runtime would keep that also when nothing is loaded. Not
-/// for a device asked for by its name: HIP can offer more memory than the counters show (an APU).
-#[cfg(feature = "hip")]
-fn hip_if_room(offload: Offload, reserve: u64) -> Offload {
-    let load = offload.factory;
-    let factory: OffloadFactory = Arc::new(move |set| {
-        if let Some(free) = strata_hip::most_card_free() {
-            let runtime = if strata_hip::runtime_opened() {
-                0
-            } else {
-                HIP_RUNTIME
-            };
-            let budget = (free as u64)
-                .saturating_sub(reserve)
-                .saturating_sub(runtime);
-            strata_hip::offload::HipOffload::check_fit(set, &tensors(set)?, budget).map_err(
-                |e| match runtime {
-                    0 => e.to_string(),
-                    _ => format!("{e} beside the {} MiB of HIP's runtime", runtime >> 20),
-                },
-            )?;
-        }
-        load(set)
-    });
-    Offload { factory, ..offload }
-}
-
-/// The HIP device and the free memory of the card.
-#[cfg(feature = "hip")]
-fn open_hip() -> Result<(strata_hip::Hip, u64), strata_hip::HipError> {
-    let hip = strata_hip::Hip::open()?;
-    let free = hip.info().free_bytes as u64;
-    Ok((hip, free))
-}
-
-/// [`hip`] on the device `open` gives.
-#[cfg(feature = "hip")]
-fn hip_with(
-    open: fn() -> Result<(strata_hip::Hip, u64), strata_hip::HipError>,
-    reserve: u64,
-    cap: Option<u64>,
-    ask: StoreAsk,
-    guard: Option<StoreGuard>,
-    profile: ProfileOptions,
-) -> Result<Offload, Refusal> {
-    let guarded = guard.clone();
-    let factory: OffloadFactory = Arc::new(move |set| {
-        // Profile parsing, dimensions and stack geometry are checked before the open/allocation.
-        let prepared = prepare_request(set, DeviceKind::Hip, &profile)?;
-        let warming = profile.load.is_some();
-        let tensors = tensors(set)?;
-        let cap_bytes = cap.unwrap_or(u64::MAX);
-        // before the open, which takes memory of its own (`hip_if_room`)
-        strata_hip::offload::HipOffload::check_fit(set, &tensors, cap_bytes)
-            .map_err(|e| e.to_string())?;
-        let (hip, free) = open().map_err(|e| e.to_string())?;
-        let budget = free.saturating_sub(reserve).min(cap_bytes);
-        let off = strata_hip::offload::HipOffload::load_tensors(hip, set, &tensors, budget)
-            .map_err(|e| e.to_string())?;
-        // the matrices are on the card: without the figure only the store is at stake
-        let free = match off.hip().free_bytes_now() {
-            Ok(free) => Some(free as u64),
-            Err(e) => {
-                tracing::warn!(target: "strata::device", "HIP: the free memory of the card is not known: {e}");
-                None
-            }
-        };
-        warn_below_reserve("HIP", free, reserve);
-        let seen = free.filter(|_| off.hip().sees_other_programs());
-        let here = store_here("HIP", ask, seen, set, &strata_hip::offload::EXPERT_KINDS);
-        let (leave, free) = store_room(guarded.as_ref(), reserve, free);
-        let store = store_bound("HIP", here, free, reserve, cap, off.bytes());
-        let mut off = off
-            .with_expert_store(store, leave)
-            .map_err(|e| e.to_string())?
-            .with_expert_limit(expert_total(set).0, here == StoreAsk::Auto);
-        if warming && store == 0 {
-            cold_start("HIP", ask, NO_STORE)?;
-        } else if warming && let Err(e) = off.load_expert_profile(&prepared.uploads) {
-            cold_start("HIP", ask, e)?;
-        }
-        let summary = summary("HIP", off.matrices(), off.bytes(), ask, store);
-        let device = crate::offload_profile::wrap(
-            Arc::new(off) as Arc<dyn MatvecOffload>,
-            prepared.recorder,
-        );
-        Ok((device, summary))
-    });
-    Ok(Offload {
-        device: "hip",
-        factory,
-        guard,
-    })
-}
-
-#[cfg(not(feature = "hip"))]
-fn hip(
-    _reserve: u64,
-    _cap: Option<u64>,
-    _ask: StoreAsk,
-    _guard: Option<StoreGuard>,
-    _profile: ProfileOptions,
-) -> Result<Offload, Refusal> {
-    Err(Refusal::NotBuiltHip)
 }
 
 #[cfg(feature = "vulkan")]
@@ -706,7 +567,7 @@ fn vulkan(
     Err(Refusal::NotBuiltVulkan)
 }
 
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 fn tensors(set: &GgufSet) -> Result<Vec<(String, usize, usize)>, String> {
     use strata_engine::nemochonk::{dense_kinds, dense_tensors};
     let tensors: Vec<_> = dense_tensors(set)
@@ -723,7 +584,7 @@ fn tensors(set: &GgufSet) -> Result<Vec<(String, usize, usize)>, String> {
 }
 
 /// The load's line; `store` is the bound of the expert store, 0 without one, and `asked` what was asked for.
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 fn summary(device: &str, matrices: usize, bytes: u64, asked: StoreAsk, store: u64) -> String {
     let (store, experts) = match asked {
         StoreAsk::Off => (String::new(), "experts"),
@@ -749,7 +610,7 @@ fn summary(device: &str, matrices: usize, bytes: u64, asked: StoreAsk, store: u6
 }
 
 #[cfg(test)]
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 mod tests {
     use super::*;
     use strata_engine::attention::KvFormat;
@@ -761,12 +622,7 @@ mod tests {
     // covers S27-R026
     #[test]
     fn a_hidden_card_fails_these_tests_when_it_is_required() {
-        let built = [
-            ("hip", cfg!(feature = "hip")),
-            ("vulkan", cfg!(feature = "vulkan")),
-        ];
-        let built: Vec<_> = built.iter().filter(|b| b.1).map(|b| b.0).collect();
-        require::check_hidden_card("offload_device::tests::", &built);
+        require::check_hidden_card("offload_device::tests::", &["vulkan"]);
     }
 
     fn request(kind: DeviceKind, path: &std::path::Path, reserve_mib: u64) -> DeviceRequest<'_> {
@@ -882,15 +738,6 @@ mod tests {
         assert_eq!(bound(0, Some(700 * m), 1024 * m, None, 50 * m), (0, vec![]));
     }
 
-    #[cfg(feature = "hip")]
-    #[test]
-    fn hold_hip_memory_for_another_process() {
-        hold_when_asked(|bytes| {
-            let hip = strata_hip::Hip::open().unwrap();
-            (hip.alloc(usize::try_from(bytes).unwrap()).unwrap(), hip)
-        });
-    }
-
     #[cfg(feature = "vulkan")]
     #[test]
     fn hold_vulkan_memory_for_another_process() {
@@ -900,14 +747,12 @@ mod tests {
         });
     }
 
-    /// Another process that takes `mib` MiB of the card in all, through HIP or Vulkan.
-    fn other_process(kind: DeviceKind, mib: u64) -> Holder {
-        // a process with an open HIP device holds 199 MiB besides its buffers
-        let (test, own) = match kind {
-            DeviceKind::Hip => ("hold_hip_memory_for_another_process", 199),
-            _ => ("hold_vulkan_memory_for_another_process", 0),
-        };
-        Holder::start(&format!("offload_device::tests::{test}"), (mib - own) * MIB)
+    /// Another process that takes `mib` MiB of the card through Vulkan.
+    fn other_process(mib: u64) -> Holder {
+        Holder::start(
+            "offload_device::tests::hold_vulkan_memory_for_another_process",
+            mib * MIB,
+        )
     }
 
     /// [`check_room`] with enough left for a store after the pressure, and with nothing left; the pressure is another process on
@@ -920,16 +765,10 @@ mod tests {
         let experts = (700 * MIB).div_ceil(3 * common::LARGE_EXPERT);
         let bytes = common::tiny_nemochonk_many_experts(5, &[], experts);
         std::fs::write(&path, bytes).unwrap();
-        for (by, built) in [
-            (DeviceKind::Hip, cfg!(feature = "hip")),
-            (DeviceKind::Vulkan, cfg!(feature = "vulkan")),
-        ] {
-            if !built {
-                continue;
-            }
+        if cfg!(feature = "vulkan") {
             for room in [512, 192] {
                 wait_for_free(&free, before - 64 * MIB);
-                check_room(kind, &path, room, &free, &|| other_process(by, 384));
+                check_room(kind, &path, room, &free, &|| other_process(384));
             }
         }
     }
@@ -1164,15 +1003,6 @@ mod tests {
         }
     }
 
-    // covers S27-R018, S27-R027
-    #[cfg(feature = "hip")]
-    #[test]
-    fn hip_without_room_for_a_store_nobody_asked_for_loads() {
-        if warm_hip().is_some() {
-            check_no_room(DeviceKind::Hip, &|_| GgmlType::F16);
-        }
-    }
-
     // covers S27-R019, S27-R027
     #[cfg(feature = "vulkan")]
     #[test]
@@ -1180,31 +1010,6 @@ mod tests {
         if vulkan_store_here() {
             check_no_room(DeviceKind::Vulkan, &|_| GgmlType::Q8_0);
         }
-    }
-
-    // covers S27-R018
-    #[cfg(feature = "hip")]
-    #[test]
-    fn the_hip_store_is_off_for_expert_kinds_it_does_not_take() {
-        use strata_gguf::GgmlType::{F16, F32, Mxfp4, Q4_0, Q8_0};
-        if strata_hip::Hip::open().is_err() {
-            require::missing("hip", "no HIP device");
-            return;
-        }
-        let taken = |n: &str| if n.contains("down") { Q8_0 } else { Mxfp4 };
-        let one_side = |n: &str| if n.contains("down") { F16 } else { Mxfp4 };
-        // both kinds are taken, but not in one store
-        let one_block = |n: &str| if n.starts_with("blk.4.") { Q8_0 } else { Mxfp4 };
-        check_kinds(
-            DeviceKind::Hip,
-            &[&|_| Mxfp4, &|_| F32, &|_| Q8_0, &|_| Q4_0, &taken],
-            &[
-                (&|_| F16, "F16"),
-                (&one_side, "F16"),
-                (&one_block, "same in every block"),
-            ],
-            &["F32", "Q8_0", "Q4_0", "MXFP4"],
-        );
     }
 
     // covers S27-R018, S27-R019: experts are optional; the warning then has no kinds to name
@@ -1291,16 +1096,6 @@ mod tests {
     }
 
     // covers S27-R027
-    #[cfg(feature = "hip")]
-    #[test]
-    fn hip_profile_options_preload_and_save() {
-        if warm_hip().is_none() {
-            return;
-        }
-        check_profile_options(DeviceKind::Hip);
-    }
-
-    // covers S27-R027
     #[cfg(feature = "vulkan")]
     #[test]
     fn vulkan_profile_options_preload_and_save() {
@@ -1357,42 +1152,13 @@ mod tests {
         let path = dir.path().join("nemochonk.gguf");
         std::fs::write(&path, common::tiny_nemochonk_with(3, &[])).unwrap();
         let set: &'static GgufSet = Box::leak(Box::new(GgufSet::open(&path).unwrap()));
-        for (kind, built) in [
-            (DeviceKind::Hip, cfg!(feature = "hip")),
-            (DeviceKind::Vulkan, cfg!(feature = "vulkan")),
-        ] {
-            if !built {
-                continue;
-            }
-            let Err(e) = (small(kind, &path, true).factory)(set) else {
+        if cfg!(feature = "vulkan") {
+            let Err(e) = (small(DeviceKind::Vulkan, &path, true).factory)(set) else {
                 panic!("loaded");
             };
             // the file's kind and the one that is needed, also on a machine without the device
             assert!(e.contains("F32") && e.contains("Q8_0"), "{e}");
         }
-    }
-
-    /// A HIP device to ask for the free memory. The runtime keeps about 30 MiB for each of the first four streams of a process,
-    /// also after they are closed, so they are opened before a test reads what is free at its start.
-    #[cfg(feature = "hip")]
-    fn warm_hip() -> Option<strata_hip::Hip> {
-        for _ in 0..4 {
-            if strata_hip::Hip::open().is_err() {
-                require::missing("hip", "no HIP device");
-                return None;
-            }
-        }
-        Some(strata_hip::Hip::open().unwrap())
-    }
-
-    // covers S27-R018
-    #[cfg(feature = "hip")]
-    #[test]
-    fn the_reserve_reaches_the_hip_expert_store() {
-        let Some(hip) = warm_hip() else {
-            return;
-        };
-        check(DeviceKind::Hip, || hip.free_bytes_now().unwrap() as u64);
     }
 
     // covers S27-R019
@@ -1462,44 +1228,6 @@ mod tests {
         }
     }
 
-    // covers S27-R018: what the card has left is looked at again after the load
-    #[cfg(feature = "hip")]
-    #[test]
-    fn a_hip_load_that_ends_below_the_reserve_says_so() {
-        let Some(hip) = warm_hip() else {
-            return;
-        };
-        let open = || {
-            let device = open_hip()?;
-            *DURING.lock().unwrap() = Some(other_process(DeviceKind::Hip, 512));
-            Ok(device)
-        };
-        check_after_load(
-            || hip.free_bytes_now().unwrap() as u64,
-            |reserve, experts| {
-                hip_with(
-                    open,
-                    reserve,
-                    None,
-                    experts.into(),
-                    None,
-                    ProfileOptions::default(),
-                )
-                .unwrap()
-            },
-            |reserve, experts| {
-                super::hip(
-                    reserve,
-                    None,
-                    experts.into(),
-                    None,
-                    ProfileOptions::default(),
-                )
-                .unwrap()
-            },
-        );
-    }
-
     // covers S27-R019: the same on Vulkan
     #[cfg(feature = "vulkan")]
     #[test]
@@ -1516,7 +1244,7 @@ mod tests {
         // the first device is asked for the free memory, the second takes the matrices
         let open = || {
             if OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 == 1 {
-                *DURING.lock().unwrap() = Some(other_process(DeviceKind::Vulkan, 512));
+                *DURING.lock().unwrap() = Some(other_process(512));
             }
             strata_vulkan::Vulkan::new()
         };

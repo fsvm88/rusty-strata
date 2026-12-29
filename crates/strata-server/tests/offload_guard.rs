@@ -190,7 +190,7 @@ impl Rig {
         let engine = CpuEngine::open_lazy(&file.0, "m", 256)
             .unwrap()
             .with_offload(Offload {
-                device: "hip",
+                device: "vulkan",
                 factory: Arc::new(move |_| {
                     let mock = Arc::new(Mock {
                         card: free.clone(),
@@ -762,7 +762,7 @@ async fn health_and_metrics_tell_the_state_of_the_store() {
     assert!(!get(&a, "/metrics?format=prometheus").await.contains(series));
 }
 
-#[cfg(any(feature = "hip", feature = "vulkan"))]
+#[cfg(feature = "vulkan")]
 mod device {
     use std::path::Path;
     use std::sync::OnceLock;
@@ -784,10 +784,7 @@ mod device {
     const OTHER_MIB: u64 = 1400;
     const BELOW_MIB: u64 = 1200;
 
-    const BUILT: [(DeviceKind, bool); 2] = [
-        (DeviceKind::Hip, cfg!(feature = "hip")),
-        (DeviceKind::Vulkan, cfg!(feature = "vulkan")),
-    ];
+    const BUILT: [(DeviceKind, bool); 1] = [(DeviceKind::Vulkan, cfg!(feature = "vulkan"))];
 
     fn asks(
         kind: DeviceKind,
@@ -841,12 +838,6 @@ mod device {
         }
     }
 
-    #[cfg(feature = "hip")]
-    #[test]
-    fn hold_hip_memory_for_another_process() {
-        common::vram::hold_hip_memory();
-    }
-
     #[cfg(feature = "vulkan")]
     #[test]
     fn hold_vulkan_memory_for_another_process() {
@@ -856,12 +847,7 @@ mod device {
     // covers S27-R026
     #[test]
     fn a_hidden_card_fails_these_tests_when_it_is_required() {
-        let built = [
-            ("hip", cfg!(feature = "hip")),
-            ("vulkan", cfg!(feature = "vulkan")),
-        ];
-        let built: Vec<_> = built.iter().filter(|b| b.1).map(|b| b.0).collect();
-        require::check_hidden_card("device::", &built);
+        require::check_hidden_card("device::", &["vulkan"]);
     }
 
     /// A model whose experts take at least `mib` MiB, for a store does not get larger than that.
@@ -872,14 +858,9 @@ mod device {
         })
     }
 
-    /// Another process that takes `mib` MiB of the card through HIP or Vulkan.
-    fn other_process(kind: DeviceKind, mib: u64) -> Holder {
-        // a process with an open HIP device holds 199 MiB besides its buffers
-        let (test, own) = match kind {
-            DeviceKind::Hip => ("hold_hip_memory_for_another_process", 199),
-            _ => ("hold_vulkan_memory_for_another_process", 0),
-        };
-        Holder::start(&format!("device::{test}"), (mib - own) * MIB)
+    /// Another process that takes `mib` MiB of the card through Vulkan.
+    fn other_process(mib: u64) -> Holder {
+        Holder::start("device::hold_vulkan_memory_for_another_process", mib * MIB)
     }
 
     /// The process's device lines since the last call: the engine calls the offload from its pool threads too.
@@ -996,7 +977,7 @@ mod device {
             assert!(st.products > 0, "{at}: the device did nothing");
             st
         };
-        for (by, _) in BUILT.into_iter().filter(|(_, built)| *built) {
+        for _ in BUILT.into_iter().filter(|(_, built)| *built) {
             let Some(before) = enough(free) else { break };
             let reserve = (before / MIB - BELOW_MIB) * MIB;
             let e = engine(kind, path, reserve, STORE / MIB);
@@ -1011,7 +992,7 @@ mod device {
             assert_eq!(e.store_state(), Some(StoreState::On));
             assert_eq!(lines(), [""; 0]);
 
-            let other = other_process(by, OTHER_MIB);
+            let other = other_process(OTHER_MIB);
             let held = sysfs();
             assert!(held < reserve, "no pressure: {} MiB free", held / MIB);
             tick_until(&e, StoreState::Dropped);
@@ -1044,7 +1025,7 @@ mod device {
 
             // between the load and the first token
             e.load().unwrap();
-            let other = other_process(by, OTHER_MIB);
+            let other = other_process(OTHER_MIB);
             let st = run(&e, "never room");
             assert_eq!((st.expert_hits, st.admissions), (0, 0), "{st:?}");
             assert_eq!(e.store_state(), Some(StoreState::Dropped));
@@ -1110,7 +1091,7 @@ mod device {
                         until(&waits);
                         assert!(stats(&e).expert_hits > hits, "{at}: not served before");
                         assert_eq!(e.store_state(), Some(StoreState::On), "{at}");
-                        other = Some(other_process(kind, OTHER_MIB));
+                        other = Some(other_process(OTHER_MIB));
                         let left = sysfs_free().unwrap();
                         assert!(left < reserve, "no pressure: {} MiB free", left / MIB);
                         past_the_clock();
@@ -1175,18 +1156,6 @@ mod device {
         assert!(stats(&e).expert_hits > 0);
     }
 
-    /// A HIP device to ask for the free memory, after the runtime took what it keeps for a process's first four streams.
-    #[cfg(feature = "hip")]
-    fn hip() -> Option<strata_hip::Hip> {
-        for _ in 0..4 {
-            if strata_hip::Hip::open().is_err() {
-                require::missing("hip", "no HIP device");
-                return None;
-            }
-        }
-        Some(strata_hip::Hip::open().unwrap())
-    }
-
     /// A Vulkan device to ask, on a machine that can run the store.
     #[cfg(feature = "vulkan")]
     fn vulkan() -> Option<strata_vulkan::Vulkan> {
@@ -1205,16 +1174,6 @@ mod device {
     }
 
     // covers S27-R025
-    #[cfg(feature = "hip")]
-    #[test]
-    fn hip_under_pressure_gives_the_store_back_and_builds_it_again() {
-        let _alone = ALONE.blocking_lock();
-        if let Some(hip) = hip() {
-            check_pressure(DeviceKind::Hip, &|| hip.free_bytes_now().unwrap() as u64);
-        }
-    }
-
-    // covers S27-R025
     #[cfg(feature = "vulkan")]
     #[test]
     fn vulkan_under_pressure_gives_the_store_back_and_builds_it_again() {
@@ -1225,32 +1184,12 @@ mod device {
     }
 
     // covers S27-R025: the same inside a request
-    #[cfg(feature = "hip")]
-    #[test]
-    fn hip_under_pressure_gives_the_store_back_inside_a_reply() {
-        let _alone = ALONE.blocking_lock();
-        if let Some(hip) = hip() {
-            check_pressure_inside(DeviceKind::Hip, &|| hip.free_bytes_now().unwrap() as u64);
-        }
-    }
-
-    // covers S27-R025: the same inside a request
     #[cfg(feature = "vulkan")]
     #[test]
     fn vulkan_under_pressure_gives_the_store_back_inside_a_reply() {
         let _alone = ALONE.blocking_lock();
         if let Some(vk) = vulkan() {
             check_pressure_inside(DeviceKind::Vulkan, &|| vk.free_bytes_now().unwrap());
-        }
-    }
-
-    // covers S27-R025
-    #[cfg(feature = "hip")]
-    #[test]
-    fn a_hip_store_under_pressure_of_its_own_size_stays() {
-        let _alone = ALONE.blocking_lock();
-        if let Some(hip) = hip() {
-            check_full(DeviceKind::Hip, &|| hip.free_bytes_now().unwrap() as u64);
         }
     }
 

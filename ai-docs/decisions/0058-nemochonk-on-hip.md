@@ -1,6 +1,8 @@
 # ADR 0058: `nemochonk` (Mistral 5 Nano) on the HIP engine: dense parts on the device, routed experts behind a governed cache
 
 Status: **accepted; N0 done (routing is skewed, D2/D6 stay; see "N0 result"); interim stage I1 (matvec offload, HIP and Vulkan) built; Q4/S27-R027 warm profiles built opt-in and measured (see "Q4 warm profile and residency policy"); the expert store on by default since 2026-12-26 (see "On by default"); what is open is under "Open work"; N1-N7 not started** (user's decisions on the open questions, 2026-12-24: Q4 first and Q2 after; `strata.service` may be disabled
+
+**Update 2026-12-29 (queue item 2):** `nemochonk` is Vulkan-only on the server path (`--device vulkan` or `--device auto`, which tries Vulkan then the CPU engine). The HIP offload described below is retired; the HIP crate and its historical measurements here remain for the record until the final HIP/wgpu retirement (item 19). The server refuses `--device hip` on a `nemochonk` file.
 while this work runs; **no fixed VRAM cap, the Qwen4 governor with a 768 MiB reserve**; N0 first; see "Decisions on the open questions"). Original request (user, 2026-12-24: "I don't think we can go further on CPU. Lay out an ADR, based on the learnings from Qwen4, with a VRAM
 governor, hit-rate adjustment etc etc. All the bells and whistles of Qwen4 must be there."). Of N1-N7 nothing is built. The figures of the
 design sections (D1-D11, "Expected result") are **estimates** derived from tensor sizes and earlier measurements; the sections from "N0 result" to

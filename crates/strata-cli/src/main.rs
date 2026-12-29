@@ -117,7 +117,7 @@ enum Cmd {
         /// device.kind (spec S19-R068). Needs a build with the gpu feature for gpu and auto, the hip feature for hip and the vulkan feature for vulkan
         /// (the dense Ternary Bonsai family and `qwen4exp` on the native Vulkan engine, ADR 0047/0061; `qwen4exp` takes
         /// `--kv f32|f16|int8|q4_0|k8v4`, `device.expert_profile`/`expert_cache_mib`, the VRAM governor and `--mtp` there). `nemochonk` runs on
-        /// hip and vulkan; auto tries hip, then vulkan, at every load of the model (spec S27-R011).
+        /// vulkan (the HIP offload was retired in the Vulkan port); auto tries vulkan, then the CPU engine, at every load of the model (spec S27-R011).
         #[arg(long, value_name = "cpu|gpu|hip|vulkan|auto")]
         device: Option<String>,
         /// Override a config setting for this run, e.g. `--set server.port=9000` (repeatable; not saved, and the

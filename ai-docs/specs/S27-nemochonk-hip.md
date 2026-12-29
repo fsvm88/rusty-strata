@@ -92,14 +92,16 @@ Bonsai-only scope, on the same request.
   - A panic inside an expert call leaves the store unused, as before, until R025 drops it: that empties and frees it like any other.
   - `MatvecOffload::stats` reads relaxed counters and never waits for a running call. `/metrics` has them as
     `strata:offload_*` (S23-R017), read at the scrape, from zero again after a reload.
-- **S27-R011 `auto`** (user, 2026-12-24) puts `nemochonk` on the first backend that loads it, else on the CPU. An explicit
-  `--device hip|vulkan` keeps refusing (R009).
-  - *Order.* HIP, then Vulkan (the user's decision, 2026-12-25; Vulkan was first before). The reason: with 6,000 MiB of experts on the card
-    prompts are equal on the real file, and HIP in its fast state decodes faster than Vulkan (4% in short context, 7% after 2,624 tokens)
-    and loads in 0.9-1.0 s against 2.3-2.9. In its slow state (a video decoding on the card) it is 3% slower in short context and 3%
-    faster after 2,624 tokens. Without a store (`device.expert_cache_mib = 0`) prompts are equal and HIP decodes 1% and 4% faster, its
-    state not known. Figures: ADR 0058, "HIP against Vulkan today"; the older ones that had put Vulkan first:
-    `research/nemochonk-freshbench-2026-12-24.md`. The other models keep the order of S19-R117. wgpu has no path for this model and is not tried.
+- **S27-R011 `auto`** (user, 2026-12-24; amended 2026-12-29 by queue item 2, Vulkan-only port) puts `nemochonk` on Vulkan
+  when it loads it, else on the CPU. An explicit `--device vulkan` keeps refusing with its reason (R009); `--device hip` on a
+  `nemochonk` file is refused as retired. The old order (HIP, then Vulkan; the user's decision, 2026-12-25) was chosen when
+  with 6,000 MiB of experts prompts were equal on the real file and HIP in its fast state decoded faster (4% short context,
+  7% after 2,624 tokens) and loaded faster (0.9-1.0 s against 2.3-2.9 s); in its slow state (a video decoding on the card) it
+  was 3% slower in short context and 3% faster after 2,624 tokens. Without a store (`device.expert_cache_mib = 0`) prompts
+  were equal and HIP decoded 1% and 4% faster, its state not known. Figures: ADR 0058, "HIP against Vulkan today"; the older
+  ones that had put Vulkan first: `research/nemochonk-freshbench-2026-12-24.md`. The HIP offload was retired after Vulkan
+  reached reply and freshbench parity; the other models keep the order of S19-R117 until item 19. wgpu has no path for this
+  model and is not tried.
   - *When.* At each load of the model, from the first backend on, after one run of `lifecycle.before_load`. A model that is unloaded
     and loaded again can so end on another backend.
   - *Ruled out before the load.* A backend that is not in the build, and an option that the offload does not have

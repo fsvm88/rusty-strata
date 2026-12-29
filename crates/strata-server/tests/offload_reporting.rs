@@ -149,7 +149,7 @@ fn assert_old_keys(h: &Value, loaded: bool) {
 #[tokio::test(flavor = "multi_thread")]
 async fn health_names_the_device_and_the_offload_while_the_model_is_loaded() {
     let path = fixture("health");
-    for device in ["hip", "vulkan"] {
+    for device in ["vulkan"] {
         let (e, _) = engine(&path, device);
         let a = router(e.clone(), ServerConfig::default());
         let h = health(&a).await;
@@ -180,7 +180,7 @@ async fn health_names_the_device_and_the_offload_while_the_model_is_loaded() {
 #[tokio::test(flavor = "multi_thread")]
 async fn metrics_carry_the_offload_and_its_counters() {
     let path = fixture("metrics");
-    let (e, _) = engine(&path, "hip");
+    let (e, _) = engine(&path, "vulkan");
     let a = router(e.clone(), ServerConfig::default());
     assert!(!prom(&a).await.contains("offload"), "before the load");
     let (st, b) = chat(&a).await;
@@ -190,7 +190,7 @@ async fn metrics_carry_the_offload_and_its_counters() {
         .lines()
         .filter(|l| l.starts_with("strata:model_info{"))
         .collect();
-    let want = r#"strata:model_info{model_name="m",arch="nemochonk",device="hip",quant="f32",mode="matvec"} 1"#;
+    let want = r#"strata:model_info{model_name="m",arch="nemochonk",device="vulkan",quant="f32",mode="matvec"} 1"#;
     assert_eq!(info, [want]);
     for (name, kind, v) in [
         ("failed_calls_total", "counter", 2.0),
@@ -226,7 +226,7 @@ async fn metrics_carry_the_offload_and_its_counters() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unloading_drops_the_offload() {
     let path = fixture("unload");
-    let (e, latest) = engine(&path, "hip");
+    let (e, latest) = engine(&path, "vulkan");
     let a = router(e.clone(), ServerConfig::default());
     for _ in 0..2 {
         assert_eq!(chat(&a).await.0, StatusCode::OK);
@@ -250,8 +250,8 @@ async fn a_device_that_cannot_load_refuses_the_request() {
     let e = CpuEngine::open_lazy(&path, "m", 1024)
         .unwrap()
         .with_offload(Offload {
-            device: "hip",
-            factory: Arc::new(|_: &'static GgufSet| Err("HIP: no room on the card".into())),
+            device: "vulkan",
+            factory: Arc::new(|_: &'static GgufSet| Err("Vulkan: no room on the card".into())),
             guard: None,
         });
     let e = Arc::new(e);
