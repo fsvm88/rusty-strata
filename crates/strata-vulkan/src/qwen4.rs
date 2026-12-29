@@ -5492,7 +5492,7 @@ impl<'a> Qwen4Vk<'a> {
                 let mut push = Vec::new();
                 push.extend_from_slice(&(nv as u32).to_le_bytes());
                 push.extend_from_slice(&1u32.to_le_bytes());
-                run(
+                run_nb(
                     &self.vk,
                     rec,
                     &self.pipes.delta_gates,
@@ -5642,7 +5642,7 @@ impl<'a> Qwen4Vk<'a> {
                 for w in [hd as u32, nh as u32, eps.to_bits()] {
                     push.extend_from_slice(&w.to_le_bytes());
                 }
-                run(
+                run_nb(
                     &self.vk,
                     rec,
                     &self.pipes.rmsnorm,
@@ -5675,7 +5675,8 @@ impl<'a> Qwen4Vk<'a> {
                 for w in [nh as u32, hd as u32, n_rot as u32, 0u32, 0u32, 1u32] {
                     push.extend_from_slice(&w.to_le_bytes());
                 }
-                run(
+                let quant = matches!(self.kv, KvKind::Int8 | KvKind::Q4 | KvKind::K8V4);
+                run_nb(
                     &self.vk,
                     rec,
                     &self.pipes.rope,
@@ -5687,7 +5688,6 @@ impl<'a> Qwen4Vk<'a> {
                     &push,
                     [qhd.div_ceil(64).max(1), 1, 1],
                 )?;
-                let quant = matches!(self.kv, KvKind::Int8 | KvKind::Q4 | KvKind::K8V4);
                 if quant {
                     let mut push = Vec::new();
                     for w in [
@@ -5732,7 +5732,7 @@ impl<'a> Qwen4Vk<'a> {
                     let vsb = vs
                         .as_ref()
                         .ok_or_else(|| VkError::new("missing KV value scales".into()))?;
-                    run(
+                    run_nb(
                         &self.vk,
                         rec,
                         k_store,
@@ -5758,7 +5758,7 @@ impl<'a> Qwen4Vk<'a> {
                     } else {
                         &self.pipes.rope
                     };
-                    run(
+                    run_nb(
                         &self.vk,
                         rec,
                         rope_k,
@@ -6064,6 +6064,33 @@ impl<'a> Qwen4Vk<'a> {
     fn mv(&self, rec: &mut Recorder, m: &Mat, x: &Buffer, y: Bind<'_>) -> Result<(), VkError> {
         let m = m.as_ref();
         self.mv_ref(rec, &m, x, y)
+    }
+
+    /// An f32 matvec recorded without a trailing barrier (no rounding); falls back to the barriered path otherwise.
+    fn mv_f32_nb(
+        &self,
+        rec: &mut Recorder,
+        m: &Mat,
+        x: &Buffer,
+        y: Bind<'_>,
+    ) -> Result<(), VkError> {
+        let mr = m.as_ref();
+        if mr.kind != WKind::F32 || mr.round.is_some() {
+            return self.mv_ref(rec, &mr, x, y);
+        }
+        let mut push = Vec::new();
+        push.extend_from_slice(&(mr.rows as u32).to_le_bytes());
+        push.extend_from_slice(&(mr.cols as u32).to_le_bytes());
+        push.extend_from_slice(&1u32.to_le_bytes());
+        let w = Bind::range(mr.buffer, mr.offset, mr.len);
+        run_nb(
+            &self.vk,
+            rec,
+            &self.pipes.matvec,
+            &[w, Bind::all(x), y],
+            &push,
+            [mr.rows as u32, 1, 1],
+        )
     }
 
     /// Quantises `x` for matvecs of `kind`/`cols` into `q`/`d`, returning the format (`None` for an f32 weight).
@@ -8702,6 +8729,14 @@ impl<'a> Qwen4Vk<'a> {
             self.mv_ref(rec, &gate_r, &self.sc.cur, Bind::all(&self.sc.ff_gate))?;
             self.mv_ref(rec, &up_r, &self.sc.cur, Bind::all(&self.sc.ff_up))?;
         }
+        // The shared-expert gate projection reads `cur` and only feeds `moe_combine`; it rides with gate/up here.
+        let shared_z_early = self.mv_f32_nb(
+            rec,
+            &m.sh_gate_inp,
+            &self.sc.cur,
+            Bind::all(&self.sc.shared_z),
+        );
+        shared_z_early?;
         self.vk.barrier(rec);
         let push = (hp.n_ff_shexp as u32).to_le_bytes().to_vec();
         let sh_down_r = m.sh_down.as_ref();
@@ -8753,12 +8788,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.sc.shared_out),
             )?;
         }
-        self.mv(
-            rec,
-            &m.sh_gate_inp,
-            &self.sc.cur,
-            Bind::all(&self.sc.shared_z),
-        )
+        Ok(())
     }
 
     /// Combines the routed `down_out` slots and the shared expert into `ffn` (`moe_combine`).
