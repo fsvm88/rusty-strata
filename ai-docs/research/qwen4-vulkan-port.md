@@ -201,6 +201,27 @@ below was written before the port; the current state is in this block and in `vu
     same 215,528 hits / 490,432 misses / 1.11 TB read, 634,850 QSA selections, KV 2,960 MiB, device 12,920,795,968
     bytes under the 13.5 GB cap and finite logits; final-logits parity rel 7.737e-2, top-1 equal to CPU (231), CPU batch 151.3 s; full `scripts/ci.sh`:
     **534 s: 2,800 default + 1,051 device tests, 760/780 requirements**.
+  - **Prompt speed pass, 2026-12-29 (commits `cc868f3d`..`48103abe`):** vectorised `qsa_score_rows_fast`, 4096-row
+    chunks under the VRAM cap (dense-attention scratch caps, PLE buffer alias), vec4 sparse GQA cell attention and the
+    tiled f32 QSA projection, warp-shuffle Q8_0 activation quantisation, wider cooperative tiles (128-pair K-quant
+    groups, 128-token Q8_0 GEMM; fixed a missed 128-entry group offset caught by extending the `kquant_slots` test to
+    200 pairs), cooperative f16 GEMMs for BF16-rounded (PLE/indexer) and F32 router projections, eight Q8_0 blocks per
+    quantisation workgroup, staging all 128 activation pairs per K step in `kquant_matvec_coop` (barriers 16 -> 2 per
+    K step), and pre-converting Q8_0 chunk activations once to f16 (`quant_f16.comp`) for `gemm_q8_0_coop`. Real
+    UD-Q5_K_XL, 6 GiB profile, f32 KV, 8,192-token prefill: **5.86-5.92 s (1,390 tok/s)** after warp-shuffle quant ->
+    **5.15 s (1,590)** after wider tiles -> **5.08 s (1,613)** after the BF16/projection GEMM -> **4.98-4.99 s (1,641)**
+    after the 8-block quant workgroup -> **4.86-4.90 s (1,678)** after the router GEMM -> **4.71-4.73 s (1,735)** after
+    the K-quant barrier cut -> **4.52-4.54 s = 1,805-1,814 tok/s** after the f16 activation pre-conversion (three runs;
+    HIP's late server measurement on an 8k prompt was about 1,740-1,768 tok/s, the reference 1,700-2,049). 2,060-token
+    prefill 1.53 s = 1,347 tok/s (from 1.73 s / 1,190 after the earlier passes). This is to the prefill-parity target;
+    the full 64k run has not been repeated after these kernels. Peak device bytes at ctx 8,192: 13,327,184,704 (13.33 GB,
+    under the 13.5 GB cap; the f16 activation scratch adds ~67 MB). Real 64-token warm prefill 295 ms (217 tok/s), parity
+    unchanged rel 1.311e-1 top-1 10248; 5-token decode parity unchanged (rel 2.425e-2..7.677e-2, top-1 5/5); 8k expert
+    counts moved slightly (3,936/9,209 -> 3,932/9,240) from the f16 router approximation. Tried and reverted: feeding
+    the K-quant cooperative kernel a pre-converted f16 activation buffer (scalar f16 gather and 2x activation bytes
+    outweighed the saved decode: 8k 4.52 -> 4.67 s, profile `kquant_matvec_coop` 899 -> 1,114 ms; the Q8_0 activation
+    pre-conversion above is kept). The synthetic fixtures keep the exact kernels; full `scripts/ci.sh` has not been rerun
+    since `c8254c98` (534 s, 2,800 default + 1,051 device tests, 760/780 requirements) and is due before close.
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
