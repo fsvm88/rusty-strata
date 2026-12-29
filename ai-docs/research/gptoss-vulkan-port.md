@@ -76,8 +76,10 @@ GGUF blocks: one E8M0 scale byte + 16 nibble bytes per 32 values).
     that run. HIP's fast-mode gpt-oss-20b reference is ~77-124 tok/s depending on context (ADR 0031/0032), so the
     Vulkan decode speed gap is open (one-workgroup-per-head/token attention, per-expert group launches and host
     item-table setup are the visible levers; unprofiled).
-- Synthetic evidence above and the full CI green figures remain valid after adding `rope_pair_cos_sin` support for
-  the real file's RoPE scaling; focused gptoss lib 7 / server 6 tests and clippy re-run after that change.
+- Synthetic evidence above remains valid after adding `rope_pair_cos_sin` support for the real file's RoPE scaling;
+  focused gptoss lib 7 / server 6 tests and clippy re-run after that change. Full `scripts/ci.sh` green after the
+  real-file follow-up commit (`c424606a`): **548 s, 2,868 default tests passed (196 skipped), 1,072 device tests
+  passed (8 skipped), 760/780 requirements**.
 
 ## Open
 
