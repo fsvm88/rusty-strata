@@ -1110,8 +1110,22 @@ pub struct Qwen4Vk<'a> {
     residual_host: HostBuffer,
     /// Host-visible source for the QSA key rope table copied into `sc.qsa_cs_key` inside the layer recorder.
     qsa_key_host: RefCell<HostBuffer>,
+    /// Reusable recorded command buffers for the no-miss indexed decode expert path, one per layer: the dispatches
+    /// and their push constants are fixed once the layer's expert kinds are known; only the host-written slot tables
+    /// change between uses.
+    expert_templates: Vec<Option<Recorder>>,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
     vk: Vulkan,
+}
+
+impl Drop for Qwen4Vk<'_> {
+    fn drop(&mut self) {
+        for rec in &mut self.expert_templates {
+            if let Some(r) = rec.take() {
+                self.vk.free_recorder(r);
+            }
+        }
+    }
 }
 
 fn f32s(v: &[f32]) -> Vec<u8> {
@@ -2211,6 +2225,7 @@ impl<'a> Qwen4Vk<'a> {
             }
         }
         let n_layer = hp.n_layer;
+        let expert_templates = (0..n_layer).map(|_| None).collect();
         let pin_limit_init = cache.capacity * 19 / 20;
         let tab_entries = (chunk * hp.n_expert_used + 63 * hp.n_expert).max(64);
         let mut slot_tabs = Vec::with_capacity(12);
@@ -2256,6 +2271,7 @@ impl<'a> Qwen4Vk<'a> {
             logits_host,
             residual_host,
             qsa_key_host,
+            expert_templates,
             vk,
         };
         if let Some(prof) = profile {
@@ -3573,7 +3589,8 @@ impl<'a> Qwen4Vk<'a> {
                         }
                     }
                 }
-                let mut rec_e: Recorder;
+                let mut rec_e: Option<Recorder> = None;
+                let mut cached_rec_e = false;
                 if miss_count > 0 && resident_count > 0 {
                     // Overlap the host staging of this layer's missing experts with the device computing the shared expert
                     // and the already-resident routed experts: the staging and its copy run while that submission executes.
@@ -3603,18 +3620,18 @@ impl<'a> Qwen4Vk<'a> {
                     }
                     self.vk.finish(&rec1)?;
                     let pending1 = self.vk.start(&rec1)?;
-                    rec_e = self.vk.record()?;
-                    if let Err(e) = self.ensure_experts_into(&mut rec_e, il, &device_ids, true) {
+                    let mut re = self.vk.record()?;
+                    if let Err(e) = self.ensure_experts_into(&mut re, il, &device_ids, true) {
                         let _ = self.vk.wait(pending1);
                         self.vk.free_recorder(rec1);
-                        self.vk.free_recorder(rec_e);
+                        self.vk.free_recorder(re);
                         return Err(e);
                     }
                     self.vk.wait(pending1)?;
                     self.vk.free_recorder(rec1);
                     if let Some(kinds) = indexed_kinds {
                         self.moe_routed_indexed(
-                            &mut rec_e,
+                            &mut re,
                             il,
                             &hp,
                             &ids,
@@ -3625,40 +3642,104 @@ impl<'a> Qwen4Vk<'a> {
                             false,
                         )?;
                     } else {
-                        self.moe_routed(&mut rec_e, il, &hp, &ids, &cpu_slots, Some(&miss_mask))?;
+                        self.moe_routed(&mut re, il, &hp, &ids, &cpu_slots, Some(&miss_mask))?;
                     }
-                    self.moe_combine(&mut rec_e, il, &hp)?;
+                    self.moe_combine(&mut re, il, &hp)?;
+                    rec_e = Some(re);
+                } else if il + 1 < hp.n_layer
+                    && !pool_here
+                    && cpu_slots.is_empty()
+                    && miss_count == 0
+                    && resident_count == hp.n_expert_used
+                    && self.cpu.hp.n_embd >= 1024
+                    && let Some(kinds) = indexed_kinds
+                {
+                    self.ensure_experts_inner(il, &device_ids, &device_ids, true, None, 0)?;
+                    self.write_indexed_slot_tables(il, &hp, &ids, &cpu_slots, None, 0)?;
+                    if self.expert_templates[il].is_none() {
+                        let mut t = self.vk.record()?;
+                        let built = self
+                            .record_routed_indexed(
+                                &mut t,
+                                il,
+                                &hp,
+                                hp.n_expert_used as u32,
+                                kinds,
+                                0,
+                                true,
+                            )
+                            .and_then(|()| self.moe_combine(&mut t, il, &hp))
+                            .and_then(|()| self.vk.finish(&t));
+                        if let Err(e) = built {
+                            self.vk.free_recorder(t);
+                            return Err(e);
+                        }
+                        self.expert_templates[il] = Some(t);
+                    }
+                    cached_rec_e = true;
                 } else {
-                    rec_e = self.vk.record()?;
-                    self.ensure_experts_into(&mut rec_e, il, &device_ids, true)?;
-                    if let Some(kinds) = indexed_kinds {
-                        self.moe_routed_indexed(
-                            &mut rec_e, il, &hp, &ids, &cpu_slots, None, 0, kinds, true,
-                        )?;
-                        self.moe_combine(&mut rec_e, il, &hp)?;
-                    } else {
-                        self.moe_experts(&mut rec_e, il, &hp, &ids, &cpu_slots)?;
+                    let mut re = self.vk.record()?;
+                    if let Err(e) = self.ensure_experts_into(&mut re, il, &device_ids, true) {
+                        self.vk.free_recorder(re);
+                        return Err(e);
                     }
+                    let res = if let Some(kinds) = indexed_kinds {
+                        self.moe_routed_indexed(
+                            &mut re, il, &hp, &ids, &cpu_slots, None, 0, kinds, true,
+                        )
+                        .and_then(|()| self.moe_combine(&mut re, il, &hp))
+                    } else {
+                        self.moe_experts(&mut re, il, &hp, &ids, &cpu_slots)
+                    };
+                    if let Err(e) = res {
+                        self.vk.free_recorder(re);
+                        return Err(e);
+                    }
+                    rec_e = Some(re);
                 }
                 if il + 1 < hp.n_layer {
-                    self.vk.finish(&rec_e)?;
+                    if !cached_rec_e {
+                        let r = rec_e
+                            .as_ref()
+                            .ok_or_else(|| VkError::new("expert recorder missing".into()))?;
+                        if let Err(err) = self.vk.finish(r) {
+                            let _ = self.vk.settle();
+                            if let Some(r) = rec_e.take() {
+                                self.vk.free_recorder(r);
+                            }
+                            return Err(err);
+                        }
+                    }
                     let rec_p = match pre_prefix.take().and_then(|mut h| h.take()) {
                         Some(r) => r,
                         None => match self.record_prefix(il + 1, &hp, pos, ple_emb.as_deref()) {
                             Ok(r) => r,
                             Err(err) => {
                                 let _ = self.vk.settle();
-                                self.vk.free_recorder(rec_e);
+                                if let Some(r) = rec_e.take() {
+                                    self.vk.free_recorder(r);
+                                }
                                 return Err(err);
                             }
                         },
                     };
-                    let pending_p = self.vk.start_pair(&rec_e, &rec_p);
+                    let rec_e_ref = if cached_rec_e {
+                        self.expert_templates[il]
+                            .as_ref()
+                            .ok_or_else(|| VkError::new("cached expert recorder missing".into()))?
+                    } else {
+                        rec_e
+                            .as_ref()
+                            .ok_or_else(|| VkError::new("expert recorder missing".into()))?
+                    };
+                    let pending_p = self.vk.start_pair(rec_e_ref, &rec_p);
                     let pending_p = match pending_p {
                         Ok(p) => p,
                         Err(err) => {
                             let _ = self.vk.settle();
-                            self.vk.free_recorder(rec_e);
+                            if let Some(r) = rec_e.take() {
+                                self.vk.free_recorder(r);
+                            }
                             self.vk.free_recorder(rec_p);
                             return Err(err);
                         }
@@ -3671,7 +3752,9 @@ impl<'a> Qwen4Vk<'a> {
                             Ok(r) => Some(HeldRecorder::new(&self.vk, r)),
                             Err(err) => {
                                 let _ = self.vk.wait(pending_p);
-                                self.vk.free_recorder(rec_e);
+                                if let Some(r) = rec_e.take() {
+                                    self.vk.free_recorder(r);
+                                }
                                 self.vk.free_recorder(rec_p);
                                 return Err(err);
                             }
@@ -3680,14 +3763,16 @@ impl<'a> Qwen4Vk<'a> {
                         None
                     };
                     let waited_p = self.vk.wait(pending_p);
-                    self.vk.free_recorder(rec_e);
+                    if let Some(r) = rec_e.take() {
+                        self.vk.free_recorder(r);
+                    }
                     self.vk.free_recorder(rec_p);
                     waited_p?;
                     route_raw = self.sc.route_ids.read(0, hp.n_expert_used * 4)?;
                     pre_prefix = next_pre;
                 } else {
                     drop(pre_prefix.take());
-                    last = Some(rec_e);
+                    last = rec_e;
                 }
             }
             rec = last.ok_or_else(|| VkError::new("no layers to run".into()))?;
@@ -9047,19 +9132,18 @@ impl<'a> Qwen4Vk<'a> {
         clippy::too_many_arguments,
         reason = "layer, shape, ids, masks, phase and kinds are all in scope"
     )]
-    fn moe_routed_indexed(
+    /// Writes the gate/up/down slot tables for the active routed experts of layer `il` into `slot_tabs` phase
+    /// `phase`, returning the active slot count.
+    fn write_indexed_slot_tables(
         &self,
-        rec: &mut Recorder,
         il: usize,
         hp: &Hp4,
         ids: &[usize],
         cpu_slots: &[usize],
         mask: Option<&[bool]>,
         phase: usize,
-        (gk, dk): (u32, u32),
-        with_shared: bool,
-    ) -> Result<(), VkError> {
-        let (e, ff) = (hp.n_embd, hp.n_ff_exp);
+    ) -> Result<u32, VkError> {
+        let ff = hp.n_ff_exp;
         let base = il * hp.n_expert;
         let mut active: Vec<(usize, usize)> = Vec::new();
         {
@@ -9075,10 +9159,7 @@ impl<'a> Qwen4Vk<'a> {
             }
         }
         if active.is_empty() {
-            if with_shared {
-                self.moe_shared(rec, il, hp)?;
-            }
-            return Ok(());
+            return Ok(0);
         }
         let (mut gate_tab, mut up_tab, mut down_tab) = (
             Vec::with_capacity(active.len()),
@@ -9102,12 +9183,55 @@ impl<'a> Qwen4Vk<'a> {
         self.write_slot_table(phase * 3, &gate_tab)?;
         self.write_slot_table(phase * 3 + 1, &up_tab)?;
         self.write_slot_table(phase * 3 + 2, &down_tab)?;
+        Ok(active.len() as u32)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "recorder, layer shape, ids, masks, slot phase, expert kinds and shared flag are in scope"
+    )]
+    fn moe_routed_indexed(
+        &self,
+        rec: &mut Recorder,
+        il: usize,
+        hp: &Hp4,
+        ids: &[usize],
+        cpu_slots: &[usize],
+        mask: Option<&[bool]>,
+        phase: usize,
+        kinds: (u32, u32),
+        with_shared: bool,
+    ) -> Result<(), VkError> {
+        let n_active = self.write_indexed_slot_tables(il, hp, ids, cpu_slots, mask, phase)?;
+        if n_active == 0 {
+            if with_shared {
+                self.moe_shared(rec, il, hp)?;
+            }
+            return Ok(());
+        }
+        self.record_routed_indexed(rec, il, hp, n_active, kinds, phase, with_shared)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "recorder, layer shape, active slot count, slot phase, expert kinds and shared flag are in scope"
+    )]
+    fn record_routed_indexed(
+        &self,
+        rec: &mut Recorder,
+        il: usize,
+        hp: &Hp4,
+        n_active: u32,
+        (gk, dk): (u32, u32),
+        phase: usize,
+        with_shared: bool,
+    ) -> Result<(), VkError> {
+        let (e, ff) = (hp.n_embd, hp.n_ff_exp);
         let pipe = self
             .pipes
             .kquant_slots
             .as_ref()
             .ok_or_else(|| VkError::new("slot-indexed k-quant pipeline is not built".into()))?;
-        let n_active = active.len() as u32;
         if self.cpu.hp.n_embd < 1024 {
             self.quantize_act(
                 rec,
