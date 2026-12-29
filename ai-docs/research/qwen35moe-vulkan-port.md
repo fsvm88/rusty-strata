@@ -58,7 +58,8 @@ the greedy token still equal. `cargo test -p strata-vulkan --lib` **52 passed**;
 all-targets clean. Cooperative-matrix prompt GEMMs and a device-resident layer-to-layer chunk chain are not built
 (yet); layers still round-trip the residual chunk through the host, all experts are resident, and
 slots/server wiring/real files remain open. Full `scripts/ci.sh` after V3a was green (538 s, 2,829 default tests passed,
-194 skipped, 1,034 device tests passed, 8 skipped, 760/780 requirements); after V3b pending. Real `qwen35moe` files are gone from
+194 skipped, 1,034 device tests passed, 8 skipped, 760/780 requirements) and after V3b (541 s, 2,831 default tests passed,
+194 skipped, 1,034 device tests passed, 8 skipped, 760/780 requirements). Real `qwen35moe` files are gone from
 this machine (see the queue's model note), so the gate is synthetic fixtures against the CPU engine
 (`strata_engine::model::Qwen35Moe`) plus the existing fixture builders in `strata_testkit::device::qwen35`; a real-file
 speed/reply run is open until a file is supplied.
