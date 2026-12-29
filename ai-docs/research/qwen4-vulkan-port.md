@@ -329,6 +329,23 @@ below was written before the port; the current state is in this block and in `vu
     (308.6/11.4 and 306.8/13.2). Pair submission alone measured 14.0 ms (71.4-71.7 tok/s) at 9,216 MiB before the
     fused kernel. Full `scripts/ci.sh` green after this change: **523 s: 2,815 default tests passed (194 skipped),
     1,051 device tests passed (8 skipped), 760/780 requirements**.
+  - **Decode wait, Q6_K, expert-template and HC barrier pass, 2026-12-29:** `Vulkan::wait` now spins on the fence
+    status for up to 2 ms before blocking on `wait_for_fences`, so the ~200 us per-layer decode waits return without the
+    blocking-wait wake-up latency (prompt waits still sleep after 2 ms). `q6_k_item` in `kquant_items.glsl` branches
+    once on the Q6_K block's 4-byte alignment (0 or 2 mod 4) instead of per load inside the four-word loop, and the
+    no-miss indexed decode path reuses a per-layer recorded expert command buffer (`expert_templates`, freed on drop):
+    only the host-written slot tables change between tokens. `matvec_q8_0_up_gate` reduces each row with 8-lane
+    subgroup shuffles instead of shared `red`/barrier (bit-exact), and `hc_combine_norm_q8` has every warp repeat the
+    32-value norm sum and broadcast lane 0's scale with a shuffle, removing the second workgroup barrier and shared
+    scale (bit-exact tests `qwen4_decode_fusions.rs` and `qwen4_moe_rust.rs` pass). 5-token parity is bit-identical
+    (top-1 5/5, rel 2.213e-2, 8.357e-2, 4.450e-2, 4.653e-2, 4.921e-2). Steady 300-token decode (ctx 512, f32 KV,
+    `q5xl-profile.bin`, 3x): **12.85 ms/token (77.8 tok/s, runs 12.8-12.9 ms) at 9,216 MiB** (from 13.6 / 73.3) and
+    **13.1 ms/token (76.1 tok/s) at 8,192 MiB** (from 13.8 / 72.6), hits/misses unchanged (308.6/11.4 and 306.8/13.2).
+    Tried and reverted: 32-thread `moe_combine` grid (neutral), 8-way unrolled `moe_combine` (neutral/slower and 19
+    changed hits from contraction), batch fence resets (neutral), warp-shuffle `matvec_q8_0_coalesced` reduction
+    (neutral), rank-scan top-k in `route_fast` (much slower 13.5 ms), `delta_head_gate_q8` one-barrier shuffle
+    reduction (neutral), and a 2048-column slot-kernel specialization (neutral). Full `scripts/ci.sh` pending after
+    this pass.
   - **Full 65,536-token real prefill after batched prompt attention and QSA rows** (same file, 6 GiB cache, f32 KV,
     context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`; includes chunk 512, chunk activation reuse, Q8_0 f32 GEMM,
     device routing/slot-indexed experts and the batched attention/QSA rows; split-KV decode attention does not run in
@@ -382,8 +399,10 @@ below was written before the port; the current state is in this block and in `vu
   2026-12-29 decode pass, and after the 2026-12-29 decode overlap pass (14.4-14.5 ms at 9,216) and producer
   fusions to **70.3-70.8 tok/s at 9,216 MiB** and **69.3-69.5 tok/s at 8,192 MiB** (14.1-14.2 / 14.4 ms), above
   HIP's ~69.5 server figure but still behind the 81.9-86 tok/s parity harness (~11.6-12.2 ms); after the 2026-12-29
-  pair-submission and fused HC SiLU+up+gate pass it is **73.3 tok/s at 9,216 MiB (13.6 ms)** and **72.6 tok/s at
-  8,192 MiB (13.8 ms)**. The HIP diff above lists the
+  pair-submission and fused HC SiLU+up+gate pass (73.3 / 72.6 tok/s), and after the 2026-12-29 wait/Q6/template/HC
+  barrier pass **77.8 tok/s at 9,216 MiB (12.85 ms)** and **76.1 tok/s at 8,192 MiB (13.1 ms)** — still ~0.6-1.2 ms
+  behind the 81.9-86 tok/s harness, with the per-layer Vulkan queue submit (~0.55 ms/token) and dispatch gaps the
+  remaining differences measured in the host/stage profiles. The HIP diff above lists the
   open mechanisms: per-layer id readback and HIP-style next-layer staging prefetch (the current chunk overlap hides the
   staging of a mixed-resident layer behind its phase-0 compute; a side queue or next-layer prefetch is still absent),
   Q8_1 mmvq/Q6_K wave/row16, fused HC/shared epilogues and pair/triple launches, and the unoverlapped CPU pool (slower
