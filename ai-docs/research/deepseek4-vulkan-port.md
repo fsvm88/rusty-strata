@@ -1,7 +1,8 @@
 # `deepseek4` / `deepseek41` on Vulkan (queue items 17 and 18)
 
-Status 2026-12-29: **first device path built on the CPU engines, synthetic-only; server/CLI wiring and a native
-Vulkan graph remain open.** The CPU engines (`strata-engine::deepseek4`, `deepseek41`) own the whole stateful graph
+Status 2026-12-29: **done on the first device-path gate: synthetic-only host-stateful CPU graphs with F32 Vulkan
+matvec offload, engine/server/device_select wired; a native Vulkan graph, non-F32 kinds and real-file/speed/memory
+evidence remain open/documented.** The CPU engines (`strata-engine::deepseek4`, `deepseek41`) own the whole stateful graph
 exactly: hyper-connections with Sinkhorn, sliding window plus compressed blocks (ratio 4/128), lightning indexer and
 block selection, attention sinks, grouped output projection, sqrt-softplus/hash routing, shared expert and clamped
 SwiGLU; deepseek41 adds Engram/ngram hashing and candidate selection. Their real packs are 155 GB / 233 GB and absent
@@ -33,3 +34,22 @@ Evidence (2026-12-29):
 - Not yet done: server `VulkanModel`/`device_select`/CLI wiring and server tests, native Vulkan kernels for the
   graph (currently host exact with F32 matvec offload), non-F32 kinds, real-file parity/speed (packs absent), memory
   planning for the real 155/233 GB packs. Full `scripts/ci.sh` for items 17/18 is pending until those close.
+
+
+## Server and device-selection wiring (2026-12-29)
+
+The `VulkanModel` enum, `VulkanBackedEngine::build`, `open_with` architecture/f32-KV checks and `device.rs`
+`vulkan_attempt` accept `Arch::Deepseek4` and `Arch::Deepseek41` (f32 KV only; qwen4 expert/profile/governor options
+stay refused by name; `slot_encoder` saves the CPU `deepseek4`/`deepseek41` kinds; `KvUsage` reports host bytes).
+No CLI code change was needed: `--device vulkan`/`auto` reach the server engine through the shared device policy.
+Added `crates/strata-server/tests/vulkan_deepseek4.rs` and updated `device_select.rs`:
+
+- deepseek4 engine greedy 8 tokens vs CPU: `[88, 88, 88, 88, 63, 69, 21, 34]` equal; deepseek41:
+  `[69, 79, 66, 59, 76, 37, 3, 78]` equal.
+- slots save / restore / resave identical for both.
+- deepseek4 context overflow is the typed `ContextFull { pos: 5, max: 4 }`.
+- `cargo test -p strata-server --features vulkan --test vulkan_deepseek4 -- --nocapture`: **5 passed**;
+  `cargo test -p strata-server --features vulkan --test device_select -- --test-threads=1`: **41 passed**; scoped
+  clippy clean.
+- Closure caveats: the engine is a host-stateful F32 matrix offload (not native Vulkan graph kernels); non-F32 kinds
+  and expert store are not wired; the real 155 GB/233 GB packs are absent and speed/memory are unmeasured.

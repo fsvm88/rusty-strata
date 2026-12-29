@@ -88,11 +88,14 @@ fn device_kind_has_four_spellings_cpu_is_the_default() {
 #[test]
 fn vulkan_refuses_other_architectures_by_name() {
     let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "deepseek4");
+    let p = header_only(d.path(), "llama");
     let hook: Vec<String> = Vec::new();
     let r = reason(choose(&request(DeviceKind::Vulkan, &p, &hook), Probe::Real));
     assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
-    assert!(r.to_string().contains("Vulkan"), "{r}");
+    assert!(
+        r.to_string().contains("llama") || r.to_string().contains("Vulkan"),
+        "{r}"
+    );
 }
 
 // Queue item 10: deepseek2 has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
@@ -890,18 +893,36 @@ fn deepseek32_has_no_device_path() {
     );
 }
 
-// covers S17h-R011
+// Queue items 17/18: deepseek4/deepseek41 have a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
 #[test]
-fn deepseek4_has_no_device_path() {
+fn vulkan_deepseek4_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "deepseek4");
     let hook: Vec<String> = Vec::new();
-    for kind in [DeviceKind::Auto, DeviceKind::Gpu] {
-        let r = reason(choose(&request(kind, &p, &hook), Probe::Real));
-        assert!(matches!(r, Refusal::Architecture(_)), "{kind:?}: {r:?}");
+    for name in ["deepseek4", "deepseek41"] {
+        let p = header_only(d.path(), name);
+        let r = reason(choose(
+            &request(DeviceKind::Vulkan, &p, &hook),
+            Probe::Absent,
+        ));
+        if cfg!(feature = "vulkan") {
+            assert_eq!(r, Refusal::NoAdapter, "{name}: {r:?}");
+        } else {
+            assert!(matches!(r, Refusal::NotBuiltVulkan), "{name}: {r:?}");
+        }
+        for kv in [KvFormat::F16, KvFormat::Int8, KvFormat::Q4, KvFormat::K8V4] {
+            let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+            spec.kv = kv;
+            let r = reason(choose(&spec, Probe::Absent));
+            assert!(matches!(r, Refusal::Option(_)), "{name} {kv:?}: {r:?}");
+            let text = r.to_string();
+            assert!(text.contains("--kv") && text.contains("f32"), "{text}");
+        }
+        let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+        spec.expert_cache_mib = Some(64);
+        let r = reason(choose(&spec, Probe::Absent));
         assert!(
-            r.to_string().contains("deepseek4 has no device path"),
-            "{r}"
+            matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
+            "{name}: {r:?}"
         );
     }
 }
@@ -1339,11 +1360,14 @@ fn the_hip_step_refuses_the_deepseek4_family_before_the_configured_program_runs(
         };
         let hip = choose(&request(DeviceKind::Hip, &p, &hook), Probe::Real);
         assert!(hip.as_ref().is_err_and(&named), "{name}: {:?}", hip.err());
-        // `auto` ends on the CPU engine, with the same reason first in its list
-        let (_, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
+        assert!(
+            !mark.exists(),
+            "{name}: before_load ran for a refused HIP file"
+        );
+        // `auto` still lists the HIP refusal first; Vulkan now has a deepseek4 family path and may run the hook
+        let (_, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Absent));
         assert_eq!(skipped[0].backend, "hip");
         assert!(named(&skipped[0].reason), "{name}: {:?}", skipped[0]);
-        assert!(!mark.exists(), "{name}: before_load ran for a refused file");
     }
 }
 

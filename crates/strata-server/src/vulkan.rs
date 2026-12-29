@@ -22,8 +22,8 @@ use strata_gguf::GgufSet;
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
 use strata_vulkan::{
-    BailingVk, Deepseek2Vk, Gemma4Vk, GptOssVk, GraniteVk, Lfm2Vk, MixtralVk, NemotronVk, Qwen2Vk,
-    Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai, VkError,
+    BailingVk, Deepseek2Vk, Deepseek4Vk, Deepseek41Vk, Gemma4Vk, GptOssVk, GraniteVk, Lfm2Vk,
+    MixtralVk, NemotronVk, Qwen2Vk, Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai, VkError,
 };
 
 use crate::device::Refusal;
@@ -84,6 +84,8 @@ enum VulkanModel {
     Mixtral(Box<MixtralVk<'static>>),
     GptOss(Box<GptOssVk<'static>>),
     Deepseek2(Box<Deepseek2Vk<'static>>),
+    Deepseek4(Box<Deepseek4Vk<'static>>),
+    Deepseek41(Box<Deepseek41Vk<'static>>),
     Gemma4(Box<Gemma4Vk<'static>>),
     Nemotron(Box<NemotronVk<'static>>),
     Lfm2(Box<Lfm2Vk<'static>>),
@@ -102,6 +104,8 @@ impl VulkanModel {
             Self::Mixtral(e) => e.step(token),
             Self::GptOss(e) => e.step(token),
             Self::Deepseek2(e) => e.step(token),
+            Self::Deepseek4(e) => e.step(token),
+            Self::Deepseek41(e) => e.step(token),
             Self::Gemma4(e) => e.step(token),
             Self::Nemotron(e) => e.step(token),
             Self::Lfm2(e) => e.step(token),
@@ -140,6 +144,14 @@ impl VulkanModel {
                 e.prefill(tokens)?;
                 Ok(())
             }
+            Self::Deepseek4(e) => {
+                e.prefill(tokens)?;
+                Ok(())
+            }
+            Self::Deepseek41(e) => {
+                e.prefill(tokens)?;
+                Ok(())
+            }
             Self::Gemma4(e) => {
                 e.prefill(tokens)?;
                 Ok(())
@@ -172,6 +184,8 @@ impl VulkanModel {
             | Self::Mixtral(_)
             | Self::GptOss(_)
             | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
@@ -191,6 +205,8 @@ impl VulkanModel {
             | Self::Mixtral(_)
             | Self::GptOss(_)
             | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
@@ -252,6 +268,20 @@ impl VulkanModel {
                 }
                 Ok(rows)
             }
+            Self::Deepseek4(e) => {
+                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
+                for &t in tokens {
+                    rows.extend(e.step(t)?);
+                }
+                Ok(rows)
+            }
+            Self::Deepseek41(e) => {
+                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
+                for &t in tokens {
+                    rows.extend(e.step(t)?);
+                }
+                Ok(rows)
+            }
             Self::Gemma4(e) => {
                 let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
                 for &t in tokens {
@@ -299,6 +329,8 @@ impl VulkanModel {
             Self::Mixtral(e) => e.chunk_rows(),
             Self::GptOss(e) => e.chunk_rows(),
             Self::Deepseek2(e) => e.chunk_rows(),
+            Self::Deepseek4(e) => e.chunk_rows(),
+            Self::Deepseek41(e) => e.chunk_rows(),
             Self::Gemma4(e) => e.chunk_rows(),
             Self::Nemotron(e) => e.chunk_rows(),
             Self::Lfm2(e) => e.chunk_rows(),
@@ -316,6 +348,8 @@ impl VulkanModel {
             | Self::Mixtral(_)
             | Self::GptOss(_)
             | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
@@ -333,6 +367,8 @@ impl VulkanModel {
             Self::Mixtral(e) => e.reset(),
             Self::GptOss(e) => e.reset(),
             Self::Deepseek2(e) => e.reset(),
+            Self::Deepseek4(e) => e.reset(),
+            Self::Deepseek41(e) => e.reset(),
             Self::Gemma4(e) => e.reset(),
             Self::Nemotron(e) => e.reset(),
             Self::Lfm2(e) => e.reset(),
@@ -350,6 +386,8 @@ impl VulkanModel {
             | Self::Mixtral(_)
             | Self::GptOss(_)
             | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
@@ -372,6 +410,12 @@ impl VulkanModel {
             Self::GptOss(_) => Err(VkError::new("gpt-oss has no device rollback point".into())),
             Self::Deepseek2(_) => Err(VkError::new(
                 "deepseek2 has no device rollback point".into(),
+            )),
+            Self::Deepseek4(_) => Err(VkError::new(
+                "deepseek4 has no device rollback point".into(),
+            )),
+            Self::Deepseek41(_) => Err(VkError::new(
+                "deepseek41 has no device rollback point".into(),
             )),
             Self::Gemma4(_) => Err(VkError::new("gemma4 has no device rollback point".into())),
             Self::Nemotron(_) => Err(VkError::new(
@@ -396,6 +440,8 @@ impl VulkanModel {
             | Self::Mixtral(_)
             | Self::GptOss(_)
             | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
@@ -413,6 +459,8 @@ impl VulkanModel {
             | Self::Mixtral(_)
             | Self::GptOss(_)
             | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
@@ -430,6 +478,8 @@ impl VulkanModel {
             | Self::Mixtral(_)
             | Self::GptOss(_)
             | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
@@ -447,6 +497,8 @@ impl VulkanModel {
             | Self::Mixtral(_)
             | Self::GptOss(_)
             | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
@@ -464,6 +516,8 @@ impl VulkanModel {
             Self::Mixtral(e) => e.slot_bytes(history, logits),
             Self::GptOss(e) => e.slot_bytes(history, logits),
             Self::Deepseek2(e) => e.slot_bytes(history, logits),
+            Self::Deepseek4(e) => e.slot_bytes(history, logits),
+            Self::Deepseek41(e) => e.slot_bytes(history, logits),
             Self::Gemma4(e) => e.slot_bytes(history, logits),
             Self::Nemotron(e) => e.slot_bytes(history, logits),
             Self::Lfm2(e) => e.slot_bytes(history, logits),
@@ -481,6 +535,8 @@ impl VulkanModel {
             Self::Mixtral(e) => e.load_slot(bytes),
             Self::GptOss(e) => e.load_slot(bytes),
             Self::Deepseek2(e) => e.load_slot(bytes),
+            Self::Deepseek4(e) => e.load_slot(bytes),
+            Self::Deepseek41(e) => e.load_slot(bytes),
             Self::Gemma4(e) => e.load_slot(bytes),
             Self::Nemotron(e) => e.load_slot(bytes),
             Self::Lfm2(e) => e.load_slot(bytes),
@@ -561,6 +617,24 @@ impl VulkanModel {
                     Slot::encode_deepseek2(&id, &ids, &state, &logits)
                 }))
             }
+            Self::Deepseek4(e) => {
+                let id = e.model_id();
+                let state = e.state()?;
+                let ids = history.to_vec();
+                let logits = logits.to_vec();
+                Ok(Box::new(move || {
+                    Slot::encode_deepseek4(&id, &ids, &state, &logits)
+                }))
+            }
+            Self::Deepseek41(e) => {
+                let id = e.model_id();
+                let state = e.state()?;
+                let ids = history.to_vec();
+                let logits = logits.to_vec();
+                Ok(Box::new(move || {
+                    Slot::encode_deepseek41(&id, &ids, &state, &logits)
+                }))
+            }
             Self::Gemma4(e) => {
                 let id = e.model_id();
                 let state = e.state()?;
@@ -618,6 +692,8 @@ impl VulkanModel {
             Self::Mixtral(e) => e.slot_bytes_estimate(),
             Self::GptOss(e) => e.slot_bytes_estimate(),
             Self::Deepseek2(e) => e.slot_bytes_estimate(),
+            Self::Deepseek4(e) => e.slot_bytes_estimate(),
+            Self::Deepseek41(e) => e.slot_bytes_estimate(),
             Self::Gemma4(e) => e.slot_bytes_estimate(),
             Self::Nemotron(e) => e.slot_bytes_estimate(),
             Self::Lfm2(e) => e.slot_bytes_estimate(),
@@ -659,6 +735,14 @@ impl VulkanModel {
                 device: None,
                 host: Some(e.kv_bytes() as u64),
             },
+            Self::Deepseek4(e) => KvUsage {
+                device: None,
+                host: Some(e.kv_bytes() as u64),
+            },
+            Self::Deepseek41(e) => KvUsage {
+                device: None,
+                host: Some(e.kv_bytes() as u64),
+            },
             Self::Gemma4(e) => KvUsage {
                 device: Some(e.kv_bytes() as u64),
                 host: None,
@@ -691,6 +775,8 @@ impl VulkanModel {
             Self::Mixtral(e) => e.vocab(),
             Self::GptOss(e) => e.vocab(),
             Self::Deepseek2(e) => e.vocab(),
+            Self::Deepseek4(e) => e.vocab(),
+            Self::Deepseek41(e) => e.vocab(),
             Self::Gemma4(e) => e.vocab(),
             Self::Nemotron(e) => e.vocab(),
             Self::Lfm2(e) => e.vocab(),
@@ -708,6 +794,8 @@ impl VulkanModel {
             Self::Mixtral(e) => e.n_layer(),
             Self::GptOss(e) => e.n_layer(),
             Self::Deepseek2(e) => e.n_layer(),
+            Self::Deepseek4(e) => e.n_layer(),
+            Self::Deepseek41(e) => e.n_layer(),
             Self::Gemma4(e) => e.n_layer(),
             Self::Nemotron(e) => e.n_layer(),
             Self::Lfm2(e) => e.n_layer(),
@@ -724,6 +812,8 @@ impl VulkanModel {
             | Self::Mixtral(_)
             | Self::GptOss(_)
             | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
@@ -746,6 +836,8 @@ impl VulkanModel {
             | Self::Lfm2(_)
             | Self::Granite(_)
             | Self::Bailing(_) => 0,
+            Self::Deepseek4(e) => e.n_expert(),
+            Self::Deepseek41(e) => e.n_expert(),
             Self::Qwen4(e) => e.n_expert(),
         }
     }
@@ -758,6 +850,8 @@ impl VulkanModel {
             | Self::Mixtral(_)
             | Self::GptOss(_)
             | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
@@ -775,6 +869,8 @@ impl VulkanModel {
             | Self::Mixtral(_)
             | Self::GptOss(_)
             | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
@@ -792,6 +888,8 @@ impl VulkanModel {
             | Self::Mixtral(_)
             | Self::GptOss(_)
             | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
@@ -809,6 +907,8 @@ impl VulkanModel {
             | Self::Mixtral(_)
             | Self::GptOss(_)
             | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
@@ -826,6 +926,8 @@ impl VulkanModel {
             | Self::Mixtral(_)
             | Self::GptOss(_)
             | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
             | Self::Gemma4(_)
             | Self::Nemotron(_)
             | Self::Lfm2(_)
@@ -981,6 +1083,7 @@ impl VulkanBackedEngine {
         let mixtralvk = arch == Arch::Mixtral;
         let gptossvk = arch == Arch::GptOss;
         let deepseek2vk = matches!(arch, Arch::Deepseek2 | Arch::Deepseek32);
+        let deepseek4vk = matches!(arch, Arch::Deepseek4 | Arch::Deepseek41);
         let gemma4vk = arch == Arch::Gemma4;
         let nemotronvk = arch == Arch::NemotronHMoe;
         let lfm2vk = arch == Arch::Lfm2Moe;
@@ -994,6 +1097,7 @@ impl VulkanBackedEngine {
             || mixtralvk
             || gptossvk
             || deepseek2vk
+            || deepseek4vk
             || gemma4vk
             || nemotronvk
             || lfm2vk
@@ -1001,7 +1105,7 @@ impl VulkanBackedEngine {
             || bailingvk;
         if !ok {
             return Err(Refusal::Architecture(format!(
-                "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, gemma4, nemotron_h_moe, lfm2moe, granitehybrid, bailingmoe3 and qwen4exp (ADR 0047, ADR 0061)",
+                "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, deepseek4/deepseek41, gemma4, nemotron_h_moe, lfm2moe, granitehybrid, bailingmoe3 and qwen4exp (ADR 0047, ADR 0061)",
                 arch.name()
             )));
         }
@@ -1011,6 +1115,7 @@ impl VulkanBackedEngine {
             || mixtralvk
             || gptossvk
             || deepseek2vk
+            || deepseek4vk
             || gemma4vk
             || nemotronvk
             || lfm2vk
@@ -1019,7 +1124,7 @@ impl VulkanBackedEngine {
             && !matches!(options.kv, strata_vulkan::KvKind::F32)
         {
             return Err(Refusal::Option(
-                "--kv on the Vulkan engine (qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, gemma4, nemotron_h_moe, lfm2moe, granitehybrid and bailingmoe3 currently support an f32 KV cache only)"
+                "--kv on the Vulkan engine (qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, deepseek4/deepseek41, gemma4, nemotron_h_moe, lfm2moe, granitehybrid and bailingmoe3 currently support an f32 KV cache only)"
                     .into(),
             ));
         }
@@ -1241,6 +1346,10 @@ impl VulkanBackedEngine {
             self.build_gptoss()?
         } else if matches!(self.arch, Arch::Deepseek2 | Arch::Deepseek32) {
             self.build_deepseek2()?
+        } else if self.arch == Arch::Deepseek4 {
+            self.build_deepseek4()?
+        } else if self.arch == Arch::Deepseek41 {
+            self.build_deepseek41()?
         } else if self.arch == Arch::Gemma4 {
             self.build_gemma4()?
         } else if self.arch == Arch::NemotronHMoe {
@@ -1466,6 +1575,18 @@ impl VulkanBackedEngine {
     fn build_deepseek2(&self) -> Result<VulkanModel, Refusal> {
         let eng = Deepseek2Vk::open(self.set, self.context).map_err(refusal)?;
         Ok(VulkanModel::Deepseek2(Box::new(eng)))
+    }
+
+    #[inline(never)]
+    fn build_deepseek4(&self) -> Result<VulkanModel, Refusal> {
+        let eng = Deepseek4Vk::open(self.set, self.context).map_err(refusal)?;
+        Ok(VulkanModel::Deepseek4(Box::new(eng)))
+    }
+
+    #[inline(never)]
+    fn build_deepseek41(&self) -> Result<VulkanModel, Refusal> {
+        let eng = Deepseek41Vk::open(self.set, self.context).map_err(refusal)?;
+        Ok(VulkanModel::Deepseek41(Box::new(eng)))
     }
 
     #[inline(never)]
