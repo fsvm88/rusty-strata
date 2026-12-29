@@ -1,7 +1,12 @@
 # `qwen35moe` on the native Vulkan engine (queue item 3)
 
-Status: **design / first slice, 2026-12-29 — no engine or loader code yet.** This is the plan for item 3 of
-`research/vulkan-port-queue.md`. Real `qwen35moe` files are gone from this machine (see the queue's model note), so
+Status: **V0 done 2026-12-29; V1-V5 not started — no engine code yet.** This is the plan for item 3 of
+`research/vulkan-port-queue.md`. V0 extracted the device-free matrix loader (`crates/strata-vulkan/src/weights.rs`:
+`round_mode`/`row_bytes`/`quant_kind_of`/`mat_geom`/`prep_rows`/`PreparedMat`/`WKind`, shared with `qwen4.rs`) and
+added unit tests over the synthetic `Cfg35` file (`weights::tests::synthetic_qwen35_*`) for Q8_0 aligned rows, F32
+router, BF16 `ssm_alpha` dequantisation, Q5_K/Q6_K expert rows with the word pad, shared IQ4_XS/IQ4_NL kinds, and
+refusals (missing tensor, wrong first dim, non-whole block columns, wrong expert count, an expert index outside the
+count, rows past the tensor, and F16 router retained with round mode for the V1 policy refusal). Real `qwen35moe` files are gone from this machine (see the queue's model note), so
 the gate is synthetic fixtures against the CPU engine (`strata_engine::model::Qwen35Moe`) plus the existing
 fixture builders in `strata_testkit::device::qwen35`; a real-file speed/reply run is open until a file is supplied.
 

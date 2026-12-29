@@ -22,8 +22,11 @@ use strata_engine::ops::silu_mul;
 use strata_engine::qsa::IndexCache;
 use strata_engine::rope::{Sections, pair_on_extra_track};
 use strata_engine::slotfile::Slot;
-use strata_gguf::{GgmlType, GgufSet, dequantize_row};
+use strata_gguf::{GgufSet, dequantize_row};
 
+use crate::weights::{
+    MatGeom, PreparedKind, PreparedMat, WKind, f32s, mat_geom, prep_rows, row_bytes,
+};
 use crate::{
     Bind, Buffer, HostBuffer, KvKind, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader,
 };
@@ -210,25 +213,6 @@ fn act_fmt(kind: WKind) -> Option<ActFmt> {
         WKind::Quant(_) => Some(ActFmt::Q8K),
         WKind::F32 => None,
     }
-}
-
-/// How one matrix's device bytes are read by `mv`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WKind {
-    F32,
-    Q8_0,
-    Quant(u32),
-}
-
-/// The device layout of one routed expert matrix: its shape, read mode and bytes per expert.
-#[derive(Clone, Copy)]
-struct MatGeom {
-    rows: usize,
-    cols: usize,
-    round: Option<u32>,
-    kind: WKind,
-    /// Device bytes of one expert's matrix (the stored bytes for quant kinds plus the word pad).
-    per_expert: u64,
 }
 
 /// The geometry of one layer's three routed-expert matrices.
@@ -1128,10 +1112,6 @@ impl Drop for Qwen4Vk<'_> {
     }
 }
 
-fn f32s(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
 /// A pre-recorded command buffer that frees itself on drop unless taken, so an error path cannot leak it.
 struct HeldRecorder<'a> {
     vk: &'a Vulkan,
@@ -1240,78 +1220,6 @@ fn run_b(
     Ok(())
 }
 
-fn round_mode(ty: GgmlType) -> Option<u32> {
-    match ty {
-        GgmlType::F16 => Some(0),
-        GgmlType::Bf16 => Some(1),
-        _ => None,
-    }
-}
-
-fn row_bytes(ty: GgmlType, cols: usize) -> Result<usize, VkError> {
-    let be = ty.block_elems();
-    if be == 0 || !cols.is_multiple_of(be) {
-        return Err(VkError::new(format!(
-            "{cols} columns is not a whole number of {ty:?} blocks"
-        )));
-    }
-    Ok(cols / be * ty.block_bytes())
-}
-
-fn quant_kind_of(ty: GgmlType) -> Option<u32> {
-    match ty {
-        GgmlType::Q4K => Some(0),
-        GgmlType::Q5K => Some(1),
-        GgmlType::Q6K => Some(2),
-        GgmlType::Iq4Xs => Some(3),
-        GgmlType::Iq4Nl => Some(4),
-        _ => None,
-    }
-}
-
-/// The device geometry of one matrix tensor (rows x cols) from the GGUF type, without reading its data.
-fn mat_geom(set: &GgufSet, name: &str, cols: usize, rows: usize) -> Result<MatGeom, VkError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| VkError::new(format!("missing tensor {name}")))?;
-    if info.dims.first().copied() != Some(cols as u64) {
-        return Err(VkError::new(format!(
-            "{name}: dims {:?}, want first dim {cols}",
-            info.dims
-        )));
-    }
-    let ty = info.ty;
-    let rb = row_bytes(ty, cols)?;
-    if ty == GgmlType::Q8_0 {
-        let per_expert = (rows * (cols / 32) * 9 * 4) as u64;
-        Ok(MatGeom {
-            rows,
-            cols,
-            round: None,
-            kind: WKind::Q8_0,
-            per_expert,
-        })
-    } else if let Some(kind) = quant_kind_of(ty) {
-        let byte_len = rows * rb;
-        let per_expert = (byte_len.next_multiple_of(4) + 8) as u64;
-        Ok(MatGeom {
-            rows,
-            cols,
-            round: None,
-            kind: WKind::Quant(kind),
-            per_expert,
-        })
-    } else {
-        Ok(MatGeom {
-            rows,
-            cols,
-            round: round_mode(ty),
-            kind: WKind::F32,
-            per_expert: (rows * cols * 4) as u64,
-        })
-    }
-}
-
 fn expert_geom(set: &GgufSet, spec: &ExpertSpec) -> Result<ExpertGeom, VkError> {
     let mats = [
         mat_geom(set, &spec.gate, spec.e, spec.ff)?,
@@ -1332,21 +1240,6 @@ fn expert_geom(set: &GgufSet, spec: &ExpertSpec) -> Result<ExpertGeom, VkError> 
         .into_iter()
         .sum();
     Ok(ExpertGeom { mats, stored_total })
-}
-
-/// A matrix's device bytes prepared on the host before allocation/upload.
-enum PreparedKind {
-    F32,
-    Q8_0,
-    Quant(u32),
-}
-
-struct PreparedMat {
-    rows: usize,
-    cols: usize,
-    round: Option<u32>,
-    kind: PreparedKind,
-    bytes: Vec<u8>,
 }
 
 impl PreparedMat {
@@ -1370,147 +1263,6 @@ impl PreparedMat {
         vk.upload(&buf, &self.bytes)?;
         Ok(self.into_mat(buf))
     }
-}
-
-/// Reads rows `[base_row .. base_row + rows]` of a 2-D tensor (or of expert `expert` in a 3-D `[cols, rows, nexp]`
-/// tensor) into host bytes in the device form.
-fn prep_rows(
-    set: &GgufSet,
-    name: &str,
-    cols: usize,
-    rows: usize,
-    base_row: usize,
-    expert: Option<(usize, usize)>,
-) -> Result<PreparedMat, VkError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| VkError::new(format!("missing tensor {name}")))?;
-    let ty = info.ty;
-    if info.dims.first().copied() != Some(cols as u64) {
-        return Err(VkError::new(format!(
-            "{name}: dims {:?}, want first dim {cols}",
-            info.dims
-        )));
-    }
-    let rb = row_bytes(ty, cols)?;
-    let stride_rows = info.dims.get(1).copied().unwrap_or(0) as usize;
-    let start_bytes = match expert {
-        Some((e, nexp)) => {
-            if info.dims.len() < 3 || info.dims[2] as usize != nexp || base_row + rows > stride_rows
-            {
-                return Err(VkError::new(format!(
-                    "{name}: dims {:?}, want an expert count {nexp}",
-                    info.dims
-                )));
-            }
-            (e * stride_rows + base_row) * rb
-        }
-        None => {
-            if info.dims.len() == 1 {
-                if rows != 1 || base_row != 0 || info.dims[0] as usize != cols {
-                    return Err(VkError::new(format!(
-                        "{name}: 1-D dims {:?}, want [{cols}]",
-                        info.dims
-                    )));
-                }
-                0
-            } else if info.dims.len() != 2 || base_row + rows > stride_rows {
-                return Err(VkError::new(format!(
-                    "{name}: dims {:?}, want [{cols}, at least {}]",
-                    info.dims,
-                    base_row + rows
-                )));
-            } else {
-                base_row * rb
-            }
-        }
-    };
-    let data = set
-        .tensor_data(name)
-        .map_err(|e| VkError::new(format!("{name}: {e}")))?;
-    if ty == GgmlType::Q8_0 {
-        // Aligned per-row layout: `nb` f32 scale bits, then `nb * 8` int8 words, so a block's words are contiguous and
-        // 32-byte aligned for the production column widths (multiples of 256).
-        let nb = cols / 32;
-        let mut words = Vec::with_capacity(rows * nb * 9);
-        for r in 0..rows {
-            let from = start_bytes + r * rb;
-            if from + rb > data.len() {
-                return Err(VkError::new(format!("{name}: data ends before row {r}")));
-            }
-            for b in 0..nb {
-                let blk = &data[from + b * 34..from + b * 34 + 2];
-                let d = strata_gguf::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                words.push(d.to_bits());
-            }
-            for b in 0..nb {
-                let blk = &data[from + b * 34..from + b * 34 + 34];
-                for w in 0..8 {
-                    words.push(u32::from_le_bytes([
-                        blk[2 + w * 4],
-                        blk[3 + w * 4],
-                        blk[4 + w * 4],
-                        blk[5 + w * 4],
-                    ]));
-                }
-            }
-        }
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        return Ok(PreparedMat {
-            rows,
-            cols,
-            round: None,
-            kind: PreparedKind::Q8_0,
-            bytes,
-        });
-    }
-    let quant_kind = match ty {
-        GgmlType::Q4K => Some(0u32),
-        GgmlType::Q5K => Some(1),
-        GgmlType::Q6K => Some(2),
-        GgmlType::Iq4Xs => Some(3),
-        GgmlType::Iq4Nl => Some(4),
-        _ => None,
-    };
-    if let Some(kind) = quant_kind {
-        let byte_len = rows * rb;
-        let end = start_bytes + byte_len;
-        if end > data.len() {
-            return Err(VkError::new(format!(
-                "{name}: data ends before the last row"
-            )));
-        }
-        let padded = byte_len.next_multiple_of(4) + 8;
-        let mut bytes = vec![0u8; padded];
-        bytes[..byte_len].copy_from_slice(&data[start_bytes..end]);
-        return Ok(PreparedMat {
-            rows,
-            cols,
-            round: None,
-            kind: PreparedKind::Quant(kind),
-            bytes,
-        });
-    }
-    let mut out = vec![0f32; rows * cols];
-    for r in 0..rows {
-        let from = start_bytes + r * rb;
-        if from + rb > data.len() {
-            return Err(VkError::new(format!("{name}: data ends before row {r}")));
-        }
-        dequantize_row(
-            ty,
-            &data[from..from + rb],
-            &mut out[r * cols..(r + 1) * cols],
-        )
-        .map_err(|e| VkError::new(format!("{name}: {e}")))?;
-    }
-    Ok(PreparedMat {
-        rows,
-        cols,
-        round: round_mode(ty),
-        kind: PreparedKind::F32,
-        bytes: f32s(&out),
-    })
 }
 
 /// The raw GGUF bytes of one expert's matrix (used when the type is already the device layout: quant kinds). Returns

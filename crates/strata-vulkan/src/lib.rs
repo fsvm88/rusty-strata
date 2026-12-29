@@ -18,6 +18,7 @@ mod offload_fault_tests;
 pub use offload::VkOffload;
 mod plan;
 pub mod qwen4;
+mod weights;
 pub use qwen4::{CpuPoolCounts, Qwen4Vk};
 
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
