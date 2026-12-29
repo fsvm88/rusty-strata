@@ -1990,16 +1990,26 @@ impl Vulkan {
         }
     }
 
-    /// Waits for a submission of [`Vulkan::start`].
+    /// Waits for a submission of [`Vulkan::start`], spinning briefly on the fence status so short GPU waits (the
+    /// per-layer decode submissions) return without the blocking-wait wake-up latency, then sleeping on the fence.
     ///
     /// # Errors
     /// [`VkError`] when the device reports a failure.
     pub fn wait(&self, pending: Pending) -> Result<(), VkError> {
+        /// Longer than a decode layer submission; a slower submission (prompt prefill) sleeps on the fence.
+        const SPIN: std::time::Duration = std::time::Duration::from_millis(2);
         #[cfg(test)]
         strata_testkit::faults::waited();
         // SAFETY: the fence was created by `start` on this device and is waited for exactly once (`Pending` is consumed).
         unsafe {
-            let r = self.device.wait_for_fences(&[pending.0], true, u64::MAX);
+            let from = std::time::Instant::now();
+            let r = loop {
+                match self.device.get_fence_status(pending.0) {
+                    Ok(true) => break Ok(()),
+                    Ok(false) if from.elapsed() < SPIN => std::hint::spin_loop(),
+                    _ => break self.device.wait_for_fences(&[pending.0], true, u64::MAX),
+                }
+            };
             if r.is_ok() {
                 self.fence_pool.borrow_mut().push(pending.0);
             } else if self.settle().is_ok() {
