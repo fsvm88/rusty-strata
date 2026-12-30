@@ -607,42 +607,41 @@ below was written before the port; the current state is in this block and in `vu
     unit tests, `qwen4_adapt::host_cache_preloads_nonresident_experts_once_and_keeps_decode_working`,
     `adapt_tests::the_one_shot_adapt_runs_once_at_its_scheduled_token`, `kquant_ids_fast`, and the corrected
     staged-parts and fused hc-gate tests.
-- **Open before item 1 can close (honest list):** prefill is at HIP parity on the 8k prompt (1,805-1,814 tok/s against
-  HIP's 1,740-1,768, after the 2026-12-29 prompt pass; 2,060 tokens 1,347 tok/s; the 64k run was not repeated after
-  that pass), and after the 2026-12-30 pass it is **4.08-4.12 s direct / 4.15-4.37 s server ttft (~1,915-2,047
-  tok/s) for the 8,377-token real prompt at ctx 16,384, cache 6 GiB, int8 KV** (the recorded HIP harness figure is
-  ~4.7 s / ~1,700-2,000 tok/s), while **decode** is still below HIP: the steady 300-token workload (ctx 512, 8,192 MiB cache, f32 KV)
-  improved from 46.2-47.6 tok/s to 55.1-55.3 tok/s (17.3 ms at a 9,216 MiB budget, 57.6-57.7 tok/s) in the
-  2026-12-29 decode pass, and after the 2026-12-29 decode overlap pass (14.4-14.5 ms at 9,216) and producer
-  fusions to **70.3-70.8 tok/s at 9,216 MiB** and **69.3-69.5 tok/s at 8,192 MiB** (14.1-14.2 / 14.4 ms), above
-  HIP's ~69.5 server figure but still behind the 81.9-86 tok/s parity harness (~11.6-12.2 ms); after the 2026-12-29
-  pair-submission and fused HC SiLU+up+gate pass (73.3 / 72.6 tok/s), and after the 2026-12-29 wait/Q6/template/HC
-  barrier pass **77.8 tok/s at 9,216 MiB (12.85 ms)** and **76.1 tok/s at 8,192 MiB (13.1 ms)** — still ~0.6-1.2 ms
-  behind the 81.9-86 tok/s harness, with the per-layer Vulkan queue submit (~0.55 ms/token) and dispatch gaps the
-  remaining differences measured in the host/stage profiles. The HIP diff above lists the
-  open mechanisms: per-layer id readback and HIP-style next-layer staging prefetch (the current chunk overlap hides the
-  staging of a mixed-resident layer behind its phase-0 compute; a side queue or next-layer prefetch is still absent),
-  Q8_1 mmvq/Q6_K wave/row16, fused HC/shared epilogues and pair/triple launches, and the unoverlapped CPU pool (slower
-  than off); batched prompt attention/QSA rows, GQA tile-shared split sparse decode attention (f32 and non-f32
-  int8/q4/k8v4/f16) and batched non-f32 dense/sparse rows are built (single-row kernels remain for non-production
-  shapes and dense non-f32 decode). The 2026-12-30 pass measured the real-prompt harness gap: decode 54-55 tok/s vs
-  HIP ~74-79 and prefill ~880 vs ~1,700-2,000 tok/s at ctx 16,384; the 2026-12-30 prefill pass closed the prefill
-  part (above), and the remaining decode gap is the CPU miss compute (~46 misses/token x ~106 us = ~4.9 ms exposed
-  over the ~2.1 ms GPU resident phase) and the ~13 ms GPU base (prefix/combine, head, submission/recording); the
-  2026-12-30 placement/CPU-miss pass moved decode to ~46-55 tok/s, and the slot-packing/class-pin/restore pass
-  documented above measured 57.1/58.1/54.8 tok/s (mean 56.7) with 2,731 slots (was 2,496) and is still below HIP
-  ~74-79. The
-  production-width prompt projections are f16-approximate (Q8_0 cooperative GEMM, BF16/indexer and F32 router GEMMs,
-  K-quant cooperative expert tiles), so chunk-vs-step is exact on the synthetic fixtures but not bit-identical on those
-  production-width matrices; the real long-prompt check stays top-1 equal within its drift floor. Full `scripts/ci.sh` passed after chunk 512, chunk
-  activation reuse, Q8_0 f32 GEMM and the governor transpose on 2026-12-28 (522 s: 2,792 default + 1,051 device tests,
-  760 of 780 requirements covered), then after device routing and slot-indexed kernels (577 s: 2,793 default + 1,051
-  device tests, 760/780 requirements), then after batched prompt attention/QSA rows and split-KV f32 decode attention
-  (505 s: 2,798 default + 1,051 device tests, 760/780 requirements), then after profile-pinned eviction (522 s: 2,798
-  default + 1,051 device tests, 760/780 requirements), then after four-pair grouping and adaptive pinning (567 s: 2,799
-  default + 1,051 device tests, 760/780 requirements), then after chunk staging/compute overlap (534 s: 2,800 default + 1,051 device tests, 760/780 requirements),
-  and finally after the 2026-12-29 prompt speed pass (**512 s: 2,806 default + 1,051 device tests, 760/780 requirements**).
-  Decode and prefill speed against HIP remain the item-1 gate (8k prompt prefill parity; real-prompt harness gap above).
+- **What is left for item 1 (2026-12-30, after `fa0ebbf9`):**
+  - **The cost and CI gates are met in the paired real-prompt run** (Vulkan prefill 3.54-3.89 s vs HIP 4.04-4.25 s;
+    decode 68.5/99.5/100.3 vs 68.5/89.6/90.2 tok/s) and full `scripts/ci.sh` is green. The remaining items are closure
+    checks and residual caveats, not a known speed gap on the tested production shape:
+    1. **Long context (>16,384) not re-measured after the later passes.** Layer-major macro-chunk prefill and the
+       768 MiB prefill headroom apply only `8k < ctx <= 16k` (and the cache/free-memory condition); the earlier
+       65,536-token run (65.3 tok/s, 12.64 GB under the 13.5 GB cap) predates layer-major prefill, pipelining and
+       the host cache. A 64k prefill/decode run under the current governor is needed before claiming long-context
+       parity.
+    2. **Other `qwen4exp` variants have no real-file evidence here.** The real gates use only UD-Q5_K_XL (40 layers,
+       256 experts, top-8); the Swift/Qwen3.8 files are no longer on the machine. Synthetic fixtures cover their
+       shapes, and pipelining is restricted to production shapes (`n_embd >= 1024`, `n_embd % 256 == 0`,
+       `n_expert <= 256`, `n_expert_used <= 8`, all indexed k-quant layers, full cache), so other variants fall back
+       to the older paths until measured.
+    3. **Host RAM cache differences from HIP are documented, not identical.** Entries are owned raw/prepared byte
+       vectors rather than pinned per-matrix chunks, there are no chunk slots or `STRATA_HOST_EXPERT_SPARE_SLOTS`,
+       admission happens only during the load preload (on-demand admission was removed: it blocked decode on file
+       copies), the preload is serial (~5.6 s for 15.3 GiB), and the cold/loaded-memory benefit is unmeasured (warm
+       page cache showed no decode difference vs `STRATA_HOST_EXPERT_CACHE=0`).
+    4. **One-shot cold-start adaptation changes placement and reply bits inside the first request** after load (the
+       swap pass at token 32; 1,230 swaps in V16). The server tests cover the schedule and numeric parity, but the
+       reply hash differs from placement variants; decide whether mid-request placement variation is acceptable for
+       item closure (the previous HIP rule ran adaptation only between requests).
+    5. **CPU pool path:** the explicit `STRATA_CPU_EXPERTS` pool remains synchronous and slower than off (server
+       default 0 on Vulkan), with no HIP-style async/overlapped pool; the pipelined decode path requires the pool
+       off.
+    6. **Bit-exactness caveats:** production-width prompt projections remain f16-approximate (cooperative Q8_0/BF16/
+       F32/K-quant tiles), so chunk-vs-step is exact only on synthetic fixtures and real CPU parity is top-1/drift
+       floor, not bit-for-bit. Non-production/narrow shapes, non-full caches and non-indexed kinds keep the older
+       `run_token`/`moe_chunk` paths (including single-row non-f32 dense decode attention).
+    7. **Optional kernel-diff leftovers** from the HIP list are still unported: Q8_1 mmvq, Q6_K wave/row16, fused
+       HC/shared epilogues and pair/triple launches, and a side-stream next-layer staging prefetch for partial-cache
+       paths. Current paired numbers are ahead without them; they are not needed for the tested gate.
+    8. **Real-file tests remain ignored/manual** (`qwen4_real` takes `STRATA_REAL_QWEN4` and is not in CI), matching
+       the repository's real-file convention.
 
 ## HIP vs Vulkan kernel diff (2026-12-28)
 
