@@ -879,7 +879,7 @@ impl VulkanModel {
             Self::Qwen4(e) => Some(e.take_route_counts()),
         }
     }
-    fn adapt_from_counts(&self, counts: &[u64], max_swaps: usize) -> Result<usize, VkError> {
+    fn adapt_from_counts(&mut self, counts: &[u64], max_swaps: usize) -> Result<usize, VkError> {
         match self {
             Self::Bonsai(_)
             | Self::Qwen35(_)

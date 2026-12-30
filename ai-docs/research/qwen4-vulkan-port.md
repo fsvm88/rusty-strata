@@ -482,6 +482,37 @@ below was written before the port; the current state is in this block and in `vu
     (854 tok/s vs 1,347 at the shorter-context 4,096-row chunk); int8 sparse attention is still ~2x above the
     bandwidth floor (QK 254 GB/s); decode remains the item-1 gap (real-prompt harness 47.8-55 tok/s against HIP
     ~74-79). Full `scripts/ci.sh` has not yet run for this pass (scoped tests/clippy/fmt green); item 1 stays open.
+- **Decode placement and CPU-miss pass (2026-12-30):**
+  - `adapt_from_counts` now follows the HIP swap-pass semantics: `plan_swaps` over every layer with `max_swaps` **per
+    layer** (strictly hotter nonresident replaces colder resident; ties stay), empty slots filled first up to
+    `max_swaps`, swaps applied per layer in one staged batch, and `pin_rank` refreshed resident-first (by counts, then
+    old profile rank) so the layer-major prefetch preserves the adapted placement. Test
+    `adaptive_pass_swaps_up_to_max_per_layer` (`qwen4_adapt`); the server now reports 370-420 swaps per pass instead of
+    32.
+  - Layer-major prefetch sets the pin limit to `capacity - n_expert` (256 slots for Qwen4) so each scanned layer's
+    all-`n_expert` prefetch fits in the unpinned slots and the hottest `capacity - n_expert` profile/adapted experts
+    survive into decode: the 8,342-token int8 prefill now reports 7,989 misses / 17,968 MiB (was 10,150 / 22,826) and
+    token 0 decode hits ~213 / 320 (was 72).
+  - Production-width decode missing experts are computed on the **CPU** instead of staged over PCIe (`n_embd >= 1024`,
+    explicit CPU expert pool off, indexed k-quant experts, cache full): `layer_prefix` copies `cur` to a host buffer,
+    the GPU submission computes the shared and resident experts while the main thread computes the missing experts from
+    lazy GGUF `CpuLayer` views, combines their weighted output into one slot via the upload staging buffer (8 KiB),
+    rewrites the layer weights host buffer and combines on the GPU. Synthetic fixtures (`e < 1024`), explicit
+    `STRATA_CPU_EXPERTS` and non-indexed shapes keep the old paths. Real 5-token CPU parity after the pass: top-1 5/5,
+    rel 2.213e-2, 8.357e-2, 4.450e-2, 4.653e-2, 4.921e-2 (`qwen4_real_matches_cpu`, ctx 64, no profile).
+  - Server real-prompt harness (8,377 tokens, 200 generated, ctx 16,384, cache 6,144 MiB, int8, learned profile +
+    `harn.bin.counts`): prefill ttft **4.05-4.32 s (~1,940-2,070 tok/s)**, decode **54.8 / 46.0 / 49.2 tok/s** (mean
+    ~50; the same-session staging path 46.9-47.2 tok/s; the committed baseline 47.8-47.9). Reply hashes depend on
+    placement and which experts ran on the CPU (`30383cf6228e`, `d8e23a7a7c70`, `94219ba94c87`).
+  - Decode profile after this pass: per token CPU miss compute ~6.0 ms for ~60 misses (~100 us/expert at the host's
+    ~23 GB/s page-cache/DRAM read rate), GPU resident-experts phase ~2.1 ms (hidden under the CPU work), GPU pair wait
+    (combine + next prefix) ~8.8 ms, head ~1.1 ms, submission/recording/route ~1.4 ms; total ~18.2 ms =54.8 tok/s.
+    With the CPU miss compute skipped the same path measures ~13.3-14.2 ms (~70-75 tok/s). Open decode gap against
+    HIP/reference (~74-79 tok/s): the CPU path needs the ~6 ms miss work hidden under the ~2 ms resident phase (i.e.
+    <=20-30 misses/token or a faster miss path); slot layout still wastes 12% on layers 0-31 (their Q5_K gate/up
+    matrices are 720,896 B padded to the 860,160 B Q6_K stride, so two size classes would fit ~2,730 experts in the
+    same 6,144 MiB instead of 2,496), and the ~11.3 ms GPU base (prefix/head/launch overhead) is ~1 ms above the
+    reference's busy time. Full `scripts/ci.sh` has not run since the prefill pass; scoped tests/fmt/clippy are green.
 - **Open before item 1 can close (honest list):** prefill is at HIP parity on the 8k prompt (1,805-1,814 tok/s against
   HIP's 1,740-1,768, after the 2026-12-29 prompt pass; 2,060 tokens 1,347 tok/s; the 64k run was not repeated after
   that pass), and after the 2026-12-30 pass it is **4.08-4.12 s direct / 4.15-4.37 s server ttft (~1,915-2,047
@@ -502,8 +533,10 @@ below was written before the port; the current state is in this block and in `vu
   int8/q4/k8v4/f16) and batched non-f32 dense/sparse rows are built (single-row kernels remain for non-production
   shapes and dense non-f32 decode). The 2026-12-30 pass measured the real-prompt harness gap: decode 54-55 tok/s vs
   HIP ~74-79 and prefill ~880 vs ~1,700-2,000 tok/s at ctx 16,384; the 2026-12-30 prefill pass closed the prefill
-  part (above), and the remaining decode gap is real-text expert staging (~35 misses/token at 6 GiB) and base
-  kernel/launch cost. The
+  part (above), and the remaining decode gap is the CPU miss compute (~60 misses/token x ~100 us at the host's
+  ~23 GB/s read rate, ~6 ms exposed over the ~2 ms GPU resident phase) and the ~11-12 ms GPU base (prefix, head,
+  launches); the 2026-12-30 placement/CPU-miss pass moved decode from 47.8-47.9 to ~46-55 tok/s (mean 50) and is
+  documented above. The
   production-width prompt projections are f16-approximate (Q8_0 cooperative GEMM, BF16/indexer and F32 router GEMMs,
   K-quant cooperative expert tiles), so chunk-vs-step is exact on the synthetic fixtures but not bit-identical on those
   production-width matrices; the real long-prompt check stays top-1 equal within its drift floor. Full `scripts/ci.sh` passed after chunk 512, chunk

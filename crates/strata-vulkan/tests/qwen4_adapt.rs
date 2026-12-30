@@ -122,3 +122,42 @@ fn segment_size_option_sizes_the_slot_pool_segments() {
     });
     assert!(d < 1e-4, "segmenting changed logits: {d:.3e}");
 }
+
+#[test]
+fn adaptive_pass_swaps_up_to_max_per_layer() {
+    let cfg = Cfg4 {
+        state: 128,
+        ..Cfg4::base(71, Kinds4::a(), GgmlType::Bf16)
+    };
+    let set = set_of(&cfg);
+    let cpu = strata_engine::model4::Qwen4Exp::load(&set).unwrap();
+    let hp = &cpu.hp;
+    let total = hp.n_layer * hp.n_expert;
+    let mut vk = Qwen4Vk::open_with(&set, 64, 8 << 20, None).expect("open");
+    assert!(
+        vk.expert_slots() >= hp.n_layer,
+        "fixture cache has {} slots for {} layers",
+        vk.expert_slots(),
+        hp.n_layer
+    );
+    // Fill the cache with expert 0 of every layer, then make expert 1 of every layer hotter.
+    let mut scores = vec![0u64; total];
+    for il in 0..hp.n_layer {
+        scores[il * hp.n_expert] = 100;
+    }
+    assert_eq!(
+        vk.preload_hottest(&scores, usize::MAX).expect("preload"),
+        hp.n_layer
+    );
+    let mut counts = vec![0u64; total];
+    for il in 0..hp.n_layer {
+        counts[il * hp.n_expert] = 1;
+        counts[il * hp.n_expert + 1] = 10;
+    }
+    let swaps = vk.adapt_from_counts(&counts, 1).expect("adapt");
+    assert_eq!(
+        swaps, hp.n_layer,
+        "max_swaps is per layer: one swap in each of the {} layers",
+        hp.n_layer
+    );
+}

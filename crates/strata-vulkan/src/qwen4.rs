@@ -940,6 +940,7 @@ struct Scratch {
     normed: Buffer,
     router_logits: Buffer,
     route_ids: HostBuffer,
+    cur_host: HostBuffer,
     route_probs: Buffer,
     logits: Buffer,
     ff_gate: Buffer,
@@ -1929,6 +1930,7 @@ impl<'a> Qwen4Vk<'a> {
             normed: alloc_zero(&vk, value_dim)?,
             router_logits: alloc_zero(&vk, hp.n_expert)?,
             route_ids: vk.device_buffer_mapped((hp.n_expert_used.max(1) * 4) as u64)?,
+            cur_host: vk.host_readback_mapped((e * 4) as u64)?,
             route_probs: alloc_zero(&vk, hp.n_expert)?,
             logits: alloc_zero(&vk, hp.n_vocab)?,
             ff_gate: alloc_zero(&vk, ffmax * hp.n_expert_used)?,
@@ -2120,6 +2122,20 @@ impl<'a> Qwen4Vk<'a> {
         self.set_cpu_experts(experts)
     }
 
+    /// Loads the host GGUF views of every layer's routed expert matrices if they are not loaded (cheap views; used by
+    /// the CPU expert pool and the production-width decode miss path).
+    fn load_cpu_layers(&mut self) -> Result<(), VkError> {
+        if self.cpu_layers.iter().all(Option::is_some) {
+            return Ok(());
+        }
+        let mut layers = Vec::with_capacity(self.w.layers.len());
+        for l in &self.w.layers {
+            layers.push(Some(CpuLayer::load(self.set, &l.moe.expert)?));
+        }
+        self.cpu_layers = layers;
+        Ok(())
+    }
+
     /// Sets the CPU expert pool count (`k` experts per decode token, clamped to 64; 0 is off). Loads the host views on
     /// first use; turning the pool off drops them.
     ///
@@ -2219,13 +2235,19 @@ impl<'a> Qwen4Vk<'a> {
         out
     }
 
-    /// Loads the hottest non-resident experts (by `counts`, layer-major `n_layer * n_expert`) into the device slot
-    /// pool, evicting the LRU slot, up to `max_swaps` experts. Returns the number loaded.
+    /// Re-places the device slot pool from `counts` (layer-major `n_layer * n_expert`): up to `max_swaps` experts per
+    /// layer replace colder resident experts (strictly hotter counts; ties stay), as in the HIP engine's swap pass.
+    /// Empty slots are filled first (up to `max_swaps` in all). The profile pin rank is refreshed so the resident hot
+    /// experts survive the next layer-major prefill's expert scan. Returns the number of experts loaded.
     ///
     /// # Errors
     /// [`VkError`] on a device/upload failure or a `counts` length mismatch.
-    pub fn adapt_from_counts(&self, counts: &[u64], max_swaps: usize) -> Result<usize, VkError> {
-        let hp = &self.cpu.hp;
+    pub fn adapt_from_counts(
+        &mut self,
+        counts: &[u64],
+        max_swaps: usize,
+    ) -> Result<usize, VkError> {
+        let hp = self.cpu.hp.clone();
         let nexp = hp.n_expert;
         let total = hp.n_layer * nexp;
         if counts.len() != total {
@@ -2237,43 +2259,87 @@ impl<'a> Qwen4Vk<'a> {
         if max_swaps == 0 {
             return Ok(0);
         }
-        let mut candidates: Vec<(u64, usize, usize)> = Vec::new();
+        let mut swaps = 0usize;
+        // Empty slots: fill the hottest non-resident experts (old free-slot behaviour, capped by max_swaps).
         {
-            let c = self.cache.borrow();
-            for (flat, &count) in counts.iter().enumerate() {
-                if count > 0 && c.slot_of[flat].is_none() {
-                    let il = flat / nexp;
-                    let id = flat % nexp;
-                    candidates.push((count, il, id));
+            let free = {
+                let c = self.cache.borrow();
+                c.capacity.saturating_sub(c.resident)
+            };
+            if free > 0 {
+                let mut candidates: Vec<(u64, usize, usize)> = Vec::new();
+                {
+                    let c = self.cache.borrow();
+                    for (flat, &count) in counts.iter().enumerate() {
+                        if count > 0 && c.slot_of[flat].is_none() {
+                            candidates.push((count, flat / nexp, flat % nexp));
+                        }
+                    }
+                }
+                candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+                for (_, il, id) in candidates.into_iter().take(max_swaps.min(free)) {
+                    if self.cache.borrow().slot_of[il * nexp + id].is_none() {
+                        self.ensure_experts(il, &[id], false)?;
+                        swaps += 1;
+                    }
                 }
             }
         }
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        let mut swaps = 0usize;
-        for (count, il, id) in candidates {
-            if swaps >= max_swaps {
-                break;
+        let resident: Vec<bool> = {
+            let c = self.cache.borrow();
+            (0..total).map(|flat| c.slot_of[flat].is_some()).collect()
+        };
+        let planned = strata_engine::expert_plan::plan_swaps(counts, &resident, nexp, max_swaps);
+        if !planned.is_empty() {
+            let mut per_layer: Vec<Vec<(usize, usize)>> = vec![Vec::new(); hp.n_layer];
+            for (il, hot, cold) in planned {
+                per_layer[il].push((hot, cold));
             }
-            let (free, min_resident) = {
-                let c = self.cache.borrow();
-                let free = c.resident < c.capacity;
-                let mut min_count = u64::MAX;
-                for slot in 0..c.capacity {
-                    if let Some((l, e)) = c.slot_contents[slot] {
-                        let flat = l as usize * nexp + e as usize;
-                        min_count = min_count.min(counts.get(flat).copied().unwrap_or(0));
+            for (il, list) in per_layer.into_iter().enumerate() {
+                if list.is_empty() {
+                    continue;
+                }
+                let base = il * nexp;
+                let mut hots = Vec::with_capacity(list.len());
+                {
+                    let mut c = self.cache.borrow_mut();
+                    for (hot, cold) in list {
+                        let cold_flat = base + cold;
+                        let hot_flat = base + hot;
+                        if c.slot_of[hot_flat].is_some() {
+                            continue;
+                        }
+                        let Some(slot) = c.slot_of[cold_flat] else {
+                            continue;
+                        };
+                        c.slot_of[cold_flat] = None;
+                        c.slot_contents[slot] = None;
+                        c.resident = c.resident.saturating_sub(1);
+                        hots.push(hot);
                     }
                 }
-                (free, min_count)
-            };
-            if !free && count <= min_resident {
-                break;
+                if !hots.is_empty() {
+                    self.ensure_experts(il, &hots, false)?;
+                    swaps += hots.len();
+                }
             }
-            if self.cache.borrow().slot_of[il * nexp + id].is_some() {
-                continue;
-            }
-            self.ensure_experts(il, &[id], false)?;
-            swaps += 1;
+        }
+        // Rank the resident experts first (by counts, then old profile rank) so a layer scan evicts the coldest.
+        let resident: Vec<bool> = {
+            let c = self.cache.borrow();
+            (0..total).map(|flat| c.slot_of[flat].is_some()).collect()
+        };
+        let old_rank = self.pin_rank.clone();
+        let mut order: Vec<usize> = (0..total).collect();
+        order.sort_by(|&a, &b| {
+            resident[b]
+                .cmp(&resident[a])
+                .then_with(|| counts[b].cmp(&counts[a]))
+                .then_with(|| old_rank[a].cmp(&old_rank[b]))
+                .then(a.cmp(&b))
+        });
+        for (rank, flat) in order.into_iter().enumerate() {
+            self.pin_rank[flat] = rank as u32;
         }
         Ok(swaps)
     }
@@ -3190,6 +3256,12 @@ impl<'a> Qwen4Vk<'a> {
         // Decode pinning: no static profile slots stay protected, so the LRU serves the sequence's actual hot experts
         // (measured 44.9 -> 35.0 misses/token on the real 8k prompt at 6 GiB and 11.4 -> 10.4 on the synthetic run).
         self.set_pin_high(false, true);
+        if self.cpu_experts == 0
+            && self.cpu.hp.n_embd >= 1024
+            && self.cpu_layers.iter().any(Option::is_none)
+        {
+            self.load_cpu_layers()?;
+        }
         let row = embedding_row(self.set, "token_embd.weight", token as usize, e)?;
         let mut res = Vec::with_capacity(he);
         for _ in 0..hc {
@@ -3419,7 +3491,138 @@ impl<'a> Qwen4Vk<'a> {
                 }
                 let mut rec_e: Option<Recorder> = None;
                 let mut cached_rec_e = false;
-                if miss_count > 0 && resident_count > 0 {
+                let cache_full = {
+                    let c = self.cache.borrow();
+                    c.resident >= c.capacity
+                };
+                let cpu_miss = self.cpu_experts == 0
+                    && self.cpu.hp.n_embd >= 1024
+                    && indexed_kinds.is_some()
+                    && miss_count > 0
+                    && cache_full;
+                if cpu_miss {
+                    let Some(kinds) = indexed_kinds else {
+                        return Err(VkError::new(
+                            "CPU miss path without indexed expert kinds".into(),
+                        ));
+                    };
+                    let base = il * hp.n_expert;
+                    let resident_ids: Vec<usize> = ids
+                        .iter()
+                        .enumerate()
+                        .filter(|&(slot, _)| resident_mask[slot])
+                        .map(|(_, &id)| id)
+                        .collect();
+                    let mut rec1 = self.vk.record()?;
+                    let built = if resident_count > 0 {
+                        self.moe_routed_indexed(
+                            &mut rec1,
+                            il,
+                            &hp,
+                            &ids,
+                            &cpu_slots,
+                            Some(&resident_mask),
+                            0,
+                            kinds,
+                            true,
+                        )
+                    } else {
+                        self.moe_shared(&mut rec1, il, &hp)
+                    };
+                    if let Err(e) = built.and_then(|()| self.vk.finish(&rec1)) {
+                        self.vk.free_recorder(rec1);
+                        return Err(e);
+                    }
+                    let pending1 = match self.vk.start(&rec1) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.vk.free_recorder(rec1);
+                            return Err(e);
+                        }
+                    };
+                    // Compute this layer's missing experts on the host while the GPU evaluates the resident ones.
+                    let cpu_res: Result<(Vec<f32>, usize, Vec<f32>), VkError> = (|| {
+                        let x = self.sc.cur_host.read_f32(e)?;
+                        let wts = self.w.layers[il].moe.wts.read_f32(hp.n_expert_used)?;
+                        let layer = self.cpu_layers[il]
+                            .ok_or_else(|| VkError::new("CPU expert layer missing".into()))?;
+                        let mut y = vec![0f32; e];
+                        let mut first_miss = None;
+                        for (slot, &id) in ids.iter().enumerate() {
+                            if !miss_mask[slot] {
+                                continue;
+                            }
+                            first_miss.get_or_insert(slot);
+                            let out = layer.run(id, &x, e, hp.n_ff_exp);
+                            let w = wts.get(slot).copied().unwrap_or(0.0);
+                            for (yy, oo) in y.iter_mut().zip(&out) {
+                                *yy += w * *oo;
+                            }
+                        }
+                        let first_miss = first_miss.ok_or_else(|| {
+                            VkError::new("CPU miss path without missing experts".into())
+                        })?;
+                        let mut wts_new = wts;
+                        for (slot, &is_miss) in miss_mask.iter().enumerate() {
+                            if is_miss {
+                                wts_new[slot] = if slot == first_miss { 1.0 } else { 0.0 };
+                            }
+                        }
+                        Ok((y, first_miss, wts_new))
+                    })(
+                    );
+                    let wait1 = self.vk.wait(pending1);
+                    self.vk.free_recorder(rec1);
+                    let (y, first_miss, wts_new) = match (cpu_res, wait1) {
+                        (Ok(v), Ok(())) => v,
+                        (Err(e), _) => return Err(e),
+                        (_, Err(e)) => return Err(e),
+                    };
+                    let wbytes: Vec<u8> = wts_new.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    self.w.layers[il].moe.wts.write(0, &wbytes)?;
+                    let y_bytes = f32s(&y);
+                    self.vk.reserve_upload_staging(y_bytes.len() as u64)?;
+                    self.vk
+                        .stage_upload_parts(0, &[(&y_bytes, y_bytes.len() as u64)])?;
+                    let mut re = self.vk.record()?;
+                    let copied = self.vk.record_staged_copies(
+                        &mut re,
+                        &[(
+                            &self.sc.down_out,
+                            (first_miss * e * 4) as u64,
+                            0,
+                            y_bytes.len() as u64,
+                        )],
+                    );
+                    if let Err(e) = copied.and_then(|()| self.moe_combine(&mut re, il, &hp)) {
+                        self.vk.free_recorder(re);
+                        return Err(e);
+                    }
+                    if let Err(e) = self.ensure_experts_inner(
+                        il,
+                        &resident_ids,
+                        &resident_ids,
+                        false,
+                        None,
+                        0,
+                        None,
+                    ) {
+                        self.vk.free_recorder(re);
+                        return Err(e);
+                    }
+                    {
+                        let mut c = self.cache.borrow_mut();
+                        for &id in &ids {
+                            if c.slot_of[base + id].is_some() {
+                                c.hits += 1;
+                            } else {
+                                c.misses += 1;
+                                c.read_bytes += self.w.layers[il].moe.geom.stored_total;
+                            }
+                        }
+                    }
+                    rec_e = Some(re);
+                } else if miss_count > 0 && resident_count > 0 {
                     // Overlap the host staging of this layer's missing experts with the device computing the shared expert
                     // and the already-resident routed experts: the staging and its copy run while that submission executes.
                     let mut rec1 = self.vk.record()?;
@@ -5385,6 +5588,12 @@ impl<'a> Qwen4Vk<'a> {
             cs_all[i * cs_len..i * cs_len + n].copy_from_slice(&cs[..n]);
         }
         let sub_cap = self.chunk.max(1);
+        {
+            // Prefetching loads a whole layer's experts into slots; keep that many slots unpinned so the hottest
+            // profile experts survive the layer scan and are still resident when decode starts.
+            let cap = self.cache.borrow().capacity;
+            self.pin_limit.set(cap.saturating_sub(hp.n_expert));
+        }
         let use_prefetch = self.can_prefetch_experts(&hp);
         if use_prefetch {
             let max_stage = (0..hp.n_layer)
@@ -6811,6 +7020,16 @@ impl<'a> Qwen4Vk<'a> {
             &rpush,
             [1, 1, 1],
         )?;
+        if self.cpu.hp.n_embd >= 1024 && self.cpu_experts == 0 {
+            // The decode CPU-miss path reads the expert input and weights on the host after this prefix's fence.
+            self.vk.copy_range(
+                rec,
+                Bind::all(&self.sc.cur),
+                Bind::all(self.sc.cur_host.buffer()),
+                (e * 4) as u64,
+            );
+            self.vk.barrier(rec);
+        }
         let _ = inv;
         Ok(())
     }
