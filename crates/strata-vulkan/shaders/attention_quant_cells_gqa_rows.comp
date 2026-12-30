@@ -1,0 +1,196 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// Row-batched GQA attention over a non-f32 KV cache (int8, 4-bit, K8V4, f16), both dense-causal and sparse
+// cell-list modes. One 256-thread workgroup per (KV head, row): eight query heads share each dequantised K/V row;
+// eight subgroups compute the QK scores (one cell each per step, all eight heads per cell), the subgroups normalise
+// one head each, and four 64-thread groups accumulate the value pass (four dims per thread, eight heads). The
+// arithmetic follows `attention_quant_cells`/`attention_cells_f16` (dequantised values, exp_ggml, ascending cell
+// order). Bindings q, kc, vc, sc, out, cells, ks, vs; push { n_head, n_kv, hd, stride, pos0, n_sel, scale,
+// k_kind, v_kind, dense }; grid [n_kv, rows, 1]; subgroup size 32 enforced.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc {
+    uint n_head;
+    uint n_kv;
+    uint hd;
+    uint stride;
+    uint pos0;
+    uint n_sel;
+    float scale;
+    uint k_kind;
+    uint v_kind;
+    uint dense;
+} pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufQ { vec4 q4[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufK { uint kc[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufV { uint vc[]; };
+layout(set = 0, binding = 3, std430) buffer BufS { float sc[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufO { vec4 o4[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufC { uint cells[]; };
+layout(set = 0, binding = 6, std430) readonly buffer BufKs { float ks[]; };
+layout(set = 0, binding = 7, std430) readonly buffer BufVs { float vs[]; };
+shared float invs[8];
+shared vec4 part[4][8][64];
+
+float exp_ggml(float x) {
+    const float n = x * 1.4426950 >= 0.0
+        ? floor(x * 1.4426950 + 0.5)
+        : ceil(x * 1.4426950 - 0.5);
+    float b = -n * 0.69314575 + x;
+    b = -n * 1.4286068e-6 + b;
+    if (abs(n) > 126.0) {
+        return exp(x);
+    }
+    const float k = uintBitsToFloat(uint(int(n) + 127) << 23u);
+    const float u = b * b;
+    const float t1 = 0.00824739 * b + 0.041899767;
+    const float t2 = 0.16668396 * b + 0.49999127;
+    const float j = (t1 * u + t2) * u + 0.9999994 * b;
+    return j * k + k;
+}
+
+vec4 unpack_i8x4(uint w) {
+    return vec4(
+        float(int(w << 24u) >> 24),
+        float(int(w << 16u) >> 24),
+        float(int(w << 8u) >> 24),
+        float(int(w) >> 24)
+    );
+}
+
+vec4 unpack_q4x4(uint w, uint shift) {
+    const uint s = w >> shift;
+    return vec4(
+        float(int(s & 15u) - 8),
+        float(int((s >> 4u) & 15u) - 8),
+        float(int((s >> 8u) & 15u) - 8),
+        float(int((s >> 12u) & 15u) - 8)
+    );
+}
+
+void main() {
+    const uint kvh = gl_WorkGroupID.x;
+    const uint row = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sub = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint hd = pc.hd;
+    const uint hd4 = hd >> 2u;
+    const uint nh = pc.n_head;
+    const uint nkv = pc.n_kv;
+    const uint n = pc.dense != 0u ? pc.pos0 + row + 1u : pc.n_sel;
+    const uint qbase4 = (row * nh + kvh * 8u) * hd4;
+    vec4 q0[8];
+    vec4 q1[8];
+    [[unroll]] for (uint g = 0u; g < 8u; ++g) {
+        q0[g] = q4[qbase4 + g * hd4 + lane * 2u];
+        q1[g] = q4[qbase4 + g * hd4 + lane * 2u + 1u];
+    }
+    const uint cbase = row * pc.stride;
+    for (uint i = sub; i < n; i += 8u) {
+        const uint j = pc.dense != 0u ? i : cells[cbase + i];
+        const uint kv_row = j * nkv + kvh;
+        vec4 k0;
+        vec4 k1;
+        if (pc.k_kind == 0u) {
+            const float sc_k = ks[kv_row];
+            const uint base = kv_row * (hd >> 2u) + lane * 2u;
+            k0 = unpack_i8x4(kc[base]) * sc_k;
+            k1 = unpack_i8x4(kc[base + 1u]) * sc_k;
+        } else if (pc.k_kind == 1u) {
+            const float sc_k = ks[kv_row];
+            const uint base = kv_row * (hd >> 3u) + lane;
+            const uint w = kc[base];
+            k0 = unpack_q4x4(w, 0u) * sc_k;
+            k1 = unpack_q4x4(w, 16u) * sc_k;
+        } else {
+            const uint base = kv_row * (hd >> 1u) + lane * 4u;
+            const vec2 a = unpackHalf2x16(kc[base]);
+            const vec2 b = unpackHalf2x16(kc[base + 1u]);
+            const vec2 c = unpackHalf2x16(kc[base + 2u]);
+            const vec2 d = unpackHalf2x16(kc[base + 3u]);
+            k0 = vec4(a.x, a.y, b.x, b.y);
+            k1 = vec4(c.x, c.y, d.x, d.y);
+        }
+        [[unroll]] for (uint g = 0u; g < 8u; ++g) {
+            float dotv = dot(q0[g], k0) + dot(q1[g], k1);
+            dotv += subgroupShuffleXor(dotv, 16u);
+            dotv += subgroupShuffleXor(dotv, 8u);
+            dotv += subgroupShuffleXor(dotv, 4u);
+            dotv += subgroupShuffleXor(dotv, 2u);
+            dotv += subgroupShuffleXor(dotv, 1u);
+            if (lane == 0u) {
+                sc[(row * nh + kvh * 8u + g) * pc.stride + i] = dotv * pc.scale;
+            }
+        }
+    }
+    barrier();
+    const uint head_base = (row * nh + kvh * 8u + sub) * pc.stride;
+    float mx = -3.0e38;
+    for (uint i = lane; i < n; i += 32u) {
+        mx = max(mx, sc[head_base + i]);
+    }
+    mx = max(mx, subgroupShuffleXor(mx, 16u));
+    mx = max(mx, subgroupShuffleXor(mx, 8u));
+    mx = max(mx, subgroupShuffleXor(mx, 4u));
+    mx = max(mx, subgroupShuffleXor(mx, 2u));
+    mx = max(mx, subgroupShuffleXor(mx, 1u));
+    float sum = 0.0;
+    for (uint i = lane; i < n; i += 32u) {
+        const float e = exp_ggml(sc[head_base + i] - mx);
+        sc[head_base + i] = e;
+        sum += e;
+    }
+    sum += subgroupShuffleXor(sum, 16u);
+    sum += subgroupShuffleXor(sum, 8u);
+    sum += subgroupShuffleXor(sum, 4u);
+    sum += subgroupShuffleXor(sum, 2u);
+    sum += subgroupShuffleXor(sum, 1u);
+    if (lane == 0u) {
+        invs[sub] = 1.0 / sum;
+    }
+    barrier();
+    const uint pg = tid >> 6u;
+    const uint d4 = tid & 63u;
+    const uint c0 = (n * pg) >> 2u;
+    const uint c1 = (n * (pg + 1u)) >> 2u;
+    vec4 acc[8];
+    [[unroll]] for (uint g = 0u; g < 8u; ++g) {
+        acc[g] = vec4(0.0);
+    }
+    for (uint i = c0; i < c1; ++i) {
+        const uint j = pc.dense != 0u ? i : cells[cbase + i];
+        const uint kv_row = j * nkv + kvh;
+        vec4 vv;
+        if (pc.v_kind == 0u) {
+            const float sc_v = vs[kv_row];
+            const uint base = kv_row * (hd >> 2u) + d4;
+            vv = unpack_i8x4(vc[base]) * sc_v;
+        } else if (pc.v_kind == 1u) {
+            const float sc_v = vs[kv_row];
+            const uint base = kv_row * (hd >> 3u) + (d4 >> 1u);
+            vv = unpack_q4x4(vc[base], (d4 & 1u) * 16u) * sc_v;
+        } else {
+            const uint base = kv_row * (hd >> 1u) + d4 * 2u;
+            const vec2 a = unpackHalf2x16(vc[base]);
+            const vec2 b = unpackHalf2x16(vc[base + 1u]);
+            vv = vec4(a.x, a.y, b.x, b.y);
+        }
+        [[unroll]] for (uint g = 0u; g < 8u; ++g) {
+            acc[g] += sc[(row * nh + kvh * 8u + g) * pc.stride + i] * vv;
+        }
+    }
+    [[unroll]] for (uint g = 0u; g < 8u; ++g) {
+        part[pg][g][d4] = acc[g];
+    }
+    barrier();
+    if (tid < 64u) {
+        [[unroll]] for (uint g = 0u; g < 8u; ++g) {
+            const vec4 v = (part[0][g][tid] + part[1][g][tid])
+                + (part[2][g][tid] + part[3][g][tid]);
+            o4[qbase4 + g * hd4 + tid] = v * invs[g];
+        }
+    }
+}

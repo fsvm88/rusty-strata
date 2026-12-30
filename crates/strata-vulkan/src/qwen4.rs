@@ -864,6 +864,7 @@ struct Pipes {
     qsa_key: Pipeline,
     qsa_key_rows: Pipeline,
     qsa_score: Pipeline,
+    qsa_score_fast: Pipeline,
     qsa_score_rows: Pipeline,
     qsa_score_rows_fast: Pipeline,
     qsa_select: Pipeline,
@@ -873,8 +874,11 @@ struct Pipes {
     attention_cells_fast: Pipeline,
     attention_cells_gqa: Pipeline,
     attention_cells_part: Pipeline,
+    attention_cells_gqa_part: Pipeline,
     attention_cells_f16: Pipeline,
     attention_quant_cells: Pipeline,
+    attention_quant_cells_gqa_rows: Pipeline,
+    attention_quant_cells_gqa_part: Pipeline,
     quant_q8_0: Pipeline,
     quant_q8_0_fast: Pipeline,
     quant_q8_k: Pipeline,
@@ -1607,6 +1611,7 @@ impl<'a> Qwen4Vk<'a> {
             qsa_key: rust(&vk, "qsa::qsa_key", 4, 32, None)?,
             qsa_key_rows: rust(&vk, "qsa::qsa_key_rows", 4, 32, None)?,
             qsa_score: rust(&vk, "qsa::qsa_score", 3, 16, None)?,
+            qsa_score_fast: glsl(&vk, "qsa_score_fast", 3, 16, Some(32))?,
             qsa_score_rows: rust(&vk, "qsa::qsa_score_rows", 3, 32, None)?,
             qsa_score_rows_fast: glsl(&vk, "qsa_score_rows_fast", 3, 32, None)?,
             qsa_select: rust(&vk, "qsa_select::qsa_select", 2, 24, None)?,
@@ -1616,6 +1621,7 @@ impl<'a> Qwen4Vk<'a> {
             attention_cells_fast: glsl(&vk, "attention_cells_fast", 6, 32, Some(32))?,
             attention_cells_gqa: glsl(&vk, "attention_cells_gqa", 6, 32, Some(32))?,
             attention_cells_part: rust(&vk, "attention_cells::attention_cells_part", 6, 32, None)?,
+            attention_cells_gqa_part: glsl(&vk, "attention_cells_gqa_part", 6, 32, Some(32))?,
             attention_cells_f16: rust(&vk, "attention_f16::attention_cells_f16", 6, 24, None)?,
             attention_quant_cells: rust(
                 &vk,
@@ -1623,6 +1629,20 @@ impl<'a> Qwen4Vk<'a> {
                 8,
                 32,
                 None,
+            )?,
+            attention_quant_cells_gqa_rows: glsl(
+                &vk,
+                "attention_quant_cells_gqa_rows",
+                8,
+                40,
+                Some(32),
+            )?,
+            attention_quant_cells_gqa_part: glsl(
+                &vk,
+                "attention_quant_cells_gqa_part",
+                8,
+                40,
+                Some(32),
             )?,
             quant_q8_0: rust(&vk, "q8k::quant_q8_0", 3, 16, None)?,
             quant_q8_0_fast: glsl(&vk, "quant_q8_0_fast", 3, 16, Some(32))?,
@@ -1977,7 +1997,7 @@ impl<'a> Qwen4Vk<'a> {
         let n_layer = hp.n_layer;
         let expert_templates = (0..n_layer).map(|_| None).collect();
         let pin_limit_init = cache.capacity * 19 / 20;
-        let tab_entries = (chunk * hp.n_expert_used + 63 * hp.n_expert).max(64);
+        let tab_entries = (chunk * hp.n_expert_used + 127 * hp.n_expert).max(64);
         let mut slot_tabs = Vec::with_capacity(12);
         for _ in 0..12 {
             slot_tabs.push(vk.device_buffer_mapped((tab_entries * 16) as u64)?);
@@ -2109,16 +2129,16 @@ impl<'a> Qwen4Vk<'a> {
         Ok(())
     }
 
-    /// The server's default for the CPU expert pool: when `STRATA_CPU_EXPERTS` is unset, 3 experts on a host with at
-    /// least 8 hardware threads and no draft source (S08-R014), else off. A set variable (including 0) wins.
+    /// The server's default for the CPU expert pool: off unless `STRATA_CPU_EXPERTS` is set. The synchronous host
+    /// matvecs are slower than the device engine at its current decode speed (a real-prompt 8k decode measured
+    /// 24 -> 36 tok/s with three host experts against the device-only path), so the automatic choice is 0; an explicit
+    /// value (including 0) still wins.
     ///
     /// # Errors
     /// As [`Self::set_cpu_experts`].
-    pub fn set_cpu_experts_auto(&mut self, drafting: bool) -> Result<(), VkError> {
+    pub fn set_cpu_experts_auto(&mut self, _drafting: bool) -> Result<(), VkError> {
         if strata_gguf::switch::number::<usize>("STRATA_CPU_EXPERTS").is_none() {
-            let cores = std::thread::available_parallelism().map_or(1, usize::from);
-            let k = if drafting || cores < 8 { 0 } else { 3 };
-            self.set_cpu_experts(k)?;
+            self.set_cpu_experts(0)?;
         }
         Ok(())
     }
@@ -3108,10 +3128,9 @@ impl<'a> Qwen4Vk<'a> {
             return Err(VkError::new(format!("context {} exceeded", self.max_ctx)));
         }
         let pos = self.pos;
-        // Decode pinning: the top half of the profile ranks stays resident, leaving the rest of the slot pool for LRU
-        // on the experts this sequence actually selects (a higher pin leaves too few dynamic slots: measured 12.9 vs
-        // 11.4 misses/token and 14.9 vs 14.6 ms/token at a 9,216 MiB cache).
-        self.set_pin_high(false);
+        // Decode pinning: no static profile slots stay protected, so the LRU serves the sequence's actual hot experts
+        // (measured 44.9 -> 35.0 misses/token on the real 8k prompt at 6 GiB and 11.4 -> 10.4 on the synthetic run).
+        self.set_pin_high(false, true);
         let row = embedding_row(self.set, "token_embd.weight", token as usize, e)?;
         let mut res = Vec::with_capacity(he);
         for _ in 0..hc {
@@ -4171,13 +4190,54 @@ impl<'a> Qwen4Vk<'a> {
                         }
                     }
                 }
-                if let Some(qw) = qsa
-                    && self.kv == KvKind::F32
-                    && dense_rows < rows as usize
-                {
-                    self.qsa_sparse_batch(rec, il, qw, hp, base_pos, rows, dense_rows, kc, vc)?;
+                let prod_gqa =
+                    hd == 256 && nh == nkv * 8 && self.cpu.hp.n_embd >= 1024 && qsa.is_some();
+                let mut chunk_attn_done = false;
+                if let Some(qw) = qsa {
+                    if self.kv == KvKind::F32 && dense_rows < rows as usize {
+                        self.qsa_sparse_batch(rec, qw, hp, base_pos, rows, dense_rows, kc, vc)?;
+                    } else if self.kv != KvKind::F32 && prod_gqa {
+                        let width = (qw.top_k + qw.ratio - 1) as u32;
+                        if dense_rows > 0 {
+                            self.attention_quant_rows_batch(
+                                rec,
+                                hp,
+                                kc,
+                                vc,
+                                ks.as_ref(),
+                                vs.as_ref(),
+                                0,
+                                0,
+                                dense_rows as u32,
+                                true,
+                                base_pos,
+                                width,
+                                0,
+                            )?;
+                        }
+                        if dense_rows < rows as usize {
+                            let n_sp = self
+                                .qsa_sparse_cells_batch(rec, qw, hp, base_pos, rows, dense_rows)?;
+                            self.attention_quant_rows_batch(
+                                rec,
+                                hp,
+                                kc,
+                                vc,
+                                ks.as_ref(),
+                                vs.as_ref(),
+                                dense_rows,
+                                0,
+                                n_sp as u32,
+                                false,
+                                base_pos,
+                                width,
+                                self.csc.qsa_cells_stride,
+                            )?;
+                        }
+                        chunk_attn_done = true;
+                    }
                 }
-                if self.kv != KvKind::F32 {
+                if self.kv != KvKind::F32 && !chunk_attn_done {
                     for t in 0..rows as usize {
                         let pos_t = base_pos + t as u32;
                         let sparse = if let Some(qw) = qsa {
@@ -4917,7 +4977,7 @@ impl<'a> Qwen4Vk<'a> {
         let base_pos = self.pos;
         let (e, hc, he, rank, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.hc_rank, hp.eps);
         let rows = t as u32;
-        self.set_pin_high(rows >= 64);
+        self.set_pin_high(rows >= 64, false);
         use rayon::prelude::*;
         let rows_emb: Vec<Result<Vec<f32>, VkError>> = tokens
             .par_iter()
@@ -5937,7 +5997,70 @@ impl<'a> Qwen4Vk<'a> {
                 let v_kind = u32::from(self.kv != KvKind::Int8);
                 if sparse && let Some(qw) = qsa {
                     let n_sel = (qw.top_k + qw.ratio - 1) as u32;
-                    if quant {
+                    let gqa_quant = self.kv != KvKind::F32
+                        && hd == 256
+                        && nh == nkv * 8
+                        && self.cpu.hp.n_embd >= 1024
+                        && n_sel >= 1024;
+                    if gqa_quant {
+                        let splits = n_sel.div_ceil(64).clamp(2, 32);
+                        let (qk, qv) = if quant {
+                            (k_kind, v_kind)
+                        } else {
+                            (2u32, 2u32)
+                        };
+                        let mut p = Vec::new();
+                        for w in [nh as u32, nkv as u32, hd as u32, self.max_ctx as u32, n_sel] {
+                            p.extend_from_slice(&w.to_le_bytes());
+                        }
+                        p.extend_from_slice(&scale.to_le_bytes());
+                        p.extend_from_slice(&splits.to_le_bytes());
+                        p.extend_from_slice(&0u32.to_le_bytes());
+                        p.extend_from_slice(&qk.to_le_bytes());
+                        p.extend_from_slice(&qv.to_le_bytes());
+                        let zero = &self.sc.zero;
+                        let ksb = if quant {
+                            ks.as_ref()
+                                .ok_or_else(|| VkError::new("missing KV key scales".into()))?
+                        } else {
+                            zero
+                        };
+                        let vsb = if quant {
+                            vs.as_ref()
+                                .ok_or_else(|| VkError::new("missing KV value scales".into()))?
+                        } else {
+                            zero
+                        };
+                        run(
+                            &self.vk,
+                            rec,
+                            &self.pipes.attention_quant_cells_gqa_part,
+                            &[
+                                Bind::all(&self.sc.qrot),
+                                Bind::all(kc),
+                                Bind::all(vc),
+                                Bind::all(&self.sc.scores),
+                                Bind::all(&self.sc.attn_part),
+                                Bind::all(&qw.cells),
+                                Bind::all(ksb),
+                                Bind::all(vsb),
+                            ],
+                            &p,
+                            [nkv as u32, splits, 1],
+                        )?;
+                        let mut mp = Vec::new();
+                        for w in [nh as u32, hd as u32, splits, 0u32] {
+                            mp.extend_from_slice(&w.to_le_bytes());
+                        }
+                        run(
+                            &self.vk,
+                            rec,
+                            &self.pipes.attention_merge,
+                            &[Bind::all(&self.sc.attn_part), Bind::all(&self.sc.attn)],
+                            &mp,
+                            [nh as u32, 1, 1],
+                        )?;
+                    } else if quant {
                         let mut push = Vec::new();
                         for w in [nh as u32, nkv as u32, hd as u32, self.max_ctx as u32, n_sel] {
                             push.extend_from_slice(&w.to_le_bytes());
@@ -5975,8 +6098,16 @@ impl<'a> Qwen4Vk<'a> {
                             push.extend_from_slice(&w.to_le_bytes());
                         }
                         push.extend_from_slice(&scale.to_le_bytes());
+                        let gqa_ok = self.kv == KvKind::F32
+                            && hd == 256
+                            && nh == nkv * 8
+                            && self.cpu.hp.n_embd >= 1024;
                         let splits = if self.kv == KvKind::F32 {
-                            attn_splits(n_sel)
+                            if gqa_ok && n_sel >= 1024 {
+                                n_sel.div_ceil(64).clamp(2, 32)
+                            } else {
+                                attn_splits(n_sel)
+                            }
                         } else {
                             0
                         };
@@ -5988,10 +6119,18 @@ impl<'a> Qwen4Vk<'a> {
                             for w in [n_sel, scale.to_bits(), splits, 0u32] {
                                 cp.extend_from_slice(&w.to_le_bytes());
                             }
+                            let (part_pipe, part_grid) = if gqa_ok && n_sel >= 1024 {
+                                (
+                                    &self.pipes.attention_cells_gqa_part,
+                                    [nkv as u32, splits, 1],
+                                )
+                            } else {
+                                (&self.pipes.attention_cells_part, [nh as u32, splits, 1])
+                            };
                             run(
                                 &self.vk,
                                 rec,
-                                &self.pipes.attention_cells_part,
+                                part_pipe,
                                 &[
                                     Bind::all(&self.sc.qrot),
                                     Bind::all(kc),
@@ -6001,7 +6140,7 @@ impl<'a> Qwen4Vk<'a> {
                                     Bind::all(&qw.cells),
                                 ],
                                 &cp,
-                                [nh as u32, splits, 1],
+                                part_grid,
                             )?;
                             let mut mp = Vec::new();
                             for w in [nh as u32, hd as u32, splits, 0u32] {
@@ -7351,15 +7490,25 @@ impl<'a> Qwen4Vk<'a> {
             &push,
             [qhd.div_ceil(64).max(1), 1, 1],
         )?;
-        let groups = [n_blocks.div_ceil(64).max(1), 1, 1];
+        let score_fast = q.n_head == 4 && q.dim == 128;
+        let groups = if score_fast {
+            [n_blocks.div_ceil(32).max(1), 1, 1]
+        } else {
+            [n_blocks.div_ceil(64).max(1), 1, 1]
+        };
         let mut push = Vec::new();
         for w in [n_blocks, q.n_head as u32, q.dim as u32, 0u32] {
             push.extend_from_slice(&w.to_le_bytes());
         }
+        let score_pipe = if score_fast {
+            &self.pipes.qsa_score_fast
+        } else {
+            &self.pipes.qsa_score
+        };
         run(
             &self.vk,
             rec,
-            &self.pipes.qsa_score,
+            score_pipe,
             &[
                 Bind::all(&self.sc.qsa_qn),
                 Bind::all(&q.pooled),
@@ -7674,30 +7823,26 @@ impl<'a> Qwen4Vk<'a> {
         }
     }
 
-    /// Batched QSA rows for the sparse suffix (`s0..rows`) of an f32-KV prompt chunk: one `q_proj` matvec, one
-    /// batched per-head RMS norm + rope, one `qsa_score_rows` launch, one `qsa_select_rows` launch (one workgroup per
-    /// sparse token) and tiled `attention_cells_rows` launches over the selected cell lists.
+    /// Batched QSA query side for the sparse suffix (`s0..rows`) of a prompt chunk: one `q_proj` matvec, one batched
+    /// per-head RMS norm + rope, one `qsa_score_rows` launch and one `qsa_select_rows` launch (one workgroup per
+    /// sparse token), writing `cs.qsa_cells`. Returns the number of sparse rows.
     #[allow(
         clippy::too_many_arguments,
-        reason = "layer, indexer weights, shape, row range and KV cache are all in scope"
+        reason = "indexer weights, shape, row range and the recorder are all in scope"
     )]
-    fn qsa_sparse_batch(
+    fn qsa_sparse_cells_batch(
         &self,
         rec: &mut Recorder,
-        il: usize,
         q: &QsaW,
         hp: &Hp4,
         base_pos: u32,
         rows: u32,
         s0: usize,
-        kc: &Buffer,
-        vc: &Buffer,
-    ) -> Result<(), VkError> {
+    ) -> Result<usize, VkError> {
         let n_sp = rows as usize - s0;
         if n_sp == 0 {
-            return Ok(());
+            return Ok(0);
         }
-        let _ = il;
         let cs = &self.csc;
         let n_sp_u = n_sp as u32;
         let qdim = q.n_head * q.dim;
@@ -7814,6 +7959,139 @@ impl<'a> Qwen4Vk<'a> {
         )?;
         self.qsa_selections
             .fetch_add(n_sp as u64, Ordering::Relaxed);
+        Ok(n_sp)
+    }
+
+    /// Batched row attention over a non-f32 KV cache (int8/q4/k8v4/f16) for the production GQA shape (hd 256, 8
+    /// query heads per KV head): `attention_quant_cells_gqa_rows` in batches up to the score scratch capacity. In
+    /// dense mode rows `q_row0..q_row0+rows` are sequence positions `base_pos + row`; in sparse mode their selected
+    /// cell lists start at `cells_row0` with `cells_stride` words per row.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shape, row range, dense/sparse mode and KV buffers are all in scope"
+    )]
+    fn attention_quant_rows_batch(
+        &self,
+        rec: &mut Recorder,
+        hp: &Hp4,
+        kc: &Buffer,
+        vc: &Buffer,
+        ks: Option<&Buffer>,
+        vs: Option<&Buffer>,
+        q_row0: usize,
+        cells_row0: usize,
+        rows: u32,
+        dense: bool,
+        base_pos: u32,
+        stride: u32,
+        cells_stride: usize,
+    ) -> Result<(), VkError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
+        let qhd = nh * hd;
+        let per_row = (nh * stride as usize).max(1);
+        let cap = self.csc.cells_scores.size() as usize / 4;
+        let batch = (cap / per_row).clamp(1, rows as usize);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let k_kind = match self.kv {
+            KvKind::F16 => 2u32,
+            KvKind::Q4 => 1u32,
+            _ => 0u32,
+        };
+        let v_kind = match self.kv {
+            KvKind::F16 => 2u32,
+            KvKind::Int8 => 0u32,
+            _ => 1u32,
+        };
+        let zero = &self.sc.zero;
+        let ks_b = ks.unwrap_or(zero);
+        let vs_b = vs.unwrap_or(zero);
+        let mut r0 = 0usize;
+        while r0 < rows as usize {
+            let tl = (rows as usize - r0).min(batch) as u32;
+            let qr = q_row0 + r0;
+            let q_bind = Bind::range(
+                &self.csc.qrot,
+                (qr * qhd * 4) as u64,
+                (tl as usize * qhd * 4) as u64,
+            );
+            let o_bind = Bind::range(
+                &self.csc.attn,
+                (qr * qhd * 4) as u64,
+                (tl as usize * qhd * 4) as u64,
+            );
+            let cells_bind = if dense {
+                Bind::all(zero)
+            } else {
+                Bind::range(
+                    &self.csc.qsa_cells,
+                    ((cells_row0 + r0) * cells_stride * 4) as u64,
+                    (tl as usize * cells_stride * 4) as u64,
+                )
+            };
+            let pos0 = if dense {
+                base_pos + (q_row0 + r0) as u32
+            } else {
+                0
+            };
+            let mut push = Vec::new();
+            for w in [nh as u32, nkv as u32, hd as u32, stride] {
+                push.extend_from_slice(&w.to_le_bytes());
+            }
+            push.extend_from_slice(&pos0.to_le_bytes());
+            push.extend_from_slice(&stride.to_le_bytes());
+            push.extend_from_slice(&scale.to_le_bytes());
+            for w in [k_kind, v_kind, u32::from(dense)] {
+                push.extend_from_slice(&w.to_le_bytes());
+            }
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.attention_quant_cells_gqa_rows,
+                &[
+                    q_bind,
+                    Bind::all(kc),
+                    Bind::all(vc),
+                    Bind::all(&self.csc.cells_scores),
+                    o_bind,
+                    cells_bind,
+                    Bind::all(ks_b),
+                    Bind::all(vs_b),
+                ],
+                &push,
+                [nkv as u32, tl, 1],
+            )?;
+            r0 += tl as usize;
+        }
+        Ok(())
+    }
+
+    /// Batched QSA rows for the sparse suffix (`s0..rows`) of an f32-KV prompt chunk: the cell selection plus tiled
+    /// `attention_cells_rows` launches over the selected cell lists.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shape, row range and KV cache are all in scope"
+    )]
+    fn qsa_sparse_batch(
+        &self,
+        rec: &mut Recorder,
+        q: &QsaW,
+        hp: &Hp4,
+        base_pos: u32,
+        rows: u32,
+        s0: usize,
+        kc: &Buffer,
+        vc: &Buffer,
+    ) -> Result<(), VkError> {
+        let n_sp = self.qsa_sparse_cells_batch(rec, q, hp, base_pos, rows, s0)?;
+        if n_sp == 0 {
+            return Ok(());
+        }
+        let cs = &self.csc;
+        let width = (q.top_k + q.ratio - 1) as u32;
+        let cells_stride = cs.qsa_cells_stride as u32;
         let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
         let qhd = nh * hd;
         let width_us = width as usize;
@@ -8352,14 +8630,22 @@ impl<'a> Qwen4Vk<'a> {
             .map(|_| ())
     }
 
-    /// Selects how much of the profile ranking stays pinned for the current call. Decode and chunk prefill of 64+ rows
-    /// pin 95% so the hottest experts survive the sequential layer scan (2,060-token prefill and the 64k run are
-    /// dominated by those cross-chunk hits). A short prefill chunk (below 64 rows) pins 50%, keeping half the pool for
-    /// its own cold experts so a repeated prompt stays resident: at 95% pinning the repeated 8-token prefill re-missed
-    /// all its cold experts and took 125 ms instead of 38 ms.
-    fn set_pin_high(&self, high: bool) {
+    /// Selects how much of the profile ranking stays pinned for the current call. Chunk prefill of 64+ rows pins
+    /// 95% so the hottest experts survive the sequential layer scan (2,060-token prefill and the 64k run are
+    /// dominated by those cross-chunk hits); short prefill chunks (below 64 rows) pin 50%, keeping half the pool for
+    /// their own cold experts so a repeated prompt stays resident (at 95% the repeated 8-token prefill re-missed its
+    /// cold experts and took 125 ms instead of 38 ms). Decode pins nothing: pure LRU beat the static half pin on both
+    /// workloads (real 8k prompt at 6 GiB: 44.9 -> 35.0 misses/token and 53.3 -> 57.4 tok/s; the 300-token synthetic
+    /// workload at 9 GiB: 11.4 -> 10.4 misses/token and ~76.9 -> ~77.9 tok/s).
+    fn set_pin_high(&self, high: bool, decode: bool) {
         let cap = self.cache.borrow().capacity;
-        let limit = if high { cap * 19 / 20 } else { cap / 2 };
+        let limit = if decode {
+            0
+        } else if high {
+            cap * 19 / 20
+        } else {
+            cap / 2
+        };
         self.pin_limit.set(limit.min(cap));
     }
 

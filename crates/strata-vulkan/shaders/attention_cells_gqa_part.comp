@@ -1,0 +1,131 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// GQA split-KV sparse decode attention (head_dim 256, 8 query heads per KV head): one 256-thread workgroup per
+// (KV head, split) holds eight query heads (one 32-lane warp each). K and V rows of the split's selected cells are
+// staged into shared memory in tiles of eight cells and read once for all eight heads, and each warp accumulates its
+// head's online softmax (m, l, acc[256], eight dims per lane). Writes the same `[h * splits + s] * (hd + 2)` partial
+// layout as `attention_cells::attention_cells_part` (m, l, acc[hd]) for `attention_merge`.
+// Bindings: q, kc, vc, sc, part, cells; push { n_head, n_kv, hd, max_ctx, n_sel, scale, splits, pad };
+// grid [n_kv, splits, 1]; subgroup size 32 enforced.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc {
+    uint n_head;
+    uint n_kv;
+    uint hd;
+    uint max_ctx;
+    uint n_sel;
+    float scale;
+    uint splits;
+    uint pad;
+} pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufQ { vec4 q4[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufK { vec4 kc4[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufV { vec4 vc4[]; };
+layout(set = 0, binding = 3, std430) buffer BufS { float sc[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufP { float part[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufC { uint cells[]; };
+const uint TILE = 8u;
+const uint HD4 = 64u;
+shared vec4 ksh[TILE][HD4];
+shared vec4 vsh[TILE][HD4];
+
+float exp_ggml(float x) {
+    const float n = x * 1.4426950 >= 0.0
+        ? floor(x * 1.4426950 + 0.5)
+        : ceil(x * 1.4426950 - 0.5);
+    float b = -n * 0.69314575 + x;
+    b = -n * 1.4286068e-6 + b;
+    if (abs(n) > 126.0) {
+        return exp(x);
+    }
+    const float k = uintBitsToFloat(uint(int(n) + 127) << 23u);
+    const float u = b * b;
+    const float t1 = 0.00824739 * b + 0.041899767;
+    const float t2 = 0.16668396 * b + 0.49999127;
+    const float j = (t1 * u + t2) * u + 0.9999994 * b;
+    return j * k + k;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint warp = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint kvh = gl_WorkGroupID.x;
+    const uint sp = gl_WorkGroupID.y;
+    const uint nh = pc.n_head;
+    const uint nkv = pc.n_kv;
+    const uint hd = pc.hd;
+    const uint n = pc.n_sel;
+    const uint splits = pc.splits;
+    const uint start = (n * sp) / splits;
+    const uint end = (n * (sp + 1u)) / splits;
+    const uint len = end - start;
+    const uint h = kvh * 8u + warp;
+    const uint kvstride4 = nkv * HD4;
+    const uint kvbase4 = kvh * HD4;
+    const uint qbase4 = h * HD4;
+    const vec4 q0 = q4[qbase4 + lane * 2u];
+    const vec4 q1 = q4[qbase4 + lane * 2u + 1u];
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    float m = -3.0e38;
+    float l = 0.0;
+    const uint n_tiles = (len + TILE - 1u) / TILE;
+    for (uint tile = 0u; tile < n_tiles; ++tile) {
+        const uint tile_start = tile * TILE;
+        const uint remain = min(TILE, len - tile_start);
+        [[unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
+            const uint idx = tid + pass * 256u;
+            const uint c = idx >> 6u;
+            const uint d4 = idx & 63u;
+            if (c < remain) {
+                const uint j = cells[start + tile_start + c];
+                const uint off = j * kvstride4 + kvbase4 + d4;
+                ksh[c][d4] = kc4[off];
+                vsh[c][d4] = vc4[off];
+            }
+        }
+        barrier();
+        for (uint c = 0u; c < remain; ++c) {
+            const vec4 k0 = ksh[c][lane * 2u];
+            const vec4 k1 = ksh[c][lane * 2u + 1u];
+            float dot = dot(q0, k0) + dot(q1, k1);
+            dot += subgroupShuffleXor(dot, 16u);
+            dot += subgroupShuffleXor(dot, 8u);
+            dot += subgroupShuffleXor(dot, 4u);
+            dot += subgroupShuffleXor(dot, 2u);
+            dot += subgroupShuffleXor(dot, 1u);
+            const float s = dot * pc.scale;
+            const vec4 v0 = vsh[c][lane * 2u];
+            const vec4 v1 = vsh[c][lane * 2u + 1u];
+            if (s > m) {
+                const float alpha = exp_ggml(m - s);
+                l = l * alpha + 1.0;
+                acc0 = acc0 * alpha + v0;
+                acc1 = acc1 * alpha + v1;
+                m = s;
+            } else {
+                const float w = exp_ggml(s - m);
+                l += w;
+                acc0 += w * v0;
+                acc1 += w * v1;
+            }
+        }
+        barrier();
+    }
+    const uint pbase = (h * splits + sp) * (hd + 2u);
+    part[pbase] = m;
+    part[pbase + 1u] = l;
+    const uint dout = pbase + 2u + lane * 8u;
+    part[dout + 0u] = acc0.x;
+    part[dout + 1u] = acc0.y;
+    part[dout + 2u] = acc0.z;
+    part[dout + 3u] = acc0.w;
+    part[dout + 4u] = acc1.x;
+    part[dout + 5u] = acc1.y;
+    part[dout + 6u] = acc1.z;
+    part[dout + 7u] = acc1.w;
+}

@@ -17,16 +17,17 @@ below was written before the port; the current state is in this block and in `vu
   OS page cache already holds the mapped GGUF and retaining a second copy measured ~2x slower on cold decode),
   profile preload, hit/miss/read-byte counters, dynamic grow/shrink by whole segments, and server
   `expert_cache_mib`/`vram_budget_mib`/`vram_governor` sizing with `POST /v1/vram` and 2 s governor ticks.
-- **CPU expert pool:** decode-only (`STRATA_CPU_EXPERTS=k`, server auto 3 with >= 8 hardware threads and no draft
-  source, `set_cpu_experts`/`set_cpu_experts_auto`): the highest selected slots (a fixed rule on the ids) compute
-  their SwiGLU FFN on the host from the mapped GGUF views with `strata-engine`'s matrix kernels, the device computes
-  the rest and the shared expert; the CPU weighted sum is uploaded into the first CPU slot with weight 1 and the
-  other CPU slots are zeroed, so the result is deterministic and the CPU experts are still counted as routed uses.
-  Layer/routed/taken/time counters (`CpuPoolCounts`) are exposed on the engine and server. Prompt chunks stay on the
-  device. Measured before the decode speed pass: ~70 ms/token without the pool vs ~73-76 ms with k = 1-2; after the
-  pass (8 GiB cache, f32 KV) k = 2 measured 55.7 ms/token against 35.9 ms pool-off, i.e. the pool is slower here:
-  the host `strata-engine` matvecs cost more than the parallel device upload they replace, and the pool is still
-  synchronous; kept as an option (server default parity with HIP) with the slowdown recorded.
+- **CPU expert pool:** decode-only (`STRATA_CPU_EXPERTS=k`, `set_cpu_experts`/`set_cpu_experts_auto`): the highest
+  selected slots (a fixed rule on the ids) compute their SwiGLU FFN on the host from the mapped GGUF views with
+  `strata-engine`'s matrix kernels, the device computes the rest and the shared expert; the CPU weighted sum is
+  uploaded into the first CPU slot with weight 1 and the other CPU slots are zeroed, so the result is deterministic and
+  the CPU experts are still counted as routed uses. Layer/routed/taken/time counters (`CpuPoolCounts`) are exposed on
+  the engine and server. Prompt chunks stay on the device. The server's automatic default is **off on Vulkan**
+  (`set_cpu_experts_auto` sets 0; an explicit `STRATA_CPU_EXPERTS`, 0 included, still wins): measured before the decode
+  speed pass ~70 ms/token without the pool vs ~73-76 ms with k = 1-2, and at the current decode speed the synchronous
+  host matvecs are far slower (on the real 8,377-token prompt, 3 host experts gave 24.2 tok/s against 35.7 pool-off
+  before the later kernel passes). Kept as an option with the slowdown recorded; the HIP server default (3) was not
+  changed.
 - **Decode/prefill speed pass (2026-12-28):**
   - Expert uploads are written in parallel across the staging buffer (the single-threaded mapping copy was the
     decode bottleneck), the staging buffer prefers card-local host-visible memory (`device_buffer_mapped`), and the
@@ -393,6 +394,44 @@ below was written before the port; the current state is in this block and in `vu
   f32 KV, context 65,536, cold, `STRATA_QWEN4_SPEED_ONLY=1`): 1,116.9 s = 58.7 tok/s, 1,228,001 expert misses
   (2.77 TB read), 634,850 QSA cell selections (10 sparse layers x tokens past the 2,051-cell dense width), KV
   2,960 MiB, peak device bytes 12,637,865,792 (12.64 GB, under the 13.5 GB cap), finite logits.
+- **Long-context decode and non-f32 KV pass (2026-12-30):** the 300-token short-context benchmark above hid the
+  long-context decode path; at position 8,192 (ctx 16,384, cache 6,144 MiB, f32 KV, protocol `qwen4_real` style)
+  decode was only **46.3 tok/s (21.6 ms)** with `attention_cells_part` (rust-gpu, scalar per-thread dot, 8x GQA KV
+  re-reads) + `qsa_score` (one thread per block with strided loads) taking **2.73 + 1.05 ms/token** across the 10
+  attention layers. New GLSL kernels:
+  - `attention_cells_gqa_part.comp` (one workgroup per KV head and split, eight warps = eight query heads sharing
+    K/V tiles in shared memory, online softmax, split count `n_sel.div_ceil(64).clamp(2, 32)`, reusing
+    `attention_merge`; test `tests/attention_cells_gqa.rs` rel **1.36e-6** vs `attention_cells`): 46.3 -> **57.2
+    tok/s (17.5 ms)** at pos 8,192.
+  - `qsa_score_fast.comp` (8 lanes per block, coalesced pooled loads, exact same accumulator/reduction tree; test
+    `tests/qsa_score_fast.rs` bit-identical to `qsa::qsa_score` for 7..2,051 blocks): qsa_score fell from 104.7 to
+    under ~18 us per layer; decode **64.5 tok/s (15.5 ms)** at pos 8,192 (cyclic tokens, 20.8 misses/token).
+  - `attention_quant_cells_gqa_rows.comp` (batched dense+sparse GQA rows over int8/q4/k8v4/f16 KV, K/V dequantised
+    into shared tiles; test `tests/attention_quant_rows.rs` dense and sparse < 2e-4 vs the single-row kernels) and
+    `attention_quant_cells_gqa_part.comp` (same split-KV online-softmax layout for non-f32 sparse decode; test
+    < 2e-4 vs `attention_quant_cells`/`attention_cells_f16`). Non-f32 prompt chunks previously recomputed the QSA query
+    (f32 `q_proj` per row, score and select) and ran single-row attention per token inside one chunk command buffer;
+    on the real 8,377-token prompt at ctx 16,384 with int8 KV the 2,048-row sparse chunk exceeded the GPU ring timeout
+    and lost the device. With the batched kernels the server harness (cache 6,144 MiB, int8 KV, ctx 16,384, three
+    8,377-token prompts / 200 generated) completes: prefill **9.3-9.9 s (~850-900 tok/s)**, decode **54-55 tok/s**
+    (42-48 before the non-f32 sparse decode kernel; 22-24 before the quant rows kernel and server CPU-pool default
+    off). Direct real-text probe (8,200 tokens, learned profile, cache 6,144, int8): prefill 8.3 s, decode 52.5 tok/s,
+    44.9 misses/token.
+  - Decode expert pinning set to **none** (chunk prefill keeps 95% for >= 64-row chunks and 50% for short chunks):
+    the static half pin hurt real routing; 8,200-token int8 real-text probe pin 50% -> 0: misses **44.9 -> 35.0/token**,
+    decode **53.3 -> 57.4 tok/s**; 300-token synthetic benchmark at 9,216 MiB (3 alternating pairs): misses 11.38 ->
+    10.37/token and **77.85/75.99/76.80 -> 78.53/77.73/77.68 tok/s**.
+  - Server: the Vulkan server's automatic CPU expert pool default is now off (explicit `STRATA_CPU_EXPERTS` still
+    applies; test updated), and `build_qwen4` blends saved `<expert_profile_save>.counts` over `device.expert_profile`
+    with `Profile::blend(counts, 0.5)` (or ranks by counts when no profile is set), matching the HIP learned placement.
+  - `slot_tabs` sizing margin fixed from `63 * n_expert` to `127 * n_expert` entries after a 4,096-row chunk table
+    overflow (860,160 bytes into a 782,336-byte host buffer); `chunk_rows_for` keeps 2,048 rows at ctx 16,384 (a
+    4,096-row chunk reached 13.25 GB device bytes near the 13.5 GB cap and only made 8,200-token prefill 8.27 -> 7.80 s).
+  - Open after this pass: real-prompt harness decode is still below HIP (54 vs ~74-79 tok/s at cache 6,144) because real
+    text misses 35 experts/token (~77 MiB/token, ~2.6 ms host staging at the ~29 GB/s PCIe write limit), only partly
+    hidden behind the resident-expert submission; prefill at ctx 16,384 is ~880 vs ~1,700-2,000 tok/s (2,048-row chunks
+    and expert staging; the 8k f32 parity number above was at ctx 8,192/4,096-row chunks). `qsa_select` remains ~48 us
+    per attention layer.
 - **Open before item 1 can close (honest list):** prefill is at HIP parity on the 8k prompt (1,805-1,814 tok/s against
   HIP's 1,740-1,768, after the 2026-12-29 prompt pass; 2,060 tokens 1,347 tok/s; the 64k run was not repeated after
   that pass), while **decode** is still below HIP: the steady 300-token workload (ctx 512, 8,192 MiB cache, f32 KV)
@@ -407,8 +446,11 @@ below was written before the port; the current state is in this block and in `vu
   open mechanisms: per-layer id readback and HIP-style next-layer staging prefetch (the current chunk overlap hides the
   staging of a mixed-resident layer behind its phase-0 compute; a side queue or next-layer prefetch is still absent),
   Q8_1 mmvq/Q6_K wave/row16, fused HC/shared epilogues and pair/triple launches, and the unoverlapped CPU pool (slower
-  than off); batched prompt attention/QSA rows and split-KV f32 decode attention are built (f16/quant KV keep their
-  per-token / single-workgroup kernels; long-context decode speed with split-KV was not benchmarked separately). The
+  than off); batched prompt attention/QSA rows, GQA tile-shared split sparse decode attention (f32 and non-f32
+  int8/q4/k8v4/f16) and batched non-f32 dense/sparse rows are built (single-row kernels remain for non-production
+  shapes and dense non-f32 decode). The 2026-12-30 pass measured the real-prompt harness gap: decode 54-55 tok/s vs
+  HIP ~74-79 and prefill ~880 vs ~1,700-2,000 tok/s at ctx 16,384; the remaining decode gap is real-text expert
+  staging (~35 misses/token at 6 GiB) and base kernel/launch cost. The
   production-width prompt projections are f16-approximate (Q8_0 cooperative GEMM, BF16/indexer and F32 router GEMMs,
   K-quant cooperative expert tiles), so chunk-vs-step is exact on the synthetic fixtures but not bit-identical on those
   production-width matrices; the real long-prompt check stays top-1 equal within its drift floor. Full `scripts/ci.sh` passed after chunk 512, chunk
@@ -419,7 +461,7 @@ below was written before the port; the current state is in this block and in `vu
   default + 1,051 device tests, 760/780 requirements), then after four-pair grouping and adaptive pinning (567 s: 2,799
   default + 1,051 device tests, 760/780 requirements), then after chunk staging/compute overlap (534 s: 2,800 default + 1,051 device tests, 760/780 requirements),
   and finally after the 2026-12-29 prompt speed pass (**512 s: 2,806 default + 1,051 device tests, 760/780 requirements**).
-  Decode speed against HIP is the remaining item-1 gate; prefill is at parity on the 8k prompt.
+  Decode and prefill speed against HIP remain the item-1 gate (8k prompt prefill parity; real-prompt harness gap above).
 
 ## HIP vs Vulkan kernel diff (2026-12-28)
 
@@ -641,7 +683,7 @@ server `vram_governor.rs`, engine `expert_plan.rs`, ADR 0021/0056/0058/0060):
   only below 80% host hit rate, 2048 MiB reserve of `MemAvailable`; per-matrix chunked pinned slots
   (`CHUNK_SLOTS=8`), LRU eviction, chunked staging from GGUF/device, reserve/shrink checks, poisoning on
   failed staging.
-- `cpu_pool`: `STRATA_CPU_EXPERTS` / auto 3 per layer (8+ threads, no draft), picks highest host-resident
+- `cpu_pool`: `STRATA_CPU_EXPERTS` per layer (server automatic default off on Vulkan), picks highest host-resident
   routed slots, computes their SwiGLU FFN on CPU (rayon or spin pool) into a pinned join cell while the device
   computes the rest; combine in router order (deterministic; different sum order from device-only).
 - `expert_stage`: prompt-chunk staging of host-cached experts to a device scratch on a side stream

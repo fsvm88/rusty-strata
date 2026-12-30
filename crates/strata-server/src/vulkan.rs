@@ -1379,18 +1379,48 @@ impl VulkanBackedEngine {
             .options
             .expert_cache_mib
             .map(|m| m.saturating_mul(1 << 20));
+        let saved_counts = self.options.expert_profile_save.as_ref().and_then(|save| {
+            let path = counts_path(save);
+            match std::fs::read(&path) {
+                Ok(bytes) => match strata_engine::expert_plan::counts_from_bytes(&bytes) {
+                    Ok((l, e, counts)) => Some((l, e, counts)),
+                    Err(e) => {
+                        tracing::warn!(target: "strata::engine",
+                            path = %path.display(), "learned route counts ignored: {e}");
+                        None
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    tracing::warn!(target: "strata::engine",
+                        path = %path.display(), "learned route counts not read: {e}");
+                    None
+                }
+            }
+        });
         let profile = match &self.options.expert_profile {
             Some(p) => {
                 let bytes = std::fs::read(p).map_err(|e| {
                     Refusal::Failed(format!("device.expert_profile {}: {e}", p.display()))
                 })?;
-                Some(Arc::new(
+                let base =
                     strata_engine::expert_plan::Profile::from_bytes(&bytes).map_err(|e| {
                         Refusal::Option(format!("device.expert_profile {}: {e}", p.display()))
-                    })?,
-                ))
+                    })?;
+                if let Some((l, e, counts)) = &saved_counts
+                    && *l == base.n_layers
+                    && *e == base.n_expert
+                {
+                    Some(Arc::new(base.blend(counts, 0.5)))
+                } else {
+                    Some(Arc::new(base))
+                }
             }
-            None => None,
+            None => saved_counts.as_ref().map(|(l, e, counts)| {
+                Arc::new(strata_engine::expert_plan::Profile::from_counts(
+                    *l, *e, 0, counts,
+                ))
+            }),
         };
         *lock(&self.profile) = profile.clone();
         let kv = self.options.kv;
@@ -1819,7 +1849,8 @@ impl VulkanBackedEngine {
     }
 
     /// Sets the CPU expert pool count of the loaded `qwen4exp` model (0 turns it off; `STRATA_CPU_EXPERTS` sets it at
-    /// load, and [`Self::open`] applies the server's 3-expert default when it is unset).
+    /// load; the server's automatic default is off on Vulkan because the synchronous host matvecs are slower than the
+    /// device engine at its decode speed).
     ///
     /// # Errors
     /// [`VkError`] when the host views cannot be loaded.

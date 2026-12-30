@@ -1,0 +1,73 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : enable
+// Fast QSA block scoring (production dim 128, 4 heads): eight lanes per block, each lane owning the four accumulator
+// columns l, l+8, l+16, l+24 of `qsa::qsa_score`'s 32-accumulator layout, loading the pooled row coalesced (eight
+// contiguous floats per load). The dot/relu/head sum and the final tree `((r0+r4)+(r1+r5))+((r2+r6)+(r3+r7))` follow
+// `qsa::qsa_score` exactly, so the scores are bit-identical to it.
+// Bindings qn, pooled, scores; push { n_blocks, n_head, dim, pad }; grid [ceil(n_blocks / 32), 1, 1].
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n_blocks; uint n_head; uint dim; uint pad; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufQ { float qn[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufP { float pooled[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufS { float scores[]; };
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint b = gl_WorkGroupID.x * 32u + (tid >> 3u);
+    const uint l = tid & 7u;
+    const bool live = b < pc.n_blocks;
+    const uint blk = live ? b : 0u;
+    const uint kb = blk * pc.dim;
+    const uint qb0 = 0u;
+    const uint qb1 = pc.dim;
+    const uint qb2 = 2u * pc.dim;
+    const uint qb3 = 3u * pc.dim;
+    precise float a0[4];
+    precise float a1[4];
+    precise float a2[4];
+    precise float a3[4];
+    [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+        a0[h] = 0.0;
+        a1[h] = 0.0;
+        a2[h] = 0.0;
+        a3[h] = 0.0;
+    }
+    for (uint i = 0u; i < pc.dim; i += 32u) {
+        const uint at0 = kb + i + l;
+        const uint at1 = kb + i + l + 8u;
+        const uint at2 = kb + i + l + 16u;
+        const uint at3 = kb + i + l + 24u;
+        const float p0 = pooled[at0];
+        const float p1 = pooled[at1];
+        const float p2 = pooled[at2];
+        const float p3 = pooled[at3];
+        const uint qbase[4] = uint[4](qb0 + i + l, qb1 + i + l, qb2 + i + l, qb3 + i + l);
+        [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+            const uint qat = qbase[h];
+            a0[h] = fma(qn[qat], p0, a0[h]);
+            a1[h] = fma(qn[qat + 8u], p1, a1[h]);
+            a2[h] = fma(qn[qat + 16u], p2, a2[h]);
+            a3[h] = fma(qn[qat + 24u], p3, a3[h]);
+        }
+    }
+    precise float sum = 0.0;
+    [[unroll]] for (uint h = 0u; h < 4u; ++h) {
+        const precise float r = (a0[h] + a2[h]) + (a1[h] + a3[h]);
+        const precise float p = r + subgroupShuffleXor(r, 4u);
+        const precise float q = subgroupShuffleXor(p, 1u);
+        const precise float bb = p + q;
+        const precise float qq = subgroupShuffleXor(bb, 2u);
+        const precise float d = bb + qq;
+        const float s = max(d, 0.0);
+        if (h == 0u) {
+            sum = s;
+        } else {
+            sum += s;
+        }
+    }
+    if (live && l == 0u) {
+        scores[b] = sum;
+    }
+}

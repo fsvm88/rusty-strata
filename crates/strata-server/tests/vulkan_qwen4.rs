@@ -465,10 +465,9 @@ fn qwen4exp_vulkan_cpu_pool_counters_and_tokens() {
     assert_eq!(on_counts.taken, on_counts.layers * 2);
     assert_eq!(on_counts.left_to_device(), on_counts.layers * (used - 2));
     assert_eq!(on_tokens, off_tokens, "CPU pool changed the greedy tokens");
-    // Without STRATA_CPU_EXPERTS set, the server's default enables the pool on this 8+ thread host.
-    if strata_gguf::switch::number::<usize>("STRATA_CPU_EXPERTS").is_none()
-        && std::thread::available_parallelism().map_or(1, usize::from) >= 8
-    {
+    // Without STRATA_CPU_EXPERTS set, the Vulkan server's default leaves the synchronous host pool off (it is slower
+    // than the device engine at this decode speed).
+    if strata_gguf::switch::number::<usize>("STRATA_CPU_EXPERTS").is_none() {
         let vk = VulkanBackedEngine::open(
             &path,
             "m",
@@ -483,9 +482,10 @@ fn qwen4exp_vulkan_cpu_pool_counters_and_tokens() {
         let mut out = Vec::new();
         vk.generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
             .expect("generate auto");
-        assert!(
-            vk.cpu_pool_counts().taken > 0,
-            "the server's auto pool default did not enable the pool"
+        assert_eq!(
+            vk.cpu_pool_counts(),
+            Default::default(),
+            "the server's auto pool default should stay off on Vulkan"
         );
         assert_eq!(out, off_tokens);
     }
