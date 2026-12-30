@@ -1,7 +1,8 @@
-//! `route_quant` (fused router + Q8_K activation quantisation) against `route_fast` + `quant_q8_k_fast`: exact
-//! router outputs (ids, weights, probabilities) and exact Q8_K blocks.
+//! `route_quant` (fused router + Q8_K activation quantisation): exact router outputs against `route_fast` and
+//! bit-identical Q8_K blocks to the CPU's `quantize_q8_k`.
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use strata_engine::quant::quantize_q8_k;
 use strata_vulkan::{Bind, Vulkan, shader};
 
 struct Rng(u64);
@@ -24,17 +25,12 @@ fn floats(raw: &[u8]) -> Vec<f32> {
 }
 
 #[test]
-fn route_quant_matches_route_fast_and_quant_q8_k_bit_for_bit() {
+fn route_quant_matches_route_fast_and_cpu_q8_k_bit_for_bit() {
     let Ok(vk) = Vulkan::new() else { return };
-    let (Some(pr), Some(pq), Some(pf)) = (
-        shader("route_fast"),
-        shader("quant_q8_k_fast"),
-        shader("route_quant"),
-    ) else {
+    let (Some(pr), Some(pf)) = (shader("route_fast"), shader("route_quant")) else {
         return;
     };
     let route = vk.pipeline(pr, 4, 16, Some(32)).unwrap();
-    let quant = vk.pipeline(pq, 3, 16, Some(32)).unwrap();
     let fused = vk.pipeline(pf, 7, 16, Some(32)).unwrap();
     let mut rng = Rng(0x51a7_0009);
     let (n, k, norm, cols) = (256usize, 8usize, 1u32, 2048usize);
@@ -69,6 +65,18 @@ fn route_quant_matches_route_fast_and_quant_q8_k_bit_for_bit() {
             x[5] = 3.5;
             x[128] = -3.5;
         }
+        let mut qa_want = Vec::new();
+        let mut da_want = Vec::new();
+        for block in quantize_q8_k(&x) {
+            for w in 0..64 {
+                let mut word = 0u32;
+                for j in 0..4 {
+                    word |= u32::from(block.qs[w * 4 + j] as u8) << (8 * j);
+                }
+                qa_want.extend_from_slice(&word.to_le_bytes());
+            }
+            da_want.extend_from_slice(&block.d.to_le_bytes());
+        }
         let upload = |data: &[u8]| {
             let b = vk.buffer(data.len() as u64).unwrap();
             vk.upload(&b, data).unwrap();
@@ -78,12 +86,10 @@ fn route_quant_matches_route_fast_and_quant_q8_k_bit_for_bit() {
         let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
         let blg = upload(&lg_bytes);
         let bx = upload(&x_bytes);
-        let (bp, bi, bw, bqa, bda) = (
+        let (bp, bi, bw) = (
             vk.buffer((n * 4) as u64).unwrap(),
             vk.buffer((k * 4) as u64).unwrap(),
             vk.buffer((k * 4) as u64).unwrap(),
-            vk.buffer((nb * 64 * 4) as u64).unwrap(),
-            vk.buffer((nb * 4) as u64).unwrap(),
         );
         let (bp2, bi2, bw2, bqa2, bda2) = (
             vk.buffer((n * 4) as u64).unwrap(),
@@ -95,10 +101,6 @@ fn route_quant_matches_route_fast_and_quant_q8_k_bit_for_bit() {
         let mut rpush = Vec::new();
         for v in [n as u32, k as u32, norm, 0u32] {
             rpush.extend_from_slice(&v.to_le_bytes());
-        }
-        let mut qpush = Vec::new();
-        for v in [nb as u32, 0u32, 0u32, 0u32] {
-            qpush.extend_from_slice(&v.to_le_bytes());
         }
         let mut fpush = Vec::new();
         for v in [n as u32, k as u32, norm, nb as u32] {
@@ -116,15 +118,6 @@ fn route_quant_matches_route_fast_and_quant_q8_k_bit_for_bit() {
             ],
             &rpush,
             [1, 1, 1],
-        )
-        .unwrap();
-        vk.barrier(&mut rec);
-        vk.dispatch(
-            &mut rec,
-            &quant,
-            &[Bind::all(&bx), Bind::all(&bqa), Bind::all(&bda)],
-            &qpush,
-            [nb as u32, 1, 1],
         )
         .unwrap();
         vk.barrier(&mut rec);
@@ -151,12 +144,10 @@ fn route_quant_matches_route_fast_and_quant_q8_k_bit_for_bit() {
             ("probs", &bp, &bp2, (n * 4) as u64),
             ("ids", &bi, &bi2, (k * 4) as u64),
             ("wts", &bw, &bw2, (k * 4) as u64),
-            ("qa", &bqa, &bqa2, (nb * 64 * 4) as u64),
-            ("da", &bda, &bda2, (nb * 4) as u64),
         ] {
             let va = vk.download(a, size).unwrap();
             let vb = vk.download(b, size).unwrap();
-            if name == "wts" || name == "probs" || name == "da" {
+            if name == "wts" || name == "probs" {
                 let fa = floats(&va);
                 let fb = floats(&vb);
                 assert_eq!(
@@ -168,11 +159,17 @@ fn route_quant_matches_route_fast_and_quant_q8_k_bit_for_bit() {
                 assert_eq!(va, vb, "case {case}: {name} differs");
             }
         }
-        for b in [blg, bx, bp, bi, bw, bqa, bda, bp2, bi2, bw2, bqa2, bda2] {
+        assert_eq!(
+            vk.download(&bqa2, (nb * 64 * 4) as u64).unwrap(),
+            qa_want,
+            "case {case}: qa differs from CPU"
+        );
+        let da_got = vk.download(&bda2, (nb * 4) as u64).unwrap();
+        assert_eq!(da_got, da_want, "case {case}: da differs from CPU");
+        for b in [blg, bx, bp, bi, bw, bp2, bi2, bw2, bqa2, bda2] {
             vk.free_buffer(b);
         }
     }
     vk.free_pipeline(route);
-    vk.free_pipeline(quant);
     vk.free_pipeline(fused);
 }

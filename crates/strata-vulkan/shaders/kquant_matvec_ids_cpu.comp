@@ -1,0 +1,202 @@
+// CPU-order exact device-id k-quant matvec for production Qwen4 (Q4_K/Q5_K/Q6_K): reproduces the CPU engine's
+// `vecdot` float accumulation order bit for bit so experts computed on the CPU (cache misses) and on the device give
+// identical outputs and placement cannot change the reply. One 8-lane group computes one row of one route slot; a
+// 256-thread workgroup (eight warps, four row groups per warp) computes 32 rows. Grid [ceil(rows / 32), n_slots, 1];
+// bindings and push layout are `kquant_matvec_ids_fast.comp`'s.
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 256) in;
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer W { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer W4 { uvec4 w4[]; };
+layout(push_constant) uniform Pc { uint rows; uint cols; uint kind; uint base; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufIds { uint ids[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufAddr { uvec2 addr[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufQa { uint qa[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufDa { float da[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufY { float y[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufKv { uint kvt[]; };
+
+#include "kquant_items.glsl"
+
+int q8_byte(uint ab, uint idx) {
+    const uint word = qa[ab * 64u + (idx >> 2u)];
+    const uint b = (word >> (8u * (idx & 3u))) & 0xFFu;
+    return b >= 128u ? int(b) - 256 : int(b);
+}
+
+// One byte at an arbitrary byte offset of the stream: one word load and a shift (no cross-word read needed).
+uint ubyte(W wbuf, uint off) {
+    return (wbuf.w[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+
+// The 6-bit value at position `pos` (0..255) of one Q6_K block, as CPU `q6_block_scalar` builds it.
+int q6_value(W wbuf, uint blk, uint pos) {
+    const uint n = pos >> 7u;
+    const uint rem = pos & 127u;
+    const uint quad = rem >> 5u;
+    const uint l = rem & 31u;
+    const uint qbase = blk + n * 64u + ((quad == 1u || quad == 3u) ? 32u : 0u) + l;
+    const uint qb = ubyte(wbuf, qbase);
+    const uint nib = quad < 2u ? (qb & 0x0Fu) : (qb >> 4u);
+    const uint hb = ubyte(wbuf, blk + 128u + n * 32u + l);
+    const uint hi = (hb >> (2u * quad)) & 3u;
+    return int(nib | (hi << 4u)) - 32;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint lane = t & 31u;
+    const uint warp = t >> 5u;
+    const uint glane = lane & 7u;
+    const uint group = lane >> 3u;
+    const uint row = gl_WorkGroupID.x * 32u + warp * 4u + group;
+    const uint g = gl_WorkGroupID.y;
+    const uint kind = pc.kind & 0xFFu;
+    const bool per_slot = (pc.kind & 0x100u) != 0u;
+    const uint id = ids[g];
+    W wbuf = W(addr[pc.base + id * 3u]);
+    const uint abase = per_slot ? g * (pc.cols >> 8u) : 0u;
+    const bool in_row = row < pc.rows;
+
+    if (kind == 0u || kind == 1u) {
+        const bool q5 = kind == 1u;
+        const uint blocks = pc.cols >> 8u;
+        const uint bytes = q5 ? 176u : 144u;
+        const uint base = row * blocks * bytes;
+        const uint sub = glane;
+        const uint j = sub >> 1u;
+        const uint hi = sub & 1u;
+        precise float sumf = 0.0;
+        precise float neg = 0.0;
+        W4 wbuf4 = W4(addr[pc.base + id * 3u]);
+        for (uint b = 0u; b < blocks; b++) {
+            int dot = 0;
+            int sa = 0;
+            uvec2 dm = uvec2(0u);
+            float d = 0.0;
+            float dmin = 0.0;
+            if (in_row) {
+                const uint blk = base + b * bytes;
+                const uint wb = blk >> 2u;
+                const uint dh = wbuf.w[wb];
+                d = f16_low(dh);
+                dmin = unpackHalf2x16(dh).y;
+                dm = k4_scale_min(wbuf, blk, sub);
+                const uvec4 qs0 = wbuf4.w4[(blk + (q5 ? 48u : 16u) + j * 32u) >> 4u];
+                const uvec4 qs1 = wbuf4.w4[(blk + (q5 ? 64u : 32u) + j * 32u) >> 4u];
+                const uint qsw[8] = uint[](qs0.x, qs0.y, qs0.z, qs0.w, qs1.x, qs1.y, qs1.z, qs1.w);
+                uint qhw[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+                if (q5) {
+                    const uvec4 qh0 = wbuf4.w4[(blk + 16u) >> 4u];
+                    const uvec4 qh1 = wbuf4.w4[(blk + 32u) >> 4u];
+                    qhw = uint[](qh0.x, qh0.y, qh0.z, qh0.w, qh1.x, qh1.y, qh1.z, qh1.w);
+                }
+                [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                    const uint aw = qa[(abase + b) * 64u + j * 16u + hi * 8u + q];
+                    const uint qw = qsw[q];
+                    const uint nib = hi == 1u
+                        ? ((qw >> 4u) & 0x0F0F0F0Fu)
+                        : (qw & 0x0F0F0F0Fu);
+                    const uint au = q5
+                        ? nib | (((qhw[q] >> (2u * j + hi)) & 0x01010101u) << 4u)
+                        : nib;
+                    dot += dotPacked4x8EXT(int(au), int(aw));
+                    sa += dotPacked4x8EXT(int(0x01010101u), int(aw));
+                }
+            }
+            int total = int(dm.x) * dot;
+            int sumi = int(dm.y) * sa;
+            total += subgroupShuffleXor(total, 4u);
+            total += subgroupShuffleXor(total, 2u);
+            total += subgroupShuffleXor(total, 1u);
+            sumi += subgroupShuffleXor(sumi, 4u);
+            sumi += subgroupShuffleXor(sumi, 2u);
+            sumi += subgroupShuffleXor(sumi, 1u);
+            const float db = da[abase + b];
+            precise float dall = d * db;
+            precise float ft = float(total);
+            precise float termf = dall * ft;
+            precise float ns = sumf + termf;
+            sumf = ns;
+            precise float dminl = dmin * db;
+            precise float fsi = float(sumi);
+            precise float termn = dminl * fsi;
+            precise float nn = neg + termn;
+            neg = nn;
+        }
+        precise float outv = sumf - neg;
+        if (in_row && glane == 0u) {
+            y[g * pc.rows + row] = outv;
+        }
+    } else if (kind == 2u) {
+        const uint blocks = pc.cols >> 8u;
+        const uint base = row * blocks * 210u;
+        precise float sums = 0.0;
+        for (uint b = 0u; b < blocks; b++) {
+            const uint blk = base + b * 210u;
+            int lane_sum = 0;
+            float d = 0.0;
+            if (in_row) {
+                // The 128 ql bytes and 64 qh bytes of a block are each read exactly once per lane.
+                for (uint n = 0u; n < 2u; n++) {
+                    const uint qbase = blk + n * 64u;
+                    const uint hbase = blk + 128u + n * 32u;
+                    [[unroll]] for (uint hpart = 0u; hpart < 2u; hpart++) {
+                        const uint l0 = hpart * 16u + glane;
+                        const uint ql0a = ubyte(wbuf, qbase + l0);
+                        const uint ql0b = ubyte(wbuf, qbase + l0 + 8u);
+                        const uint ql1a = ubyte(wbuf, qbase + 32u + l0);
+                        const uint ql1b = ubyte(wbuf, qbase + 32u + l0 + 8u);
+                        const uint qha = ubyte(wbuf, hbase + l0);
+                        const uint qhb = ubyte(wbuf, hbase + l0 + 8u);
+                        [[unroll]] for (uint quad = 0u; quad < 4u; quad++) {
+                            const uint jj = n * 8u + quad * 2u + hpart;
+                            const uint nib_sh = quad >= 2u ? 4u : 0u;
+                            const uint qla = (quad & 1u) == 0u ? ql0a : ql1a;
+                            const uint qlb = (quad & 1u) == 0u ? ql0b : ql1b;
+                            const uint hi_sh = 2u * quad;
+                            const int a0 = int(((qla >> nib_sh) & 15u) |
+                                    (((qha >> hi_sh) & 3u) << 4u)) - 32;
+                            const int a1 = int(((qlb >> nib_sh) & 15u) |
+                                    (((qhb >> hi_sh) & 3u) << 4u)) - 32;
+                            const uint qab = abase + b;
+                            const uint qwi = qab * 64u + jj * 4u + (glane >> 2u);
+                            const uint qsh = 8u * (glane & 3u);
+                            const uint qpair = ((qa[qwi] >> qsh) & 0xFFu) |
+                                (((qa[qwi + 2u] >> qsh) & 0xFFu) << 8u);
+                            const uint wpair = (uint(a0) & 0xFFu) | ((uint(a1) & 0xFFu) << 8u);
+                            const int scb = int(ubyte(wbuf, blk + 192u + jj));
+                            const int sc = scb >= 128 ? scb - 256 : scb;
+                            lane_sum += sc * dotPacked4x8EXT(int(qpair), int(wpair));
+                        }
+                    }
+                }
+                const uint dw = wbuf.w[(blk + 208u) >> 2u];
+                d = (blk & 3u) == 0u ? f16_low(dw) : unpackHalf2x16(dw).y;
+            }
+            const float db = da[abase + b];
+            precise float dall = d * db;
+            precise float ls = float(lane_sum);
+            precise float term = dall * ls;
+            precise float ns = sums + term;
+            sums = ns;
+        }
+        const uint gbase = warp * 32u + group * 8u;
+        precise float acc = 0.0;
+        [[unroll]] for (uint l = 0u; l < 8u; l++) {
+            precise float v = subgroupShuffle(sums, gbase + l);
+            precise float na = acc + v;
+            acc = na;
+        }
+        if (in_row && glane == 0u) {
+            y[g * pc.rows + row] = acc;
+        }
+    }
+}

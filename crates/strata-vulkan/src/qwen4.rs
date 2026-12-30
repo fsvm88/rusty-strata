@@ -1038,6 +1038,7 @@ struct Pipes {
     kquant_slots4: Option<Pipeline>,
     kquant_coop: Pipeline,
     kquant_ids: Option<Pipeline>,
+    kquant_ids_fast: Option<Pipeline>,
     gemm_q8_0: Pipeline,
     gemm_q8_0_coop: Pipeline,
     gemm_f32: Pipeline,
@@ -1126,6 +1127,7 @@ struct Pipes {
     silu_mul: Pipeline,
     silu_mul_q8: Pipeline,
     swiglu_quant_k: Pipeline,
+    swiglu_quant_k_fast: Pipeline,
     rows: Pipeline,
     moe_combine: Pipeline,
     moe_combine_t: Pipeline,
@@ -1258,20 +1260,20 @@ pub struct HostPreloadReport {
 /// so the spin-pool coordinator only needs shared references).
 struct HostCpuJob {
     mats: [HostMatView; 3],
-    hosts: Vec<(usize, f32, Arc<HostExpert>)>,
+    hosts: Vec<(usize, Arc<HostExpert>)>,
     x: Vec<f32>,
     e: usize,
     ff: usize,
 }
 
 impl HostCpuJob {
+    /// The missing experts' unweighted down outputs, concatenated in slot order (each `e` values).
     fn run(&self) -> Result<Vec<f32>, String> {
         let n = self.hosts.len();
         let mut gates = Vec::with_capacity(n);
         let mut ups = Vec::with_capacity(n);
         let mut downs = Vec::with_capacity(n);
-        let mut weights = Vec::with_capacity(n);
-        for (id, w, host) in &self.hosts {
+        for (id, host) in &self.hosts {
             for (j, m) in self.mats.iter().enumerate() {
                 let want = m.rows * m.row_bytes;
                 if host.mats[j].len() != want {
@@ -1305,10 +1307,9 @@ impl HostCpuJob {
             gates.push(gate);
             ups.push(up);
             downs.push(down);
-            weights.push(*w);
         }
-        Ok(run_many_matrices(
-            &gates, &ups, &downs, &weights, &self.x, self.e, self.ff,
+        Ok(run_many_outputs(
+            &gates, &ups, &downs, &self.x, self.e, self.ff,
         ))
     }
 }
@@ -1371,38 +1372,33 @@ impl CpuPoolStats {
     }
 }
 
-/// Weighted sum of several experts' SwiGLU FFNs from pre-built matrices: the shared kernel of the GGUF-view CPU layer
-/// path and the host-cache CPU-miss path. One activation quantisation for all gate/up matrices of the layer, one
-/// spinning-pool region for every 64-row chunk across them, then the same for all down matrices; falls back to
-/// per-expert `matvec_group`/`matvec` for shapes/types without an integer kernel.
-fn run_many_matrices(
+/// Unweighted SwiGLU FFN outputs of several experts from pre-built matrices: one activation quantisation for all
+/// gate/up matrices of the set, one spinning-pool region for every 64-row chunk across them, then the same for all
+/// down matrices; falls back to per-expert `matvec_group`/`matvec` for shapes/types without an integer kernel. Returns
+/// the `n * e` down outputs in order (expert-major, unweighted), bit-identical to running each expert alone.
+fn run_many_outputs(
     gates: &[Matrix<'_>],
     ups: &[Matrix<'_>],
     downs: &[Matrix<'_>],
-    weights: &[f32],
     x: &[f32],
     e: usize,
     ff: usize,
 ) -> Vec<f32> {
     let n = gates.len();
     if n == 0 {
-        return vec![0f32; e];
+        return Vec::new();
     }
     let fallback = || {
-        let mut y = vec![0f32; e];
+        let mut outs = vec![0f32; n * e];
         for i in 0..n {
             let mut g = vec![0f32; ff];
             let mut u = vec![0f32; ff];
             Matrix::matvec_group(&mut [(&gates[i], &mut g), (&ups[i], &mut u)], x);
             silu_mul(&mut g, &u);
-            let mut out = vec![0f32; e];
-            downs[i].matvec(&g, &mut out);
-            let w = weights[i];
-            for (yy, oo) in y.iter_mut().zip(&out) {
-                *yy += w * *oo;
-            }
+            let out = &mut outs[i * e..(i + 1) * e];
+            downs[i].matvec(&g, out);
         }
-        y
+        outs
     };
     if !ff.is_multiple_of(64) || !e.is_multiple_of(64) {
         return fallback();
@@ -1457,14 +1453,7 @@ fn run_many_matrices(
         let ok = downs[m].rows_with(&acts[m], row0, chunk);
         debug_assert!(ok, "rows_with rejected a checked expert down chunk");
     });
-    let mut y = vec![0f32; e];
-    for (i, &w) in weights.iter().enumerate() {
-        let out = &outs[i * e..(i + 1) * e];
-        for (yy, oo) in y.iter_mut().zip(out) {
-            *yy += w * *oo;
-        }
-    }
-    y
+    outs
 }
 
 impl<'a> CpuLayer<'a> {
@@ -1500,16 +1489,13 @@ impl<'a> CpuLayer<'a> {
         out
     }
 
-    /// Weighted sum of several experts' SwiGLU FFNs on the host, bit-identical to running [`Self::run`] on each
-    /// `(id, weight)` in order and adding `weight * output` into a zero vector: one activation quantisation for all
-    /// gate/up matrices of the layer, one spinning-pool region for every 64-row chunk across them, then the same for all down
-    /// matrices. Falls back to [`Self::run`] for shapes/types without an integer kernel.
-    fn run_many(&self, items: &[(usize, f32)], x: &[f32], e: usize, ff: usize) -> Vec<f32> {
-        let gates: Vec<Matrix<'_>> = items.iter().map(|&(id, _)| self.gate.get(id)).collect();
-        let ups: Vec<Matrix<'_>> = items.iter().map(|&(id, _)| self.up.get(id)).collect();
-        let downs: Vec<Matrix<'_>> = items.iter().map(|&(id, _)| self.down.get(id)).collect();
-        let weights: Vec<f32> = items.iter().map(|&(_, w)| w).collect();
-        run_many_matrices(&gates, &ups, &downs, &weights, x, e, ff)
+    /// Unweighted down outputs of the experts `ids` (in order, `ids.len() * e` values), bit-identical to running each
+    /// expert alone.
+    fn run_many_unweighted(&self, ids: &[usize], x: &[f32], e: usize, ff: usize) -> Vec<f32> {
+        let gates: Vec<Matrix<'_>> = ids.iter().map(|&id| self.gate.get(id)).collect();
+        let ups: Vec<Matrix<'_>> = ids.iter().map(|&id| self.up.get(id)).collect();
+        let downs: Vec<Matrix<'_>> = ids.iter().map(|&id| self.down.get(id)).collect();
+        run_many_outputs(&gates, &ups, &downs, x, e, ff)
     }
 }
 
@@ -1557,7 +1543,7 @@ pub struct Qwen4Vk<'a> {
     /// submission, so the host reads them without a second submission).
     logits_host: HostBuffer,
     residual_host: HostBuffer,
-    /// Host-visible staging of one decode CPU-miss expert sum, read by the copy command after the host gate.
+    /// Host-visible staging of the decode CPU-miss per-slot down outputs, read by the copy commands after the host gate.
     miss_stage: RefCell<HostBuffer>,
     /// Host-signaled event the decode join recorder waits on after the resident experts.
     join_event: Signal,
@@ -2037,6 +2023,11 @@ impl<'a> Qwen4Vk<'a> {
             },
             kquant_coop: glsl(&vk, "kquant_matvec_coop", 5, 16, Some(32))?,
             kquant_ids: if vk.buffer_device_address() {
+                Some(glsl(&vk, "kquant_matvec_ids_cpu", 6, 16, None)?)
+            } else {
+                None
+            },
+            kquant_ids_fast: if vk.buffer_device_address() {
                 Some(glsl(&vk, "kquant_matvec_ids_fast", 6, 16, None)?)
             } else {
                 None
@@ -2146,7 +2137,8 @@ impl<'a> Qwen4Vk<'a> {
             sgate_q8: glsl(&vk, "sigmoid_gate_q8", 4, 4, Some(32))?,
             silu_mul: rust(&vk, "silu_mul", 3, 4, None)?,
             silu_mul_q8: glsl(&vk, "silu_mul_q8", 5, 4, Some(32))?,
-            swiglu_quant_k: rust(&vk, "q8k::swiglu_quant_k_exp", 5, 16, None)?,
+            swiglu_quant_k: rust(&vk, "q8k::swiglu_quant_k_cpu", 5, 16, None)?,
+            swiglu_quant_k_fast: rust(&vk, "q8k::swiglu_quant_k_exp", 5, 16, None)?,
             rows: rust(&vk, "rows::gather_scatter", 3, 16, None)?,
             moe_combine: rust(&vk, "moe::moe_combine", 6, 16, None)?,
             moe_combine_t: rust(&vk, "moe::moe_combine_t", 6, 32, None)?,
@@ -2583,7 +2575,7 @@ impl<'a> Qwen4Vk<'a> {
         let he_out = hp.n_embd * hp.hc;
         let logits_host = vk.host_readback_mapped((n_vocab_out * 4).max(4) as u64)?;
         let residual_host = vk.host_readback_mapped((he_out * 4).max(4) as u64)?;
-        let miss_stage = vk.host_buffer_mapped((e * 4).max(4) as u64)?;
+        let miss_stage = vk.host_buffer_mapped((hp.n_expert_used * e * 4).max(4) as u64)?;
         let join_event = vk.new_signal()?;
         let qsa_key_host = RefCell::new(vk.host_buffer_mapped((hp.n_rot.max(1) * 4) as u64)?);
         let engine = Self {
@@ -4147,21 +4139,24 @@ impl<'a> Qwen4Vk<'a> {
         ple_emb: Option<&[f32]>,
         kinds: (u32, u32),
         seq: u32,
-        join: Option<(&Signal, usize)>,
+        join: Option<(&Signal, &[usize])>,
     ) -> Result<Recorder, VkError> {
         let (e, hc, he, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.eps);
         let mut rec = self.vk.record()?;
         let built = (|| -> Result<(), VkError> {
-            if let Some((ev, slot)) = join {
+            if let Some((ev, slots)) = join {
                 self.vk.wait_host_event(&mut rec, ev);
                 let len = (e * 4) as u64;
                 let miss = self.miss_stage.borrow();
-                self.vk.copy_range(
-                    &mut rec,
-                    Bind::range(miss.buffer(), 0, len),
-                    Bind::range(&self.sc.down_out, (slot * e * 4) as u64, len),
-                    len,
-                );
+                for &slot in slots {
+                    let off = (slot * e * 4) as u64;
+                    self.vk.copy_range(
+                        &mut rec,
+                        Bind::range(miss.buffer(), off, len),
+                        Bind::range(&self.sc.down_out, off, len),
+                        len,
+                    );
+                }
             }
             self.vk.barrier(&mut rec);
             if il > 0 && !self.fuses_moe_combine(il - 1, hp) {
@@ -4236,7 +4231,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.sc.kvt),
             ],
             &push_mat(ff, e, gk, (base * 3) as u32),
-            [(ff as u32).div_ceil(8).max(1), used as u32, 1],
+            [(ff as u32).div_ceil(32).max(1), used as u32, 1],
         )?;
         run_nb(
             &self.vk,
@@ -4251,7 +4246,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.sc.kvt),
             ],
             &push_mat(ff, e, gk, (base * 3 + 1) as u32),
-            [(ff as u32).div_ceil(8).max(1), used as u32, 1],
+            [(ff as u32).div_ceil(32).max(1), used as u32, 1],
         )?;
         let sh_gate_r = sm.sh_gate.as_ref();
         let sh_up_r = sm.sh_up.as_ref();
@@ -4313,7 +4308,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.sc.kvt),
             ],
             &push_mat(e, ff, dk | 0x100, (base * 3 + 2) as u32),
-            [(e as u32).div_ceil(8).max(1), used as u32, 1],
+            [(e as u32).div_ceil(32).max(1), used as u32, 1],
         )?;
         self.mv_ref_preq(
             rec,
@@ -4332,21 +4327,24 @@ impl<'a> Qwen4Vk<'a> {
         &self,
         hp: &Hp4,
         want_residual: bool,
-        join: Option<(&Signal, usize)>,
+        join: Option<(&Signal, &[usize])>,
     ) -> Result<Recorder, VkError> {
         let (e, hc, he, rank, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.hc_rank, hp.eps);
         let mut rec = self.vk.record()?;
         let built = (|| -> Result<(), VkError> {
-            if let Some((ev, slot)) = join {
+            if let Some((ev, slots)) = join {
                 self.vk.wait_host_event(&mut rec, ev);
                 let len = (e * 4) as u64;
                 let miss = self.miss_stage.borrow();
-                self.vk.copy_range(
-                    &mut rec,
-                    Bind::range(miss.buffer(), 0, len),
-                    Bind::range(&self.sc.down_out, (slot * e * 4) as u64, len),
-                    len,
-                );
+                for &slot in slots {
+                    let off = (slot * e * 4) as u64;
+                    self.vk.copy_range(
+                        &mut rec,
+                        Bind::range(miss.buffer(), off, len),
+                        Bind::range(&self.sc.down_out, off, len),
+                        len,
+                    );
+                }
             }
             self.vk.barrier(&mut rec);
             let last = hp.n_layer - 1;
@@ -4549,7 +4547,6 @@ impl<'a> Qwen4Vk<'a> {
                     .iter()
                     .map(|c| u32::from_le_bytes(*c) as usize)
                     .collect();
-                let wts = self.w.layers[il].moe.wts.read_f32(hp.n_expert_used)?;
                 self.count_routes(il, &ids);
                 let base = il * hp.n_expert;
                 let mut miss_mask = vec![false; hp.n_expert_used];
@@ -4580,25 +4577,25 @@ impl<'a> Qwen4Vk<'a> {
                     c.tick = tick;
                     first
                 };
-                let next_join = if let Some(first) = first_miss {
+                let next_join = if first_miss.is_some() {
                     let x = self.sc.cur_host.read_f32(e)?;
                     let ff = hp.n_ff_exp;
-                    let mut items = Vec::with_capacity(hp.n_expert_used);
-                    let mut wts_new = wts;
+                    let mut miss_ids = Vec::with_capacity(hp.n_expert_used);
+                    let mut miss_slots = Vec::with_capacity(hp.n_expert_used);
                     for (slot, &id) in ids.iter().enumerate() {
                         if miss_mask[slot] {
-                            items.push((id, wts_new[slot]));
-                            wts_new[slot] = if slot == first { 1.0 } else { 0.0 };
+                            miss_ids.push(id);
+                            miss_slots.push(slot);
                         }
                     }
-                    let mut host_hosts: Vec<(usize, f32, Arc<HostExpert>)> = Vec::new();
+                    let mut host_hosts: Vec<(usize, Arc<HostExpert>)> = Vec::new();
                     if self.host_cache.borrow().enabled() {
                         let keep_flats: Vec<u32> =
                             ids.iter().map(|&id| (base + id) as u32).collect();
                         self.host_cache.borrow_mut().relieve(&keep_flats);
-                        let mut hosts = Vec::with_capacity(items.len());
+                        let mut hosts = Vec::with_capacity(miss_ids.len());
                         let mut usable = true;
-                        for &(id, w) in &items {
+                        for &id in &miss_ids {
                             let flat = (base + id) as u32;
                             let Some(host) = self.host_cache.borrow_mut().lookup(flat) else {
                                 usable = false;
@@ -4608,13 +4605,13 @@ impl<'a> Qwen4Vk<'a> {
                                 usable = false;
                                 break;
                             }
-                            hosts.push((id, w, host));
+                            hosts.push((id, host));
                         }
                         if usable {
                             host_hosts = hosts;
                         }
                     }
-                    let host_job = if host_hosts.len() == items.len() {
+                    let host_job = if host_hosts.len() == miss_ids.len() {
                         Some(HostCpuJob {
                             mats: self.host_specs[il].view(),
                             hosts: host_hosts,
@@ -4642,10 +4639,10 @@ impl<'a> Qwen4Vk<'a> {
                         strata_engine::spin_pool::spawn_scoped(
                             cpu_job_coordinator(),
                             cpu_layer,
-                            move |layer| layer.run_many(&items, &x, e, ff),
+                            move |layer| layer.run_many_unweighted(&miss_ids, &x, e, ff),
                         )
                     });
-                    let join = Some((&self.layer_events[il], first));
+                    let join = Some((&self.layer_events[il], miss_slots.as_slice()));
                     let rec = if il + 1 < hp.n_layer {
                         self.record_pipeline_layer(
                             il + 1,
@@ -4681,10 +4678,21 @@ impl<'a> Qwen4Vk<'a> {
                         job.wait()
                             .ok_or_else(|| VkError::new("CPU expert job panicked".into()))?
                     };
+                    if y.len() != miss_slots.len() * e {
+                        return Err(VkError::new(format!(
+                            "CPU expert job returned {} values for {} missing slots of {e}",
+                            y.len(),
+                            miss_slots.len()
+                        )));
+                    }
                     let y_bytes = f32s(&y);
-                    self.miss_stage.borrow_mut().write(0, &y_bytes)?;
-                    let wbytes: Vec<u8> = wts_new.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    self.w.layers[il].moe.wts.write(0, &wbytes)?;
+                    {
+                        let mut stage = self.miss_stage.borrow_mut();
+                        for (k, &slot) in miss_slots.iter().enumerate() {
+                            let src = &y_bytes[k * e * 4..(k + 1) * e * 4];
+                            stage.write(slot * e * 4, src)?;
+                        }
+                    }
                     std::sync::atomic::fence(Ordering::Release);
                     self.vk.set_event(&self.layer_events[il])?;
                     used_events.push(il);
@@ -4895,7 +4903,7 @@ impl<'a> Qwen4Vk<'a> {
             let mut last: Option<Recorder> = None;
             for il in 0..hp.n_layer {
                 // The router decision ran on the device (`route`) in the layer prefix; read the selected expert ids
-                // (and the weights only for the CPU pool) instead of the logit row.
+                // instead of the logit row.
                 let cpu_k = self.cpu_experts.min(hp.n_expert_used);
                 let pool_here = cpu_k > 0 && self.cpu_layers[il].is_some();
                 let route_ids_raw = std::mem::take(&mut route_raw);
@@ -4905,16 +4913,8 @@ impl<'a> Qwen4Vk<'a> {
                     .iter()
                     .map(|c| u32::from_le_bytes(*c) as usize)
                     .collect();
-                let mut wts: Vec<f32> = Vec::new();
                 let mut cur_raw = Vec::new();
                 if pool_here {
-                    let wraw = self.w.layers[il].moe.wts.read(0, hp.n_expert_used * 4)?;
-                    wts = wraw
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|c| f32::from_le_bytes(*c))
-                        .collect();
                     let parts = [(&self.sc.cur, (e * 4) as u64)];
                     cur_raw = self
                         .vk
@@ -4942,19 +4942,10 @@ impl<'a> Qwen4Vk<'a> {
                     let layer = self.cpu_layers[il]
                         .ok_or_else(|| VkError::new("CPU expert layer missing".into()))?;
                     let t0 = std::time::Instant::now();
-                    let mut y = vec![0f32; e];
-                    for slot in slot0..hp.n_expert_used {
-                        let out = layer.run(ids[slot], &x, e, hp.n_ff_exp);
-                        let w = wts[slot];
-                        if slot == slot0 {
-                            for (yv, &v) in y.iter_mut().zip(&out) {
-                                *yv = v * w;
-                            }
-                        } else {
-                            for (yv, &v) in y.iter_mut().zip(&out) {
-                                *yv += v * w;
-                            }
-                        }
+                    let mut outs: Vec<(u64, Vec<u8>)> = Vec::with_capacity(cpu_k);
+                    for (slot, &id) in ids.iter().enumerate().take(hp.n_expert_used).skip(slot0) {
+                        let out = layer.run(id, &x, e, hp.n_ff_exp);
+                        outs.push(((slot * e * 4) as u64, f32s(&out)));
                     }
                     let elapsed = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     self.cpu_stats.layers.fetch_add(1, Ordering::Relaxed);
@@ -4965,28 +4956,14 @@ impl<'a> Qwen4Vk<'a> {
                         .taken
                         .fetch_add(cpu_k as u64, Ordering::Relaxed);
                     self.cpu_stats.job_ns.fetch_add(elapsed, Ordering::Relaxed);
-                    // The first CPU slot's range carries the weighted sum of all CPU experts and its weight becomes 1;
-                    // the other CPU slots get zero output and weight. The device computes the remaining slots.
-                    let zeros = vec![0u8; e * 4];
-                    let y_bytes = f32s(&y);
-                    let mut uploads: Vec<(u64, &[u8])> = Vec::with_capacity(cpu_k);
-                    uploads.push(((slot0 * e * 4) as u64, &y_bytes));
-                    for slot in slot0 + 1..hp.n_expert_used {
-                        uploads.push(((slot * e * 4) as u64, &zeros));
-                    }
-                    let parts: Vec<(&Buffer, u64, &[u8])> = uploads
-                        .into_iter()
-                        .map(|(off, b)| (&self.sc.down_out, off, b))
+                    // Each CPU slot gets its own unweighted down output; the device combine applies the router weights.
+                    // (The same rule holds for the cache-miss paths below.)
+                    let parts: Vec<(&Buffer, u64, &[u8])> = outs
+                        .iter()
+                        .map(|(off, b)| (&self.sc.down_out, *off, b.as_slice()))
                         .collect();
                     self.vk.upload_many(&parts)?;
-                    wts[slot0] = 1.0;
-                    for w in wts.iter_mut().take(hp.n_expert_used).skip(slot0 + 1) {
-                        *w = 0.0;
-                    }
                     cpu_slots = (slot0..hp.n_expert_used).collect();
-                }
-                if pool_here {
-                    self.w.layers[il].moe.wts.write(0, &f32s(&wts))?;
                 }
                 let indexed_kinds = if pool_here {
                     None
@@ -5057,26 +5034,17 @@ impl<'a> Qwen4Vk<'a> {
                         .filter(|&(slot, _)| resident_mask[slot])
                         .map(|(_, &id)| id)
                         .collect();
-                    let first_miss = miss_mask.iter().position(|&m| m).ok_or_else(|| {
-                        VkError::new("CPU miss path without missing experts".into())
-                    })?;
-                    let wts = self.w.layers[il].moe.wts.read_f32(hp.n_expert_used)?;
-                    let mut items = Vec::with_capacity(miss_count);
+                    let mut miss_ids = Vec::with_capacity(miss_count);
+                    let mut miss_slots = Vec::with_capacity(miss_count);
                     for (slot, &id) in ids.iter().enumerate() {
                         if miss_mask[slot] {
-                            items.push((id, wts.get(slot).copied().unwrap_or(0.0)));
+                            miss_ids.push(id);
+                            miss_slots.push(slot);
                         }
                     }
-                    let mut wts_new = wts;
-                    for (slot, &is_miss) in miss_mask.iter().enumerate() {
-                        if is_miss {
-                            wts_new[slot] = if slot == first_miss { 1.0 } else { 0.0 };
-                        }
+                    if miss_ids.is_empty() {
+                        return Err(VkError::new("CPU miss path without missing experts".into()));
                     }
-                    let wbytes: Vec<u8> = wts_new.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    // Combined router weights do not depend on the CPU result: write them before submitting so the
-                    // queue submission orders the host write; the combine reads them after the host gate.
-                    self.w.layers[il].moe.wts.write(0, &wbytes)?;
                     // Start the missing experts on the coordinator thread before recording/starting the GPU chain,
                     // so the recording time hides under the CPU work.
                     let Some(cpu_layer) = self.cpu_layers[il] else {
@@ -5087,7 +5055,7 @@ impl<'a> Qwen4Vk<'a> {
                     let job = strata_engine::spin_pool::spawn_scoped(
                         cpu_job_coordinator(),
                         &cpu_layer,
-                        move |layer| layer.run_many(&items, &x, e, ff),
+                        move |layer| layer.run_many_unweighted(&miss_ids, &x, e, ff),
                     );
                     let rec_p = match pre_prefix.take().and_then(|mut h| h.take()) {
                         Some(r) => r,
@@ -5100,7 +5068,6 @@ impl<'a> Qwen4Vk<'a> {
                             return Err(e);
                         }
                     };
-                    let y_len = (e * 4) as u64;
                     let built = if resident_count > 0 {
                         self.moe_routed_indexed(
                             &mut re,
@@ -5120,12 +5087,18 @@ impl<'a> Qwen4Vk<'a> {
                         built?;
                         self.vk.barrier(&mut re);
                         self.vk.wait_host_event(&mut re, &self.join_event);
-                        self.vk.copy_range(
-                            &mut re,
-                            Bind::range(self.miss_stage.borrow().buffer(), 0, y_len),
-                            Bind::range(&self.sc.down_out, (first_miss * e * 4) as u64, y_len),
-                            y_len,
-                        );
+                        let len = (e * 4) as u64;
+                        let stage = self.miss_stage.borrow();
+                        for &slot in &miss_slots {
+                            let off = (slot * e * 4) as u64;
+                            self.vk.copy_range(
+                                &mut re,
+                                Bind::range(stage.buffer(), off, len),
+                                Bind::range(&self.sc.down_out, off, len),
+                                len,
+                            );
+                        }
+                        drop(stage);
                         self.vk.barrier(&mut re);
                         if !self.fuses_moe_combine(il, &hp) {
                             self.moe_combine(&mut re, il, &hp)?;
@@ -5176,11 +5149,23 @@ impl<'a> Qwen4Vk<'a> {
                             return Err(VkError::new("CPU expert job panicked".into()));
                         }
                     };
+                    if y.len() != miss_slots.len() * e {
+                        return Err(VkError::new(format!(
+                            "CPU expert job returned {} values for {} missing slots of {e}",
+                            y.len(),
+                            miss_slots.len()
+                        )));
+                    }
                     let y_bytes = f32s(&y);
                     let published = (|| -> Result<(), VkError> {
                         // The mapped host buffer is HOST_COHERENT (no flush needed); the event wait carries the
                         // HOST_WRITE -> SHADER_READ/TRANSFER_READ dependency.
-                        self.miss_stage.borrow_mut().write(0, &y_bytes)?;
+                        let mut stage = self.miss_stage.borrow_mut();
+                        for (k, &slot) in miss_slots.iter().enumerate() {
+                            let src = &y_bytes[k * e * 4..(k + 1) * e * 4];
+                            stage.write(slot * e * 4, src)?;
+                        }
+                        drop(stage);
                         std::sync::atomic::fence(Ordering::Release);
                         self.vk.set_event(&self.join_event)
                     })();
@@ -5254,55 +5239,58 @@ impl<'a> Qwen4Vk<'a> {
                         }
                     };
                     // Compute this layer's missing experts on the host while the GPU evaluates the resident ones.
-                    let cpu_res: Result<(Vec<f32>, usize, Vec<f32>), VkError> = (|| {
+                    let cpu_res: Result<(Vec<f32>, Vec<usize>), VkError> = (|| {
                         let x = self.sc.cur_host.read_f32(e)?;
-                        let wts = self.w.layers[il].moe.wts.read_f32(hp.n_expert_used)?;
                         let layer = self.cpu_layers[il]
                             .ok_or_else(|| VkError::new("CPU expert layer missing".into()))?;
-                        let mut items = Vec::with_capacity(miss_count);
-                        let mut first_miss = None;
+                        let mut miss_ids = Vec::with_capacity(miss_count);
+                        let mut miss_slots = Vec::with_capacity(miss_count);
                         for (slot, &id) in ids.iter().enumerate() {
                             if miss_mask[slot] {
-                                first_miss.get_or_insert(slot);
-                                items.push((id, wts.get(slot).copied().unwrap_or(0.0)));
+                                miss_ids.push(id);
+                                miss_slots.push(slot);
                             }
                         }
-                        let first_miss = first_miss.ok_or_else(|| {
-                            VkError::new("CPU miss path without missing experts".into())
-                        })?;
-                        let y = layer.run_many(&items, &x, e, hp.n_ff_exp);
-                        let mut wts_new = wts;
-                        for (slot, &is_miss) in miss_mask.iter().enumerate() {
-                            if is_miss {
-                                wts_new[slot] = if slot == first_miss { 1.0 } else { 0.0 };
-                            }
+                        if miss_ids.is_empty() {
+                            return Err(VkError::new(
+                                "CPU miss path without missing experts".into(),
+                            ));
                         }
-                        Ok((y, first_miss, wts_new))
-                    })(
-                    );
+                        let y = layer.run_many_unweighted(&miss_ids, &x, e, hp.n_ff_exp);
+                        Ok((y, miss_slots))
+                    })();
                     let wait1 = self.vk.wait(pending1);
                     self.vk.free_recorder(rec1);
-                    let (y, first_miss, wts_new) = match (cpu_res, wait1) {
+                    let (y, miss_slots) = match (cpu_res, wait1) {
                         (Ok(v), Ok(())) => v,
                         (Err(e), _) => return Err(e),
                         (_, Err(e)) => return Err(e),
                     };
-                    let wbytes: Vec<u8> = wts_new.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    self.w.layers[il].moe.wts.write(0, &wbytes)?;
+                    if y.len() != miss_slots.len() * e {
+                        return Err(VkError::new(format!(
+                            "CPU expert job returned {} values for {} missing slots of {e}",
+                            y.len(),
+                            miss_slots.len()
+                        )));
+                    }
                     let y_bytes = f32s(&y);
                     self.vk.reserve_upload_staging(y_bytes.len() as u64)?;
                     self.vk
                         .stage_upload_parts(0, &[(&y_bytes, y_bytes.len() as u64)])?;
                     let mut re = self.vk.record()?;
-                    let copied = self.vk.record_staged_copies(
-                        &mut re,
-                        &[(
-                            &self.sc.down_out,
-                            (first_miss * e * 4) as u64,
-                            0,
-                            y_bytes.len() as u64,
-                        )],
-                    );
+                    let copy_parts: Vec<(&Buffer, u64, u64, u64)> = miss_slots
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &slot)| {
+                            (
+                                &self.sc.down_out,
+                                (slot * e * 4) as u64,
+                                (k * e * 4) as u64,
+                                (e * 4) as u64,
+                            )
+                        })
+                        .collect();
+                    let copied = self.vk.record_staged_copies(&mut re, &copy_parts);
                     if let Err(e) = copied.and_then(|()| {
                         if self.fuses_moe_combine(il, &hp) {
                             self.vk.barrier(&mut re);
@@ -6631,7 +6619,7 @@ impl<'a> Qwen4Vk<'a> {
         run(
             &self.vk,
             rec,
-            &self.pipes.swiglu_quant_k,
+            &self.pipes.swiglu_quant_k_fast,
             &[
                 Bind::all(&cs.expert_gate),
                 Bind::all(&cs.expert_up),
@@ -6897,7 +6885,7 @@ impl<'a> Qwen4Vk<'a> {
                     run(
                         &self.vk,
                         rec,
-                        &self.pipes.swiglu_quant_k,
+                        &self.pipes.swiglu_quant_k_fast,
                         &[
                             Bind::all(&cs.expert_gate),
                             Bind::all(&cs.expert_up),
@@ -12067,7 +12055,7 @@ impl<'a> Qwen4Vk<'a> {
                 run(
                     &self.vk,
                     rec,
-                    &self.pipes.swiglu_quant_k,
+                    &self.pipes.swiglu_quant_k_fast,
                     &[
                         Bind::all(&self.sc.ff_gate),
                         Bind::all(&self.sc.ff_up),
@@ -12131,7 +12119,7 @@ impl<'a> Qwen4Vk<'a> {
         else {
             return None;
         };
-        if gk == 4 || uk != gk || dk == 4 {
+        if gk > 2 || uk != gk || dk > 2 {
             return None;
         }
         if mats[0].cols != hp.n_embd
@@ -12360,7 +12348,7 @@ impl<'a> Qwen4Vk<'a> {
             run_nb(
                 &self.vk,
                 rec,
-                &self.pipes.swiglu_quant_k,
+                &self.pipes.swiglu_quant_k_fast,
                 &[
                     Bind::all(&self.sc.ff_gate),
                     Bind::all(&self.sc.ff_up),
@@ -12418,7 +12406,7 @@ impl<'a> Qwen4Vk<'a> {
         run(
             &self.vk,
             rec,
-            &self.pipes.swiglu_quant_k,
+            &self.pipes.swiglu_quant_k_fast,
             &[
                 Bind::all(&self.sc.ff_gate),
                 Bind::all(&self.sc.ff_up),
@@ -12461,11 +12449,23 @@ impl<'a> Qwen4Vk<'a> {
     ) -> Result<(), VkError> {
         let (e, ff, used) = (hp.n_embd, hp.n_ff_exp, hp.n_expert_used);
         let base = il * hp.n_expert;
-        let pipe = self
-            .pipes
-            .kquant_ids
-            .as_ref()
-            .ok_or_else(|| VkError::new("device-id k-quant pipeline is not built".into()))?;
+        let production = hp.n_embd >= 1024
+            && hp.n_embd.is_multiple_of(256)
+            && hp.n_expert <= 256
+            && hp.n_expert_used <= 8;
+        // Production shapes use the CPU-order exact pipeline (placement invariance with CPU misses); narrow synthetic
+        // shapes keep the older fast device-id kernel and SwiGLU bits they share with the chunk path.
+        let pipe = if production {
+            self.pipes.kquant_ids.as_ref()
+        } else {
+            self.pipes.kquant_ids_fast.as_ref()
+        }
+        .ok_or_else(|| VkError::new("device-id k-quant pipeline is not built".into()))?;
+        let (row_div, swiglu) = if production {
+            (32u32, &self.pipes.swiglu_quant_k)
+        } else {
+            (8u32, &self.pipes.swiglu_quant_k_fast)
+        };
         if self.cpu.hp.n_embd < 1024 {
             self.quantize_act(
                 rec,
@@ -12498,7 +12498,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.sc.kvt),
             ],
             &push_mat(ff, e, gk, (base * 3) as u32),
-            [(ff as u32).div_ceil(8).max(1), used as u32, 1],
+            [(ff as u32).div_ceil(row_div).max(1), used as u32, 1],
         )?;
         run_nb(
             &self.vk,
@@ -12513,7 +12513,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.sc.kvt),
             ],
             &push_mat(ff, e, gk, (base * 3 + 1) as u32),
-            [(ff as u32).div_ceil(8).max(1), used as u32, 1],
+            [(ff as u32).div_ceil(row_div).max(1), used as u32, 1],
         )?;
         self.vk.barrier(rec);
         let nblocks = (used * (ff / 256)) as u32;
@@ -12521,7 +12521,7 @@ impl<'a> Qwen4Vk<'a> {
         run(
             &self.vk,
             rec,
-            &self.pipes.swiglu_quant_k,
+            swiglu,
             &[
                 Bind::all(&self.sc.ff_gate),
                 Bind::all(&self.sc.ff_up),
@@ -12545,7 +12545,7 @@ impl<'a> Qwen4Vk<'a> {
                 Bind::all(&self.sc.kvt),
             ],
             &push_mat(e, ff, dk | 0x100, (base * 3 + 2) as u32),
-            [(e as u32).div_ceil(8).max(1), used as u32, 1],
+            [(e as u32).div_ceil(row_div).max(1), used as u32, 1],
         )
     }
 
@@ -12717,16 +12717,19 @@ mod tests {
             .map(|i| ((i as f32) * 0.017).sin() * 0.7)
             .collect();
         let items = [(0usize, 0.25f32), (3, -0.5), (5, 1.25)];
-        let mut want = vec![0f32; hp.n_embd];
-        for &(id, w) in &items {
-            let out = layer.run(id, &x, hp.n_embd, hp.n_ff_exp);
-            for (yy, oo) in want.iter_mut().zip(&out) {
-                *yy += w * *oo;
+        let ids: Vec<usize> = items.iter().map(|&(id, _)| id).collect();
+        let got = layer.run_many_unweighted(&ids, &x, hp.n_embd, hp.n_ff_exp);
+        assert_eq!(got.len(), ids.len() * hp.n_embd);
+        for (k, &id) in ids.iter().enumerate() {
+            let want = layer.run(id, &x, hp.n_embd, hp.n_ff_exp);
+            let got_k = &got[k * hp.n_embd..(k + 1) * hp.n_embd];
+            for (i, (a, b)) in got_k.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "run_many_unweighted expert {id} differs at index {i}"
+                );
             }
-        }
-        let got = layer.run_many(&items, &x, hp.n_embd, hp.n_ff_exp);
-        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "run_many differs at index {i}");
         }
     }
 

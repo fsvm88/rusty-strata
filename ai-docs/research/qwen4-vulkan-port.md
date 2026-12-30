@@ -607,15 +607,67 @@ below was written before the port; the current state is in this block and in `vu
     unit tests, `qwen4_adapt::host_cache_preloads_nonresident_experts_once_and_keeps_decode_working`,
     `adapt_tests::the_one_shot_adapt_runs_once_at_its_scheduled_token`, `kquant_ids_fast`, and the corrected
     staged-parts and fused hc-gate tests.
+- **Bit-exact CPU-offload placement pass (2026-12-30):** production CPU misses now give placement-invariant replies.
+  - **Exact expert kernels:** `kquant_matvec_ids_cpu.comp` (Qwen4 production `Pipes.kquant_ids`) has one 8-lane group per
+    row and reproduces the CPU `vecdot` float accumulation order: Q5_K uses the same 16-byte `W4` loads as
+    `kquant_matvec_ids_fast`, Q6_K preloads each block byte once per lane and uses signed byte-pair
+    `dotPacked4x8`; bit-identical to `strata_gguf::vecdot::vec_dot` for Q4_K/Q5_K/Q6_K at 512/2048 columns, two
+    expert slots and per-slot activations (`tests/qwen4_bit_exact.rs`). Temporary kernel timing showed about
+    1.1-1.7x the old `kquant_matvec_ids_fast` per launch (Q5_K ~0.010 vs ~0.008-0.009 ms; Q6_K gate/up ~0.027 vs
+    ~0.016-0.017 ms; Q6_K down ~0.025 vs ~0.017-0.019 ms at 8 slots), adding roughly 0.6 ms/token. The new
+    `q8k::swiglu_quant_k_cpu` matches CPU `silu_mul` + `quantize_q8_k` act/qa/da bit for bit (including the `expf_ggml`
+    special branches and signed-zero/extreme inputs). RADV did not fuse f32 `Fma` and folded back-to-back
+    double->float->double conversions used as f32 rounding points, so the CPU fused multiply-add is evaluated in
+    f64 and the f32 cast passes through a bitcast that keeps a NaN-payload select opaque; exact f32 division takes
+    the neighbour with the smallest double remainder, ties to even (the `expert_act_q8` approach). `route_quant.comp`
+    uses that exact division for the Q8_K block scale; its test now checks qa/da against CPU `quantize_q8_k`.
+    `q8k::quant_q8_k`, `quant_q8_k_fast`, `q8k::swiglu_quant_k_exp` and `kquant_matvec_ids_fast` keep their older
+    fast bits for chunk prefill, narrow synthetic shapes and non-pipeline fallbacks.
+  - **Unweighted per-slot misses:** the CPU-miss job now returns unweighted outputs per missing slot; the decode
+    `miss_stage` buffer holds `n_expert_used * e * 4` bytes, each slot is written at its own `slot * e * 4` offset and
+    copied to the matching `down_out` slot after the host event; router weights stay untouched and the device combine
+    applies them in slot order. The pipeline path, `run_token` cache-miss path and explicit CPU pool uploads use this
+    layout. `tests/qwen4_bit_exact.rs::full_cache_and_cpu_miss_replies_are_bit_identical` runs a production-shape mixed
+    Q5_K/Q6_K fixture with a full cache against a 2-slot cache that misses (6 tokens
+    `3,17,41,8,55,9`): logits and residuals are bit-identical on every token, full cache has 0 misses and the small
+    cache has misses >0.
+  - **Scope:** the exact path covers production-shape pipelined decode and the production full-cache device-id
+    fallback. Prompt chunks keep their existing approximate but faster kernels (the direct 2,060-token real prefill
+    re-check is unchanged at 2.41 s = 854 tok/s, ctx 16,384 / int8 / 6 GiB cache); narrow/non-indexed shapes and the
+    explicit `STRATA_CPU_EXPERTS` pool still use the older `run_token`/slot kernels, so full Vulkan-vs-CPU-engine
+    logits remain approximate from dense/prompt kernels (the placement invariance is exact, CPU order vs the CPU
+    engine's other kernels is not).
+  - **Real parity and paired benchmark:** real 5-token CPU parity after the exact kernels: top-1 5/5, rel 2.317e-2,
+    4.785e-2, 5.510e-2, 5.322e-2, 6.788e-2 (tokens 760,6511,314,9338,369; 4 GiB cache + frozen profile; 26.5-30.4 ms
+    per decode step). Same-session paired real-prompt harness (ctx 16,384, int8 KV, governors + host caches on):
+    Vulkan ttft **4.92 / 4.85 / 4.74 s** (~1,704-1,766 tok/s), decode **63.2 / 78.2 / 90.4 tok/s**; HIP ttft
+    **4.54 / 4.39 / 4.68 s** (~1,789-1,910 tok/s), decode **64.7 / 86.4 / 83.9 tok/s**: decode is at parity in the
+    steady reps (mean 84.3 vs 85.2 tok/s; cold rep0 63.2 vs 64.7) and prefill is noisy/behind in this pair (the
+    direct engine 2,060-token prefill check is unchanged at 2.41 s; the governed server budget moved with free memory,
+    3,454 slots here against 3,446 in the earlier `V16` run whose prefill was 3.84 vs HIP 4.13 s). Reply hashes under
+    Vulkan are stable per placement (`ce713d6ec531`, `d8e23a7a7c70`, `f035a9f16aed` here).
+  - **64k direct prefill result (run before this pass, prefill kernels unchanged):** `STRATA_QWEN4_LONG=65536
+    STRATA_QWEN4_CTX=65536 STRATA_QWEN4_CACHE_MIB=6144 STRATA_QWEN4_KV=f32 STRATA_QWEN4_SPEED_ONLY=1` on
+    `qwen4_real_long_prefill`: **159.175 s = 411.7 tok/s**, hits 0 / misses 697,324 / 1,573,169 MiB read, KV 2,960 MiB,
+    device 13,013,677,392 bytes, QSA selections 634,850, finite logits. Fixed 6,144 MiB cache/f32 KV/no profile and no
+    decode step (`long == ctx`); the governed 64k run with decode at the end is still unmeasured.
+  - **One-shot adaptation accepted:** the user accepted the one-shot first-request adaptive pass after 32 decoded
+    tokens (no mid-request pass when the request started adapted); it stays as built in the previous pass.
+  - **CI:** full `scripts/ci.sh` exit 0 (591 s): 2,943 default tests passed (1 slow, 207 skipped), 1,123 device
+    tests passed (8 skipped), spec coverage 760/780 requirements; fmt, both clippy policies, doc tests, device
+    clippy/tests and HIP layout check green.
 - **What is left for item 1 (2026-12-30, after `fa0ebbf9`):**
   - **The cost and CI gates are met in the paired real-prompt run** (Vulkan prefill 3.54-3.89 s vs HIP 4.04-4.25 s;
     decode 68.5/99.5/100.3 vs 68.5/89.6/90.2 tok/s) and full `scripts/ci.sh` is green. The remaining items are closure
     checks and residual caveats, not a known speed gap on the tested production shape:
     1. **Long context (>16,384) not re-measured after the later passes.** Layer-major macro-chunk prefill and the
-       768 MiB prefill headroom apply only `8k < ctx <= 16k` (and the cache/free-memory condition); the earlier
+       768 MiB prefill headroom apply only `8k < ctx <= 16k` (and the cache/free-memory condition). The earlier
        65,536-token run (65.3 tok/s, 12.64 GB under the 13.5 GB cap) predates layer-major prefill, pipelining and
-       the host cache. A 64k prefill/decode run under the current governor is needed before claiming long-context
-       parity.
+       the host cache. A direct 65,536-token f32 prefill was re-run before this pass on the current prefill path:
+       **159.175 s = 411.7 tok/s**, 0 hits / 697,324 misses / 1,573,169 MiB read, KV 2,960 MiB, 13,013,677,392 device
+       bytes, 634,850 QSA selections, finite logits (`long == ctx`, so no decode step; fixed 6,144 MiB cache, f32
+       KV, no profile, not the server governor). A governed 64k server prefill+decode run is still needed before
+       claiming long-context parity.
     2. **Other `qwen4exp` variants have no real-file evidence here.** The real gates use only UD-Q5_K_XL (40 layers,
        256 experts, top-8); the Swift/Qwen3.8 files are no longer on the machine. Synthetic fixtures cover their
        shapes, and pipelining is restricted to production shapes (`n_embd >= 1024`, `n_embd % 256 == 0`,
@@ -626,17 +678,20 @@ below was written before the port; the current state is in this block and in `vu
        admission happens only during the load preload (on-demand admission was removed: it blocked decode on file
        copies), the preload is serial (~5.6 s for 15.3 GiB), and the cold/loaded-memory benefit is unmeasured (warm
        page cache showed no decode difference vs `STRATA_HOST_EXPERT_CACHE=0`).
-    4. **One-shot cold-start adaptation changes placement and reply bits inside the first request** after load (the
-       swap pass at token 32; 1,230 swaps in V16). The server tests cover the schedule and numeric parity, but the
-       reply hash differs from placement variants; decide whether mid-request placement variation is acceptable for
-       item closure (the previous HIP rule ran adaptation only between requests).
+    4. **One-shot cold-start adaptation accepted (2026-12-30):** the user accepted the one-shot first-request
+       adaptive pass after 32 decoded tokens even though it changes placement and reply bits inside the first
+       request; later requests adapt at request start (the server tests cover the schedule and numeric parity).
     5. **CPU pool path:** the explicit `STRATA_CPU_EXPERTS` pool remains synchronous and slower than off (server
        default 0 on Vulkan), with no HIP-style async/overlapped pool; the pipelined decode path requires the pool
-       off.
-    6. **Bit-exactness caveats:** production-width prompt projections remain f16-approximate (cooperative Q8_0/BF16/
-       F32/K-quant tiles), so chunk-vs-step is exact only on synthetic fixtures and real CPU parity is top-1/drift
-       floor, not bit-for-bit. Non-production/narrow shapes, non-full caches and non-indexed kinds keep the older
-       `run_token`/`moe_chunk` paths (including single-row non-f32 dense decode attention).
+       off. Its per-slot outputs and combine now match the placement rule, but the GPU experts it leaves on device
+       use the older `moe_routed` kernels, so the pool remains approximate against the exact pipelined decode path.
+    6. **Bit-exactness scope:** production pipelined decode now reproduces CPU `vecdot`/`silu_mul`/`quantize_q8_k`
+       order and placement (full cache vs CPU-miss replies are bit-identical in `tests/qwen4_bit_exact.rs`); chunk
+       prefill, narrow/non-indexed shapes and non-pipeline fallback paths keep the older fast kernels, and production
+       dense/prompt kernels remain f16-approximate (chunk-vs-step exact only on synthetic fixtures; real CPU parity
+       is top-1/drift floor, not full-engine bit-for-bit). Non-production/narrow shapes, non-full caches and
+       non-indexed kinds keep the older `run_token`/`moe_chunk` paths (including single-row non-f32 dense decode
+       attention).
     7. **Optional kernel-diff leftovers** from the HIP list are still unported: Q8_1 mmvq, Q6_K wave/row16, fused
        HC/shared epilogues and pair/triple launches, and a side-stream next-layer staging prefetch for partial-cache
        paths. Current paired numbers are ahead without them; they are not needed for the tested gate.
