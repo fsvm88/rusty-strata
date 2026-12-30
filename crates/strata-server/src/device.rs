@@ -859,7 +859,9 @@ fn vulkan_attempt(
                 mtp_path: req.mtp_path.map(Path::to_path_buf),
                 mtp_draft_vocab: req.mtp_draft_vocab.map(Path::to_path_buf),
                 expert_adapt_every: req.expert_adapt_every,
-                expert_adapt_max_swaps: req.expert_adapt_max_swaps.unwrap_or(32) as usize,
+                expert_adapt_max_swaps: req
+                    .expert_adapt_max_swaps
+                    .map_or(crate::vulkan::DEFAULT_ADAPT_SWAPS, |n| n as usize),
                 expert_profile_save: req.expert_profile_save.map(Path::to_path_buf),
                 expert_profile_save_every: profile_save_every,
                 expert_segment_mib: req.expert_segment_mib,

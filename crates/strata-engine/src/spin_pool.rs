@@ -1,4 +1,5 @@
-//! A small persistent pool of spinning threads for the CPU expert pool (ADR 0051 step 3).
+//! A small persistent pool of spinning threads for CPU expert work (ADR 0051 step 3; used by the HIP CPU pool and the
+//! Vulkan Qwen4 CPU-miss path).
 //!
 //! The rayon path pays a thread wake-up for every job and two fork-joins inside it; one decode layer's CPU job is a few
 //! hundred microseconds, so that latency sits on the critical path (the device waits for the result in `k_cpu_join`).
@@ -60,7 +61,7 @@ unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
 /// The pool: `workers` spinning threads plus the calling thread.
-pub(crate) struct SpinPool {
+pub struct SpinPool {
     shared: Arc<Shared>,
     handles: Mutex<Vec<JoinHandle<()>>>,
     /// Serialises callers (one region at a time).
@@ -69,7 +70,7 @@ pub(crate) struct SpinPool {
 
 impl SpinPool {
     /// A pool with `workers` helper threads (0 runs every region on the caller).
-    pub(crate) fn new(workers: usize) -> Self {
+    pub fn new(workers: usize) -> Self {
         let shared = Arc::new(Shared {
             epoch: AtomicU64::new(0),
             claim: AtomicU64::new(0),
@@ -110,7 +111,7 @@ impl SpinPool {
     /// exactly once. A task panic is contained; the region keeps claiming and finishing the remaining indices, the first
     /// panic is re-raised on the calling thread after the claim is closed and `func` is cleared. `f` must not call
     /// `par_for` again on the same pool.
-    pub(crate) fn par_for(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+    pub fn par_for(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
         assert!(n < (1 << 24), "a region of {n} tasks");
         if n == 0 {
             return;
@@ -167,6 +168,41 @@ impl SpinPool {
         if let Some(payload) = first_panic {
             std::panic::resume_unwind(payload);
         }
+    }
+
+    /// Runs `f(index, chunk)` over `chunk`-sized disjoint pieces of `data`, across the workers and the calling
+    /// thread, and returns when every piece has been written. The last piece may be shorter. `chunk` must be positive.
+    ///
+    /// # Panics
+    /// When `chunk` is zero.
+    pub fn par_for_chunks_mut<T: Send>(
+        &self,
+        data: &mut [T],
+        chunk: usize,
+        f: &(dyn Fn(usize, &mut [T]) + Sync),
+    ) {
+        assert!(chunk > 0, "a chunk of zero elements");
+        let n = data.len().div_ceil(chunk);
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            f(0, data);
+            return;
+        }
+        let len = data.len();
+        // SAFETY: a pointer into `data` is carried into the region; every piece has one distinct index below `n`,
+        // so the `chunk`-sized ranges are disjoint (the last one ends at `len`), and `par_for` does not return until
+        // every piece has run, so no reference outlives this borrow.
+        let base = data.as_mut_ptr() as usize;
+        self.par_for(n, &|i| {
+            let start = i * chunk;
+            let end = (start + chunk).min(len);
+            // SAFETY: as above; `i < n` keeps `start < len`, and the range is inside the original slice.
+            let part =
+                unsafe { std::slice::from_raw_parts_mut((base as *mut T).add(start), end - start) };
+            f(i, part);
+        });
     }
 }
 
@@ -281,7 +317,65 @@ fn worker(sh: &Shared) {
 }
 
 /// A job for the coordinator thread.
-type Job = Box<dyn FnOnce() + Send>;
+pub type Job = Box<dyn FnOnce() + Send>;
+
+/// A result handle for [`spawn_scoped`]: it keeps the borrowed argument alive until the job has finished (its `Drop`
+/// waits), so dropping a handle never leaves the job reading freed memory.
+pub struct ScopedJob<'a, R> {
+    rx: Option<std::sync::mpsc::Receiver<Option<R>>>,
+    done: Arc<AtomicBool>,
+    _borrow: std::marker::PhantomData<&'a ()>,
+}
+
+impl<R> ScopedJob<'_, R> {
+    /// Waits for the job and returns its result (`None` when the job panicked). Spins on the completion flag so a
+    /// short CPU job wakes without a blocking syscall; the result is already in the channel when `done` is set.
+    pub fn wait(mut self) -> Option<R> {
+        while !self.done.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        let rx = self.rx.take()?;
+        rx.try_recv().ok().flatten()
+    }
+}
+
+impl<R> Drop for ScopedJob<'_, R> {
+    fn drop(&mut self) {
+        while !self.done.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Runs `f(arg)` on `coord`'s coordinator thread and returns a handle that waits for its result; the borrow of `arg`
+/// is tied to the handle and its `Drop` waits for the job. The closure owns everything else it reads, so it is
+/// `'static`; a panic inside `f` is caught and reported as `None`.
+pub fn spawn_scoped<'a, A: Sync, R: Send + 'static>(
+    coord: &Coordinator,
+    arg: &'a A,
+    f: impl FnOnce(&A) -> R + Send + 'static,
+) -> ScopedJob<'a, R> {
+    let done = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let done_job = Arc::clone(&done);
+    let ptr = arg as *const A as usize;
+    coord.submit(Box::new(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `ScopedJob` holds the borrow of `arg` and waits for `done` in `wait`/`Drop`, so the argument is
+            // live for the whole job; `A: Sync` makes shared reads safe.
+            let arg = unsafe { &*(ptr as *const A) };
+            f(arg)
+        }))
+        .ok();
+        let _ = tx.send(result);
+        done_job.store(true, Ordering::Release);
+    }));
+    ScopedJob {
+        rx: Some(rx),
+        done,
+        _borrow: std::marker::PhantomData,
+    }
+}
 
 /// Capacity of the coordinator's bounded MPMC queue. It is allocated once (power of two); concurrent engines can
 /// have at most this many pending jobs, and a full queue backpressures producers instead of losing a job (ADR 0060 D2).
@@ -306,7 +400,7 @@ struct Mailbox {
 /// Jobs submitted concurrently from several producers are executed in queue order (each producer's order is preserved
 /// when no other producer interleaves). A job submitted by the coordinator worker itself runs inline (depth-first),
 /// bypassing the queue, so a recursive submit cannot fill and block on the queue only that worker drains.
-pub(crate) struct Coordinator {
+pub struct Coordinator {
     mb: Arc<Mailbox>,
     thread: Option<JoinHandle<()>>,
 }
@@ -353,8 +447,15 @@ fn run_job(job: Job) {
     }
 }
 
+impl Default for Coordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Coordinator {
-    pub(crate) fn new() -> Self {
+    /// A coordinator with one spinning worker thread.
+    pub fn new() -> Self {
         let mb = Arc::new(Mailbox {
             queue: ArrayQueue::new(QUEUE_CAPACITY),
             stop: AtomicBool::new(false),
@@ -411,7 +512,7 @@ impl Coordinator {
     /// panic-payload destructors are contained, so `submit` returns normally rather than propagating them to the caller
     /// (this settles the no-thread/after-shutdown path's earlier direct-call panic propagation). Inline jobs run
     /// depth-first, ahead of queued jobs, and nested submissions from them are inline too.
-    pub(crate) fn submit(&self, job: Job) {
+    pub fn submit(&self, job: Job) {
         if in_coordinator_job() {
             return run_job(job);
         }
@@ -449,7 +550,7 @@ impl Coordinator {
 
     /// Stops accepting submissions, waits for every accepted submission to finish enqueueing, and lets the worker
     /// drain the accepted jobs and exit. Idempotent; `Drop` calls it and joins the worker.
-    pub(crate) fn shutdown(&self) {
+    pub fn shutdown(&self) {
         self.mb.stop.store(true, Ordering::SeqCst);
         while self.mb.submits.load(Ordering::SeqCst) != 0 {
             std::thread::yield_now();
@@ -501,6 +602,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn spawn_scoped_borrows_and_returns_the_result() {
+        let c = Coordinator::new();
+        let data = vec![3u32, 5, 7];
+        let sum = super::spawn_scoped(&c, &data, |d| d.iter().sum::<u32>()).wait();
+        assert_eq!(sum, Some(15));
+    }
+
+    #[test]
     fn every_index_runs_exactly_once_across_many_regions() {
         let pool = SpinPool::new(3);
         for round in 0..2000usize {
@@ -515,6 +624,27 @@ mod tests {
             );
         }
         assert!(pool.region_cleaned());
+    }
+
+    #[test]
+    fn par_for_chunks_mut_writes_every_chunk_once() {
+        let pool = SpinPool::new(3);
+        for len in [1usize, 7, 64, 65, 600] {
+            for chunk in [1usize, 8, 64] {
+                for round in 0..20u32 {
+                    let mut data = vec![0u32; len];
+                    pool.par_for_chunks_mut(&mut data, chunk, &|i, part| {
+                        for (k, v) in part.iter_mut().enumerate() {
+                            *v = (i * 1000 + k) as u32 + round;
+                        }
+                    });
+                    let want: Vec<u32> = (0..len)
+                        .map(|j| ((j / chunk) * 1000 + j % chunk) as u32 + round)
+                        .collect();
+                    assert_eq!(data, want, "len {len} chunk {chunk}");
+                }
+            }
+        }
     }
 
     #[test]

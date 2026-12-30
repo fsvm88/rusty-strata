@@ -164,7 +164,7 @@ fn selection_edge_scores_across_ratios_and_sizes() {
     let Some(vk) = device() else { return };
     let spv = rust_shader("qsa_select::qsa_select").expect("rust shader qsa_select");
     let pipe = vk
-        .pipeline_named("qsa_select::qsa_select", spv, 2, 24, None)
+        .pipeline_named("qsa_select::qsa_select", spv, 2, 24, Some(32))
         .expect("pipeline");
     let mut rng = Rng(0x51ec_7102);
     let modes = 8usize;
@@ -192,7 +192,7 @@ fn selection_covers_budget_edges_and_rest_zero() {
     let Some(vk) = device() else { return };
     let spv = rust_shader("qsa_select::qsa_select").expect("rust shader qsa_select");
     let pipe = vk
-        .pipeline_named("qsa_select::qsa_select", spv, 2, 24, None)
+        .pipeline_named("qsa_select::qsa_select", spv, 2, 24, Some(32))
         .expect("pipeline");
     let mut rng = Rng(0x00b0_d9e7);
     for &ratio in &[1usize, 4, 7] {
@@ -224,7 +224,7 @@ fn selection_matches_at_long_contexts() {
     let Some(vk) = device() else { return };
     let spv = rust_shader("qsa_select::qsa_select").expect("rust shader qsa_select");
     let pipe = vk
-        .pipeline_named("qsa_select::qsa_select", spv, 2, 24, None)
+        .pipeline_named("qsa_select::qsa_select", spv, 2, 24, Some(32))
         .expect("pipeline");
     let mut rng = Rng(0x0001_6a4e);
     // Qwen4's real width: top_k 2048 + ratio 4 - 1 = 2051.

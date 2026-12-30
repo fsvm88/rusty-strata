@@ -483,3 +483,126 @@ fn coop_grouped_kquant_matches_scalar_slots() {
     vk.free_pipeline(scalar);
     vk.free_pipeline(coop);
 }
+
+#[test]
+fn production_shape_q5_q6_slots_match_scalar_within_rounding() {
+    let Ok(vk) = Vulkan::new() else { return };
+    if !vk.buffer_device_address() {
+        return;
+    }
+    let Some(ps) = shader("kquant_matvec_slots") else {
+        return;
+    };
+    let pipe = vk.pipeline(ps, 5, 16, None).unwrap();
+    let mut rng = Rng(0x5107_0007);
+    for (kind, rows, cols) in [(1u32, 512usize, 2048usize), (2, 512, 2048), (2, 2048, 512)] {
+        let blocks = cols / 256;
+        let block = if kind == 1 { 176usize } else { 210usize };
+        let mut w = vec![0u8; rows * blocks * block];
+        for blk in w.chunks_exact_mut(block) {
+            for x in blk.iter_mut() {
+                *x = (rng.next() & 0xFF) as u8;
+            }
+            if kind == 2 {
+                let d = f32_to_f16(0.001 + 0.002 * rng.unit().abs()).to_le_bytes();
+                blk[208..210].copy_from_slice(&d);
+                for b in &mut blk[192..208] {
+                    *b = (*b & 0x1F) as i8 as u8;
+                }
+            } else {
+                let d = f32_to_f16(0.004 + 0.012 * rng.unit().abs()).to_le_bytes();
+                let dmin = f32_to_f16(0.002 + 0.006 * rng.unit().abs()).to_le_bytes();
+                blk[0..2].copy_from_slice(&d);
+                blk[2..4].copy_from_slice(&dmin);
+            }
+        }
+        let padded = w.len().next_multiple_of(4) + 8;
+        w.resize(padded, 0);
+        let bw = vk.buffer(w.len() as u64).unwrap();
+        vk.upload(&bw, &w).unwrap();
+        let act: Vec<f32> = (0..cols).map(|_| rng.unit() * 2.0).collect();
+        let q8 = quantize_q8_k(&act);
+        let mut qa = Vec::new();
+        let mut da = Vec::new();
+        for b in &q8 {
+            for word_i in 0..64 {
+                let mut word = [0u8; 4];
+                for j in 0..4 {
+                    word[j] = b.qs[word_i * 4 + j] as u8;
+                }
+                qa.extend_from_slice(&u32::from_le_bytes(word).to_le_bytes());
+            }
+            da.push(b.d);
+        }
+        let bqa = vk.buffer(qa.len() as u64).unwrap();
+        vk.upload(&bqa, &qa).unwrap();
+        let bda = vk.buffer((da.len() * 4) as u64).unwrap();
+        vk.upload(
+            &bda,
+            &da.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        let by = vk.buffer((rows * 4) as u64).unwrap();
+        let bkv = vk.buffer(4).unwrap();
+        vk.upload(&bkv, &0u32.to_le_bytes()).unwrap();
+        let addr = bw.device_address();
+        let mut info = Vec::new();
+        info.extend_from_slice(&(addr as u32).to_le_bytes());
+        info.extend_from_slice(&((addr >> 32) as u32).to_le_bytes());
+        info.extend_from_slice(&0u32.to_le_bytes());
+        info.extend_from_slice(&0u32.to_le_bytes());
+        let btab = vk.buffer(info.len() as u64).unwrap();
+        vk.upload(&btab, &info).unwrap();
+        let mut rec = vk.record().unwrap();
+        vk.dispatch(
+            &mut rec,
+            &pipe,
+            &[
+                Bind::all(&btab),
+                Bind::all(&bqa),
+                Bind::all(&bda),
+                Bind::all(&by),
+                Bind::all(&bkv),
+            ],
+            &pc(&[rows as u32, cols as u32, kind, 0]),
+            [(rows as u32).div_ceil(8), 1, 1],
+        )
+        .unwrap();
+        vk.finish(&rec).unwrap();
+        vk.submit(&rec).unwrap();
+        vk.free_recorder(rec);
+        let raw = vk.download(&by, (rows * 4) as u64).unwrap();
+        let got: Vec<f32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let (d, qs) = {
+            let q8 = strata_engine::quant::quantize_q8_k(&act);
+            let d: Vec<f32> = q8.iter().map(|b| b.d).collect();
+            let qs: Vec<i8> = q8.iter().flat_map(|b| b.qs).collect();
+            (d, qs)
+        };
+        let ty = if kind == 1 {
+            GgmlType::Q5K
+        } else {
+            GgmlType::Q6K
+        };
+        for r in [0usize, 1, 7, 8, rows / 2, rows - 2, rows - 1] {
+            let row = &w[r * blocks * block..(r + 1) * blocks * block];
+            let want = vec_dot(ty, row, &d, &qs).unwrap();
+            let diff = (f64::from(got[r]) - f64::from(want)).abs();
+            let scale = f64::from(want.abs()).max(1.0);
+            assert!(
+                diff <= 2e-5 * scale,
+                "kind {kind} rows {rows} cols {cols} row {r}: got {} want {want} diff {diff:.2e}",
+                got[r]
+            );
+        }
+        for buf in [bw, bqa, bda, by, bkv, btab] {
+            vk.free_buffer(buf);
+        }
+    }
+    vk.free_pipeline(pipe);
+}

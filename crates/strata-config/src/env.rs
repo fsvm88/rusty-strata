@@ -306,7 +306,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_HOST_EXPERT_CACHE",
         default: "on (Q5 host LRU expert cache)",
-        doc: "0 keeps the cold routed experts in the per-expert placement's pinned host homes; any other value (or unset) leaves them in the GGUF on SSD and stages the selected experts into an on-demand pinned host LRU. Read by `strata-server` for `qwen4exp`; process-wide.",
+        doc: "0 keeps the cold routed experts in the per-expert placement's pinned host homes on HIP; on Vulkan it turns the Qwen4 host RAM cache off, so device misses use the mapped GGUF. Any other value (or unset) leaves them in the GGUF on SSD and stages the selected experts into an on-demand pinned host LRU on HIP, or preloads the profile's non-resident experts into the Vulkan host cache (`qwen4_host_cache.rs`, `STRATA_HOST_EXPERT_PRELOAD_MIB`). Read by `strata-server` for `qwen4exp`; process-wide.",
     },
     EnvVar {
         name: "STRATA_HOST_EXPERT_CACHE_SOFT_PCT",
@@ -472,6 +472,11 @@ pub static REGISTRY: &[EnvVar] = &[
         name: "STRATA_CPU_SPIN_THREADS",
         default: "5",
         doc: "Helper threads of the spinning CPU expert pool (the calling thread works too; 0-31). The DRAM ceiling on this host is reached by two threads (`research/memory-utilization-audit.md`), so a handful is enough.",
+    },
+    EnvVar {
+        name: "STRATA_Q4_SPIN_THREADS",
+        default: "one fewer than the configured workers, capped at 7 helpers (8 threads with the caller)",
+        doc: "Helper threads of the Vulkan Qwen4 CPU-miss spin pool (the calling thread works too). Read on the first CPU miss through the engine's persistent pool (`qwen4.rs`); process-wide.",
     },
     EnvVar {
         name: "STRATA_FUSE_QUANT",

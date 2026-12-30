@@ -1,0 +1,109 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+// Combines the split partials [m, l, acc[hd]] of the split decode attention kernels (`attention_decode_part`,
+// `attention_cells_part`, `attention_cells_gqa_part`, `attention_quant_cells_gqa_part`): one workgroup per head.
+// Subgroup 0 finds the maximum and the per-split exp weights in parallel (one split per lane, up to 64 splits in
+// two rounds), thread 0 sums the normaliser in split order from shared memory, and every thread forms its output
+// dimension from the shared weights in unrolled batches of eight splits so the global loads overlap. Same arithmetic
+// and order as `attention::attention_merge`. Push { n_head, hd, splits, 0 }, splits <= 64; grid [n_head, 1, 1].
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n_head; uint hd; uint splits; uint pad; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufP { float part[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufO { float outv[]; };
+shared float wsel[64];
+shared float lsel[64];
+shared float inv_l;
+
+float exp_ggml(float x) {
+    const float n = x * 1.4426950 >= 0.0
+        ? floor(x * 1.4426950 + 0.5)
+        : ceil(x * 1.4426950 - 0.5);
+    const float mn = -n;
+    float b = fma(mn, 1.4286068e-6, fma(mn, 0.69314575, x));
+    if (abs(n) > 126.0) {
+        return exp(x);
+    }
+    const float k = uintBitsToFloat(uint(int(n) + 127) << 23u);
+    const float u = b * b;
+    const float t1 = fma(0.00824739, b, 0.041899767);
+    const float t2 = fma(0.16668396, b, 0.49999127);
+    // `precise` (NoContraction) on the last two stages: without it RADV folds the `c * b` multiply into the
+    // following FMA's addend and rounds `inner * u + c * b` once instead of twice (1-ULP drift from the rust
+    // kernel's `mul_add` chain; a 4096-value exp test against the rust formula caught it).
+    const float inner = fma(t1, u, t2);
+    precise float p = 0.9999994 * b;
+    precise float j = fma(inner, u, p);
+    precise float r = fma(j, k, k);
+    return r;
+}
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint t = gl_LocalInvocationID.x;
+    const uint splits = pc.splits;
+    const uint stride = pc.hd + 2u;
+    const uint base = h * splits * stride;
+    if (t < 32u) {
+        const uint i0 = t;
+        const uint i1 = t + 32u;
+        float m0 = i0 < splits ? part[base + i0 * stride] : -3.0e38;
+        float m1 = i1 < splits ? part[base + i1 * stride] : -3.0e38;
+        float m = max(m0, m1);
+        m = max(m, subgroupShuffleXor(m, 16u));
+        m = max(m, subgroupShuffleXor(m, 8u));
+        m = max(m, subgroupShuffleXor(m, 4u));
+        m = max(m, subgroupShuffleXor(m, 2u));
+        m = max(m, subgroupShuffleXor(m, 1u));
+        if (i0 < splits) {
+            const uint pbase = base + i0 * stride;
+            precise float w = exp_ggml(part[pbase] - m);
+            precise float lsv = w * part[pbase + 1u];
+            wsel[i0] = w;
+            lsel[i0] = lsv;
+        }
+        if (i1 < splits) {
+            const uint pbase = base + i1 * stride;
+            precise float w = exp_ggml(part[pbase] - m);
+            precise float lsv = w * part[pbase + 1u];
+            wsel[i1] = w;
+            lsel[i1] = lsv;
+        }
+    }
+    barrier();
+    if (t == 0u) {
+        precise float l = 0.0;
+        for (uint s = 0u; s < splits; ++s) {
+            l += lsel[s];
+        }
+        inv_l = 1.0 / l;
+    }
+    barrier();
+    const float inv = inv_l;
+    for (uint d = t; d < pc.hd; d += 256u) {
+        precise float acc = 0.0;
+        uint s = 0u;
+        for (; s + 8u <= splits; s += 8u) {
+            precise float v0 = part[base + (s + 0u) * stride + 2u + d];
+            precise float v1 = part[base + (s + 1u) * stride + 2u + d];
+            precise float v2 = part[base + (s + 2u) * stride + 2u + d];
+            precise float v3 = part[base + (s + 3u) * stride + 2u + d];
+            precise float v4 = part[base + (s + 4u) * stride + 2u + d];
+            precise float v5 = part[base + (s + 5u) * stride + 2u + d];
+            precise float v6 = part[base + (s + 6u) * stride + 2u + d];
+            precise float v7 = part[base + (s + 7u) * stride + 2u + d];
+            acc += wsel[s + 0u] * v0;
+            acc += wsel[s + 1u] * v1;
+            acc += wsel[s + 2u] * v2;
+            acc += wsel[s + 3u] * v3;
+            acc += wsel[s + 4u] * v4;
+            acc += wsel[s + 5u] * v5;
+            acc += wsel[s + 6u] * v6;
+            acc += wsel[s + 7u] * v7;
+        }
+        for (; s < splits; ++s) {
+            acc += wsel[s] * part[base + s * stride + 2u + d];
+        }
+        outv[h * pc.hd + d] = acc * inv;
+    }
+}

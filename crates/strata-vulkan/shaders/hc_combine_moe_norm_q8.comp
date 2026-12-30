@@ -1,0 +1,194 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// Fused MoE combine + HC residual combine + RMS norm + Q8_0 activation quantisation: the same work as `moe_combine`
+// followed by `hc_combine_norm_q8`, in one dispatch per HC read. One 1024-thread workgroup per stream (e <= 2048). The
+// MoE output of the previous layer is formed from `down`, `wts`, `shared_out` and `shared_z` in the exact order of
+// `moe_combine` (slot 0 first, then accumulation, then the shared gate) instead of reading the materialised `ffn`
+// row, so the previous layer needs no separate combine dispatch or barrier. Bindings x (res, updated in place), g
+// (norm), y (xn), qa, da, down, wts, shared_out, shared_z, inject_w; push { n, e, eps, scale, k, has_sh, 0, 0 };
+// grid [streams, 1, 1], subgroup size 32 enforced.
+
+layout(local_size_x = 1024) in;
+layout(push_constant) uniform Pc {
+    uint n;
+    uint e;
+    float eps;
+    float scale;
+    uint k;
+    uint has_sh;
+    uint pad0;
+    uint pad1;
+} pc;
+layout(set = 0, binding = 0, std430) buffer BufX { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufG { float g[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufY { float y[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufQa { uint qa[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufDa { float da[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufDown { float down[]; };
+layout(set = 0, binding = 6, std430) readonly buffer BufWts { float wts[]; };
+layout(set = 0, binding = 7, std430) readonly buffer BufSh { float shared_out[]; };
+layout(set = 0, binding = 8, std430) readonly buffer BufSg { float shared_z[]; };
+layout(set = 0, binding = 9, std430) readonly buffer BufW { float inject_w[]; };
+shared float wsum[32];
+
+float round_even(float x) {
+    const float f = floor(x);
+    const float d = x - f;
+    if (d > 0.5) {
+        return f + 1.0;
+    } else if (d < 0.5) {
+        return f;
+    } else if ((int(f) & 1) == 0) {
+        return f;
+    }
+    return f + 1.0;
+}
+
+float f16_round(float v) {
+    const uint bits = floatBitsToUint(v);
+    const uint sign = bits & 0x80000000u;
+    const uint abs = bits & 0x7FFFFFFFu;
+    const int exp = int((abs >> 23u) & 0xFFu);
+    const uint man = abs & 0x007FFFFFu;
+    if (exp == 0xFF) {
+        if (man != 0u) {
+            return v;
+        }
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    const int e = exp - 127 + 15;
+    if (e >= 0x1F) {
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    if (e <= 0) {
+        if (e < -10) {
+            return uintBitsToFloat(sign);
+        }
+        const uint m = man | 0x00800000u;
+        const uint shift = uint(14 - e);
+        const uint half_ = m >> shift;
+        const uint rem = m & ((1u << shift) - 1u);
+        const uint halfway = 1u << (shift - 1u);
+        const bool up = rem > halfway || (rem == halfway && (half_ & 1u) == 1u);
+        const uint h = half_ + (up ? 1u : 0u);
+        const float val = float(h) * 5.9604645e-08;
+        return uintBitsToFloat(sign | floatBitsToUint(val));
+    }
+    const uint half_ = (uint(e) << 10u) | (man >> 13u);
+    const uint rem = man & 0x1FFFu;
+    const bool up = rem > 0x1000u || (rem == 0x1000u && (half_ & 1u) == 1u);
+    const uint h = half_ + (up ? 1u : 0u);
+    if (h >= 0x7C00u) {
+        return uintBitsToFloat(sign | 0x7F800000u);
+    }
+    const uint obits = (((h >> 10u) + 127u - 15u) << 23u) | ((h & 0x3FFu) << 13u);
+    return uintBitsToFloat(sign | obits);
+}
+
+void emit_block(float val, uint stream, uint block, uint blocks, uint lane) {
+    float amax = abs(val);
+    amax = max(amax, subgroupShuffleXor(amax, 16u));
+    amax = max(amax, subgroupShuffleXor(amax, 8u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    const float scaleq = amax / 127.0;
+    const float d = f16_round(scaleq);
+    const float inv = scaleq != 0.0 ? 1.0 / scaleq : 0.0;
+    const float qf = inv != 0.0 ? round_even(val * inv) : 0.0;
+    const uint q = uint(int(clamp(qf, -127.0, 127.0))) & 0xFFu;
+    const uint base = lane & ~3u;
+    const uint q1 = subgroupShuffle(q, base + 1u);
+    const uint q2 = subgroupShuffle(q, base + 2u);
+    const uint q3 = subgroupShuffle(q, base + 3u);
+    if ((lane & 3u) == 0u) {
+        const uint word = q | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+        qa[(stream * blocks + block) * 8u + lane / 4u] = word;
+    }
+    if (lane == 0u) {
+        da[stream * blocks + block] = d;
+    }
+}
+
+float combine_at(uint i) {
+    float acc = 0.0;
+    for (uint s = 0u; s < pc.k; ++s) {
+        const float v = down[s * pc.e + i] * wts[s];
+        if (s == 0u) {
+            acc = v;
+        } else {
+            acc += v;
+        }
+    }
+    if (pc.has_sh != 0u) {
+        acc += shared_out[i] * (1.0 / (1.0 + exp(-shared_z[0])));
+    }
+    return acc;
+}
+
+void main() {
+    const uint stream = gl_WorkGroupID.x;
+    const uint base = stream * pc.e;
+    const uint t = gl_LocalInvocationID.x;
+    const uint warp = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const float w = inject_w[stream];
+    const bool has0 = t < pc.e;
+    const bool has1 = t + 1024u < pc.e;
+    float upd0 = 0.0;
+    float upd1 = 0.0;
+    float s = 0.0;
+    if (has0) {
+        const uint k = base + t;
+        const float prod0 = combine_at(t) * w;
+        upd0 = x[k] + prod0;
+        x[k] = upd0;
+        s = fma(upd0, upd0, s);
+    }
+    if (has1) {
+        const uint i = t + 1024u;
+        const uint k = base + i;
+        const float prod1 = combine_at(i) * w;
+        upd1 = x[k] + prod1;
+        x[k] = upd1;
+        s = fma(upd1, upd1, s);
+    }
+    s += subgroupShuffleXor(s, 16u);
+    s += subgroupShuffleXor(s, 8u);
+    s += subgroupShuffleXor(s, 4u);
+    s += subgroupShuffleXor(s, 2u);
+    s += subgroupShuffleXor(s, 1u);
+    if (lane == 0u) {
+        wsum[warp] = s;
+    }
+    barrier();
+    float v = wsum[lane];
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    const float sc = subgroupShuffle(inversesqrt(v / float(pc.e) + pc.eps), 0u);
+    float v0 = 0.0;
+    float v1 = 0.0;
+    if (has0) {
+        const uint k = base + t;
+        v0 = (upd0 * sc) * g[k];
+        y[k] = v0;
+    }
+    if (has1) {
+        const uint k = base + t + 1024u;
+        v1 = (upd1 * sc) * g[k];
+        y[k] = v1;
+    }
+    const uint blocks = pc.e >> 5u;
+    if (warp < blocks) {
+        emit_block(v0, stream, warp, blocks, lane);
+    }
+    if (warp + 32u < blocks) {
+        emit_block(v1, stream, warp + 32u, blocks, lane);
+    }
+}

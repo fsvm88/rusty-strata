@@ -227,3 +227,53 @@ fn adaptive_pass_swaps_up_to_max_per_layer() {
         hp.n_layer
     );
 }
+
+#[test]
+fn host_cache_preloads_nonresident_experts_once_and_keeps_decode_working() {
+    let cfg = Cfg4 {
+        state: 128,
+        ..Cfg4::base(77, Kinds4::a(), GgmlType::Bf16)
+    };
+    let set = set_of(&cfg);
+    let cpu = strata_engine::model4::Qwen4Exp::load(&set).unwrap();
+    let hp = &cpu.hp;
+    let mut ranked = Vec::with_capacity(hp.n_layer * hp.n_expert);
+    for l in 0..hp.n_layer {
+        for e in 0..hp.n_expert {
+            ranked.push((l as u16, e as u16));
+        }
+    }
+    let profile = strata_engine::expert_plan::Profile {
+        n_layers: hp.n_layer as u32,
+        n_expert: hp.n_expert as u32,
+        slots: 0,
+        ranked,
+    };
+    let mut vk = Qwen4Vk::open_with(&set, 64, 8 << 20, Some(&profile)).expect("open");
+    if !vk.host_expert_cache_enabled() {
+        return;
+    }
+    assert_eq!(
+        vk.host_cache_bytes(),
+        0,
+        "device preload must not fill host RAM"
+    );
+    let report = vk
+        .preload_host_experts(u64::MAX)
+        .expect("preload host cache");
+    assert!(report.experts > 0, "some experts are nonresidential");
+    assert_eq!(vk.host_cache_bytes(), report.bytes);
+    let again = vk.preload_host_experts(u64::MAX).expect("preload again");
+    assert_eq!(
+        again.experts, 0,
+        "second preload must skip cached/resident experts"
+    );
+    let mut logits = Vec::new();
+    for &t in &[3u32, 17, 41] {
+        logits = vk.step(t).expect("step");
+    }
+    assert!(logits.iter().all(|v| v.is_finite()));
+    let counts = vk.take_route_counts();
+    let routed: u64 = counts.iter().sum();
+    assert_eq!(routed, (3 * hp.n_layer * hp.n_expert_used) as u64);
+}

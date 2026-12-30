@@ -85,6 +85,7 @@ fn rust_shaders(out: &Path) -> Result<()> {
         Capability::GroupNonUniformArithmetic,
         Capability::GroupNonUniformBallot,
         Capability::GroupNonUniformShuffle,
+        Capability::GroupNonUniformShuffleRelative,
         Capability::GroupNonUniformVote,
     ] {
         builder.capabilities.push(c);

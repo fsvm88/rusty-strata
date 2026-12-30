@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::deltanet::LinearState;
+use strata_engine::linear::Matrix;
 use strata_engine::model::LayerState;
 use strata_engine::model4::{Hp4, Qwen4Exp, SeqState4};
 use strata_engine::moe::ExpertSet;
@@ -22,15 +23,41 @@ use strata_engine::ops::silu_mul;
 use strata_engine::qsa::IndexCache;
 use strata_engine::rope::{Sections, pair_on_extra_track};
 use strata_engine::slotfile::Slot;
-use strata_gguf::{GgufSet, dequantize_row};
+use strata_gguf::{GgmlType, GgufSet, dequantize_row};
+
+use crate::qwen4_host_cache::{HostCache, HostExpert};
 
 use crate::weights::{
     MatGeom, PreparedKind, PreparedMat, WKind, f32s, kquant_tables_words, mat_geom, prep_rows,
     row_bytes,
 };
 use crate::{
-    Bind, Buffer, HostBuffer, KvKind, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader,
+    Bind, Buffer, HostBuffer, KvKind, Pending, Pipeline, Recorder, Signal, VkError, Vulkan,
+    rust_shader, shader,
 };
+
+/// The persistent spinning pool for the CPU-miss expert work: `STRATA_Q4_SPIN_THREADS` helpers, else one fewer than the
+/// configured worker count capped at seven (the caller works too, so the default is eight threads: the 8-16 thread
+/// plateau of the row kernels minus rayon's per-region wake cost). Created on the first CPU miss.
+fn cpu_miss_pool() -> &'static strata_engine::spin_pool::SpinPool {
+    static POOL: std::sync::OnceLock<strata_engine::spin_pool::SpinPool> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = std::env::var("STRATA_Q4_SPIN_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| strata_engine::threads::workers().saturating_sub(1).min(7));
+        strata_engine::spin_pool::SpinPool::new(n)
+    })
+}
+
+/// The persistent coordinator thread that runs one decode layer's CPU-miss expert job while the main thread records
+/// and submits the layer's GPU chain.
+fn cpu_job_coordinator() -> &'static strata_engine::spin_pool::Coordinator {
+    static COORD: std::sync::OnceLock<strata_engine::spin_pool::Coordinator> =
+        std::sync::OnceLock::new();
+    COORD.get_or_init(strata_engine::spin_pool::Coordinator::new)
+}
 
 /// The most prompt rows one prefill chunk carries; scratch is sized for it.
 pub const CHUNK: usize = 4096;
@@ -38,17 +65,26 @@ pub const CHUNK: usize = 4096;
 /// The chunk size used when the longer 2,048-row chunk would not fit the long-context VRAM cap.
 const LONG_CHUNK: usize = 512;
 
-/// The prompt chunk height for a model, context and expert-cache budget: production-width models take 2,048 rows
-/// while the context is up to 16k and the cache fits a ~7 GiB budget (2,060 tokens read each cold expert once),
-/// 1,024 rows up to 32k/8 GiB, and 512 rows at longer contexts or bigger caches to stay under the 13.5 GB device cap.
-/// The synthetic narrow fixtures keep 512 rows.
-fn chunk_rows_for(hp: &Hp4, max_ctx: usize, expert_cache_bytes: u64) -> usize {
+/// The prompt chunk height for a model, context, expert-cache budget and the card's free device memory before the
+/// cache is allocated: production-width models take 2,048 rows while the context is up to 16k and either the cache
+/// fits a ~7-8 GiB budget or the free memory leaves room for the cache plus the 2,048-row scratch (the governed
+/// budget on a 16 GiB card can cross 8 GiB as desktop memory changes, and the cliff to 512 rows would slow prefill
+/// by a third); 1,024 rows up to 32k/8 GiB, and 512 rows at longer contexts or when neither fits. The synthetic
+/// narrow fixtures keep 512 rows.
+fn chunk_rows_for(
+    hp: &Hp4,
+    max_ctx: usize,
+    expert_cache_bytes: u64,
+    free_bytes: Option<u64>,
+) -> usize {
     if hp.n_embd < 1024 {
         return LONG_CHUNK;
     }
+    let room_2048 =
+        free_bytes.is_some_and(|free| free >= expert_cache_bytes.saturating_add(3u64 << 30));
     if max_ctx <= 8192 && expert_cache_bytes <= (7u64 << 30) {
         CHUNK.min(max_ctx.max(LONG_CHUNK))
-    } else if max_ctx <= 16384 && expert_cache_bytes <= (8u64 << 30) {
+    } else if max_ctx <= 16384 && (expert_cache_bytes <= (8u64 << 30) || room_2048) {
         2048.min(max_ctx.max(LONG_CHUNK))
     } else if max_ctx <= 32768 && expert_cache_bytes <= (8u64 << 30) {
         1024.min(max_ctx.max(LONG_CHUNK))
@@ -234,109 +270,6 @@ struct MatRef<'a> {
     len: u64,
     buffer: &'a Buffer,
     kind: WKind,
-}
-
-/// An expert's three matrices in host memory in the device layout (raw quant bytes or repacked Q8_0), plus their total.
-struct HostExpert {
-    mats: [Vec<u8>; 3],
-    bytes: u64,
-}
-
-/// An opt-in LRU of routed experts in host memory (`STRATA_HOST_EXPERT_CACHE=1`): a device-slot miss first checks
-/// here, so an evicted expert comes back from RAM instead of the file. Default off: the OS page cache already holds
-/// the mapped GGUF, and retaining a second copy costs page faults on cold experts (measured ~2x slower on a 2-token
-/// real-file decode here). The limit is 65% of `MemTotal`, with new entries skipped when `MemAvailable` is below a
-/// 2 GiB reserve.
-struct HostCache {
-    entries: std::collections::HashMap<(u16, u16), (Arc<HostExpert>, u64)>,
-    bytes: u64,
-    limit: u64,
-    tick: u64,
-    enabled: bool,
-    next_pressure_check: u64,
-}
-
-fn meminfo_kb(field: &str) -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix(field) {
-            let digits: String = rest
-                .trim_start_matches(':')
-                .trim()
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            return digits.parse::<u64>().ok().map(|kb| kb << 10);
-        }
-    }
-    None
-}
-
-impl HostCache {
-    fn new() -> Self {
-        let enabled = std::env::var("STRATA_HOST_EXPERT_CACHE")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
-        let total = meminfo_kb("MemTotal").unwrap_or(4 << 30);
-        let limit = if enabled { total / 100 * 65 } else { 0 };
-        Self {
-            entries: std::collections::HashMap::new(),
-            bytes: 0,
-            limit,
-            tick: 0,
-            enabled: enabled && limit > 0,
-            next_pressure_check: 0,
-        }
-    }
-
-    fn enabled(&self) -> bool {
-        self.enabled
-    }
-
-    fn get(&mut self, layer: usize, expert: usize) -> Option<Arc<HostExpert>> {
-        if !self.enabled {
-            return None;
-        }
-        self.tick += 1;
-        let tick = self.tick;
-        self.entries
-            .get_mut(&(layer as u16, expert as u16))
-            .map(|(e, used)| {
-                *used = tick;
-                Arc::clone(e)
-            })
-    }
-
-    fn insert(&mut self, layer: usize, expert: usize, host: Arc<HostExpert>) {
-        if !self.enabled || host.bytes > self.limit {
-            return;
-        }
-        if self.bytes >= self.next_pressure_check {
-            let avail = meminfo_kb("MemAvailable").unwrap_or(u64::MAX);
-            self.next_pressure_check = self.bytes.saturating_add(256 << 20);
-            if avail.saturating_sub(2 << 30) < host.bytes {
-                return;
-            }
-        }
-        while self.bytes + host.bytes > self.limit && !self.entries.is_empty() {
-            let victim = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(k, _)| *k);
-            if let Some(k) = victim {
-                if let Some((old, _)) = self.entries.remove(&k) {
-                    self.bytes -= old.bytes;
-                }
-            } else {
-                break;
-            }
-        }
-        self.tick += 1;
-        let tick = self.tick;
-        self.entries
-            .insert((layer as u16, expert as u16), (host.clone(), tick));
-        self.bytes += host.bytes;
-    }
 }
 
 /// One device segment of the expert slot pool: `slots` consecutive slots starting at linear slot `base`.
@@ -682,7 +615,24 @@ impl ExpertCache {
     fn resize(&mut self, vk: &Vulkan, budget: u64) -> Result<(u64, u64), VkError> {
         if self.classes.len() > 1 {
             let old_alloc = self.allocated_bytes();
-            let (segments, capacity, per_segment, class_slots) = build_expert_segments(
+            // A multi-class rebuild starts empty whatever happens, so release the old segments before allocating
+            // the new ones: holding both would transiently need twice the cache and push the card into memory
+            // pressure (RADV then migrates buffers to system memory, which slows every later dispatch). The card's
+            // freed VRAM comes back asynchronously (~0.2 s on RADV), so wait for the driver's free figure to recover
+            // before asking for the new segments; otherwise the new ones are themselves placed in system memory.
+            let old_budget = self.budget;
+            let free_before = vk.free_bytes_now();
+            drop(std::mem::take(&mut self.segments));
+            if let Some(before) = free_before {
+                let want = before.saturating_add(old_alloc);
+                let started = std::time::Instant::now();
+                while started.elapsed() < std::time::Duration::from_secs(2)
+                    && vk.free_bytes_now().is_some_and(|free| free < want)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            let planned = build_expert_segments(
                 vk,
                 budget,
                 self.n_expert,
@@ -690,7 +640,42 @@ impl ExpertCache {
                 &self.classes,
                 &self.layer_class,
                 self.segment_bytes,
-            )?;
+            );
+            let (segments, capacity, per_segment, class_slots) = match planned {
+                Ok(v) => v,
+                Err(err) => {
+                    // Best effort: rebuild the old-sized pool so the engine keeps a usable (empty) cache.
+                    if let Ok((segments, capacity, per_segment, class_slots)) =
+                        build_expert_segments(
+                            vk,
+                            old_budget,
+                            self.n_expert,
+                            self.min_slots,
+                            &self.classes,
+                            &self.layer_class,
+                            self.segment_bytes,
+                        )
+                    {
+                        self.slot_class.clear();
+                        for seg in &segments {
+                            self.slot_class
+                                .extend(std::iter::repeat_n(seg.class, seg.slots));
+                        }
+                        self.segments = segments;
+                        self.capacity = capacity;
+                        self.per_segment = per_segment;
+                        self.class_slots = class_slots;
+                        self.budget = old_budget;
+                    } else {
+                        self.segments.clear();
+                        self.slot_class.clear();
+                        self.class_slots.clear();
+                        self.capacity = 0;
+                    }
+                    self.clear_mappings();
+                    return Err(err);
+                }
+            };
             let new_alloc: u64 = segments
                 .iter()
                 .map(|s| s.slots as u64 * s.layout.bytes)
@@ -1040,6 +1025,7 @@ impl ChunkScratch {
 /// The pipelines the first cut uses.
 struct Pipes {
     matvec: Pipeline,
+    router_sh: Pipeline,
     matvec_q8_0: Pipeline,
     matvec_q8_0_split: Pipeline,
     matvec_q8_0_coalesced: Pipeline,
@@ -1058,6 +1044,8 @@ struct Pipes {
     gemm_f32_coop: Pipeline,
     route: Pipeline,
     route_fast: Pipeline,
+    route_quant: Pipeline,
+    route_flag: Pipeline,
     route_t: Pipeline,
     rmsnorm: Pipeline,
     round_act: Pipeline,
@@ -1070,6 +1058,7 @@ struct Pipes {
     hc_gate: Pipeline,
     hc_gate_q8: Pipeline,
     hc_combine_norm_q8: Pipeline,
+    hc_combine_moe_norm_q8: Pipeline,
     hc_gate_rows: Pipeline,
     hc_combine: Pipeline,
     hc_combine_rows: Pipeline,
@@ -1177,6 +1166,8 @@ struct Scratch {
     normed: Buffer,
     router_logits: Buffer,
     route_ids: HostBuffer,
+    /// Host-visible flag the pipelined decode layer writes after its router and host copies finish (polled by the host).
+    route_flag: HostBuffer,
     cur_host: HostBuffer,
     route_probs: Buffer,
     logits: Buffer,
@@ -1201,7 +1192,6 @@ struct Scratch {
     ple_gates: Buffer,
     ple_gated_n: Buffer,
     ple_conv_out: Buffer,
-    qsa_kraw: Buffer,
     qsa_qraw: Buffer,
     qsa_qn0: Buffer,
     qsa_qn: Buffer,
@@ -1216,7 +1206,114 @@ struct Scratch {
     kvt: Buffer,
 }
 
-/// A layer's routed-expert matrices as GGUF views for the CPU expert pool.
+/// The GGUF shape of one routed matrix of a layer, for loading host-cache entries and building CPU `Matrix` views.
+#[derive(Clone)]
+struct HostMatSpec {
+    name: String,
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    stored_rows: usize,
+    row_bytes: usize,
+}
+
+/// Copyable shape metadata of one routed matrix for a CPU-miss job (no owned names, so building a job does not
+/// allocate).
+#[derive(Clone, Copy)]
+struct HostMatView {
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    row_bytes: usize,
+}
+
+impl HostLayerSpec {
+    fn view(&self) -> [HostMatView; 3] {
+        let v = |m: &HostMatSpec| HostMatView {
+            ty: m.ty,
+            rows: m.rows,
+            cols: m.cols,
+            row_bytes: m.row_bytes,
+        };
+        [v(&self.mats[0]), v(&self.mats[1]), v(&self.mats[2])]
+    }
+}
+
+/// A layer's three routed matrices (gate, up, down).
+#[derive(Clone)]
+struct HostLayerSpec {
+    mats: [HostMatSpec; 3],
+}
+
+/// What one host-cache preload staged (`preload_host_experts`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HostPreloadReport {
+    /// Experts copied into the host cache.
+    pub experts: usize,
+    /// Bytes of their matrices held in host memory.
+    pub bytes: u64,
+}
+
+/// One decode layer's CPU-miss expert job over host-cached raw weights (passed as the scoped job's borrowed argument
+/// so the spin-pool coordinator only needs shared references).
+struct HostCpuJob {
+    mats: [HostMatView; 3],
+    hosts: Vec<(usize, f32, Arc<HostExpert>)>,
+    x: Vec<f32>,
+    e: usize,
+    ff: usize,
+}
+
+impl HostCpuJob {
+    fn run(&self) -> Result<Vec<f32>, String> {
+        let n = self.hosts.len();
+        let mut gates = Vec::with_capacity(n);
+        let mut ups = Vec::with_capacity(n);
+        let mut downs = Vec::with_capacity(n);
+        let mut weights = Vec::with_capacity(n);
+        for (id, w, host) in &self.hosts {
+            for (j, m) in self.mats.iter().enumerate() {
+                let want = m.rows * m.row_bytes;
+                if host.mats[j].len() != want {
+                    return Err(format!(
+                        "host-cached expert {id} matrix {j} holds {} bytes, want {want}",
+                        host.mats[j].len()
+                    ));
+                }
+            }
+            let gate = Matrix::new(
+                &host.mats[0],
+                self.mats[0].ty,
+                self.mats[0].rows,
+                self.mats[0].cols,
+            )
+            .map_err(|e| format!("host-cached expert {id} gate: {e}"))?;
+            let up = Matrix::new(
+                &host.mats[1],
+                self.mats[1].ty,
+                self.mats[1].rows,
+                self.mats[1].cols,
+            )
+            .map_err(|e| format!("host-cached expert {id} up: {e}"))?;
+            let down = Matrix::new(
+                &host.mats[2],
+                self.mats[2].ty,
+                self.mats[2].rows,
+                self.mats[2].cols,
+            )
+            .map_err(|e| format!("host-cached expert {id} down: {e}"))?;
+            gates.push(gate);
+            ups.push(up);
+            downs.push(down);
+            weights.push(*w);
+        }
+        Ok(run_many_matrices(
+            &gates, &ups, &downs, &weights, &self.x, self.e, self.ff,
+        ))
+    }
+}
+
+/// One layer's routed-expert matrices as GGUF views for the CPU expert pool.
 #[derive(Clone, Copy)]
 struct CpuLayer<'a> {
     gate: ExpertSet<'a>,
@@ -1274,6 +1371,102 @@ impl CpuPoolStats {
     }
 }
 
+/// Weighted sum of several experts' SwiGLU FFNs from pre-built matrices: the shared kernel of the GGUF-view CPU layer
+/// path and the host-cache CPU-miss path. One activation quantisation for all gate/up matrices of the layer, one
+/// spinning-pool region for every 64-row chunk across them, then the same for all down matrices; falls back to
+/// per-expert `matvec_group`/`matvec` for shapes/types without an integer kernel.
+fn run_many_matrices(
+    gates: &[Matrix<'_>],
+    ups: &[Matrix<'_>],
+    downs: &[Matrix<'_>],
+    weights: &[f32],
+    x: &[f32],
+    e: usize,
+    ff: usize,
+) -> Vec<f32> {
+    let n = gates.len();
+    if n == 0 {
+        return vec![0f32; e];
+    }
+    let fallback = || {
+        let mut y = vec![0f32; e];
+        for i in 0..n {
+            let mut g = vec![0f32; ff];
+            let mut u = vec![0f32; ff];
+            Matrix::matvec_group(&mut [(&gates[i], &mut g), (&ups[i], &mut u)], x);
+            silu_mul(&mut g, &u);
+            let mut out = vec![0f32; e];
+            downs[i].matvec(&g, &mut out);
+            let w = weights[i];
+            for (yy, oo) in y.iter_mut().zip(&out) {
+                *yy += w * *oo;
+            }
+        }
+        y
+    };
+    if !ff.is_multiple_of(64) || !e.is_multiple_of(64) {
+        return fallback();
+    }
+    use strata_engine::linear::QAct;
+    if gates.iter().chain(ups).chain(downs).any(Matrix::is_folded) {
+        return fallback();
+    }
+    let gu_ty = gates[0].ty();
+    if !ups.iter().all(|m| m.ty() == gu_ty) {
+        return fallback();
+    }
+    let Some(act) = QAct::for_type(gu_ty, x) else {
+        return fallback();
+    };
+    let mut mats = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        mats.push(gates[i]);
+        mats.push(ups[i]);
+    }
+    let mut gu = vec![0f32; n * 2 * ff];
+    let chunks = ff / 64;
+    cpu_miss_pool().par_for_chunks_mut(&mut gu, 64, &|ci, chunk| {
+        let m = ci / chunks;
+        let row0 = (ci % chunks) * 64;
+        let ok = mats[m].rows_with(&act, row0, chunk);
+        debug_assert!(ok, "rows_with rejected a checked expert matrix chunk");
+    });
+    for i in 0..n {
+        let gate_at = 2 * i * ff;
+        let (before, after) = gu.split_at_mut((2 * i + 1) * ff);
+        silu_mul(&mut before[gate_at..gate_at + ff], &after[..ff]);
+    }
+    let down_ty = downs[0].ty();
+    if !downs.iter().all(|m| m.ty() == down_ty) {
+        return fallback();
+    }
+    let acts: Option<Vec<QAct>> = (0..n)
+        .map(|i| {
+            let gate_at = 2 * i * ff;
+            QAct::for_type(down_ty, &gu[gate_at..gate_at + ff])
+        })
+        .collect();
+    let Some(acts) = acts else {
+        return fallback();
+    };
+    let mut outs = vec![0f32; n * e];
+    let chunks = e / 64;
+    cpu_miss_pool().par_for_chunks_mut(&mut outs, 64, &|ci, chunk| {
+        let m = ci / chunks;
+        let row0 = (ci % chunks) * 64;
+        let ok = downs[m].rows_with(&acts[m], row0, chunk);
+        debug_assert!(ok, "rows_with rejected a checked expert down chunk");
+    });
+    let mut y = vec![0f32; e];
+    for (i, &w) in weights.iter().enumerate() {
+        let out = &outs[i * e..(i + 1) * e];
+        for (yy, oo) in y.iter_mut().zip(out) {
+            *yy += w * *oo;
+        }
+    }
+    y
+}
+
 impl<'a> CpuLayer<'a> {
     fn load(set: &'a GgufSet, spec: &ExpertSpec) -> Result<Self, VkError> {
         let make = |name: &str, rows: usize, cols: usize| -> Result<ExpertSet<'a>, VkError> {
@@ -1306,6 +1499,18 @@ impl<'a> CpuLayer<'a> {
         down.matvec(&g, &mut out);
         out
     }
+
+    /// Weighted sum of several experts' SwiGLU FFNs on the host, bit-identical to running [`Self::run`] on each
+    /// `(id, weight)` in order and adding `weight * output` into a zero vector: one activation quantisation for all
+    /// gate/up matrices of the layer, one spinning-pool region for every 64-row chunk across them, then the same for all down
+    /// matrices. Falls back to [`Self::run`] for shapes/types without an integer kernel.
+    fn run_many(&self, items: &[(usize, f32)], x: &[f32], e: usize, ff: usize) -> Vec<f32> {
+        let gates: Vec<Matrix<'_>> = items.iter().map(|&(id, _)| self.gate.get(id)).collect();
+        let ups: Vec<Matrix<'_>> = items.iter().map(|&(id, _)| self.up.get(id)).collect();
+        let downs: Vec<Matrix<'_>> = items.iter().map(|&(id, _)| self.down.get(id)).collect();
+        let weights: Vec<f32> = items.iter().map(|&(_, w)| w).collect();
+        run_many_matrices(&gates, &ups, &downs, &weights, x, e, ff)
+    }
 }
 
 /// A `qwen4exp` model on the Vulkan device (first cut: synthetic decode, no PLE/QSA/expert offload).
@@ -1325,7 +1530,12 @@ pub struct Qwen4Vk<'a> {
     mark_pos: Cell<Option<u32>>,
     mark_prev: RefCell<Vec<i64>>,
     cache: RefCell<ExpertCache>,
+    /// The layered host-cache policy and entries (raw expert bytes for k-quant layers, prepared bytes otherwise).
     host_cache: RefCell<HostCache>,
+    /// GGUF shapes of every layer's routed matrices, for host-cache loads and CPU `Matrix` views.
+    host_specs: Vec<HostLayerSpec>,
+    /// Preload order of `(layer * n_expert + expert)` keys (profile rank first, then the rest).
+    host_rank: Vec<u32>,
     /// Small slot-info tables for the slot-indexed expert kernels (two decode phases or up to four chunk batches).
     slot_tabs: RefCell<Vec<HostBuffer>>,
     /// Per-(layer,expert) matrix device addresses (`uvec2` x 3 per expert), for the device-id indexed decode path.
@@ -1347,12 +1557,23 @@ pub struct Qwen4Vk<'a> {
     /// submission, so the host reads them without a second submission).
     logits_host: HostBuffer,
     residual_host: HostBuffer,
+    /// Host-visible staging of one decode CPU-miss expert sum, read by the copy command after the host gate.
+    miss_stage: RefCell<HostBuffer>,
+    /// Host-signaled event the decode join recorder waits on after the resident experts.
+    join_event: Signal,
     /// Host-visible source for the QSA key rope table copied into `sc.qsa_cs_key` inside the layer recorder.
     qsa_key_host: RefCell<HostBuffer>,
     /// Reusable recorded command buffers for the no-miss indexed decode expert path, one per layer: the dispatches
     /// and their push constants are fixed once the layer's expert kinds are known; only the host-written slot tables
     /// change between uses.
     expert_templates: Vec<Option<Recorder>>,
+    /// One matrix of zero bytes every non-resident expert address in `expert_addrs` points to (so a speculative
+    /// device-id routed launch on a missed expert reads zeros instead of an invalid address).
+    dummy_expert: Buffer,
+    /// Per-layer host-signaled events for the pipelined decode path's CPU-miss joins (one per layer, reset per token).
+    layer_events: Vec<Signal>,
+    /// Sequence number for the last flag written to `sc.route_flag` (each pipelined layer writes a fresh one).
+    flag_seq: Cell<u32>,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
     vk: Vulkan,
 }
@@ -1368,6 +1589,17 @@ impl Drop for Qwen4Vk<'_> {
 }
 
 /// A pre-recorded command buffer that frees itself on drop unless taken, so an error path cannot leak it.
+/// Inputs of the previous layer's MoE output for the fused combine + HC norm + Q8_0 shader
+/// (`hc_combine_moe_norm_q8`).
+struct MoeCombine<'a> {
+    down: &'a Buffer,
+    wts: &'a Buffer,
+    shared_out: &'a Buffer,
+    shared_z: &'a Buffer,
+    k: u32,
+    has_sh: bool,
+}
+
 struct HeldRecorder<'a> {
     vk: &'a Vulkan,
     rec: Option<Recorder>,
@@ -1424,13 +1656,17 @@ fn alloc_zero(vk: &Vulkan, n: usize) -> Result<Buffer, VkError> {
 fn glsl(vk: &Vulkan, name: &str, nb: u32, push: u32, sg: Option<u32>) -> Result<Pipeline, VkError> {
     let spv = shader(name)
         .ok_or_else(|| VkError::new(format!("shader {name} was not built (no glslc)")))?;
-    vk.pipeline(spv, nb, push, sg)
+    let mut p = vk.pipeline(spv, nb, push, sg)?;
+    p.set_label(name);
+    Ok(p)
 }
 
 fn rust(vk: &Vulkan, key: &str, nb: u32, push: u32, sg: Option<u32>) -> Result<Pipeline, VkError> {
     let spv =
         rust_shader(key).ok_or_else(|| VkError::new(format!("rust shader {key} was not built")))?;
-    vk.pipeline_named(key, spv, nb, push, sg)
+    let mut p = vk.pipeline_named(key, spv, nb, push, sg)?;
+    p.set_label(key);
+    Ok(p)
 }
 
 fn run(
@@ -1780,6 +2016,7 @@ impl<'a> Qwen4Vk<'a> {
         let vk = Vulkan::new()?;
         let pipes = Box::new(Pipes {
             matvec: glsl(&vk, "matvec_f32_t", 3, 12, None)?,
+            router_sh: glsl(&vk, "matvec_f32_router", 5, 16, None)?,
             matvec_q8_0: glsl(&vk, "matvec_q8_0_exact", 4, 8, None)?,
             matvec_q8_0_split: glsl(&vk, "matvec_q8_0_splitk", 4, 8, Some(32))?,
             matvec_q8_0_coalesced: glsl(&vk, "matvec_q8_0_coalesced", 4, 8, None)?,
@@ -1800,7 +2037,7 @@ impl<'a> Qwen4Vk<'a> {
             },
             kquant_coop: glsl(&vk, "kquant_matvec_coop", 5, 16, Some(32))?,
             kquant_ids: if vk.buffer_device_address() {
-                Some(glsl(&vk, "kquant_matvec_ids", 6, 16, None)?)
+                Some(glsl(&vk, "kquant_matvec_ids_fast", 6, 16, None)?)
             } else {
                 None
             },
@@ -1810,6 +2047,8 @@ impl<'a> Qwen4Vk<'a> {
             gemm_f32_coop: glsl(&vk, "gemm_f32_coop", 3, 12, Some(32))?,
             route: rust(&vk, "route::route", 4, 16, None)?,
             route_fast: glsl(&vk, "route_fast", 4, 16, Some(32))?,
+            route_quant: glsl(&vk, "route_quant", 7, 16, Some(32))?,
+            route_flag: glsl(&vk, "route_flag", 1, 4, None)?,
             route_t: rust(&vk, "route::route_t", 4, 16, None)?,
             rmsnorm: glsl(&vk, "rmsnorm", 3, 12, None)?,
             round_act: rust(&vk, "round_act::round_act", 2, 16, None)?,
@@ -1822,6 +2061,7 @@ impl<'a> Qwen4Vk<'a> {
             hc_gate: rust(&vk, "hc::hc_gate", 3, 16, None)?,
             hc_gate_q8: rust(&vk, "hc::hc_gate_q8", 6, 16, Some(32))?,
             hc_combine_norm_q8: glsl(&vk, "hc_combine_norm_q8", 7, 16, Some(32))?,
+            hc_combine_moe_norm_q8: glsl(&vk, "hc_combine_moe_norm_q8", 10, 32, Some(32))?,
             hc_gate_rows: rust(&vk, "hc::hc_gate_rows", 3, 20, None)?,
             hc_combine: rust(&vk, "hc::hc_combine", 3, 16, None)?,
             hc_combine_rows: rust(&vk, "hc::hc_combine_rows", 3, 20, None)?,
@@ -1834,7 +2074,7 @@ impl<'a> Qwen4Vk<'a> {
             delta_conv_hist: glsl(&vk, "delta_conv_hist", 2, 16, None)?,
             delta_gates: glsl(&vk, "delta_gates", 5, 8, None)?,
             gdn: glsl(&vk, "gdn", 5, 20, None)?,
-            gdn_decode_fast: glsl(&vk, "gdn_decode_fast", 5, 20, Some(32))?,
+            gdn_decode_fast: glsl(&vk, "gdn_decode_fast", 8, 20, Some(32))?,
             gdn_norm_rows: glsl(&vk, "gdn_norm_rows", 2, 16, None)?,
             gdn_chunk: glsl(&vk, "gdn_chunk", 5, 20, None)?,
             delta_head_gate: glsl(&vk, "delta_head_gate", 4, 8, None)?,
@@ -1855,7 +2095,7 @@ impl<'a> Qwen4Vk<'a> {
             q_pack: glsl(&vk, "q_pack", 2, 20, None)?,
             attn_unpack: glsl(&vk, "attn_unpack", 3, 20, None)?,
             attention_part: rust(&vk, "attention::attention_decode_part", 6, 56, None)?,
-            attention_merge: rust(&vk, "attention::attention_merge", 2, 16, None)?,
+            attention_merge: glsl(&vk, "attention_merge_part", 2, 16, Some(32))?,
             attention_f16: rust(&vk, "attention_f16::attention_decode_f16", 6, 48, None)?,
             attention_quant: rust(&vk, "attention_quant::attention_quant_decode", 8, 64, None)?,
             qsa_key: rust(&vk, "qsa::qsa_key", 4, 32, None)?,
@@ -1864,8 +2104,8 @@ impl<'a> Qwen4Vk<'a> {
             qsa_score_fast: glsl(&vk, "qsa_score_fast", 3, 16, Some(32))?,
             qsa_score_rows: rust(&vk, "qsa::qsa_score_rows", 3, 32, None)?,
             qsa_score_rows_fast: glsl(&vk, "qsa_score_rows_fast", 3, 32, None)?,
-            qsa_select: rust(&vk, "qsa_select::qsa_select", 2, 24, None)?,
-            qsa_select_rows: rust(&vk, "qsa_select::qsa_select_rows", 2, 32, None)?,
+            qsa_select: rust(&vk, "qsa_select::qsa_select", 2, 24, Some(32))?,
+            qsa_select_rows: rust(&vk, "qsa_select::qsa_select_rows", 2, 32, Some(32))?,
             attention_cells: rust(&vk, "attention_cells::attention_cells", 6, 24, None)?,
             attention_cells_rows: rust(&vk, "attention_cells::attention_cells_rows", 6, 32, None)?,
             attention_cells_fast: glsl(&vk, "attention_cells_fast", 6, 32, Some(32))?,
@@ -2105,6 +2345,14 @@ impl<'a> Qwen4Vk<'a> {
                 ple,
             });
         }
+        let dummy_len = layers
+            .iter()
+            .flat_map(|l| l.moe.geom.mats.iter().map(|m| m.per_expert))
+            .max()
+            .unwrap_or(4)
+            .max(4);
+        let dummy_expert = vk.buffer(dummy_len)?;
+        vk.fill_zero(&dummy_expert)?;
         let head = load_hc(&vk, set, "output_hc", he, rank, hc, false)?;
         let output = load_mat(&vk, set, "output.weight", hp.n_vocab, e)?;
         let ffmax = hp.n_ff_exp.max(hp.n_ff_shexp);
@@ -2156,7 +2404,7 @@ impl<'a> Qwen4Vk<'a> {
             attn: alloc_zero(&vk, hd * nh)?,
             cs: alloc_zero(&vk, n_rot.max(1))?,
             scores: alloc_zero(&vk, nh * max_ctx)?,
-            attn_part: alloc_zero(&vk, nh * 32 * (hd + 2))?,
+            attn_part: alloc_zero(&vk, nh * 64 * (hd + 2))?,
             rank_dummy: alloc_zero(&vk, 1)?,
             qkv: alloc_zero(&vk, conv_dim)?,
             z: alloc_zero(&vk, value_dim)?,
@@ -2168,6 +2416,7 @@ impl<'a> Qwen4Vk<'a> {
             normed: alloc_zero(&vk, value_dim)?,
             router_logits: alloc_zero(&vk, hp.n_expert)?,
             route_ids: vk.device_buffer_mapped((hp.n_expert_used.max(1) * 4) as u64)?,
+            route_flag: vk.host_buffer_mapped(4)?,
             cur_host: vk.host_readback_mapped((e * 4) as u64)?,
             route_probs: alloc_zero(&vk, hp.n_expert)?,
             logits: alloc_zero(&vk, hp.n_vocab)?,
@@ -2192,7 +2441,6 @@ impl<'a> Qwen4Vk<'a> {
             ple_gates: alloc_zero(&vk, hc)?,
             ple_gated_n: alloc_zero(&vk, he)?,
             ple_conv_out: alloc_zero(&vk, he)?,
-            qsa_kraw: alloc_zero(&vk, hp.index.map_or(1, |(_, d, _)| d))?,
             qsa_qraw: alloc_zero(&vk, hp.index.map_or(1, |(h, d, _)| h * d))?,
             qsa_qn0: alloc_zero(&vk, hp.index.map_or(1, |(h, d, _)| h * d))?,
             qsa_qn: alloc_zero(&vk, hp.index.map_or(1, |(h, d, _)| h * d))?,
@@ -2206,7 +2454,7 @@ impl<'a> Qwen4Vk<'a> {
             cur_sh_d: alloc_zero(&vk, (max_cols / 32).max(1))?,
             kvt,
         });
-        let chunk = chunk_rows_for(hp, max_ctx, expert_cache_bytes);
+        let chunk = chunk_rows_for(hp, max_ctx, expert_cache_bytes, vk.free_bytes_now());
         let max_dense_rows = layers
             .iter()
             .map(|l| match &l.mixer {
@@ -2217,6 +2465,44 @@ impl<'a> Qwen4Vk<'a> {
             .max()
             .unwrap_or(chunk);
         let csc = Box::new(ChunkScratch::new(&vk, hp, max_ctx, chunk, max_dense_rows)?);
+        let mut host_specs = Vec::with_capacity(layers.len());
+        for l in &layers {
+            let spec = &l.moe.expert;
+            let make = |name: &str, cols: usize, rows: usize| -> Result<HostMatSpec, VkError> {
+                let info = set
+                    .tensor_info(name)
+                    .ok_or_else(|| VkError::new(format!("missing tensor {name}")))?;
+                let ty = info.ty;
+                let rb = row_bytes(ty, cols)?;
+                let stored_rows = info.dims.get(1).copied().unwrap_or(0) as usize;
+                if info.dims.first().copied() != Some(cols as u64)
+                    || info.dims.len() < 3
+                    || info.dims[2] as usize != spec.nexp
+                    || rows > stored_rows
+                {
+                    return Err(VkError::new(format!(
+                        "{name}: dims {:?}, want [{cols}, >= {rows}, {}]",
+                        info.dims, spec.nexp
+                    )));
+                }
+                Ok(HostMatSpec {
+                    name: name.to_owned(),
+                    ty,
+                    rows,
+                    cols,
+                    stored_rows,
+                    row_bytes: rb,
+                })
+            };
+            host_specs.push(HostLayerSpec {
+                mats: [
+                    make(&spec.gate, spec.e, spec.ff)?,
+                    make(&spec.up, spec.e, spec.ff)?,
+                    make(&spec.down, spec.ff, spec.e)?,
+                ],
+            });
+        }
+        let route_len = hp.n_layer.saturating_mul(hp.n_expert);
         let align = vk.storage_offset_alignment().max(256);
         let mut layer_layouts = Vec::with_capacity(layers.len());
         for l in &layers {
@@ -2240,8 +2526,9 @@ impl<'a> Qwen4Vk<'a> {
             &layer_layouts,
             segment_bytes,
         )?;
-        let route_len = hp.n_layer.saturating_mul(hp.n_expert);
         let mut pin_rank = vec![u32::MAX; route_len];
+        let mut host_rank = Vec::with_capacity(route_len);
+        let mut ranked_seen = vec![false; route_len];
         let n_class = cache.class_slots.len();
         if let Some(prof) = profile {
             let mut next_rank = vec![0u32; n_class];
@@ -2258,6 +2545,15 @@ impl<'a> Qwen4Vk<'a> {
                 let rank = &mut next_rank[class];
                 pin_rank[flat] = *rank;
                 *rank = rank.saturating_add(1);
+                if !ranked_seen[flat] {
+                    ranked_seen[flat] = true;
+                    host_rank.push(flat as u32);
+                }
+            }
+        }
+        for (flat, seen) in ranked_seen.iter().enumerate() {
+            if !*seen {
+                host_rank.push(flat as u32);
             }
         }
         let n_layer = hp.n_layer;
@@ -2273,11 +2569,22 @@ impl<'a> Qwen4Vk<'a> {
             slot_tabs.push(vk.device_buffer_mapped((tab_entries * 16) as u64)?);
         }
         let mut expert_addrs = vk.device_buffer_mapped((route_len * 24).max(24) as u64)?;
-        expert_addrs.write(0, &vec![0u8; (route_len * 24).max(24)])?;
+        let dummy_addr = dummy_expert.device_address();
+        let mut addr_init = vec![0u8; (route_len * 24).max(24)];
+        for i in 0..route_len * 3 {
+            addr_init[i * 8..i * 8 + 8].copy_from_slice(&dummy_addr.to_le_bytes());
+        }
+        expert_addrs.write(0, &addr_init)?;
+        let mut layer_events = Vec::with_capacity(n_layer);
+        for _ in 0..n_layer {
+            layer_events.push(vk.new_signal()?);
+        }
         let n_vocab_out = hp.n_vocab;
         let he_out = hp.n_embd * hp.hc;
         let logits_host = vk.host_readback_mapped((n_vocab_out * 4).max(4) as u64)?;
         let residual_host = vk.host_readback_mapped((he_out * 4).max(4) as u64)?;
+        let miss_stage = vk.host_buffer_mapped((e * 4).max(4) as u64)?;
+        let join_event = vk.new_signal()?;
         let qsa_key_host = RefCell::new(vk.host_buffer_mapped((hp.n_rot.max(1) * 4) as u64)?);
         let engine = Self {
             cpu,
@@ -2299,6 +2606,8 @@ impl<'a> Qwen4Vk<'a> {
             mark_prev: RefCell::new(Vec::new()),
             cache: RefCell::new(cache),
             host_cache: RefCell::new(HostCache::new()),
+            host_specs,
+            host_rank,
             slot_tabs: RefCell::new(slot_tabs),
             expert_addrs: RefCell::new(expert_addrs),
             route_counts: RefCell::new(vec![0; route_len]),
@@ -2310,8 +2619,13 @@ impl<'a> Qwen4Vk<'a> {
             qsa_selections: AtomicU64::new(0),
             logits_host,
             residual_host,
+            miss_stage: RefCell::new(miss_stage),
+            join_event,
             qsa_key_host,
             expert_templates,
+            dummy_expert,
+            layer_events,
+            flag_seq: Cell::new(0),
             vk,
         };
         if let Some(prof) = profile {
@@ -2497,6 +2811,11 @@ impl<'a> Qwen4Vk<'a> {
         out
     }
 
+    /// The routed-expert use counters `(layer * n_expert + expert)` without resetting them.
+    pub fn route_counts_snapshot(&self) -> Vec<u64> {
+        self.route_counts.borrow().clone()
+    }
+
     /// Re-places the device slot pool from `counts` (layer-major `n_layer * n_expert`): up to `max_swaps` experts per
     /// layer replace colder resident experts (strictly hotter counts; ties stay), as in the HIP engine's swap pass.
     /// Empty slots are filled first (up to `max_swaps` in all). The profile pin rank is refreshed so the resident hot
@@ -2589,6 +2908,7 @@ impl<'a> Qwen4Vk<'a> {
                 }
                 let base = il * nexp;
                 let mut hots = Vec::with_capacity(list.len());
+                let mut colds: Vec<usize> = Vec::with_capacity(list.len());
                 {
                     let mut c = self.cache.borrow_mut();
                     for (hot, cold) in list {
@@ -2604,8 +2924,16 @@ impl<'a> Qwen4Vk<'a> {
                         c.slot_contents[slot] = None;
                         c.resident = c.resident.saturating_sub(1);
                         hots.push(hot);
+                        colds.push(cold_flat);
                     }
                     c.bytes = c.resident_bytes();
+                }
+                if !colds.is_empty() {
+                    let dummy = self.dummy_addr_bytes();
+                    let mut addrs = self.expert_addrs.borrow_mut();
+                    for flat in colds {
+                        addrs.write(flat * 24, &dummy)?;
+                    }
                 }
                 if !hots.is_empty() {
                     self.ensure_experts(il, &hots, false)?;
@@ -2830,7 +3158,159 @@ impl<'a> Qwen4Vk<'a> {
     /// Host bytes currently held by the expert host cache.
     #[must_use]
     pub fn host_cache_bytes(&self) -> u64 {
-        self.host_cache.borrow().bytes
+        self.host_cache.borrow().bytes()
+    }
+
+    /// Whether the host RAM expert cache policy is enabled for this engine (`STRATA_HOST_EXPERT_CACHE`, default on).
+    #[must_use]
+    pub fn host_expert_cache_enabled(&self) -> bool {
+        self.host_cache.borrow().enabled()
+    }
+
+    /// `(hits, misses, resident bytes, soft ceiling bytes)` of the host cache.
+    #[must_use]
+    pub fn host_expert_cache_stats(&self) -> (u64, u64, u64, u64) {
+        self.host_cache.borrow().stats()
+    }
+
+    /// `(copy nanoseconds, copied bytes, chunk-allocation nanoseconds)` spent staging host-cache misses from the GGUF
+    /// since the last call, then reset.
+    #[must_use]
+    pub fn take_host_copy(&self) -> (u64, u64, u64) {
+        self.host_cache.borrow_mut().take_copy()
+    }
+
+    /// Loads one expert's three matrices from the GGUF into a host-cache entry: raw stored bytes for k-quant layers
+    /// (consumed directly by the CPU `Matrix` kernels and padded to the device slot at staging), prepared device
+    /// bytes for the other kinds. Counts the copy time and bytes for [`Self::take_host_copy`].
+    fn load_host_expert(&self, il: usize, id: usize) -> Result<Arc<HostExpert>, VkError> {
+        let hp = &self.cpu.hp;
+        if id >= hp.n_expert {
+            return Err(VkError::new(format!(
+                "expert {id} outside layer {il}'s {} experts",
+                hp.n_expert
+            )));
+        }
+        let spec = &self.host_specs[il];
+        let geom = &self.w.layers[il].moe.geom;
+        let all_quant = geom.mats.iter().all(|m| matches!(m.kind, WKind::Quant(_)));
+        let started = std::time::Instant::now();
+        if all_quant {
+            let mut mats: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            let mut total = 0u64;
+            for (j, m) in spec.mats.iter().enumerate() {
+                let offset = id
+                    .checked_mul(m.stored_rows)
+                    .and_then(|r| r.checked_mul(m.row_bytes))
+                    .ok_or_else(|| {
+                        VkError::new(format!("{}: expert {id} offset overflows", m.name))
+                    })?;
+                let len = m.rows.saturating_mul(m.row_bytes);
+                let mut bytes = vec![0u8; len];
+                if self
+                    .set
+                    .read_tensor_range(&m.name, offset as u64, &mut bytes)
+                    .is_err()
+                {
+                    let data = self
+                        .set
+                        .tensor_data(&m.name)
+                        .map_err(|e| VkError::new(format!("{}: {e}", m.name)))?;
+                    let end = offset.saturating_add(len);
+                    if end > data.len() {
+                        return Err(VkError::new(format!(
+                            "{}: data ends before expert {id}",
+                            m.name
+                        )));
+                    }
+                    bytes.copy_from_slice(&data[offset..end]);
+                }
+                total = total.saturating_add(bytes.len() as u64);
+                mats[j] = bytes;
+            }
+            let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.host_cache.borrow_mut().note_copy(ns, total);
+            return Ok(Arc::new(HostExpert {
+                mats,
+                bytes: total,
+                raw: true,
+            }));
+        }
+        let mut mats: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut total = 0u64;
+        for (j, m) in spec.mats.iter().enumerate() {
+            let pm = prep_rows(
+                self.set,
+                &m.name,
+                m.cols,
+                m.rows,
+                0,
+                Some((id, hp.n_expert)),
+            )?;
+            if pm.bytes.len() as u64 != geom.mats[j].per_expert {
+                return Err(VkError::new(format!(
+                    "{}: expert {id} prepared {} bytes, slot wants {}",
+                    m.name,
+                    pm.bytes.len(),
+                    geom.mats[j].per_expert
+                )));
+            }
+            total = total.saturating_add(pm.bytes.len() as u64);
+            mats[j] = pm.bytes;
+        }
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.host_cache.borrow_mut().note_copy(ns, total);
+        Ok(Arc::new(HostExpert {
+            mats,
+            bytes: total,
+            raw: false,
+        }))
+    }
+
+    /// Stages the hottest non-resident experts from the profile/preload order into the host cache at load, up to
+    /// `budget` bytes (the HIP `DEFAULT_HOST_EXPERT_PRELOAD_MIB` analogue) and the policy's ceilings/`MemAvailable`
+    /// reserve. Device-resident and already cached experts are skipped.
+    ///
+    /// # Errors
+    /// [`VkError`] when reading an expert from the GGUF fails.
+    pub fn preload_host_experts(&self, budget: u64) -> Result<HostPreloadReport, VkError> {
+        let mut report = HostPreloadReport::default();
+        if budget == 0 || !self.host_cache.borrow().enabled() {
+            return Ok(report);
+        }
+        let ceiling = self.host_cache.borrow().capacity();
+        let budget = budget.min(ceiling);
+        let hp = &self.cpu.hp;
+        let nexp = hp.n_expert.max(1);
+        for &flat in &self.host_rank {
+            if report.bytes >= budget {
+                break;
+            }
+            let flat = flat as usize;
+            let il = flat / nexp;
+            let id = flat % nexp;
+            if self.cache.borrow().slot_of[flat].is_some() {
+                continue;
+            }
+            if self.host_cache.borrow().contains(flat as u32) {
+                continue;
+            }
+            let estimate = self.w.layers[il].moe.geom.stored_total;
+            if report.bytes.saturating_add(estimate) > budget {
+                break;
+            }
+            let host = self.load_host_expert(il, id)?;
+            let actual = host.bytes;
+            if report.bytes.saturating_add(actual) > budget {
+                break;
+            }
+            if !self.host_cache.borrow_mut().admit(flat as u32, host, &[]) {
+                break;
+            }
+            report.experts += 1;
+            report.bytes = report.bytes.saturating_add(actual);
+        }
+        Ok(report)
     }
 
     /// The device bytes the expert slot pool currently allocates.
@@ -2851,7 +3331,9 @@ impl<'a> Qwen4Vk<'a> {
     /// # Errors
     /// [`VkError`] when a new segment cannot be allocated.
     pub fn resize_expert_cache_bytes(&mut self, budget: u64) -> Result<(u64, u64), VkError> {
-        self.cache.borrow_mut().resize(&self.vk, budget)
+        let r = self.cache.borrow_mut().resize(&self.vk, budget);
+        self.rebuild_expert_addrs()?;
+        r
     }
 
     /// The card's `(free, budget)` device memory now, when the driver reports a budget.
@@ -3529,15 +4011,24 @@ impl<'a> Qwen4Vk<'a> {
     }
 
     /// The largest layer-major macro-chunk the current shape and memory budget allow (up to 12,288 rows, the 384 MiB
-    /// temporary residual cap), or `None` when layer-major prefill is off (non-production width, longer contexts or a
-    /// cache above 7 GiB where the extra residual and 2,048-row scratch would approach the 13.5 GB device cap).
+    /// temporary residual cap), or `None` when layer-major prefill is off (non-production width, longer contexts or too
+    /// little free device memory for the prompt's temporary residual and expert staging buffers).
     fn layer_major_rows(&self) -> Option<usize> {
         let hp = &self.cpu.hp;
-        if hp.n_embd < 1024
-            || self.chunk > 2048
-            || self.max_ctx > 16384
-            || self.cache.borrow().budget > (7u64 << 30)
-        {
+        if hp.n_embd < 1024 || self.chunk > 2048 || self.max_ctx > 16384 {
+            return None;
+        }
+        let stage = (0..hp.n_layer)
+            .map(|il| {
+                self.expert_stage_layout(il)
+                    .0
+                    .saturating_mul(self.w.layers[il].moe.expert.nexp as u64)
+            })
+            .max()
+            .unwrap_or(0);
+        let stage_growth = stage.saturating_sub(self.vk.upload_staging_bytes());
+        let scratch = (384u64 << 20).saturating_add(stage_growth);
+        if self.vk.free_bytes_now().is_some_and(|free| free < scratch) {
             return None;
         }
         let he_macro = hp.n_embd * hp.hc;
@@ -3603,6 +4094,672 @@ impl<'a> Qwen4Vk<'a> {
         Ok(last)
     }
 
+    /// Whether the pipelined decode path can run this token: production shapes with device-id k-quant experts, a
+    /// full (static) expert pool, fused HC reads and the fused route+Q8_K quantisation.
+    fn can_pipeline_token(&self, hp: &Hp4) -> bool {
+        if !self.vk.buffer_device_address()
+            || self.pipes.kquant_ids.is_none()
+            || self.cpu_experts != 0
+            || hp.n_embd < 1024
+            || hp.n_expert > 256
+            || hp.n_expert_used > 8
+            || !hp.n_embd.is_multiple_of(256)
+            || hp.n_layer == 0
+            || self.layer_events.len() != hp.n_layer
+            || self.w.layers.len() != hp.n_layer
+        {
+            return false;
+        }
+        {
+            let c = self.cache.borrow();
+            if c.capacity == 0 || c.resident < c.capacity {
+                return false;
+            }
+        }
+        for l in &self.w.layers {
+            if !self.hc_fused_ok(l, hp) {
+                return false;
+            }
+            let Some((gk, _)) = self.indexed_expert_kinds(&l.moe, hp) else {
+                return false;
+            };
+            if act_fmt(WKind::Quant(gk)) != Some(ActFmt::Q8K) {
+                return false;
+            }
+            for m in [&l.moe.sh_gate, &l.moe.sh_up, &l.moe.sh_down] {
+                if m.as_ref().kind != WKind::Q8_0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Records one layer of the pipelined decode path: optional event wait and CPU-miss copy into the previous
+    /// layer's combine input, the barrier, the earlier layer's standalone combine when it is not fused, the layer
+    /// prefix, a host-visible route flag, and the layer's experts (device-id routed + shared).
+    #[allow(clippy::too_many_arguments)]
+    fn record_pipeline_layer(
+        &self,
+        il: usize,
+        hp: &Hp4,
+        pos: u32,
+        ple_emb: Option<&[f32]>,
+        kinds: (u32, u32),
+        seq: u32,
+        join: Option<(&Signal, usize)>,
+    ) -> Result<Recorder, VkError> {
+        let (e, hc, he, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.eps);
+        let mut rec = self.vk.record()?;
+        let built = (|| -> Result<(), VkError> {
+            if let Some((ev, slot)) = join {
+                self.vk.wait_host_event(&mut rec, ev);
+                let len = (e * 4) as u64;
+                let miss = self.miss_stage.borrow();
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::range(miss.buffer(), 0, len),
+                    Bind::range(&self.sc.down_out, (slot * e * 4) as u64, len),
+                    len,
+                );
+            }
+            self.vk.barrier(&mut rec);
+            if il > 0 && !self.fuses_moe_combine(il - 1, hp) {
+                self.moe_combine(&mut rec, il - 1, hp)?;
+            }
+            if il == 0
+                && let (Some(ph), Some(l), Some(emb)) = (&hp.ple, self.w.layers.first(), ple_emb)
+                && ph.layer == 0
+                && let Some(p) = &l.ple
+            {
+                self.ple_apply(&mut rec, p, emb, e, hc, he, eps)?;
+            }
+            self.layer_prefix(&mut rec, il, hp, pos, ple_emb)?;
+            self.vk.barrier(&mut rec);
+            run_nb(
+                &self.vk,
+                &mut rec,
+                &self.pipes.route_flag,
+                &[Bind::all(self.sc.route_flag.buffer())],
+                &seq.to_le_bytes(),
+                [1, 1, 1],
+            )?;
+            self.record_pipeline_experts(&mut rec, il, hp, kinds)?;
+            self.vk.finish(&rec)
+        })();
+        match built {
+            Ok(()) => Ok(rec),
+            Err(err) => {
+                self.vk.free_recorder(rec);
+                Err(err)
+            }
+        }
+    }
+
+    /// The layer's experts on the device-id path with the shared expert's independent work interleaved: routed gate/up
+    /// and the shared gate/up pair, then the routed SwiGLU+Q8_K and shared silu+Q8_0, then the routed down (per-slot
+    /// activations) and shared down. Same arithmetic as [`Self::moe_routed_indexed_device`] + [`Self::moe_shared`].
+    fn record_pipeline_experts(
+        &self,
+        rec: &mut Recorder,
+        il: usize,
+        hp: &Hp4,
+        (gk, dk): (u32, u32),
+    ) -> Result<(), VkError> {
+        let (e, ff, used) = (hp.n_embd, hp.n_ff_exp, hp.n_expert_used);
+        let base = il * hp.n_expert;
+        let pipe = self
+            .pipes
+            .kquant_ids
+            .as_ref()
+            .ok_or_else(|| VkError::new("device-id k-quant pipeline is not built".into()))?;
+        let sm = &self.w.layers[il].moe;
+        let push_mat = |rows: usize, cols: usize, kind: u32, extra: u32| -> Vec<u8> {
+            let mut p = Vec::new();
+            for v in [rows as u32, cols as u32, kind, extra] {
+                p.extend_from_slice(&v.to_le_bytes());
+            }
+            p
+        };
+        let addrs = self.expert_addrs.borrow();
+        let ids = self.sc.route_ids.buffer();
+        run_nb(
+            &self.vk,
+            rec,
+            pipe,
+            &[
+                Bind::all(ids),
+                Bind::all(addrs.buffer()),
+                Bind::all(&self.sc.act_q2),
+                Bind::all(&self.sc.act_d2),
+                Bind::all(&self.sc.ff_gate),
+                Bind::all(&self.sc.kvt),
+            ],
+            &push_mat(ff, e, gk, (base * 3) as u32),
+            [(ff as u32).div_ceil(8).max(1), used as u32, 1],
+        )?;
+        run_nb(
+            &self.vk,
+            rec,
+            pipe,
+            &[
+                Bind::all(ids),
+                Bind::all(addrs.buffer()),
+                Bind::all(&self.sc.act_q2),
+                Bind::all(&self.sc.act_d2),
+                Bind::all(&self.sc.ff_up),
+                Bind::all(&self.sc.kvt),
+            ],
+            &push_mat(ff, e, gk, (base * 3 + 1) as u32),
+            [(ff as u32).div_ceil(8).max(1), used as u32, 1],
+        )?;
+        let sh_gate_r = sm.sh_gate.as_ref();
+        let sh_up_r = sm.sh_up.as_ref();
+        let sh_down_r = sm.sh_down.as_ref();
+        self.mv_ref_preq_pair(
+            rec,
+            &sh_gate_r,
+            Bind::all(&self.sc.sh_ff_gate),
+            &sh_up_r,
+            Bind::all(&self.sc.sh_ff_up),
+            &self.sc.cur_sh_q,
+            &self.sc.cur_sh_d,
+            ActFmt::Q8_0,
+            false,
+        )?;
+        self.vk.barrier(rec);
+        let nblocks = (used * (ff / 256)) as u32;
+        let push = nblocks.to_le_bytes().to_vec();
+        run_nb(
+            &self.vk,
+            rec,
+            &self.pipes.swiglu_quant_k,
+            &[
+                Bind::all(&self.sc.ff_gate),
+                Bind::all(&self.sc.ff_up),
+                Bind::all(&self.sc.ff_act),
+                Bind::all(&self.sc.act_q),
+                Bind::all(&self.sc.act_d),
+            ],
+            &push,
+            [nblocks.max(1), 1, 1],
+        )?;
+        let snblocks = (hp.n_ff_shexp / 32) as u32;
+        let spush = (hp.n_ff_shexp as u32).to_le_bytes().to_vec();
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.silu_mul_q8,
+            &[
+                Bind::all(&self.sc.sh_ff_gate),
+                Bind::all(&self.sc.sh_ff_up),
+                Bind::all(&self.sc.sh_ff_act),
+                Bind::all(&self.sc.sh_act_q),
+                Bind::all(&self.sc.sh_act_d),
+            ],
+            &spush,
+            [snblocks.div_ceil(8), 1, 1],
+        )?;
+        run_nb(
+            &self.vk,
+            rec,
+            pipe,
+            &[
+                Bind::all(ids),
+                Bind::all(addrs.buffer()),
+                Bind::all(&self.sc.act_q),
+                Bind::all(&self.sc.act_d),
+                Bind::all(&self.sc.down_out),
+                Bind::all(&self.sc.kvt),
+            ],
+            &push_mat(e, ff, dk | 0x100, (base * 3 + 2) as u32),
+            [(e as u32).div_ceil(8).max(1), used as u32, 1],
+        )?;
+        self.mv_ref_preq(
+            rec,
+            &sh_down_r,
+            Bind::all(&self.sc.shared_out),
+            &self.sc.sh_act_q,
+            &self.sc.sh_act_d,
+            ActFmt::Q8_0,
+            false,
+        )
+    }
+
+    /// Records the output head of the pipelined decode path, with the same optional event wait / CPU-miss copy and
+    /// standalone combine of the last layer as [`Self::record_pipeline_layer`].
+    fn record_pipeline_head(
+        &self,
+        hp: &Hp4,
+        want_residual: bool,
+        join: Option<(&Signal, usize)>,
+    ) -> Result<Recorder, VkError> {
+        let (e, hc, he, rank, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.hc_rank, hp.eps);
+        let mut rec = self.vk.record()?;
+        let built = (|| -> Result<(), VkError> {
+            if let Some((ev, slot)) = join {
+                self.vk.wait_host_event(&mut rec, ev);
+                let len = (e * 4) as u64;
+                let miss = self.miss_stage.borrow();
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::range(miss.buffer(), 0, len),
+                    Bind::range(&self.sc.down_out, (slot * e * 4) as u64, len),
+                    len,
+                );
+            }
+            self.vk.barrier(&mut rec);
+            let last = hp.n_layer - 1;
+            if !self.fuses_moe_combine(last, hp) {
+                self.moe_combine(&mut rec, last, hp)?;
+            }
+            let inv = 1.0f32 / hc as f32;
+            let out_ref = self.w.output.as_ref();
+            let head_q8 = self.cpu.hp.n_embd >= 1024
+                && e.is_multiple_of(64)
+                && out_ref.kind == WKind::Q8_0
+                && out_ref.cols == e;
+            let head_fused = self
+                .w
+                .layers
+                .last()
+                .is_some_and(|l| self.hc_fused_ok(l, hp));
+            self.hc_norm_read(
+                &mut rec,
+                &self.w.head.norm,
+                &self.w.head.down,
+                &self.w.head.up,
+                None,
+                e,
+                hc,
+                he,
+                rank,
+                eps,
+                inv,
+                if head_q8 {
+                    Some((&self.sc.act_q2, &self.sc.act_d2))
+                } else {
+                    None
+                },
+                false,
+                Some((&self.sc.ffn, &self.sc.inject_f, head_fused)),
+                if head_fused && self.fuses_moe_combine(last, hp) {
+                    Some(self.moe_combine_view(last, hp))
+                } else {
+                    None
+                },
+            )?;
+            if head_q8 {
+                self.mv_ref_preq(
+                    &mut rec,
+                    &out_ref,
+                    Bind::all(&self.sc.logits),
+                    &self.sc.act_q2,
+                    &self.sc.act_d2,
+                    ActFmt::Q8_0,
+                    true,
+                )?;
+            } else {
+                self.mv(
+                    &mut rec,
+                    &self.w.output,
+                    &self.sc.cur,
+                    Bind::all(&self.sc.logits),
+                )?;
+            }
+            self.vk.copy_range(
+                &mut rec,
+                Bind::all(&self.sc.logits),
+                Bind::all(self.logits_host.buffer()),
+                (hp.n_vocab * 4) as u64,
+            );
+            self.vk.barrier(&mut rec);
+            if want_residual {
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::all(&self.sc.res),
+                    Bind::all(self.residual_host.buffer()),
+                    (he * 4) as u64,
+                );
+                self.vk.barrier(&mut rec);
+            }
+            self.vk.finish(&rec)
+        })();
+        match built {
+            Ok(()) => Ok(rec),
+            Err(err) => {
+                self.vk.free_recorder(rec);
+                Err(err)
+            }
+        }
+    }
+
+    /// Pipelined decode token: each layer's prefix, host-visible route flag and experts are one submission; the host
+    /// polls the flag while the GPU continues with the layer's experts, records and submits the next layer before the
+    /// GPU drains (so submissions queue back to back and avoid the per-submission wake-up), and handles a CPU miss
+    /// through the layer's event (the next layer waits on it before combining).
+    fn run_token_pipelined(
+        &mut self,
+        token: u32,
+        want_residual: bool,
+        hp: &Hp4,
+        pos: u32,
+    ) -> Result<LogitsAndResidual, VkError> {
+        let (e, hc, he) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc);
+        let row = embedding_row(self.set, "token_embd.weight", token as usize, e)?;
+        let mut res = Vec::with_capacity(he);
+        for _ in 0..hc {
+            res.extend_from_slice(&row);
+        }
+        let ple_emb = if hp.ple.is_some() {
+            let dummy = SeqState4 {
+                pos,
+                layers: Vec::new(),
+                ple_hist: Vec::new(),
+                prev: self.prev.clone(),
+            };
+            self.cpu.ple_embedding_for(&dummy, token)
+        } else {
+            None
+        };
+        let res_bytes = f32s(&res);
+        let secs = self.cpu.rope_sections();
+        let cs_len = hp.n_rot.max(1);
+        let cs = rope_pairs(hp.n_rot, pos, hp.rope_base, secs.as_ref());
+        let mut cs_data = vec![0f32; cs_len];
+        let n = cs.len().min(cs_len);
+        cs_data[..n].copy_from_slice(&cs[..n]);
+        let cs_bytes = f32s(&cs_data);
+        let ple_bytes = ple_emb.as_ref().map(|emb| f32s(emb));
+        let sparse_any = self.w.layers.iter().any(|l| match &l.mixer {
+            MixerW::Attn { qsa: Some(q), .. } => (pos as usize + 1) > q.top_k + q.ratio - 1,
+            _ => false,
+        });
+        let qsa_query_bytes = if sparse_any && hp.index.is_some() {
+            let mut data = vec![0f32; cs_len];
+            data[..n].copy_from_slice(&cs[..n]);
+            Some(f32s(&data))
+        } else {
+            None
+        };
+        let mut ups: Vec<(&Buffer, u64, &[u8])> = vec![
+            (&self.sc.res, 0, res_bytes.as_slice()),
+            (&self.sc.cs, 0, cs_bytes.as_slice()),
+        ];
+        if let Some(b) = &ple_bytes {
+            ups.push((&self.sc.ple_emb, 0, b.as_slice()));
+        }
+        if let Some(b) = &qsa_query_bytes {
+            ups.push((&self.sc.qsa_cs_query, 0, b.as_slice()));
+        }
+        self.vk.upload_many(&ups)?;
+        let kinds: Vec<(u32, u32)> = self
+            .w
+            .layers
+            .iter()
+            .map(|l| {
+                self.indexed_expert_kinds(&l.moe, hp).ok_or_else(|| {
+                    VkError::new("pipelined decode layer has no indexed local expert kinds".into())
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let base_seq = self.flag_seq.get();
+        self.flag_seq
+            .set(base_seq.wrapping_add(hp.n_layer as u32 + 1));
+        let mut recorders: Vec<Recorder> = Vec::with_capacity(hp.n_layer + 1);
+        let mut pendings: Vec<Pending> = Vec::with_capacity(hp.n_layer + 1);
+        let mut used_events: Vec<usize> = Vec::new();
+        let result = (|| -> Result<LogitsAndResidual, VkError> {
+            let rec = self.record_pipeline_layer(
+                0,
+                hp,
+                pos,
+                ple_emb.as_deref(),
+                kinds[0],
+                base_seq.wrapping_add(1),
+                None,
+            )?;
+            let p = match self.vk.start(&rec) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.vk.free_recorder(rec);
+                    return Err(err);
+                }
+            };
+            recorders.push(rec);
+            pendings.push(p);
+            for il in 0..hp.n_layer {
+                let seq = base_seq.wrapping_add(il as u32 + 1);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    if self.sc.route_flag.read_u32(0)? == seq {
+                        break;
+                    }
+                    if std::time::Instant::now() > deadline {
+                        return Err(VkError::new(format!(
+                            "decode route flag timeout at layer {il}"
+                        )));
+                    }
+                    std::hint::spin_loop();
+                }
+                let route_raw = self.sc.route_ids.read(0, hp.n_expert_used * 4)?;
+                let ids: Vec<usize> = route_raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c) as usize)
+                    .collect();
+                let wts = self.w.layers[il].moe.wts.read_f32(hp.n_expert_used)?;
+                self.count_routes(il, &ids);
+                let base = il * hp.n_expert;
+                let mut miss_mask = vec![false; hp.n_expert_used];
+                let first_miss = {
+                    let mut c = self.cache.borrow_mut();
+                    let mut tick = c.tick;
+                    let mut first = None;
+                    for (slot, &id) in ids.iter().enumerate() {
+                        if id >= hp.n_expert {
+                            return Err(VkError::new(format!(
+                                "router selected expert {id} outside layer {il}'s {}",
+                                hp.n_expert
+                            )));
+                        }
+                        if let Some(gslot) = c.slot_of[base + id] {
+                            c.hits += 1;
+                            tick += 1;
+                            c.used[gslot] = tick;
+                        } else {
+                            c.misses += 1;
+                            c.read_bytes += self.w.layers[il].moe.geom.stored_total;
+                            miss_mask[slot] = true;
+                            if first.is_none() {
+                                first = Some(slot);
+                            }
+                        }
+                    }
+                    c.tick = tick;
+                    first
+                };
+                let next_join = if let Some(first) = first_miss {
+                    let x = self.sc.cur_host.read_f32(e)?;
+                    let ff = hp.n_ff_exp;
+                    let mut items = Vec::with_capacity(hp.n_expert_used);
+                    let mut wts_new = wts;
+                    for (slot, &id) in ids.iter().enumerate() {
+                        if miss_mask[slot] {
+                            items.push((id, wts_new[slot]));
+                            wts_new[slot] = if slot == first { 1.0 } else { 0.0 };
+                        }
+                    }
+                    let mut host_hosts: Vec<(usize, f32, Arc<HostExpert>)> = Vec::new();
+                    if self.host_cache.borrow().enabled() {
+                        let keep_flats: Vec<u32> =
+                            ids.iter().map(|&id| (base + id) as u32).collect();
+                        self.host_cache.borrow_mut().relieve(&keep_flats);
+                        let mut hosts = Vec::with_capacity(items.len());
+                        let mut usable = true;
+                        for &(id, w) in &items {
+                            let flat = (base + id) as u32;
+                            let Some(host) = self.host_cache.borrow_mut().lookup(flat) else {
+                                usable = false;
+                                break;
+                            };
+                            if !host.raw {
+                                usable = false;
+                                break;
+                            }
+                            hosts.push((id, w, host));
+                        }
+                        if usable {
+                            host_hosts = hosts;
+                        }
+                    }
+                    let host_job = if host_hosts.len() == items.len() {
+                        Some(HostCpuJob {
+                            mats: self.host_specs[il].view(),
+                            hosts: host_hosts,
+                            x: x.clone(),
+                            e,
+                            ff,
+                        })
+                    } else {
+                        None
+                    };
+                    let host_handle = host_job.as_ref().map(|job| {
+                        strata_engine::spin_pool::spawn_scoped(cpu_job_coordinator(), job, |job| {
+                            job.run()
+                        })
+                    });
+                    let gguf_layer = if host_handle.is_some() {
+                        None
+                    } else {
+                        Some(
+                            self.cpu_layers[il]
+                                .ok_or_else(|| VkError::new("CPU expert layer missing".into()))?,
+                        )
+                    };
+                    let gguf_handle = gguf_layer.as_ref().map(|cpu_layer| {
+                        strata_engine::spin_pool::spawn_scoped(
+                            cpu_job_coordinator(),
+                            cpu_layer,
+                            move |layer| layer.run_many(&items, &x, e, ff),
+                        )
+                    });
+                    let join = Some((&self.layer_events[il], first));
+                    let rec = if il + 1 < hp.n_layer {
+                        self.record_pipeline_layer(
+                            il + 1,
+                            hp,
+                            pos,
+                            ple_emb.as_deref(),
+                            kinds[il + 1],
+                            base_seq.wrapping_add(il as u32 + 2),
+                            join,
+                        )?
+                    } else {
+                        self.record_pipeline_head(hp, want_residual, join)?
+                    };
+                    let p = match self.vk.start(&rec) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            self.vk.free_recorder(rec);
+                            return Err(err);
+                        }
+                    };
+                    recorders.push(rec);
+                    pendings.push(p);
+                    let y = if let Some(job) = host_handle {
+                        match job.wait() {
+                            Some(Ok(y)) => y,
+                            Some(Err(e)) => return Err(VkError::new(e)),
+                            None => return Err(VkError::new("CPU expert job panicked".into())),
+                        }
+                    } else {
+                        let Some(job) = gguf_handle else {
+                            return Err(VkError::new("CPU expert job missing".into()));
+                        };
+                        job.wait()
+                            .ok_or_else(|| VkError::new("CPU expert job panicked".into()))?
+                    };
+                    let y_bytes = f32s(&y);
+                    self.miss_stage.borrow_mut().write(0, &y_bytes)?;
+                    let wbytes: Vec<u8> = wts_new.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    self.w.layers[il].moe.wts.write(0, &wbytes)?;
+                    std::sync::atomic::fence(Ordering::Release);
+                    self.vk.set_event(&self.layer_events[il])?;
+                    used_events.push(il);
+                    Some(())
+                } else {
+                    let rec = if il + 1 < hp.n_layer {
+                        self.record_pipeline_layer(
+                            il + 1,
+                            hp,
+                            pos,
+                            ple_emb.as_deref(),
+                            kinds[il + 1],
+                            base_seq.wrapping_add(il as u32 + 2),
+                            None,
+                        )?
+                    } else {
+                        self.record_pipeline_head(hp, want_residual, None)?
+                    };
+                    let p = match self.vk.start(&rec) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            self.vk.free_recorder(rec);
+                            return Err(err);
+                        }
+                    };
+                    recorders.push(rec);
+                    pendings.push(p);
+                    None
+                };
+                let _ = next_join;
+            }
+            self.vk.wait_ordered(std::mem::take(&mut pendings))?;
+            let logits = self.logits_host.read_f32(hp.n_vocab)?;
+            let residual = if want_residual {
+                Some(self.residual_host.read_f32(he)?)
+            } else {
+                None
+            };
+            Ok((Some(logits), residual))
+        })();
+        match result {
+            Ok(v) => {
+                for r in recorders {
+                    self.vk.free_recorder(r);
+                }
+                for il in used_events {
+                    self.vk.reset_event(&self.layer_events[il])?;
+                }
+                self.pos += 1;
+                if let Some(ph) = &hp.ple {
+                    self.prev.push(i64::from(token));
+                    let keep = ph.ngram.saturating_sub(1);
+                    if self.prev.len() > keep {
+                        let drop = self.prev.len() - keep;
+                        self.prev.drain(..drop);
+                    }
+                }
+                Ok(v)
+            }
+            Err(err) => {
+                let _ = self.vk.settle();
+                for p in pendings.drain(..) {
+                    let _ = self.vk.wait(p);
+                }
+                for r in recorders {
+                    self.vk.free_recorder(r);
+                }
+                for il in used_events {
+                    let _ = self.vk.reset_event(&self.layer_events[il]);
+                }
+                Err(err)
+            }
+        }
+    }
+
     fn run_token(
         &mut self,
         token: u32,
@@ -3626,6 +4783,9 @@ impl<'a> Qwen4Vk<'a> {
             && self.cpu_layers.iter().any(Option::is_none)
         {
             self.load_cpu_layers()?;
+        }
+        if want_logits && self.can_pipeline_token(&hp) {
+            return self.run_token_pipelined(token, want_residual, &hp, pos);
         }
         let row = embedding_row(self.set, "token_embd.weight", token as usize, e)?;
         let mut res = Vec::with_capacity(he);
@@ -3699,7 +4859,11 @@ impl<'a> Qwen4Vk<'a> {
                 self.layer_prefix(&mut rec, il, &hp, pos, ple_emb.as_deref())?;
                 self.moe_routed_indexed_device(&mut rec, il, &hp, kinds)?;
                 self.moe_shared(&mut rec, il, &hp)?;
-                self.moe_combine(&mut rec, il, &hp)?;
+                if self.fuses_moe_combine(il, &hp) {
+                    self.vk.barrier(&mut rec);
+                } else {
+                    self.moe_combine(&mut rec, il, &hp)?;
+                }
             }
         } else {
             self.layer_prefix(&mut rec, 0, &hp, pos, ple_emb.as_deref())?;
@@ -3835,22 +4999,37 @@ impl<'a> Qwen4Vk<'a> {
                     .filter(|(slot, _)| !cpu_slots.contains(slot))
                     .map(|(_, &id)| id)
                     .collect();
-                let mut resident_mask = vec![false; hp.n_expert_used];
-                let mut miss_mask = vec![false; hp.n_expert_used];
-                let (mut resident_count, mut miss_count) = (0usize, 0usize);
+                let mut resident_count = 0usize;
+                let mut miss_count = 0usize;
                 {
                     let c = self.cache.borrow();
                     let base = il * hp.n_expert;
                     for (slot, &id) in ids.iter().enumerate() {
-                        if cpu_slots.contains(&slot) {
+                        if !cpu_slots.is_empty() && cpu_slots.contains(&slot) {
+                            continue;
+                        }
+                        if c.slot_of[base + id].is_some() {
+                            resident_count += 1;
+                        } else {
+                            miss_count += 1;
+                        }
+                    }
+                }
+                let mut resident_mask = Vec::new();
+                let mut miss_mask = Vec::new();
+                if miss_count > 0 {
+                    resident_mask.resize(hp.n_expert_used, false);
+                    miss_mask.resize(hp.n_expert_used, false);
+                    let c = self.cache.borrow();
+                    let base = il * hp.n_expert;
+                    for (slot, &id) in ids.iter().enumerate() {
+                        if !cpu_slots.is_empty() && cpu_slots.contains(&slot) {
                             continue;
                         }
                         if c.slot_of[base + id].is_some() {
                             resident_mask[slot] = true;
-                            resident_count += 1;
                         } else {
                             miss_mask[slot] = true;
-                            miss_count += 1;
                         }
                     }
                 }
@@ -3865,6 +5044,175 @@ impl<'a> Qwen4Vk<'a> {
                     && indexed_kinds.is_some()
                     && miss_count > 0
                     && cache_full;
+                if cpu_miss && il + 1 < hp.n_layer {
+                    let Some(kinds) = indexed_kinds else {
+                        return Err(VkError::new(
+                            "CPU miss path without indexed expert kinds".into(),
+                        ));
+                    };
+                    let base = il * hp.n_expert;
+                    let resident_ids: Vec<usize> = ids
+                        .iter()
+                        .enumerate()
+                        .filter(|&(slot, _)| resident_mask[slot])
+                        .map(|(_, &id)| id)
+                        .collect();
+                    let first_miss = miss_mask.iter().position(|&m| m).ok_or_else(|| {
+                        VkError::new("CPU miss path without missing experts".into())
+                    })?;
+                    let wts = self.w.layers[il].moe.wts.read_f32(hp.n_expert_used)?;
+                    let mut items = Vec::with_capacity(miss_count);
+                    for (slot, &id) in ids.iter().enumerate() {
+                        if miss_mask[slot] {
+                            items.push((id, wts.get(slot).copied().unwrap_or(0.0)));
+                        }
+                    }
+                    let mut wts_new = wts;
+                    for (slot, &is_miss) in miss_mask.iter().enumerate() {
+                        if is_miss {
+                            wts_new[slot] = if slot == first_miss { 1.0 } else { 0.0 };
+                        }
+                    }
+                    let wbytes: Vec<u8> = wts_new.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    // Combined router weights do not depend on the CPU result: write them before submitting so the
+                    // queue submission orders the host write; the combine reads them after the host gate.
+                    self.w.layers[il].moe.wts.write(0, &wbytes)?;
+                    // Start the missing experts on the coordinator thread before recording/starting the GPU chain,
+                    // so the recording time hides under the CPU work.
+                    let Some(cpu_layer) = self.cpu_layers[il] else {
+                        return Err(VkError::new("CPU expert layer missing".into()));
+                    };
+                    let x = self.sc.cur_host.read_f32(e)?;
+                    let ff = hp.n_ff_exp;
+                    let job = strata_engine::spin_pool::spawn_scoped(
+                        cpu_job_coordinator(),
+                        &cpu_layer,
+                        move |layer| layer.run_many(&items, &x, e, ff),
+                    );
+                    let rec_p = match pre_prefix.take().and_then(|mut h| h.take()) {
+                        Some(r) => r,
+                        None => self.record_prefix(il + 1, &hp, pos, ple_emb.as_deref())?,
+                    };
+                    let mut re = match self.vk.record() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.vk.free_recorder(rec_p);
+                            return Err(e);
+                        }
+                    };
+                    let y_len = (e * 4) as u64;
+                    let built = if resident_count > 0 {
+                        self.moe_routed_indexed(
+                            &mut re,
+                            il,
+                            &hp,
+                            &ids,
+                            &cpu_slots,
+                            Some(&resident_mask),
+                            0,
+                            kinds,
+                            true,
+                        )
+                    } else {
+                        self.moe_shared(&mut re, il, &hp)
+                    };
+                    let copier = (|| -> Result<(), VkError> {
+                        built?;
+                        self.vk.barrier(&mut re);
+                        self.vk.wait_host_event(&mut re, &self.join_event);
+                        self.vk.copy_range(
+                            &mut re,
+                            Bind::range(self.miss_stage.borrow().buffer(), 0, y_len),
+                            Bind::range(&self.sc.down_out, (first_miss * e * 4) as u64, y_len),
+                            y_len,
+                        );
+                        self.vk.barrier(&mut re);
+                        if !self.fuses_moe_combine(il, &hp) {
+                            self.moe_combine(&mut re, il, &hp)?;
+                        }
+                        self.vk.finish(&re)
+                    })();
+                    if let Err(e) = copier.map(|()| {
+                        self.touch_resident(il, &resident_ids, false);
+                    }) {
+                        self.vk.free_recorder(re);
+                        self.vk.free_recorder(rec_p);
+                        return Err(e);
+                    }
+                    let pending = match self.vk.start_pair(&re, &rec_p) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.vk.free_recorder(re);
+                            self.vk.free_recorder(rec_p);
+                            return Err(e);
+                        }
+                    };
+                    // Record the next layer's prefix while the CPU job and the GPU chain run.
+                    let next_pre = if il + 2 < hp.n_layer
+                        && self.prefix_recording_can_overlap(il + 1, il + 2)
+                    {
+                        match self.record_prefix(il + 2, &hp, pos, ple_emb.as_deref()) {
+                            Ok(r) => Some(HeldRecorder::new(&self.vk, r)),
+                            Err(e) => {
+                                let _ = self.vk.set_event(&self.join_event);
+                                let _ = self.vk.wait(pending);
+                                self.vk.free_recorder(re);
+                                self.vk.free_recorder(rec_p);
+                                let _ = self.vk.reset_event(&self.join_event);
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let y = match job.wait() {
+                        Some(y) => y,
+                        None => {
+                            let _ = self.vk.set_event(&self.join_event);
+                            let _ = self.vk.wait(pending);
+                            self.vk.free_recorder(re);
+                            self.vk.free_recorder(rec_p);
+                            let _ = self.vk.reset_event(&self.join_event);
+                            return Err(VkError::new("CPU expert job panicked".into()));
+                        }
+                    };
+                    let y_bytes = f32s(&y);
+                    let published = (|| -> Result<(), VkError> {
+                        // The mapped host buffer is HOST_COHERENT (no flush needed); the event wait carries the
+                        // HOST_WRITE -> SHADER_READ/TRANSFER_READ dependency.
+                        self.miss_stage.borrow_mut().write(0, &y_bytes)?;
+                        std::sync::atomic::fence(Ordering::Release);
+                        self.vk.set_event(&self.join_event)
+                    })();
+                    if let Err(e) = published {
+                        let _ = self.vk.set_event(&self.join_event);
+                        let _ = self.vk.wait(pending);
+                        self.vk.free_recorder(re);
+                        self.vk.free_recorder(rec_p);
+                        let _ = self.vk.reset_event(&self.join_event);
+                        return Err(e);
+                    }
+                    let waited = self.vk.wait(pending);
+                    self.vk.free_recorder(re);
+                    self.vk.free_recorder(rec_p);
+                    let reset = self.vk.reset_event(&self.join_event);
+                    waited?;
+                    reset?;
+                    route_raw = self.sc.route_ids.read(0, hp.n_expert_used * 4)?;
+                    {
+                        let mut c = self.cache.borrow_mut();
+                        for &id in &ids {
+                            if c.slot_of[base + id].is_some() {
+                                c.hits += 1;
+                            } else {
+                                c.misses += 1;
+                                c.read_bytes += self.w.layers[il].moe.geom.stored_total;
+                            }
+                        }
+                    }
+                    pre_prefix = next_pre;
+                    continue;
+                }
                 if cpu_miss {
                     let Some(kinds) = indexed_kinds else {
                         return Err(VkError::new(
@@ -3911,22 +5259,18 @@ impl<'a> Qwen4Vk<'a> {
                         let wts = self.w.layers[il].moe.wts.read_f32(hp.n_expert_used)?;
                         let layer = self.cpu_layers[il]
                             .ok_or_else(|| VkError::new("CPU expert layer missing".into()))?;
-                        let mut y = vec![0f32; e];
+                        let mut items = Vec::with_capacity(miss_count);
                         let mut first_miss = None;
                         for (slot, &id) in ids.iter().enumerate() {
-                            if !miss_mask[slot] {
-                                continue;
-                            }
-                            first_miss.get_or_insert(slot);
-                            let out = layer.run(id, &x, e, hp.n_ff_exp);
-                            let w = wts.get(slot).copied().unwrap_or(0.0);
-                            for (yy, oo) in y.iter_mut().zip(&out) {
-                                *yy += w * *oo;
+                            if miss_mask[slot] {
+                                first_miss.get_or_insert(slot);
+                                items.push((id, wts.get(slot).copied().unwrap_or(0.0)));
                             }
                         }
                         let first_miss = first_miss.ok_or_else(|| {
                             VkError::new("CPU miss path without missing experts".into())
                         })?;
+                        let y = layer.run_many(&items, &x, e, hp.n_ff_exp);
                         let mut wts_new = wts;
                         for (slot, &is_miss) in miss_mask.iter().enumerate() {
                             if is_miss {
@@ -3959,7 +5303,14 @@ impl<'a> Qwen4Vk<'a> {
                             y_bytes.len() as u64,
                         )],
                     );
-                    if let Err(e) = copied.and_then(|()| self.moe_combine(&mut re, il, &hp)) {
+                    if let Err(e) = copied.and_then(|()| {
+                        if self.fuses_moe_combine(il, &hp) {
+                            self.vk.barrier(&mut re);
+                            Ok(())
+                        } else {
+                            self.moe_combine(&mut re, il, &hp)
+                        }
+                    }) {
                         self.vk.free_recorder(re);
                         return Err(e);
                     }
@@ -4040,7 +5391,11 @@ impl<'a> Qwen4Vk<'a> {
                     } else {
                         self.moe_routed(&mut re, il, &hp, &ids, &cpu_slots, Some(&miss_mask))?;
                     }
-                    self.moe_combine(&mut re, il, &hp)?;
+                    if self.fuses_moe_combine(il, &hp) {
+                        self.vk.barrier(&mut re);
+                    } else {
+                        self.moe_combine(&mut re, il, &hp)?;
+                    }
                     rec_e = Some(re);
                 } else if il + 1 < hp.n_layer
                     && !pool_here
@@ -4050,7 +5405,7 @@ impl<'a> Qwen4Vk<'a> {
                     && self.cpu.hp.n_embd >= 1024
                     && let Some(kinds) = indexed_kinds
                 {
-                    self.ensure_experts_inner(il, &device_ids, &device_ids, true, None, 0, None)?;
+                    self.touch_resident(il, &ids, true);
                     self.write_indexed_slot_tables(il, &hp, &ids, &cpu_slots, None, 0)?;
                     if self.expert_templates[il].is_none() {
                         let mut t = self.vk.record()?;
@@ -4064,7 +5419,13 @@ impl<'a> Qwen4Vk<'a> {
                                 0,
                                 true,
                             )
-                            .and_then(|()| self.moe_combine(&mut t, il, &hp))
+                            .and_then(|()| {
+                                if self.fuses_moe_combine(il, &hp) {
+                                    Ok(())
+                                } else {
+                                    self.moe_combine(&mut t, il, &hp)
+                                }
+                            })
                             .and_then(|()| self.vk.finish(&t));
                         if let Err(e) = built {
                             self.vk.free_recorder(t);
@@ -4083,7 +5444,13 @@ impl<'a> Qwen4Vk<'a> {
                         self.moe_routed_indexed(
                             &mut re, il, &hp, &ids, &cpu_slots, None, 0, kinds, true,
                         )
-                        .and_then(|()| self.moe_combine(&mut re, il, &hp))
+                        .and_then(|()| {
+                            if self.fuses_moe_combine(il, &hp) {
+                                Ok(())
+                            } else {
+                                self.moe_combine(&mut re, il, &hp)
+                            }
+                        })
                     } else {
                         self.moe_experts(&mut re, il, &hp, &ids, &cpu_slots)
                     };
@@ -4128,8 +5495,7 @@ impl<'a> Qwen4Vk<'a> {
                             .as_ref()
                             .ok_or_else(|| VkError::new("expert recorder missing".into()))?
                     };
-                    let pending_p = self.vk.start_pair(rec_e_ref, &rec_p);
-                    let pending_p = match pending_p {
+                    let pending_p = match self.vk.start_pair(rec_e_ref, &rec_p) {
                         Ok(p) => p,
                         Err(err) => {
                             let _ = self.vk.settle();
@@ -4204,6 +5570,11 @@ impl<'a> Qwen4Vk<'a> {
                 },
                 false,
                 Some((&self.sc.ffn, &self.sc.inject_f, head_fused)),
+                if head_fused && self.fuses_moe_combine(hp.n_layer - 1, &hp) {
+                    Some(self.moe_combine_view(hp.n_layer - 1, &hp))
+                } else {
+                    None
+                },
             )?;
             if head_q8 {
                 self.mv_ref_preq(
@@ -4338,7 +5709,7 @@ impl<'a> Qwen4Vk<'a> {
                 for w in [nv as u32, rows] {
                     push.extend_from_slice(&w.to_le_bytes());
                 }
-                run(
+                run_nb(
                     &self.vk,
                     rec,
                     &self.pipes.delta_gates,
@@ -5300,29 +6671,33 @@ impl<'a> Qwen4Vk<'a> {
     ) -> Result<(), VkError> {
         let used = hp.n_expert_used;
         let base = il * hp.n_expert;
-        let mut pairs = Vec::with_capacity(rows as usize * used);
-        {
+        let expert_info: Vec<Option<(usize, [u64; 3])>> = {
             let c = self.cache.borrow();
-            for (t, ids) in ids_rows.iter().enumerate() {
-                for (s, &id) in ids.iter().enumerate() {
-                    let p = (t * used + s) as u32;
-                    let gslot = c.slot_of[base + id].ok_or_else(|| {
-                        VkError::new(format!("expert {id} of layer {il} missing from cache"))
-                    })?;
-                    let addrs = c.slot_addresses(gslot).ok_or_else(|| {
-                        VkError::new(format!(
-                            "slot {gslot} of layer {il} is outside the expert segments"
-                        ))
-                    })?;
-                    pairs.push(ChunkPair {
-                        gslot,
-                        p,
-                        t: t as u32,
-                        addrs,
-                    });
-                }
+            (0..hp.n_expert)
+                .map(|id| {
+                    let gslot = c.slot_of[base + id]?;
+                    Some((gslot, c.slot_addresses(gslot)?))
+                })
+                .collect()
+        };
+        let mut pairs = Vec::with_capacity(rows as usize * used);
+        for (t, ids) in ids_rows.iter().enumerate() {
+            for (s, &id) in ids.iter().enumerate() {
+                let p = (t * used + s) as u32;
+                let Some((gslot, addrs)) = expert_info.get(id).copied().flatten() else {
+                    return Err(VkError::new(format!(
+                        "expert {id} of layer {il} missing from cache"
+                    )));
+                };
+                pairs.push(ChunkPair {
+                    gslot,
+                    p,
+                    t: t as u32,
+                    addrs,
+                });
             }
         }
+        pairs.sort_unstable_by_key(|x| x.gslot);
         self.moe_chunk_routed_subset(rec, hp, &mut pairs, rows, kinds, 0)
     }
 
@@ -6100,13 +7475,20 @@ impl<'a> Qwen4Vk<'a> {
                     self.vk.free_recorder(rec);
                 }
                 let ids_rows = self.read_chunk_routes(rows, &hp)?;
-                let mut rec = if use_prefetch && sub_idx == 0 {
+                let mut rec = if use_prefetch {
+                    // Subchunk 0 loads the whole layer (the prefetched staging is visible from every prefetch
+                    // window); later subchunks reuse the resident experts directly, skipping chunk_moe_layer's
+                    // pair scan and per-pair address lookups.
                     let mut r = self.vk.record()?;
-                    let nexp_il = self.w.layers[il].moe.expert.nexp;
-                    let all_ids: Vec<usize> = (0..nexp_il).collect();
-                    if let Err(e) = self.ensure_experts_prestaged_into(&mut r, il, &all_ids, true) {
-                        self.vk.free_recorder(r);
-                        return Err(e);
+                    if sub_idx == 0 {
+                        let nexp_il = self.w.layers[il].moe.expert.nexp;
+                        let all_ids: Vec<usize> = (0..nexp_il).collect();
+                        if let Err(e) =
+                            self.ensure_experts_prestaged_into(&mut r, il, &all_ids, true)
+                        {
+                            self.vk.free_recorder(r);
+                            return Err(e);
+                        }
                     }
                     if let Err(e) = self.moe_chunk(&mut r, il, &hp, &ids_rows, rows_u) {
                         self.vk.free_recorder(r);
@@ -6190,6 +7572,7 @@ impl<'a> Qwen4Vk<'a> {
                 inv,
                 None,
                 false,
+                None,
                 None,
             )?;
             self.mv(
@@ -6388,6 +7771,7 @@ impl<'a> Qwen4Vk<'a> {
                 None,
                 false,
                 None,
+                None,
             )?;
             self.mv(
                 &mut rec,
@@ -6525,6 +7909,11 @@ impl<'a> Qwen4Vk<'a> {
             } else {
                 None
             },
+            if il > 0 && !ple_runs && self.fuses_moe_combine(il - 1, hp) {
+                Some(self.moe_combine_view(il - 1, hp))
+            } else {
+                None
+            },
         )?;
         match &l.mixer {
             MixerW::Delta {
@@ -6614,71 +8003,106 @@ impl<'a> Qwen4Vk<'a> {
                 let conv_dim = hp.linear.conv_dim();
                 let value_dim = hp.linear.value_dim();
                 let kernel = hp.linear.conv_kernel;
-                let mut push = Vec::new();
-                push.extend_from_slice(&(nv as u32).to_le_bytes());
-                push.extend_from_slice(&1u32.to_le_bytes());
-                run_nb(
-                    &self.vk,
-                    rec,
-                    &self.pipes.delta_gates,
-                    &[
-                        Bind::all(&self.sc.beta),
-                        Bind::all(&self.sc.alpha),
-                        Bind::all(dt_bias),
-                        Bind::all(a_gain),
-                        Bind::all(&self.sc.gb),
-                    ],
-                    &push,
-                    [(nv as u32).div_ceil(64), 1, 1],
-                )?;
-                let mut push = Vec::new();
-                for w in [conv_dim as u32, kernel as u32, 1u32, 0u32] {
-                    push.extend_from_slice(&w.to_le_bytes());
+                let fast_gdn = self.cpu.hp.n_embd >= 1024 && nv > 0;
+                if fast_gdn {
+                    let mut push = Vec::new();
+                    for w in [conv_dim as u32, kernel as u32, 1u32, 0u32] {
+                        push.extend_from_slice(&w.to_le_bytes());
+                    }
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.delta_conv,
+                        &[
+                            Bind::all(hist),
+                            Bind::all(&self.sc.qkv),
+                            Bind::all(conv_w),
+                            Bind::all(&self.sc.conv_out),
+                            Bind::all(&self.sc.zero),
+                        ],
+                        &push,
+                        [(conv_dim as u32).div_ceil(64), 1, 1],
+                    )?;
+                    let mut push = Vec::new();
+                    push.extend_from_slice(&(hp.linear.n_k_heads as u32).to_le_bytes());
+                    push.extend_from_slice(&(nv as u32).to_le_bytes());
+                    push.extend_from_slice(&1u32.to_le_bytes());
+                    push.extend_from_slice(&eps.to_bits().to_le_bytes());
+                    push.extend_from_slice(&0u32.to_le_bytes());
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.gdn_decode_fast,
+                        &[
+                            Bind::all(state),
+                            Bind::all(&self.sc.conv_out),
+                            Bind::all(&self.sc.beta),
+                            Bind::all(&self.sc.alpha),
+                            Bind::all(dt_bias),
+                            Bind::all(a_gain),
+                            Bind::all(&self.sc.delta_out),
+                            Bind::all(&self.sc.zero),
+                        ],
+                        &push,
+                        [nv as u32 * 2, 1, 1],
+                    )?;
+                } else {
+                    let mut push = Vec::new();
+                    push.extend_from_slice(&(nv as u32).to_le_bytes());
+                    push.extend_from_slice(&1u32.to_le_bytes());
+                    run_nb(
+                        &self.vk,
+                        rec,
+                        &self.pipes.delta_gates,
+                        &[
+                            Bind::all(&self.sc.beta),
+                            Bind::all(&self.sc.alpha),
+                            Bind::all(dt_bias),
+                            Bind::all(a_gain),
+                            Bind::all(&self.sc.gb),
+                        ],
+                        &push,
+                        [(nv as u32).div_ceil(64), 1, 1],
+                    )?;
+                    let mut push = Vec::new();
+                    for w in [conv_dim as u32, kernel as u32, 1u32, 0u32] {
+                        push.extend_from_slice(&w.to_le_bytes());
+                    }
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.delta_conv,
+                        &[
+                            Bind::all(hist),
+                            Bind::all(&self.sc.qkv),
+                            Bind::all(conv_w),
+                            Bind::all(&self.sc.conv_out),
+                            Bind::all(&self.sc.zero),
+                        ],
+                        &push,
+                        [(conv_dim as u32).div_ceil(64), 1, 1],
+                    )?;
+                    let mut push = Vec::new();
+                    push.extend_from_slice(&(hp.linear.n_k_heads as u32).to_le_bytes());
+                    push.extend_from_slice(&(nv as u32).to_le_bytes());
+                    push.extend_from_slice(&1u32.to_le_bytes());
+                    push.extend_from_slice(&eps.to_bits().to_le_bytes());
+                    push.extend_from_slice(&0u32.to_le_bytes());
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.gdn,
+                        &[
+                            Bind::all(state),
+                            Bind::all(&self.sc.conv_out),
+                            Bind::all(&self.sc.gb),
+                            Bind::all(&self.sc.delta_out),
+                            Bind::all(&self.sc.zero),
+                        ],
+                        &push,
+                        [nv as u32, 1, 1],
+                    )?;
                 }
-                run(
-                    &self.vk,
-                    rec,
-                    &self.pipes.delta_conv,
-                    &[
-                        Bind::all(hist),
-                        Bind::all(&self.sc.qkv),
-                        Bind::all(conv_w),
-                        Bind::all(&self.sc.conv_out),
-                        Bind::all(&self.sc.zero),
-                    ],
-                    &push,
-                    [(conv_dim as u32).div_ceil(64), 1, 1],
-                )?;
-                let mut push = Vec::new();
-                push.extend_from_slice(&(hp.linear.n_k_heads as u32).to_le_bytes());
-                push.extend_from_slice(&(nv as u32).to_le_bytes());
-                push.extend_from_slice(&1u32.to_le_bytes());
-                push.extend_from_slice(&eps.to_bits().to_le_bytes());
-                push.extend_from_slice(&0u32.to_le_bytes());
-                let gdn_pipe = if self.cpu.hp.n_embd >= 1024 && nv > 0 {
-                    &self.pipes.gdn_decode_fast
-                } else {
-                    &self.pipes.gdn
-                };
-                let gdn_grid = if self.cpu.hp.n_embd >= 1024 && nv > 0 {
-                    nv as u32 * 2
-                } else {
-                    nv as u32
-                };
-                run(
-                    &self.vk,
-                    rec,
-                    gdn_pipe,
-                    &[
-                        Bind::all(state),
-                        Bind::all(&self.sc.conv_out),
-                        Bind::all(&self.sc.gb),
-                        Bind::all(&self.sc.delta_out),
-                        Bind::all(&self.sc.zero),
-                    ],
-                    &push,
-                    [gdn_grid, 1, 1],
-                )?;
                 let mut push = Vec::new();
                 push.extend_from_slice(&0u32.to_le_bytes());
                 push.extend_from_slice(&eps.to_bits().to_le_bytes());
@@ -6992,7 +8416,7 @@ impl<'a> Qwen4Vk<'a> {
                         && self.cpu.hp.n_embd >= 1024
                         && n_sel >= 1024;
                     if gqa_quant {
-                        let splits = n_sel.div_ceil(64).clamp(2, 32);
+                        let splits = n_sel.div_ceil(32).clamp(2, 64);
                         let (qk, qv) = if quant {
                             (k_kind, v_kind)
                         } else {
@@ -7336,31 +8760,88 @@ impl<'a> Qwen4Vk<'a> {
             },
             fused_hc && !next_ple_runs,
             Some((&self.sc.mixed, &self.sc.inject_a, fused_hc)),
+            None,
         )?;
-        let l = &self.w.layers[il];
         // The router projection and the shared-expert gate scalar both read `cur`; issue them together so the
         // single-workgroup scalar rides with the router matvec instead of sitting in the expert stage.
-        self.mv_f32_nb(
-            rec,
-            &l.moe.router,
-            &self.sc.cur,
-            Bind::all(&self.sc.router_logits),
-        )?;
-        self.mv_f32_nb(
-            rec,
-            &l.moe.sh_gate_inp,
-            &self.sc.cur,
-            Bind::all(&self.sc.shared_z),
-        )?;
+        let router_r = l.moe.router.as_ref();
+        let sh_gate_r = l.moe.sh_gate_inp.as_ref();
+        if router_r.kind == WKind::F32
+            && router_r.round.is_none()
+            && sh_gate_r.kind == WKind::F32
+            && sh_gate_r.round.is_none()
+            && sh_gate_r.rows == 1
+            && router_r.cols == sh_gate_r.cols
+        {
+            let mut push = Vec::new();
+            for w in [router_r.rows as u32, router_r.cols as u32, 0u32, 0u32] {
+                push.extend_from_slice(&w.to_le_bytes());
+            }
+            let w = Bind::range(router_r.buffer, router_r.offset, router_r.len);
+            let w2 = Bind::range(sh_gate_r.buffer, sh_gate_r.offset, sh_gate_r.len);
+            run_nb(
+                &self.vk,
+                rec,
+                &self.pipes.router_sh,
+                &[
+                    w,
+                    w2,
+                    Bind::all(&self.sc.cur),
+                    Bind::all(&self.sc.router_logits),
+                    Bind::all(&self.sc.shared_z),
+                ],
+                &push,
+                [router_r.rows as u32, 1, 1],
+            )?;
+        } else {
+            self.mv_f32_nb(
+                rec,
+                &l.moe.router,
+                &self.sc.cur,
+                Bind::all(&self.sc.router_logits),
+            )?;
+            self.mv_f32_nb(
+                rec,
+                &l.moe.sh_gate_inp,
+                &self.sc.cur,
+                Bind::all(&self.sc.shared_z),
+            )?;
+        }
         self.vk.barrier(rec);
         let mut rpush = Vec::new();
         for w in [hp.n_expert as u32, hp.n_expert_used as u32, 1u32, 0u32] {
             rpush.extend_from_slice(&w.to_le_bytes());
         }
-        if self.cpu.hp.n_embd >= 1024 {
-            // Quantise the FFN input once while the router runs: the routed experts need Q8_K and the shared
-            // expert needs the shared gate's format (Q8_0); both overlap with `route_fast` on a 1-workgroup grid.
-            if let Some((gk, _)) = self.indexed_expert_kinds(&l.moe, hp) {
+        let kinds = self.indexed_expert_kinds(&l.moe, hp);
+        let fast_route = self.cpu.hp.n_embd >= 1024 && hp.n_expert <= 256 && hp.n_expert_used <= 8;
+        let fused_quant = fast_route
+            && e.is_multiple_of(256)
+            && matches!(kinds, Some((gk, _)) if act_fmt(WKind::Quant(gk)) == Some(ActFmt::Q8K));
+        if fused_quant {
+            // One dispatch does the router softmax/top-k and the Q8_K quantisation of the routed experts' input.
+            let mut qpush = rpush.clone();
+            let nblocks = (e / 256) as u32;
+            qpush[12..16].copy_from_slice(&nblocks.to_le_bytes());
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.route_quant,
+                &[
+                    Bind::all(&self.sc.router_logits),
+                    Bind::all(&self.sc.route_probs),
+                    Bind::all(self.sc.route_ids.buffer()),
+                    Bind::all(l.moe.wts.buffer()),
+                    Bind::all(&self.sc.cur),
+                    Bind::all(&self.sc.act_q2),
+                    Bind::all(&self.sc.act_d2),
+                ],
+                &qpush,
+                [1, 1, 1],
+            )?;
+        } else {
+            if self.cpu.hp.n_embd >= 1024
+                && let Some((gk, _)) = kinds
+            {
                 self.quantize_act_b(
                     rec,
                     &self.sc.cur,
@@ -7371,35 +8852,34 @@ impl<'a> Qwen4Vk<'a> {
                     false,
                 )?;
             }
-        }
-        let route_pipe =
-            if self.cpu.hp.n_embd >= 1024 && hp.n_expert <= 256 && hp.n_expert_used <= 8 {
+            let route_pipe = if fast_route {
                 &self.pipes.route_fast
             } else {
                 &self.pipes.route
             };
-        run(
-            &self.vk,
-            rec,
-            route_pipe,
-            &[
-                Bind::all(&self.sc.router_logits),
-                Bind::all(&self.sc.route_probs),
-                Bind::all(self.sc.route_ids.buffer()),
-                Bind::all(l.moe.wts.buffer()),
-            ],
-            &rpush,
-            [1, 1, 1],
-        )?;
+            run(
+                &self.vk,
+                rec,
+                route_pipe,
+                &[
+                    Bind::all(&self.sc.router_logits),
+                    Bind::all(&self.sc.route_probs),
+                    Bind::all(self.sc.route_ids.buffer()),
+                    Bind::all(l.moe.wts.buffer()),
+                ],
+                &rpush,
+                [1, 1, 1],
+            )?;
+        }
         if self.cpu.hp.n_embd >= 1024 && self.cpu_experts == 0 {
-            // The decode CPU-miss path reads the expert input and weights on the host after this prefix's fence.
+            // The decode CPU-miss path reads the expert input and weights on the host after this prefix's fence; the
+            // coherent mapped destination needs no trailing device barrier (the route_quant barrier precedes the copy).
             self.vk.copy_range(
                 rec,
                 Bind::all(&self.sc.cur),
                 Bind::all(self.sc.cur_host.buffer()),
                 (e * 4) as u64,
             );
-            self.vk.barrier(rec);
         }
         let _ = inv;
         Ok(())
@@ -8368,18 +9848,13 @@ impl<'a> Qwen4Vk<'a> {
         query_cs: Bind<'_>,
     ) -> Result<bool, VkError> {
         let cells = pos + 1;
-        self.mv(rec, &q.k_proj, cur, Bind::all(&self.sc.qsa_kraw))?;
-        let mut push = Vec::new();
-        for w in [q.dim as u32, q.dim as u32, pos] {
-            push.extend_from_slice(&w.to_le_bytes());
-        }
-        run(
-            &self.vk,
+        // Write the new raw key directly into row `pos` of the QSA key cache instead of a scratch row and a copy.
+        let key_row = (pos as usize * q.dim * 4) as u64;
+        self.mv(
             rec,
-            &self.pipes.copy_rows,
-            &[Bind::all(&self.sc.qsa_kraw), Bind::all(&q.raw)],
-            &push,
-            [(q.dim as u32).div_ceil(256).max(1), 1, 1],
+            &q.k_proj,
+            cur,
+            Bind::range(&q.raw, key_row, (q.dim * 4) as u64),
         )?;
         if cells.is_multiple_of(q.ratio as u32) {
             let block = (cells / q.ratio as u32) - 1;
@@ -9429,6 +10904,45 @@ impl<'a> Qwen4Vk<'a> {
             && inject_ok(&l.hc_ffn.inject)
     }
 
+    /// Whether layer `il`'s MoE output is fused into the next layer's HC attention combine (or the output head's
+    /// combine for the last layer) instead of materialising `ffn`: the consumer runs `hc_combine_norm_q8` with the
+    /// production shapes and the source layer's routed experts go through the indexed slot kernels.
+    fn fuses_moe_combine(&self, il: usize, hp: &Hp4) -> bool {
+        if self.cpu_experts != 0
+            || hp.n_embd < 1024
+            || self
+                .indexed_expert_kinds(&self.w.layers[il].moe, hp)
+                .is_none()
+        {
+            return false;
+        }
+        let he = hp.n_embd * hp.hc;
+        if il + 1 < hp.n_layer {
+            let next = &self.w.layers[il + 1];
+            // The PLE layer applies the previous combine standalone (with the raw inject projection) before PLE runs.
+            next.ple.is_none() && self.hc_fused_ok(next, hp)
+        } else {
+            let head = self.w.head.down.as_ref();
+            self.w
+                .layers
+                .last()
+                .is_some_and(|l| self.hc_fused_ok(l, hp))
+                && head.kind == WKind::Q8_0
+                && head.cols == he
+        }
+    }
+
+    fn moe_combine_view(&self, il: usize, hp: &Hp4) -> MoeCombine<'_> {
+        MoeCombine {
+            down: &self.sc.down_out,
+            wts: self.w.layers[il].moe.wts.buffer(),
+            shared_out: &self.sc.shared_out,
+            shared_z: &self.sc.shared_z,
+            k: hp.n_expert_used as u32,
+            has_sh: true,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn hc_norm_read(
         &self,
@@ -9446,6 +10960,7 @@ impl<'a> Qwen4Vk<'a> {
         q8_target: Option<(&Buffer, &Buffer)>,
         transform_inject: bool,
         combine: Option<(&Buffer, &Buffer, bool)>,
+        moe_combine: Option<MoeCombine<'_>>,
     ) -> Result<(), VkError> {
         let mut push = Vec::new();
         push.extend_from_slice(&(he as u32).to_le_bytes());
@@ -9472,7 +10987,40 @@ impl<'a> Qwen4Vk<'a> {
         ];
         if fused_q8 {
             if let Some((block_out, inject_vals, w_ready)) = combine {
-                if w_ready {
+                if let Some(m) = moe_combine.filter(|_| w_ready) {
+                    let mut mp = Vec::with_capacity(32);
+                    for w in [
+                        he as u32,
+                        e as u32,
+                        eps.to_bits(),
+                        inv.to_bits(),
+                        m.k,
+                        u32::from(m.has_sh),
+                        0u32,
+                        0u32,
+                    ] {
+                        mp.extend_from_slice(&w.to_le_bytes());
+                    }
+                    run(
+                        &self.vk,
+                        rec,
+                        &self.pipes.hc_combine_moe_norm_q8,
+                        &[
+                            Bind::all(&self.sc.res),
+                            Bind::all(norm),
+                            Bind::all(&self.sc.xn),
+                            Bind::all(&self.sc.act_q2),
+                            Bind::all(&self.sc.act_d2),
+                            Bind::all(m.down),
+                            Bind::all(m.wts),
+                            Bind::all(m.shared_out),
+                            Bind::all(m.shared_z),
+                            Bind::all(inject_vals),
+                        ],
+                        &mp,
+                        [hc as u32, 1, 1],
+                    )?;
+                } else if w_ready {
                     run(
                         &self.vk,
                         rec,
@@ -9772,12 +11320,78 @@ impl<'a> Qwen4Vk<'a> {
         }
     }
 
+    /// Updates the LRU ticks (and optionally the hit/miss counters) of an already-resident selection without the
+    /// slot-search machinery of [`Self::ensure_experts_inner`], which the decode fast paths call for every layer.
+    fn touch_resident(&self, il: usize, ids: &[usize], count_hits: bool) {
+        let nexp = self.w.layers[il].moe.expert.nexp;
+        let base = il * nexp;
+        let mut c = self.cache.borrow_mut();
+        let mut tick = c.tick;
+        for &id in ids {
+            if id >= nexp {
+                continue;
+            }
+            if let Some(slot) = c.slot_of[base + id] {
+                tick += 1;
+                c.used[slot] = tick;
+                if count_hits {
+                    c.hits += 1;
+                }
+            } else if count_hits {
+                c.misses += 1;
+            }
+        }
+        c.tick = tick;
+    }
+
     /// Makes every selected expert of layer `il` resident in the slot store (a miss evicts the least recently used
     /// slot not selected now; all misses of the layer are uploaded in one submission) and updates the LRU ticks and
     /// request counters.
     fn ensure_experts(&self, il: usize, ids: &[usize], count_stats: bool) -> Result<(), VkError> {
         self.ensure_experts_inner(il, ids, ids, count_stats, None, 0, None)
             .map(|_| ())
+    }
+
+    fn dummy_addr_bytes(&self) -> [u8; 24] {
+        let d = self.dummy_expert.device_address().to_le_bytes();
+        let mut b = [0u8; 24];
+        for k in 0..3 {
+            b[k * 8..k * 8 + 8].copy_from_slice(&d);
+        }
+        b
+    }
+
+    /// Rewrites `expert_addrs` from the slot pool: the resident experts' three matrix addresses, every other
+    /// (layer, expert) pointing at the zero dummy matrix. Used after a resize or an error that dropped the mappings.
+    fn rebuild_expert_addrs(&self) -> Result<(), VkError> {
+        let dummy = self.dummy_addr_bytes();
+        let total = {
+            let c = self.cache.borrow();
+            c.total_experts
+        };
+        let mut data = vec![0u8; (total * 24).max(24)];
+        for i in 0..total {
+            data[i * 24..i * 24 + 24].copy_from_slice(&dummy);
+        }
+        {
+            let c = self.cache.borrow();
+            for slot in 0..c.capacity {
+                let Some((l, e)) = c.slot_contents[slot] else {
+                    continue;
+                };
+                let Some(a) = c.slot_addresses(slot) else {
+                    continue;
+                };
+                let flat = l as usize * c.n_expert + e as usize;
+                if flat * 24 + 24 <= data.len() {
+                    for (j, addr) in a.iter().enumerate() {
+                        data[flat * 24 + j * 8..flat * 24 + j * 8 + 8]
+                            .copy_from_slice(&addr.to_le_bytes());
+                    }
+                }
+            }
+        }
+        self.expert_addrs.borrow_mut().write(0, &data)
     }
 
     /// Selects how much of the profile ranking stays pinned for the current call. Chunk prefill of 64+ rows pins
@@ -9857,14 +11471,13 @@ impl<'a> Qwen4Vk<'a> {
     }
 
     /// Whether the layer-major prefill can prefetch whole layers of experts into the staging buffer: every layer's
-    /// routed experts are k-quants (raw slices, no host preparation), the host expert cache is off, and the slot store
-    /// holds a whole layer.
+    /// routed experts are k-quants (raw slices, no host preparation) and the slot store holds a whole layer.
     fn can_prefetch_experts(&self, hp: &Hp4) -> bool {
         let cache_fits_layers = {
             let c = self.cache.borrow();
             c.class_slots.iter().all(|&slots| slots >= hp.n_expert)
         };
-        if self.host_cache.borrow().enabled() || !cache_fits_layers {
+        if !cache_fits_layers {
             return false;
         }
         self.w.layers.iter().all(|l| {
@@ -9892,9 +11505,21 @@ impl<'a> Qwen4Vk<'a> {
                 "expert prefetch range {start}..{end} outside layer {il}'s {nexp} experts"
             )));
         }
-        let (total, _) = self.expert_stage_layout(il);
-        let mut parts: Vec<(&[u8], u64)> = Vec::with_capacity((end - start) * 3);
+        let (total, prefixes) = self.expert_stage_layout(il);
+        let base = il * nexp;
+        let resident: Vec<bool> = {
+            let c = self.cache.borrow();
+            (start..end)
+                .map(|id| c.slot_of[base + id].is_some())
+                .collect()
+        };
+        // Parts carry their absolute staging offsets: experts already resident in the slot pool keep their bytes (the
+        // prestaged load skips them) and are not copied through the staging buffer.
+        let mut parts: Vec<(u64, &[u8], u64)> = Vec::with_capacity((end - start) * 3);
         for id in start..end {
+            if resident[id - start] {
+                continue;
+            }
             let mats = [
                 raw_expert_slice(
                     self.set,
@@ -9929,13 +11554,14 @@ impl<'a> Qwen4Vk<'a> {
                         bytes.len()
                     )));
                 }
-                parts.push((bytes, dst_len));
+                let off = (id as u64)
+                    .checked_mul(total)
+                    .and_then(|v| v.checked_add(prefixes[j]))
+                    .ok_or_else(|| VkError::new("expert staging offset overflows".into()))?;
+                parts.push((off, bytes, dst_len));
             }
         }
-        let offset = (start as u64)
-            .checked_mul(total)
-            .ok_or_else(|| VkError::new("expert staging offset overflows".into()))?;
-        self.vk.stage_upload_parts(offset, &parts)?;
+        self.vk.stage_upload_parts_at(&parts)?;
         Ok(())
     }
 
@@ -10020,7 +11646,7 @@ impl<'a> Qwen4Vk<'a> {
             }
         }
         enum Source<'a> {
-            Owned { host: Arc<HostExpert>, new: bool },
+            Owned { host: Arc<HostExpert> },
             Borrowed([&'a [u8]; 3]),
             Prestaged,
         }
@@ -10031,6 +11657,15 @@ impl<'a> Qwen4Vk<'a> {
             .mats
             .iter()
             .all(|m| matches!(m.kind, WKind::Quant(_)));
+        let keep_flats: Vec<u32> = uniq
+            .iter()
+            .chain(protect_ids)
+            .filter(|&&id| id < nexp)
+            .map(|&id| (base + id) as u32)
+            .collect();
+        if host_enabled {
+            self.host_cache.borrow_mut().relieve(&keep_flats);
+        }
         let pin_limits = self.pin_limit.borrow();
         for &id in &missing {
             let slot = (0..c.capacity)
@@ -10075,11 +11710,23 @@ impl<'a> Qwen4Vk<'a> {
                 pending.push((slot, id, Source::Prestaged));
                 continue;
             }
-            if let Some(host) = self.host_cache.borrow_mut().get(il, id) {
-                pending.push((slot, id, Source::Owned { host, new: false }));
-                continue;
+            if host_enabled {
+                let flat = (base + id) as u32;
+                if let Some(host) = self.host_cache.borrow_mut().lookup(flat) {
+                    for (j, m) in moe.geom.mats.iter().enumerate() {
+                        if host.mats[j].len() as u64 > m.per_expert {
+                            return Err(VkError::new(format!(
+                                "expert {id} matrix {j} has {} host bytes, the slot holds {}",
+                                host.mats[j].len(),
+                                m.per_expert
+                            )));
+                        }
+                    }
+                    pending.push((slot, id, Source::Owned { host }));
+                    continue;
+                }
             }
-            if !host_enabled && all_quant {
+            if all_quant {
                 let mats = [
                     raw_expert_slice(
                         self.set,
@@ -10166,8 +11813,9 @@ impl<'a> Qwen4Vk<'a> {
             let host = Arc::new(HostExpert {
                 bytes: (a.bytes.len() + b.bytes.len() + d.bytes.len()) as u64,
                 mats: [a.bytes, b.bytes, d.bytes],
+                raw: false,
             });
-            pending.push((slot, id, Source::Owned { host, new: true }));
+            pending.push((slot, id, Source::Owned { host }));
         }
         let mut end_offset = stage_offset;
         if !pending.is_empty() {
@@ -10204,6 +11852,8 @@ impl<'a> Qwen4Vk<'a> {
                 };
                 if let Err(e) = self.vk.record_staged_copies(rec, &parts) {
                     c.clear_mappings();
+                    drop(c);
+                    let _ = self.rebuild_expert_addrs();
                     return Err(e);
                 }
             } else {
@@ -10238,6 +11888,8 @@ impl<'a> Qwen4Vk<'a> {
                         Some(rec) => {
                             if let Err(e) = self.vk.reserve_upload_staging(stage_offset + total) {
                                 c.clear_mappings();
+                                drop(c);
+                                let _ = self.rebuild_expert_addrs();
                                 return Err(e);
                             }
                             self.vk
@@ -10254,18 +11906,22 @@ impl<'a> Qwen4Vk<'a> {
                             // A partially written victim slot can no longer be trusted: drop all mappings so the next
                             // request reloads what it uses.
                             c.clear_mappings();
+                            drop(c);
+                            let _ = self.rebuild_expert_addrs();
                             return Err(e);
                         }
                     }
                 }
             }
             let mut changed: Vec<(usize, [u64; 3])> = Vec::with_capacity(pending.len());
-            for (slot, id, source) in pending {
+            let mut cleared: Vec<usize> = Vec::new();
+            for (slot, id, _source) in pending {
                 if let Some((ol, oe)) = c.slot_contents[slot] {
                     let old = ol as usize * nexp + oe as usize;
                     if c.slot_of[old] == Some(slot) {
                         c.slot_of[old] = None;
                     }
+                    cleared.push(old);
                 } else {
                     c.resident += 1;
                 }
@@ -10273,12 +11929,6 @@ impl<'a> Qwen4Vk<'a> {
                 c.slot_of[base + id] = Some(slot);
                 if let Some(addrs) = c.slot_addresses(slot) {
                     changed.push((base + id, addrs));
-                }
-                if let Source::Owned { host, new } = source
-                    && new
-                    && count_stats
-                {
-                    self.host_cache.borrow_mut().insert(il, id, host);
                 }
             }
             c.bytes = c.resident_bytes();
@@ -10288,6 +11938,10 @@ impl<'a> Qwen4Vk<'a> {
             }
             drop(c);
             let mut addrs = self.expert_addrs.borrow_mut();
+            let dummy = self.dummy_addr_bytes();
+            for flat in cleared {
+                addrs.write(flat * 24, &dummy)?;
+            }
             let mut bytes = [0u8; 24];
             for (flat, a) in changed {
                 bytes[0..4].copy_from_slice(&(a[0] as u32).to_le_bytes());
@@ -10495,14 +12149,20 @@ impl<'a> Qwen4Vk<'a> {
     /// Writes a slot-info table for the indexed kernels: per entry `xy` = weight matrix device address, `z` = output
     /// row base, `w` = activation block base.
     fn write_slot_table(&self, tab: usize, entries: &[(u64, u32, u32)]) -> Result<(), VkError> {
-        let mut data = Vec::with_capacity(entries.len() * 16);
-        for &(addr, out, abase) in entries {
-            data.extend_from_slice(&(addr as u32).to_le_bytes());
-            data.extend_from_slice(&((addr >> 32) as u32).to_le_bytes());
-            data.extend_from_slice(&out.to_le_bytes());
-            data.extend_from_slice(&abase.to_le_bytes());
+        let len = entries.len() * 16;
+        if len == 0 {
+            return Ok(());
         }
-        self.slot_tabs.borrow_mut()[tab].write(0, &data)
+        let mut tabs = self.slot_tabs.borrow_mut();
+        let data = tabs[tab].part_mut(0, len)?;
+        for (i, &(addr, out, abase)) in entries.iter().enumerate() {
+            let p = i * 16;
+            data[p..p + 4].copy_from_slice(&(addr as u32).to_le_bytes());
+            data[p + 4..p + 8].copy_from_slice(&((addr >> 32) as u32).to_le_bytes());
+            data[p + 8..p + 12].copy_from_slice(&out.to_le_bytes());
+            data[p + 12..p + 16].copy_from_slice(&abase.to_le_bytes());
+        }
+        Ok(())
     }
 
     /// The selected routed experts' FFN of layer `il` through slot-indexed launches: gate and up over the selected
@@ -10806,14 +12466,16 @@ impl<'a> Qwen4Vk<'a> {
             .kquant_ids
             .as_ref()
             .ok_or_else(|| VkError::new("device-id k-quant pipeline is not built".into()))?;
-        self.quantize_act(
-            rec,
-            &self.sc.cur,
-            e,
-            WKind::Quant(gk),
-            &self.sc.act_q2,
-            &self.sc.act_d2,
-        )?;
+        if self.cpu.hp.n_embd < 1024 {
+            self.quantize_act(
+                rec,
+                &self.sc.cur,
+                e,
+                WKind::Quant(gk),
+                &self.sc.act_q2,
+                &self.sc.act_d2,
+            )?;
+        }
         let push_mat = |rows: usize, cols: usize, kind: u32, extra: u32| -> Vec<u8> {
             let mut p = Vec::new();
             for v in [rows as u32, cols as u32, kind, extra] {
@@ -10823,7 +12485,7 @@ impl<'a> Qwen4Vk<'a> {
         };
         let addrs = self.expert_addrs.borrow();
         let ids = self.sc.route_ids.buffer();
-        run(
+        run_nb(
             &self.vk,
             rec,
             pipe,
@@ -10838,7 +12500,7 @@ impl<'a> Qwen4Vk<'a> {
             &push_mat(ff, e, gk, (base * 3) as u32),
             [(ff as u32).div_ceil(8).max(1), used as u32, 1],
         )?;
-        run(
+        run_nb(
             &self.vk,
             rec,
             pipe,
@@ -10853,6 +12515,7 @@ impl<'a> Qwen4Vk<'a> {
             &push_mat(ff, e, gk, (base * 3 + 1) as u32),
             [(ff as u32).div_ceil(8).max(1), used as u32, 1],
         )?;
+        self.vk.barrier(rec);
         let nblocks = (used * (ff / 256)) as u32;
         let push = nblocks.to_le_bytes().to_vec();
         run(
@@ -11013,5 +12676,85 @@ impl<'a> Qwen4Vk<'a> {
             &push,
             [(e as u32).div_ceil(64), 1, 1],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strata_gguf::GgmlType;
+    use strata_testkit::device::qwen4::{Cfg4, Kinds4, set_of};
+
+    #[test]
+    fn cpu_layer_run_many_matches_run_bit_for_bit() {
+        let cfg = Cfg4 {
+            state: 128,
+            ..Cfg4::base(
+                101,
+                Kinds4 {
+                    mix: GgmlType::Q8_0,
+                    exp_gu: GgmlType::Q5K,
+                    exp_down: GgmlType::Q6K,
+                    sh_gu: GgmlType::Q8_0,
+                    sh_down: GgmlType::Q4K,
+                },
+                GgmlType::Bf16,
+            )
+        };
+        let set = set_of(&cfg);
+        let cpu = strata_engine::model4::Qwen4Exp::load(&set).unwrap();
+        let hp = &cpu.hp;
+        let spec = ExpertSpec {
+            gate: "blk.0.ffn_gate_exps.weight".into(),
+            up: "blk.0.ffn_up_exps.weight".into(),
+            down: "blk.0.ffn_down_exps.weight".into(),
+            e: hp.n_embd,
+            ff: hp.n_ff_exp,
+            nexp: hp.n_expert,
+        };
+        let layer = CpuLayer::load(&set, &spec).unwrap();
+        let x: Vec<f32> = (0..hp.n_embd)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.7)
+            .collect();
+        let items = [(0usize, 0.25f32), (3, -0.5), (5, 1.25)];
+        let mut want = vec![0f32; hp.n_embd];
+        for &(id, w) in &items {
+            let out = layer.run(id, &x, hp.n_embd, hp.n_ff_exp);
+            for (yy, oo) in want.iter_mut().zip(&out) {
+                *yy += w * *oo;
+            }
+        }
+        let got = layer.run_many(&items, &x, hp.n_embd, hp.n_ff_exp);
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "run_many differs at index {i}");
+        }
+    }
+
+    #[test]
+    fn chunk_rows_keep_2048_above_8gib_when_free_memory_leaves_room() {
+        let cfg = Cfg4 {
+            e: 1024,
+            ..Cfg4::base(
+                103,
+                Kinds4 {
+                    mix: GgmlType::Q8_0,
+                    exp_gu: GgmlType::Q5K,
+                    exp_down: GgmlType::Q6K,
+                    sh_gu: GgmlType::Q8_0,
+                    sh_down: GgmlType::Q4K,
+                },
+                GgmlType::Bf16,
+            )
+        };
+        let set = set_of(&cfg);
+        let cpu = strata_engine::model4::Qwen4Exp::load(&set).unwrap();
+        let hp = &cpu.hp;
+        const GIB: u64 = 1 << 30;
+        let nine = 9 * GIB;
+        assert_eq!(chunk_rows_for(hp, 16_384, 7 * GIB, None), 2048);
+        assert_eq!(chunk_rows_for(hp, 16_384, nine, Some(nine + 4 * GIB)), 2048);
+        assert_eq!(chunk_rows_for(hp, 16_384, nine, Some(nine + GIB)), 512);
+        assert_eq!(chunk_rows_for(hp, 32_768, nine, Some(30 * GIB)), 512);
+        assert_eq!(chunk_rows_for(hp, 32_768, 7 * GIB, None), 1024);
     }
 }

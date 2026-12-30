@@ -4,16 +4,22 @@
 // Decode-side gated delta-net recurrence at head dimension 128, one token: two 64-thread workgroups per value head
 // (each owns 64 of the 128 independent state rows), so all 64 rows of the card's compute units can run at once
 // instead of the 32 workgroups of the all-heads kernel. q and k are L2-normalised per workgroup (two warps, butterfly
-// sums) and shared across the state rows; the per-row recurrence keeps the original increasing-key order. Bindings and
-// 20-byte push constant are those of `gdn.comp`; grid [2 * n_v, 1, 1], decode only (T == 1).
+// sums) and shared across the state rows; the per-row recurrence keeps the original increasing-key order. The gates
+// (`beta = sigmoid(b)`, `g = softplus(alpha + dt_bias) * a`) are computed here from the raw projections, the same
+// arithmetic as `delta_gates` followed by the old `gdn_decode_fast`, so the decode path needs no separate gate launch.
+// Bindings state, conv, beta_raw, alpha_raw, dt_bias, a_gain, out, snap; 20-byte push { n_k, n_v, T, eps, snap };
+// grid [2 * n_v, 1, 1], decode only (T == 1), subgroup size 32 enforced.
 
 layout(local_size_x = 64) in;
 layout(push_constant) uniform Pc { uint n_k; uint n_v; uint T; float eps; uint snap; } pc;
 layout(set = 0, binding = 0, std430) buffer BufS { float st[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufC { float conv[]; };
-layout(set = 0, binding = 2, std430) readonly buffer BufG { float gb[]; };
-layout(set = 0, binding = 3, std430) writeonly buffer BufO { float outv[]; };
-layout(set = 0, binding = 4, std430) writeonly buffer BufP { float snapv[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufB { float beta_raw[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufA { float alpha_raw[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufD { float dt_bias[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufG { float a_gain[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer BufO { float outv[]; };
+layout(set = 0, binding = 7, std430) writeonly buffer BufP { float snapv[]; };
 shared float qn[128];
 shared float kn[128];
 shared float wsumq[2];
@@ -65,8 +71,10 @@ void main() {
     for (uint i = 0u; i < 128u; ++i) {
         s[i] = st[sb + i];
     }
-    const float decay = exp(gb[h]);
-    const float beta = gb[pc.n_v + h];
+    precise float x = alpha_raw[h] + dt_bias[h];
+    precise float sp = x > 20.0 ? x : log(1.0 + exp(x));
+    precise float decay = exp(sp * a_gain[h]);
+    precise float beta = 1.0 / (1.0 + exp(-beta_raw[h]));
     const float vj = conv[2u * kd + h * 128u + j];
     float skj = 0.0;
     for (uint i = 0u; i < 128u; ++i) {

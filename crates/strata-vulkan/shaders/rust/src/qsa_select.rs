@@ -122,48 +122,55 @@ fn order_key(v: f32) -> u32 {
 }
 
 /// Exclusive prefix scan of `val` over `n` threads (`n` a power of two, at most 1024), returning
-/// `(exclusive_prefix, total_sum)`. Every thread in the workgroup must call it with the same `n`. In-place
-/// Blelloch scan over `a[0..n]`; `val` is ignored for `t >= n`.
+/// `(exclusive_prefix, total_sum)`. Every thread in the workgroup must call it with the same `n`.
+/// The pipeline requires full subgroups of 32: each subgroup scans with shuffles, then the first subgroup scans the
+/// `n / 32` subgroup totals in a second shuffle scan. Only three barriers instead of the tree's twenty-odd.
 fn scan_exclusive(val: u32, t: u32, n: u32, a: &mut [u32; 1024]) -> (u32, u32) {
-    if t < n {
-        a[t as usize] = val;
-    }
     barrier();
-    // Up-sweep: tree reduction into the right ends of the subtrees.
-    let mut step = 1u32;
-    while step < n {
-        let nodes = n / (step << 1);
-        if t < nodes {
-            let left = (t * (step << 1) + step - 1) as usize;
-            let right = (t * (step << 1) + (step << 1) - 1) as usize;
-            a[right] = a[right] + a[left];
+    let lane = t & 31;
+    let warp = t >> 5;
+    let v = if t < n { val } else { 0 };
+    let mut incl = v;
+    let mut d = 1u32;
+    while d < 32 {
+        let other = spirv_std::arch::subgroup_shuffle_up(incl, d);
+        if lane >= d {
+            incl += other;
         }
-        barrier();
-        step <<= 1;
+        d <<= 1;
     }
-    let total = a[(n - 1) as usize];
-    // All threads read the total before thread 0 clears the root for the down-sweep.
-    barrier();
-    if t == 0 {
-        a[(n - 1) as usize] = 0;
+    let total = spirv_std::arch::subgroup_shuffle(incl, 31);
+    let warps = n >> 5;
+    if lane == 0 && warp < warps {
+        a[warp as usize] = total;
     }
     barrier();
-    // Down-sweep: turn the tree into the exclusive prefix sums.
-    let mut step = n >> 1;
-    while step >= 1 {
-        let nodes = n / (step << 1);
-        if t < nodes {
-            let left = (t * (step << 1) + step - 1) as usize;
-            let right = (t * (step << 1) + (step << 1) - 1) as usize;
-            let tmp = a[left];
-            a[left] = a[right];
-            a[right] = a[right] + tmp;
+    if warp == 0 {
+        let vv = if lane < warps { a[lane as usize] } else { 0 };
+        let mut wi = vv;
+        let mut dd = 1u32;
+        while dd < 32 {
+            let other = spirv_std::arch::subgroup_shuffle_up(wi, dd);
+            if lane >= dd {
+                wi += other;
+            }
+            dd <<= 1;
         }
-        barrier();
-        step >>= 1;
+        let wtot = spirv_std::arch::subgroup_shuffle(wi, 31);
+        if lane < warps {
+            a[lane as usize] = wi - vv;
+        }
+        if lane == 0 {
+            a[32] = wtot;
+        }
     }
-    let excl = if t < n { a[t as usize] } else { 0 };
-    (excl, total)
+    barrier();
+    let excl = if t < n {
+        a[warp as usize] + (incl - v)
+    } else {
+        0
+    };
+    (excl, a[32])
 }
 
 /// `qsa_select`: one workgroup of 1024 threads selects the cells of the best `whole` blocks, `rest` cells of the

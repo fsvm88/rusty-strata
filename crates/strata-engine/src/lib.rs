@@ -54,4 +54,5 @@ pub mod seq_lm;
 pub mod slotfile;
 pub mod spec_controller;
 pub mod speculate;
+pub mod spin_pool;
 pub mod threads;

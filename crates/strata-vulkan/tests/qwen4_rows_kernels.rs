@@ -21,7 +21,7 @@ fn select_rows_matches_single() {
             rust_shader("qsa_select::qsa_select").unwrap(),
             2,
             24,
-            None,
+            Some(32),
         )
         .unwrap();
     let pr = vk
@@ -30,7 +30,7 @@ fn select_rows_matches_single() {
             rust_shader("qsa_select::qsa_select_rows").unwrap(),
             2,
             32,
-            None,
+            Some(32),
         )
         .unwrap();
     let mut rng = Rng(0xabc);

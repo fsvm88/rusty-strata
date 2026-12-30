@@ -2,6 +2,8 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 layout(local_size_x = 64) in;
 const uint AHEAD = 8u;
 layout(push_constant) uniform Pc { uint rows; uint nb; } pc;
@@ -9,7 +11,6 @@ layout(set = 0, binding = 0, std430) readonly buffer BufW { int w[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufQ { int xq[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufD { float xd[]; };
 layout(set = 0, binding = 3, std430) writeonly buffer BufY { float y[]; };
-shared float red[64];
 void main() {
     const uint tin = gl_LocalInvocationID.x;
     const uint row_in_wg = tin >> 3u;
@@ -46,16 +47,10 @@ void main() {
             a = fma(d, float(s), a);
         }
     }
-    red[tin] = a;
-    barrier();
+    a += subgroupShuffleXor(a, 4u);
+    a += subgroupShuffleXor(a, 2u);
+    a += subgroupShuffleXor(a, 1u);
     if (in_row && l == 0u) {
-        const uint o = row_in_wg * 8u;
-        precise float s04 = red[o] + red[o + 4u];
-        precise float s26 = red[o + 2u] + red[o + 6u];
-        precise float s15 = red[o + 1u] + red[o + 5u];
-        precise float s37 = red[o + 3u] + red[o + 7u];
-        precise float even = s04 + s26;
-        precise float odd = s15 + s37;
-        y[t * pc.rows + r] = even + odd;
+        y[t * pc.rows + r] = a;
     }
 }

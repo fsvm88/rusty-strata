@@ -554,6 +554,59 @@ below was written before the port; the current state is in this block and in `vu
     base. Scoped tests/clippy/fmt green (`qwen4_adapt` 4, `qwen4_prefill` 2, `qwen4_slot` 2, `qwen4_kv` 5,
     `qwen4_overlap` 2, `qwen4_cpu_pool` 2, server `device_seq` lib 33); full `scripts/ci.sh` not run while item 1 stays
     open.
+- **Pipelined decode, host RAM cache policy and adaptive cold-start pass (2026-12-30):**
+  - **Pipelined decode (`run_token_pipelined`):** each layer is one submission (prefix + host-visible route flag
+    (`route_flag.comp`) + device-id routed experts + interleaved shared expert); the host polls the flag while the
+    GPU continues, queues the next layer before the GPU drains, and handles CPU misses through the layer event and the
+    spin-pool `run_many` job. `run_token` stays as the fallback. `kquant_matvec_ids_fast.comp` (paired Q5_K hi nibbles,
+    16-byte loads) is bit-identical to `kquant_matvec_ids` (`tests/kquant_ids_fast`); the split-K Q8 kernels keep the
+    exact warp-tree arithmetic order; `hc_combine_moe_norm_q8.comp` fuses combine + HC norm + Q8_0 (bit-identical,
+    `qwen4_moe_rust`), as do `route_quant`/`matvec_f32_router` and the `qsa_select`/`attention_merge_part` layout
+    changes. Real 5-token CPU parity unchanged: top-1 5/5, rel 2.213e-2, 8.357e-2, 4.450e-2, 4.653e-2, 4.921e-2;
+    the pipelined path with a 4 GiB cache + profile: top-1 5/5, rel 2.027e-2, 6.737e-2, 6.455e-2, 5.258e-2,
+    7.048e-2.
+  - **Prefill fixes:** gapped staging (`Vulkan::stage_upload_parts_at`) skips resident experts, the prefetch path
+    calls `moe_chunk` directly instead of scanning slots, `moe_chunk_routed_indexed` precomputes per-expert addresses
+    and sorts by `gslot`, `write_slot_table` writes through `HostBuffer::part_mut`, and `chunk_rows_for` keeps the
+    2,048-row chunk above an 8 GiB governor budget when free memory leaves room (the old 8,192 MiB cliff fell to 512
+    rows and slowed prefill to ~6 s). The governed load also reserves `QWEN4_PREFILL_RESERVE = 768 MiB` of extra
+    prefill headroom (`effective_reserve`, logged as `prefill_reserve_mib`). Prefill is now 3.5-3.9 s (~2,150-2,365
+    tok/s) on the 8,377-token real prompt.
+  - **Host RAM cache policy (`crates/strata-vulkan/src/qwen4_host_cache.rs`):** the HIP `HostExpertPolicy` ported with
+    the same env switches and defaults: `STRATA_HOST_EXPERT_CACHE` default-on, soft 65% of `MemTotal` (41,728 MiB on
+    this 62 GiB host), hard 85% only under the 80% hit-rate threshold after the warm-up lookups, 2,048 MiB
+    `MemAvailable` reserve, force/release/grant with the `MemAvailable - reserve` headroom, LRU replacement and
+    pressure shrink with a floor of 8 live experts. Storage is owned raw GGUF bytes per expert for k-quant layers
+    (prepared device bytes for other kinds), not HIP's pinned per-matrix chunks: the CPU-miss `HostCpuJob` holds an
+    `Arc` across the spin-pool threads and device staging copies from the same bytes; there are no chunk slots or
+    `SPARE_SLOTS` reservation. The server preloads non-resident experts in profile order at load
+    (`STRATA_HOST_EXPERT_PRELOAD_MIB`, default 16384; the paired runs logged 6,794 experts / 15,274 MiB in 5.6-5.7 s)
+    and logs the policy at load and hits/misses/resident/staged bytes at request end. Unit tests: 9 policy/LRU/shrink
+    tests in the module, `qwen4_adapt::host_cache_preloads_nonresident_experts_once_and_keeps_decode_working`.
+    Device staging checks cached entries only (so the device profile preload and prefill never fill host RAM with
+    resident duplicates and layer-major prefetch stays enabled); CPU-miss decode uses host-cache entries when present
+    and otherwise falls back to the mapped GGUF without blocking. On-demand admission in the miss path was tried and
+    removed: synchronous file copies on the main thread slowed steady decode from 94 to 65-75 tok/s (and duplicate
+    caching of device-resident experts filled host RAM to 23 GB), while a miss fallback leaves decode at 94-99 tok/s.
+    On the warm-page-cache desktop, paired `STRATA_HOST_EXPERT_CACHE=0` vs default measured 68.6/99.4/99.1 against
+    67.9/99.5/101.0 tok/s (within noise; the RAM tier's cold/loaded-memory benefit is not separately measured).
+  - **One-shot cold-start adaptation:** a request that was not adapted at its start (the first request after load,
+    where `adapt_tokens < expert_adapt_every`) runs one adaptive pass after `expert_adapt_every` decoded tokens (32)
+    using the route counts accumulated so far; later requests keep the request-start pass and skip the mid-request
+    one. It raises cold rep0 decode from ~63 to ~68 tok/s; swap count logged (`expert tier adapted during decode`,
+    1,230 swaps on the first pass), test `adapt_tests::the_one_shot_adapt_runs_once_at_its_scheduled_token`. Placement
+    (and which experts run on CPU vs device) moves the reply hash; finite/logit parity is unchanged.
+  - **Paired real-prompt benchmark** (`/tmp/opencode/q4/run.sh`, 8,377 prompt tokens, 200 generated, ctx 16,384,
+    int8 KV, same session 2026-12-30 20:13, both arms' governors + host caches on; Vulkan `cfgVgov2.toml` reserve
+    500 MiB + 768 MiB prefill headroom, HIP `cfgHip.toml` reserve 500 MiB): Vulkan ttft **3.84 / 3.89 / 3.54 s**
+    (prefill ~2,153-2,365 tok/s), decode **68.5 / 99.5 / 100.3 tok/s**; HIP ttft **4.13 / 4.25 / 4.04 s**
+    (~1,971-2,073 tok/s), decode **68.5 / 89.6 / 90.2 tok/s**. Vulkan is level on cold rep0 and ahead on steady
+    decode and prefill.
+  - **CI:** full `scripts/ci.sh` exit 0 (526 s): 2,940 default tests passed (2 slow, 207 skipped), 1,123 device
+    tests passed (8 skipped), spec coverage 760/780 requirements. New/changed tests include the 9 `qwen4_host_cache`
+    unit tests, `qwen4_adapt::host_cache_preloads_nonresident_experts_once_and_keeps_decode_working`,
+    `adapt_tests::the_one_shot_adapt_runs_once_at_its_scheduled_token`, `kquant_ids_fast`, and the corrected
+    staged-parts and fused hc-gate tests.
 - **Open before item 1 can close (honest list):** prefill is at HIP parity on the 8k prompt (1,805-1,814 tok/s against
   HIP's 1,740-1,768, after the 2026-12-29 prompt pass; 2,060 tokens 1,347 tok/s; the 64k run was not repeated after
   that pass), and after the 2026-12-30 pass it is **4.08-4.12 s direct / 4.15-4.37 s server ttft (~1,915-2,047
@@ -807,7 +860,7 @@ server `vram_governor.rs`, engine `expert_plan.rs`, ADR 0021/0056/0058/0060):
   slot order); every non-resident expert has a pinned **home** row; device **expert table** (8 B per expert) is
   read by routed kernels to find a slot or home; route-count accounting (`Account`, hits/misses, profile fold),
   swap pass, preload, in-place grow/shrink resize (ADR 0021 stage 5), replan on allocation failure.
-- `host_cache`: process-wide policy, on by default (`STRATA_HOST_EXPERT_CACHE`): soft 65% of `MemTotal`, hard 85%
+- `host_cache` (ported to Vulkan as `crates/strata-vulkan/src/qwen4_host_cache.rs`; see the final 2026-12-30 pass for the storage and integration differences): process-wide policy, on by default (`STRATA_HOST_EXPERT_CACHE`): soft 65% of `MemTotal`, hard 85%
   only below 80% host hit rate, 2048 MiB reserve of `MemAvailable`; per-matrix chunked pinned slots
   (`CHUNK_SLOTS=8`), LRU eviction, chunked staging from GGUF/device, reserve/shrink checks, poisoning on
   failed staging.

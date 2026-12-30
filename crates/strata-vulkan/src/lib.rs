@@ -30,6 +30,7 @@ mod qwen2;
 mod qwen3;
 mod qwen35;
 pub mod qwen4;
+mod qwen4_host_cache;
 mod weights;
 pub use bailing::BailingVk;
 pub use deepseek2::Deepseek2Vk;
@@ -383,10 +384,30 @@ impl HostBuffer {
         Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr.add(offset), len) })
     }
 
-    /// Reads `len` bytes from `offset` (after the GPU work that wrote them has completed).
+    /// Reads one little-endian `u32` at `offset` without allocating, for host polling of GPU-written flags.
     ///
     /// # Errors
     /// [`VkError`] when the read would leave the buffer.
+    pub fn read_u32(&self, offset: usize) -> Result<u32, VkError> {
+        if offset
+            .checked_add(4)
+            .is_none_or(|end| end > self.buf.size as usize)
+        {
+            return Err(VkError::new(format!(
+                "4 bytes at {offset} outside a host buffer of {}",
+                self.buf.size
+            )));
+        }
+        let mut b = [0u8; 4];
+        // SAFETY: the range was checked and the mapped memory is coherent.
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr.add(offset), b.as_mut_ptr(), 4) };
+        Ok(u32::from_le_bytes(b))
+    }
+
+    /// Reads `len` bytes from `offset` (after the GPU work that wrote them has completed).
+    ///
+    /// # Errors
+    /// [`VkError] when the read would leave the buffer.
     pub fn read(&self, offset: usize, len: usize) -> Result<Vec<u8>, VkError> {
         if offset
             .checked_add(len)
@@ -969,6 +990,14 @@ impl Vulkan {
         Ok(())
     }
 
+    /// The current capacity of the shared upload staging buffer (0 when none was reserved yet).
+    pub(crate) fn upload_staging_bytes(&self) -> u64 {
+        self.upload_stage
+            .borrow()
+            .as_ref()
+            .map_or(0, |b| b.buffer().size)
+    }
+
     /// Ensures the shared upload staging buffer holds at least `bytes` bytes. Must be called while no recorded
     /// upload using the staging buffer is pending (it may reallocate it).
     ///
@@ -1051,6 +1080,62 @@ impl Vulkan {
             },
         )?;
         Ok(at)
+    }
+
+    /// As [`Vulkan::stage_upload_parts`], but each part carries its absolute offset in the staging buffer, so parts
+    /// can leave gaps (the gaps are not written).
+    ///
+    /// # Errors
+    /// [`VkError`] when a range leaves the staging buffer, is misaligned, or the staging buffer is missing.
+    pub(crate) fn stage_upload_parts_at(&self, parts: &[(u64, &[u8], u64)]) -> Result<(), VkError> {
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let mut layout = Vec::with_capacity(parts.len());
+        for &(offset, data, dst_len) in parts {
+            if !offset.is_multiple_of(4)
+                || !dst_len.is_multiple_of(4)
+                || data.len() as u64 > dst_len
+            {
+                return Err(VkError::new(
+                    "staged upload parts must be word aligned and hold the data".into(),
+                ));
+            }
+            let end = offset
+                .checked_add(dst_len)
+                .ok_or_else(|| VkError::new("upload staging layout overflows".into()))?;
+            layout.push((offset, dst_len, end));
+        }
+        let mut st = self.upload_stage.borrow_mut();
+        let stage = st
+            .as_mut()
+            .ok_or_else(|| VkError::new("upload staging buffer missing".into()))?;
+        let stage_size = stage.buf.size;
+        for &(offset, _, end) in &layout {
+            if offset >= stage_size || end > stage_size {
+                return Err(VkError::new(
+                    "upload staging buffer is smaller than the requested offset".into(),
+                ));
+            }
+        }
+        let base = stage.ptr as usize;
+        use rayon::prelude::*;
+        layout.par_iter().zip(parts.par_iter()).try_for_each(
+            |(&(offset, dst_len, end), &(_, data, _))| -> Result<(), VkError> {
+                let start = offset as usize;
+                let end = end as usize;
+                // SAFETY: the caller's parts are disjoint and within the mapped staging buffer (the dictionary checks
+                // this; disjointness is the caller's contract), only this job writes the range, and all jobs finish
+                // before returning.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((base + start) as *mut u8, end - start)
+                };
+                let n = data.len();
+                dst[..n].copy_from_slice(data);
+                dst[n..dst_len as usize].fill(0);
+                Ok(())
+            },
+        )
     }
 
     /// Records copies from the already staged regions (`dst`, `dst_off`, `stage_off`, `len`) into `rec` and adds a
@@ -2171,6 +2256,35 @@ impl Vulkan {
         }
     }
 
+    /// Waits for a chain of submissions on one queue in submission order: waits for the last fence (the queue
+    /// completes submissions in order, so every earlier one has completed when it signals) and returns the earlier
+    /// fences to the pool without polling each.
+    ///
+    /// # Errors
+    /// [`VkError`] when the last fence reports a device failure (the earlier fences are destroyed after a settle).
+    pub fn wait_ordered(&self, mut pendings: Vec<Pending>) -> Result<(), VkError> {
+        let Some(last) = pendings.pop() else {
+            return Ok(());
+        };
+        match self.wait(last) {
+            Ok(()) => {
+                for p in pendings {
+                    self.fence_pool.borrow_mut().push(p.0);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if self.settle().is_ok() {
+                    for p in pendings {
+                        // SAFETY: the device is idle (or lost) and the fence is no longer used.
+                        unsafe { self.device.destroy_fence(p.0, None) };
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Waits until nothing submitted is running, after a wait that failed: the caller goes on to use, or to free, what the
     /// submission used. A lost device runs nothing more, so its error is not one here; after any other it is not known what
     /// still runs, and nothing the submission used may be written or freed.
@@ -2201,6 +2315,50 @@ impl Vulkan {
             event,
             dev: self.device.clone(),
         })
+    }
+
+    /// Signals `signal` from the host (it can wake a `vkCmdWaitEvents` recorded by [`Self::wait_host_event`]).
+    ///
+    /// # Errors
+    /// [`VkError`] when the driver rejects the signal.
+    pub fn set_event(&self, signal: &Signal) -> Result<(), VkError> {
+        // SAFETY: a live device and event.
+        unsafe { self.device.set_event(signal.event) }.map_err(|e| vk_err("set_event", e))
+    }
+
+    /// Resets a host-signaled event after the submission waiting on it has completed.
+    ///
+    /// # Errors
+    /// [`VkError`] when the driver rejects the reset.
+    pub fn reset_event(&self, signal: &Signal) -> Result<(), VkError> {
+        // SAFETY: a live device and event, and no pending submission uses it (caller waited).
+        unsafe { self.device.reset_event(signal.event) }.map_err(|e| vk_err("reset_event", e))
+    }
+
+    /// Records a wait on a host-signaled event: later commands in `rec` wait for the host to call [`Self::set_event`]
+    /// (host writes to the mapped memory become visible to the shader and transfer reads through the barrier).
+    pub fn wait_host_event(&self, rec: &mut Recorder, signal: &Signal) {
+        let events = [signal.event];
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::HOST_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            )];
+        // SAFETY: the command buffer is recording, the event is live, and the barrier arrays outlive the call.
+        unsafe {
+            self.device.cmd_wait_events(
+                rec.cb,
+                &events,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                &barrier,
+                &[],
+                &[],
+            );
+        }
     }
 
     /// Records the end of a command buffer for [`Vulkan::submit_signalled`]: everything before it is finished and visible to
@@ -2345,6 +2503,7 @@ mod tests {
         let c = vk.buffer(32).unwrap();
         vk.upload_many_separate(&[(&c, 0, &[7u8; 16])]).unwrap();
         let a = vk.buffer(32).unwrap();
+        vk.fill_zero(&a).unwrap();
         let b = vk.buffer(32).unwrap();
         let mut rec = vk.record().unwrap();
         vk.record_staged_copies(&mut rec, &[(&a, 4, 8, 8), (&b, 0, 16, 8)])
@@ -2358,6 +2517,27 @@ mod tests {
         );
         assert_eq!(vk.download(&b, 8).unwrap(), [4, 5, 6, 7, 8, 0, 0, 0]);
         assert_eq!(vk.download(&c, 16).unwrap(), [7u8; 16]);
+    }
+
+    #[test]
+    fn staged_parts_at_keep_the_gaps_untouched() {
+        let Ok(vk) = Vulkan::new() else { return };
+        vk.reserve_upload_staging(64).unwrap();
+        vk.stage_upload_parts(0, &[(&[9u8; 64], 64)]).unwrap();
+        vk.stage_upload_parts_at(&[(16, &[1u8, 2, 3], 8), (40, &[4u8, 5, 6, 7, 8], 8)])
+            .unwrap();
+        let out = vk.buffer(64).unwrap();
+        let mut rec = vk.record().unwrap();
+        vk.record_staged_copies(&mut rec, &[(&out, 0, 0, 64)])
+            .unwrap();
+        vk.finish(&rec).unwrap();
+        vk.submit(&rec).unwrap();
+        vk.free_recorder(rec);
+        let got = vk.download(&out, 64).unwrap();
+        let mut want = [9u8; 64];
+        want[16..24].copy_from_slice(&[1, 2, 3, 0, 0, 0, 0, 0]);
+        want[40..48].copy_from_slice(&[4, 5, 6, 7, 8, 0, 0, 0]);
+        assert_eq!(got, want);
     }
 
     #[test]

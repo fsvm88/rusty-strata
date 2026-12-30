@@ -1,0 +1,216 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// Fused single-token router + Q8_K activation quantisation for production Qwen4: 256 threads (one per expert) compute
+// the softmax with warp-shuffle max/sum, then warp 0 keeps all 256 probabilities in shared memory and picks the top-k
+// with k rounds of a warp-shuffle argmax over eight registers per lane (strict >, lower expert index on ties, NaN
+// logits ignored so a non-finite row selects expert 0 with weight 0), while the eight warps quantise the 256-value
+// Q8_K blocks of `x` (bit-identical to `quant_q8_k_fast` for finite blocks). Bindings logits, probs, ids, wts, x, qa,
+// da; push { n_expert, k, norm, nblocks }; grid [1,1,1], subgroup size 32 enforced.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n; uint k; uint norm; uint nblocks; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufLg { float lg[]; };
+layout(set = 0, binding = 1, std430) buffer BufProbs { float probs[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufIds { uint ids[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufWts { float wts[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer BufQa { uint qa[]; };
+layout(set = 0, binding = 6, std430) writeonly buffer BufDa { float da[]; };
+shared float wmax[8];
+shared float wsum[8];
+shared float sp[256];
+shared uint seli[8];
+shared float selw[8];
+shared float sh_max;
+shared float sh_inv;
+
+float exp_ggml(float x) {
+    const float n = x * 1.4426950 >= 0.0
+        ? floor(x * 1.4426950 + 0.5)
+        : ceil(x * 1.4426950 - 0.5);
+    float b = -n * 0.69314575 + x;
+    b = -n * 1.4286068e-6 + b;
+    if (abs(n) > 126.0) {
+        return exp(x);
+    }
+    const float k = uintBitsToFloat(uint(int(n) + 127) << 23u);
+    const float u = b * b;
+    const float t1 = 0.00824739 * b + 0.041899767;
+    const float t2 = 0.16668396 * b + 0.49999127;
+    const float j = (t1 * u + t2) * u + 0.9999994 * b;
+    return j * k + k;
+}
+
+float round_even(float x) {
+    const float f = floor(x);
+    const float d = x - f;
+    if (d > 0.5) {
+        return f + 1.0;
+    } else if (d < 0.5) {
+        return f;
+    } else if ((int(f) & 1) == 0) {
+        return f;
+    }
+    return f + 1.0;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint warp = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const float lv = t < pc.n ? lg[t] : -3.0e38;
+    float mx = lv;
+    [[unroll]] for (uint off = 16u; off > 0u; off >>= 1u) {
+        mx = max(mx, subgroupShuffleXor(mx, off));
+    }
+    if (lane == 0u) {
+        wmax[warp] = mx;
+    }
+    barrier();
+    if (t == 0u) {
+        float mm = wmax[0];
+        [[unroll]] for (uint w = 1u; w < 8u; ++w) {
+            mm = max(mm, wmax[w]);
+        }
+        sh_max = mm;
+    }
+    barrier();
+    float e = 0.0;
+    if (t < pc.n) {
+        e = exp_ggml(lv - sh_max);
+        probs[t] = e;
+    }
+    float sum = e;
+    [[unroll]] for (uint off = 16u; off > 0u; off >>= 1u) {
+        sum += subgroupShuffleXor(sum, off);
+    }
+    if (lane == 0u) {
+        wsum[warp] = sum;
+    }
+    barrier();
+    if (t == 0u) {
+        float s = wsum[0];
+        [[unroll]] for (uint w = 1u; w < 8u; ++w) {
+            s += wsum[w];
+        }
+        sh_inv = 1.0 / s;
+    }
+    barrier();
+    const float p = e * sh_inv;
+    if (t < pc.n) {
+        probs[t] = p;
+    }
+    sp[t] = t < pc.n ? p : -1.0;
+    barrier();
+
+    // Q8_K quantisation: one warp per 256-value block, eight consecutive values per lane.
+    for (uint b = warp; b < pc.nblocks; b += 8u) {
+        const uint base = b * 256u;
+        const uint idx0 = base + lane * 8u;
+        float v[8];
+        [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+            v[u] = x[idx0 + u];
+        }
+        float amax = abs(v[0]);
+        uint best = idx0;
+        [[unroll]] for (uint u = 1u; u < 8u; ++u) {
+            const float av = abs(v[u]);
+            if (av > amax) {
+                amax = av;
+                best = idx0 + u;
+            }
+        }
+        [[unroll]] for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float oa = subgroupShuffleXor(amax, off);
+            const uint oi = subgroupShuffleXor(best, off);
+            if (oa > amax || (oa == amax && oi < best)) {
+                amax = oa;
+                best = oi;
+            }
+        }
+        float isc = 0.0;
+        float xb = 0.0;
+        if (amax > 0.0) {
+            xb = x[best];
+            isc = -127.0 / xb;
+        }
+        if (lane == 0u) {
+            da[b] = amax > 0.0 ? xb / -127.0 : 0.0;
+        }
+        uint word0 = 0u;
+        uint word1 = 0u;
+        if (isc != 0.0) {
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                const int q = int(clamp(round_even(isc * v[u]), -127.0, 127.0));
+                word0 |= (uint(q) & 0xFFu) << (8u * u);
+            }
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                const int q = int(clamp(round_even(isc * v[u + 4u]), -127.0, 127.0));
+                word1 |= (uint(q) & 0xFFu) << (8u * u);
+            }
+        }
+        qa[b * 64u + lane * 2u] = word0;
+        qa[b * 64u + lane * 2u + 1u] = word1;
+    }
+
+    if (warp == 0u) {
+        // Each lane holds eight probabilities as sortable keys: high word = float bits + 1 (nonnegative probabilities
+        // keep float order in their bits), low word = ~index (lower index wins ties); zero is the invalid key (a NaN
+        // probability or an index past pc.n). The eight rounds are fully unrolled and branchless: the warp is one
+        // subgroup, and every extra loop branch or serial compare costs more than the selection itself.
+        uint khi[8];
+        uint klo[8];
+        const uint idx0 = lane * 8u;
+        [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+            const uint idx = idx0 + u;
+            const float p0 = sp[idx];
+            const bool valid = idx < pc.n ? (p0 == p0) : false;
+            const float pv = p0 + 0.0;
+            khi[u] = valid ? floatBitsToUint(pv) + 1u : 0u;
+            klo[u] = valid ? 0xFFFFFFFFu - idx : 0u;
+        }
+#define QW4_SM(V, OFF) V = max(V, subgroupShuffleXor(V, OFF))
+#define QW4_SM5(V) \
+            QW4_SM(V, 16u); QW4_SM(V, 8u); QW4_SM(V, 4u); \
+            QW4_SM(V, 2u); QW4_SM(V, 1u)
+#define QW4_ROUND(SLOT) { \
+            const uint lh = max(max(max(khi[0], khi[1]), max(khi[2], khi[3])), \
+                                max(max(khi[4], khi[5]), max(khi[6], khi[7]))); \
+            const uint ll = max(max(max(khi[0] == lh ? klo[0] : 0u, khi[1] == lh ? klo[1] : 0u), \
+                                    max(khi[2] == lh ? klo[2] : 0u, khi[3] == lh ? klo[3] : 0u)), \
+                                max(max(khi[4] == lh ? klo[4] : 0u, khi[5] == lh ? klo[5] : 0u), \
+                                    max(khi[6] == lh ? klo[6] : 0u, khi[7] == lh ? klo[7] : 0u))); \
+            uint h = lh; \
+            QW4_SM5(h); \
+            uint l = (lh == h) ? ll : 0u; \
+            QW4_SM5(l); \
+            khi[0] = (klo[0] == l) ? 0u : khi[0]; klo[0] = (klo[0] == l) ? 0u : klo[0]; \
+            khi[1] = (klo[1] == l) ? 0u : khi[1]; klo[1] = (klo[1] == l) ? 0u : klo[1]; \
+            khi[2] = (klo[2] == l) ? 0u : khi[2]; klo[2] = (klo[2] == l) ? 0u : klo[2]; \
+            khi[3] = (klo[3] == l) ? 0u : khi[3]; klo[3] = (klo[3] == l) ? 0u : klo[3]; \
+            khi[4] = (klo[4] == l) ? 0u : khi[4]; klo[4] = (klo[4] == l) ? 0u : klo[4]; \
+            khi[5] = (klo[5] == l) ? 0u : khi[5]; klo[5] = (klo[5] == l) ? 0u : klo[5]; \
+            khi[6] = (klo[6] == l) ? 0u : khi[6]; klo[6] = (klo[6] == l) ? 0u : klo[6]; \
+            khi[7] = (klo[7] == l) ? 0u : khi[7]; klo[7] = (klo[7] == l) ? 0u : klo[7]; \
+            if (lane == 0u) { \
+                if (h == 0u) { seli[SLOT] = 0u; selw[SLOT] = 0.0; } \
+                else { seli[SLOT] = 0xFFFFFFFFu - l; selw[SLOT] = uintBitsToFloat(h - 1u); } \
+            } \
+        }
+        QW4_ROUND(0); QW4_ROUND(1); QW4_ROUND(2); QW4_ROUND(3);
+        QW4_ROUND(4); QW4_ROUND(5); QW4_ROUND(6); QW4_ROUND(7);
+        if (lane == 0u) {
+            float sumw = 0.0;
+            for (uint s = 0u; s < pc.k; ++s) {
+                sumw += selw[s];
+            }
+            const float d = max(sumw, 6.1035156e-5);
+            for (uint s = 0u; s < pc.k; ++s) {
+                ids[s] = seli[s];
+                wts[s] = pc.norm != 0u ? selw[s] / d : selw[s];
+            }
+        }
+    }
+}

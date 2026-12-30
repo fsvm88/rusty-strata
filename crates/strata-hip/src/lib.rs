@@ -45,7 +45,6 @@ pub mod offload;
 mod qsa_plan;
 mod shapes;
 mod shared_impl;
-mod spin_pool;
 pub(crate) mod weights;
 mod whole_model;
 

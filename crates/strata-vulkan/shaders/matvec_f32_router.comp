@@ -1,0 +1,79 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+// The production Qwen4 router projection and the shared-expert gate scalar in one dispatch: router row r goes to
+// y[r] and, in workgroup 0, the shared gate row (w2, one row of the same width) goes to y2[0]. The per-thread
+// column order and halving reduction are those of `matvec_f32_t.glsl` with RPW = 1, so each result is bit-identical
+// to two `matvec_f32_t` calls. Bindings w, w2, x, y, y2; push { n, k, 0, 0 }; grid [n, 1, 1].
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint n; uint k; uint pad0; uint pad1; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufW2 { float w2[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufY { float y[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufY2 { float y2[]; };
+shared float red[256];
+shared float red2[256];
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint i = gl_LocalInvocationID.x;
+    float a = 0.0;
+    float b = 0.0;
+    for (uint c = i; c < pc.k; c += 256u) {
+        const float xv = x[c];
+        a += w[r * pc.k + c] * xv;
+        if (r == 0u) {
+            b += w2[c] * xv;
+        }
+    }
+    const bool gate = r == 0u;
+    red[i] = a;
+    if (gate) {
+        red2[i] = b;
+    }
+    barrier();
+    if (i < 128u) {
+        red[i] += red[i + 128u];
+        if (gate) {
+            red2[i] += red2[i + 128u];
+        }
+    }
+    barrier();
+    if (i < 64u) {
+        red[i] += red[i + 64u];
+        if (gate) {
+            red2[i] += red2[i + 64u];
+        }
+    }
+    barrier();
+    if (i < 32u) {
+        red[i] += red[i + 32u];
+        if (gate) {
+            red2[i] += red2[i + 32u];
+        }
+    }
+    barrier();
+    if (i < 32u) {
+        float va = red[i];
+        va += subgroupShuffleXor(va, 16u);
+        va += subgroupShuffleXor(va, 8u);
+        va += subgroupShuffleXor(va, 4u);
+        va += subgroupShuffleXor(va, 2u);
+        va += subgroupShuffleXor(va, 1u);
+        float vb = 0.0;
+        if (gate) {
+            vb = red2[i];
+            vb += subgroupShuffleXor(vb, 16u);
+            vb += subgroupShuffleXor(vb, 8u);
+            vb += subgroupShuffleXor(vb, 4u);
+            vb += subgroupShuffleXor(vb, 2u);
+            vb += subgroupShuffleXor(vb, 1u);
+        }
+        if (i == 0u) {
+            y[r] = va;
+            if (gate) {
+                y2[0] = vb;
+            }
+        }
+    }
+}

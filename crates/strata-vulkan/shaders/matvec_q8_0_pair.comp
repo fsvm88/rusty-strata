@@ -2,6 +2,8 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 // Two Q8_0 matrices in one coalesced dispatch: row `r` below `rows0` reads `w0` and writes `y0[r]`, the rest read `w1`
 // and write `y1[r - rows0]`, with the mapping and reduction order of `matvec_q8_0_coalesced` (bit-identical outputs,
 // one 8-lane subgroup per row). Bindings w0, w1, xq, xd, y0, y1; push { rows0, rows1, nb, 0 }; grid
@@ -15,8 +17,6 @@ layout(set = 0, binding = 2, std430) readonly buffer BufQ { int xq[]; };
 layout(set = 0, binding = 3, std430) readonly buffer BufD { float xd[]; };
 layout(set = 0, binding = 4, std430) writeonly buffer BufY0 { float y0[]; };
 layout(set = 0, binding = 5, std430) writeonly buffer BufY1 { float y1[]; };
-shared float red[64];
-
 void main() {
     const uint tin = gl_LocalInvocationID.x;
     const uint row_in_wg = tin >> 3u;
@@ -80,21 +80,14 @@ void main() {
             }
         }
     }
-    red[tin] = a;
-    barrier();
+    a += subgroupShuffleXor(a, 4u);
+    a += subgroupShuffleXor(a, 2u);
+    a += subgroupShuffleXor(a, 1u);
     if (in_row && l == 0u) {
-        const uint o = row_in_wg * 8u;
-        precise float s04 = red[o] + red[o + 4u];
-        precise float s26 = red[o + 2u] + red[o + 6u];
-        precise float s15 = red[o + 1u] + red[o + 5u];
-        precise float s37 = red[o + 3u] + red[o + 7u];
-        precise float even = s04 + s26;
-        precise float odd = s15 + s37;
-        const float sum = even + odd;
         if (use0) {
-            y0[g] = sum;
+            y0[g] = a;
         } else {
-            y1[r] = sum;
+            y1[r] = a;
         }
     }
 }

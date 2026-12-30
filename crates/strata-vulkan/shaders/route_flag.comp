@@ -1,0 +1,10 @@
+#version 450
+// One-thread flag write after the router and its host-visible copies in a pipelined decode layer: the host polls
+// `flag[0] == seq` to know the router ids, weights and expert input are in host-visible memory while the GPU goes on
+// with the layer's experts. Push { seq }; binding flag.
+layout(local_size_x = 1) in;
+layout(push_constant) uniform Pc { uint seq; } pc;
+layout(set = 0, binding = 0, std430) writeonly buffer BufF { uint flag[]; };
+void main() {
+    flag[0] = pc.seq;
+}

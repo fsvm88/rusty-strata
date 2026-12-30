@@ -34,6 +34,42 @@ use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFai
 use crate::slots::vocab_rows;
 use crate::spec_support::SnapshotCache;
 
+/// Extra free device memory a governed `qwen4exp` load keeps above the configured reserve while layer-major prompt
+/// prefill is active (production width, 8k < context <= 16k): the macro-chunk residual buffer (cap 384 MiB) and the
+/// expert staging buffer (up to ~640 MiB for the widest Q6_K slot class on the 40 x 256 pack) are allocated for the
+/// prompt and would otherwise be placed in system memory (GTT) on a card filled to the reserve, which slows prefill.
+/// With the default 500 MiB reserve this leaves 1,268 MiB free at rest, so the prompt peak stays in VRAM even when
+/// another program on the desktop grows a little during the load.
+const QWEN4_PREFILL_RESERVE: u64 = 768 << 20;
+
+/// Default host RAM cache preload at load: the HIP server's `DEFAULT_HOST_EXPERT_PRELOAD_MIB`, bounded by the host
+/// cache's soft/hard ceilings and `MemAvailable` reserve.
+const DEFAULT_HOST_EXPERT_PRELOAD_MIB: u64 = 16384;
+
+/// Stages the profile's hottest non-resident experts into the Vulkan host cache at load
+/// (`STRATA_HOST_EXPERT_PRELOAD_MIB`, 0 disables), so the first requests' device misses come from RAM.
+fn preload_host_cache(
+    e: &Qwen4Vk,
+) -> Result<strata_vulkan::qwen4::HostPreloadReport, strata_vulkan::VkError> {
+    let mib = strata_gguf::switch::number::<u64>("STRATA_HOST_EXPERT_PRELOAD_MIB")
+        .unwrap_or(DEFAULT_HOST_EXPERT_PRELOAD_MIB);
+    if mib == 0 || !e.host_expert_cache_enabled() {
+        return Ok(strata_vulkan::qwen4::HostPreloadReport::default());
+    }
+    let began = std::time::Instant::now();
+    let r = e.preload_host_experts(mib << 20)?;
+    if r.experts > 0 {
+        tracing::info!(
+            target: "strata::device",
+            experts = r.experts,
+            mib = r.bytes >> 20,
+            seconds = began.elapsed().as_secs_f64(),
+            "host expert cache preloaded from the profile"
+        );
+    }
+    Ok(r)
+}
+
 /// How the Vulkan engine is built.
 #[derive(Debug, Clone, Default)]
 pub struct VulkanOptions {
@@ -63,7 +99,7 @@ pub struct VulkanOptions {
     pub mtp_draft_vocab: Option<std::path::PathBuf>,
     /// `device.expert_adapt_every`: device tokens between adaptive expert passes.
     pub expert_adapt_every: Option<u64>,
-    /// Swaps per adaptive pass (0 uses the default 32).
+    /// Swaps per adaptive pass (0 uses the default 64).
     pub expert_adapt_max_swaps: usize,
     /// `device.expert_profile_save`: where the learned routing profile is written.
     pub expert_profile_save: Option<std::path::PathBuf>,
@@ -842,6 +878,26 @@ impl VulkanModel {
             Self::Qwen4(e) => Some(e.take_expert_stats()),
         }
     }
+    /// Logs the Qwen4 host cache counters at request end (the HIP engine's policy line up to the staging clause).
+    fn log_host_cache_stats(&self) {
+        let Self::Qwen4(e) = self else {
+            return;
+        };
+        if !e.host_expert_cache_enabled() {
+            return;
+        }
+        let (hits, misses, resident, soft) = e.host_expert_cache_stats();
+        let (copy_ns, copy_bytes, _) = e.take_host_copy();
+        tracing::info!(
+            target: "strata::engine",
+            "host expert cache: {hits} hits, {misses} misses, {} MiB resident, soft {} MiB; \
+             staged {} MiB from the file in {:.2} s",
+            resident >> 20,
+            soft >> 20,
+            copy_bytes >> 20,
+            copy_ns as f64 / 1e9
+        );
+    }
     fn n_expert(&self) -> usize {
         match self {
             Self::Bonsai(_)
@@ -897,6 +953,25 @@ impl VulkanModel {
             | Self::Granite(_)
             | Self::Bailing(_) => None,
             Self::Qwen4(e) => Some(e.take_route_counts()),
+        }
+    }
+    fn route_counts_snapshot(&self) -> Option<Vec<u64>> {
+        match self {
+            Self::Qwen4(e) => Some(e.route_counts_snapshot()),
+            Self::Bonsai(_)
+            | Self::Qwen35(_)
+            | Self::Qwen3(_)
+            | Self::Qwen2(_)
+            | Self::Mixtral(_)
+            | Self::GptOss(_)
+            | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
+            | Self::Gemma4(_)
+            | Self::Nemotron(_)
+            | Self::Lfm2(_)
+            | Self::Granite(_)
+            | Self::Bailing(_) => None,
         }
     }
     fn adapt_from_counts(&mut self, counts: &[u64], max_swaps: usize) -> Result<usize, VkError> {
@@ -979,7 +1054,10 @@ struct RouteTotals {
     lifetime: Vec<u64>,
 }
 
-const DEFAULT_ADAPT_SWAPS: usize = 32;
+/// Swaps per layer in one adaptive pass when the server did not set `device.expert_adapt_max_swaps`: 64 fits every
+/// expert whose request counts beat a resident's in one pass on the real Qwen4 pack (a 64-token cap stopped at 32
+/// swaps/layer on the first pass and decoded 8-10 tok/s slower on the next request; 128 changed nothing further).
+pub(crate) const DEFAULT_ADAPT_SWAPS: usize = 64;
 const ADAPT_DECAY_NUM: u64 = 7;
 const ADAPT_DECAY_DEN: u64 = 8;
 
@@ -1262,6 +1340,29 @@ impl VulkanBackedEngine {
         ceiling.min(total)
     }
 
+    /// Headroom for the layer-major prefill's temporary device buffers (`QWEN4_PREFILL_RESERVE`); zero when the model
+    /// is not a production-width `qwen4exp` in the context range where layer-major prefill runs.
+    fn prefill_headroom(&self) -> u64 {
+        let production = self
+            .set
+            .get_u64("qwen4exp.embedding_length")
+            .is_some_and(|e| e >= 1024);
+        if self.arch == Arch::Qwen4Exp && production && self.context > 8192 && self.context <= 16384
+        {
+            QWEN4_PREFILL_RESERVE
+        } else {
+            0
+        }
+    }
+
+    /// The reserve the governor and settles actually keep free: the configured reserve plus the Qwen4 prefill
+    /// headroom (which is ours to reuse between prompts, not a margin for other programs).
+    fn effective_reserve(&self) -> u64 {
+        self.governor_reserve
+            .load(Ordering::Relaxed)
+            .saturating_add(self.prefill_headroom())
+    }
+
     /// The expert ranking a resize or preload follows (transposed from `hip.rs::resize_counts`): the recent route counts
     /// once any traffic has been seen, else the profile's ranked scores (the hottest of `n` scores `n`, unranked 0).
     fn resize_ranking(&self) -> Vec<u64> {
@@ -1345,6 +1446,13 @@ impl VulkanBackedEngine {
         if added > 0 {
             self.preload_new_slots(e)
                 .map_err(|err| format!("VRAM: {err}"))?;
+        }
+        if freed > 0
+            && e.host_expert_cache_enabled()
+            && let Err(err) = preload_host_cache(e)
+        {
+            tracing::warn!(target: "strata::device", error = %err,
+                "host expert cache preload after a shrink failed");
         }
         Ok((freed, added))
     }
@@ -1448,7 +1556,7 @@ impl VulkanBackedEngine {
         // free memory before the load, subtracting the non-expert weights, the KV estimate and the allowance,
         // instead of opening with a fixed 4 GiB budget that could fail or underfill the profile preload.
         let budget = if self.options.vram_governor {
-            let reserve = self.governor_reserve.load(Ordering::Relaxed);
+            let reserve = self.effective_reserve();
             match strata_vulkan::device_free_bytes() {
                 Some(free) => {
                     let fixed = crate::vram_governor::device_non_expert_bytes(self.set)
@@ -1472,7 +1580,8 @@ impl VulkanBackedEngine {
                     tracing::info!(
                         target: "strata::device",
                         free_mib = free >> 20,
-                        reserve_mib = reserve >> 20,
+                        reserve_mib = self.governor_reserve.load(Ordering::Relaxed) >> 20,
+                        prefill_reserve_mib = self.prefill_headroom() >> 20,
                         fixed_mib = fixed >> 20,
                         experts_mib = expert >> 20,
                         budget_mib = budget >> 20,
@@ -1499,7 +1608,7 @@ impl VulkanBackedEngine {
             let current = eng.expert_cache_capacity_bytes();
             let total = eng.expert_total_bytes();
             let ceiling = self.expert_ceiling(total, current);
-            let reserve = self.governor_reserve.load(Ordering::Relaxed);
+            let reserve = self.effective_reserve();
             let target = if self.options.vram_governor {
                 match eng.device_free_bytes() {
                     Some(free) => match crate::vram_governor::settle(
@@ -1587,6 +1696,22 @@ impl VulkanBackedEngine {
         }
         if let Err(err) = self.preload_new_slots(&mut eng) {
             tracing::warn!(target: "strata::device", error = %err, "new expert slots not preloaded");
+        }
+        if eng.host_expert_cache_enabled() {
+            let (_, _, resident, soft) = eng.host_expert_cache_stats();
+            tracing::info!(
+                target: "strata::device",
+                "host expert cache on: soft {} MiB, {} MiB granted so far",
+                soft >> 20,
+                resident >> 20
+            );
+            if profile.is_some()
+                && let Err(err) = preload_host_cache(&eng)
+            {
+                tracing::warn!(target: "strata::device", error = %err,
+                    "host expert cache preload failed; serving without it");
+            }
+            let _ = eng.take_host_copy();
         }
         Ok(VulkanModel::Qwen4(Box::new(eng)))
     }
@@ -1940,7 +2065,7 @@ impl Engine for VulkanBackedEngine {
         let total = e.expert_total_bytes();
         let ceiling = self.expert_ceiling(total, current);
         let room_to_ceiling = ceiling.min(total).saturating_sub(current);
-        let reserve = self.governor_reserve.load(Ordering::Relaxed);
+        let reserve = self.effective_reserve();
         let now = self.governor_clock.elapsed().as_secs_f64();
         let action = self
             .governor
@@ -2003,6 +2128,7 @@ impl Engine for VulkanBackedEngine {
         }
         let reserve = reserve_mib.saturating_mul(1 << 20);
         self.governor_reserve.store(reserve, Ordering::Relaxed);
+        let effective_reserve = self.effective_reserve();
         let mut guard = lock(&self.live);
         let Some(l) = guard.as_mut() else {
             return Ok(serde_json::json!({
@@ -2022,25 +2148,34 @@ impl Engine for VulkanBackedEngine {
         let total = e.expert_total_bytes();
         let ceiling = self.expert_ceiling(total, current);
         let target = if self.governs_vram() {
-            match crate::vram_governor::settle(free, reserve, current, Some(ceiling), total, 0) {
+            match crate::vram_governor::settle(
+                free,
+                effective_reserve,
+                current,
+                Some(ceiling),
+                total,
+                0,
+            ) {
                 crate::vram_governor::Settle::Grow(room) => current.saturating_add(room),
                 crate::vram_governor::Settle::Shrink(short) => current.saturating_sub(short),
                 crate::vram_governor::Settle::Hold => current,
             }
         } else {
-            match crate::vram_governor::to_reserve(free, reserve) {
+            match crate::vram_governor::to_reserve(free, effective_reserve) {
                 crate::vram_governor::Settle::Grow(room) => current.saturating_add(room),
                 crate::vram_governor::Settle::Shrink(short) => current.saturating_sub(short),
                 crate::vram_governor::Settle::Hold => current,
             }
         };
         let target = target.min(ceiling).min(total);
-        let (freed, added) = self.apply_resize(e, target, reserve, self.governs_vram())?;
+        let (freed, added) =
+            self.apply_resize(e, target, effective_reserve, self.governs_vram())?;
         let after = e.device_free_bytes().unwrap_or(0);
         Ok(serde_json::json!({
             "status": if freed == 0 && added == 0 { "held" } else { "ok" },
             "in_place": true,
             "reserve_mib": reserve_mib,
+            "prefill_reserve_mib": self.prefill_headroom() >> 20,
             "freed_mib": freed >> 20,
             "added_mib": added >> 20,
             "expert_cache_mib": e.expert_cache_capacity_bytes() >> 20,
@@ -2173,7 +2308,27 @@ impl Engine for VulkanBackedEngine {
         } else {
             None
         };
+        let adapt_at_start = self.tier_counts()
+            && self
+                .options
+                .expert_adapt_every
+                .is_some_and(|every| self.adapt_tokens.load(Ordering::Relaxed) >= every);
         self.adapt_expert_tier_if_due(live);
+        let one_shot_adapt = if self.tier_counts()
+            && !adapt_at_start
+            && let Some(every) = self.options.expert_adapt_every
+        {
+            Some((
+                every.max(1),
+                if self.options.expert_adapt_max_swaps == 0 {
+                    DEFAULT_ADAPT_SWAPS
+                } else {
+                    self.options.expert_adapt_max_swaps
+                },
+            ))
+        } else {
+            None
+        };
         self.save_profile_if_due();
         let ctx = RequestCtx {
             stop: &self.stop,
@@ -2191,6 +2346,8 @@ impl Engine for VulkanBackedEngine {
             last: lock(&self.session).clone().unwrap_or_default(),
             context: self.context,
             model,
+            one_shot_adapt,
+            decoded: 0,
         };
         let mut device_steps = 0;
         let out = run_request(&ctx, &mut seq, req, cancel, on_token, &mut device_steps);
@@ -2233,12 +2390,26 @@ fn is_context_full(msg: &str) -> bool {
         || (msg.contains("context") && msg.contains("exceeded"))
 }
 
+/// Returns the swaps for a one-shot mid-request adaptive pass when `decoded` reaches its scheduled token, clearing
+/// the schedule so it runs once per request.
+fn take_due_one_shot(one_shot: &mut Option<(u64, usize)>, decoded: u64) -> Option<usize> {
+    if one_shot.is_some_and(|(at, _)| at == decoded) {
+        one_shot.take().map(|(_, max_swaps)| max_swaps)
+    } else {
+        None
+    }
+}
+
 /// One live Vulkan sequence for the shared request path.
 struct VkSeq<'a> {
     live: &'a mut Live,
     last: Vec<f32>,
     context: usize,
     model: Option<Arc<Qwen4Exp<'static>>>,
+    /// One-shot mid-request adaptive pass for a request whose tier was not adapted at its start: `(token count,
+    /// max swaps)`. Later requests adapt at their start and skip this.
+    one_shot_adapt: Option<(u64, usize)>,
+    decoded: u64,
 }
 
 impl DeviceSeq for VkSeq<'_> {
@@ -2314,6 +2485,23 @@ impl DeviceSeq for VkSeq<'_> {
         match self.live.eng.step(token) {
             Ok(l) => {
                 self.live.history.push(token);
+                self.decoded = self.decoded.saturating_add(1);
+                if let Some(max_swaps) = take_due_one_shot(&mut self.one_shot_adapt, self.decoded)
+                    && let Some(counts) = self.live.eng.route_counts_snapshot()
+                    && counts.iter().any(|&c| c > 0)
+                {
+                    match self.live.eng.adapt_from_counts(&counts, max_swaps) {
+                        Ok(swaps) if swaps > 0 => tracing::info!(
+                            target: "strata::engine",
+                            swaps,
+                            tokens = self.live.history.len(),
+                            "expert tier adapted during decode"
+                        ),
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!(target: "strata::engine", error = %e,
+                            "mid-request expert tier pass failed"),
+                    }
+                }
                 Ok(l)
             }
             Err(e) => {
@@ -2519,6 +2707,7 @@ impl DeviceSeq for VkSeq<'_> {
     }
 
     fn take_expert_stats(&mut self) -> Option<strata_engine::expert_plan::ExpertStats> {
+        self.live.eng.log_host_cache_stats();
         self.live.eng.take_expert_stats()
     }
 
@@ -2534,6 +2723,20 @@ impl DeviceSeq for VkSeq<'_> {
 impl Drop for VulkanBackedEngine {
     fn drop(&mut self) {
         let _ = self.unload();
+    }
+}
+
+#[cfg(test)]
+mod adapt_tests {
+    use super::take_due_one_shot;
+
+    #[test]
+    fn the_one_shot_adapt_runs_once_at_its_scheduled_token() {
+        let mut one = Some((3, 64));
+        assert_eq!(take_due_one_shot(&mut one, 2), None);
+        assert_eq!(take_due_one_shot(&mut one, 3), Some(64));
+        assert_eq!(take_due_one_shot(&mut one, 4), None, "cleared after firing");
+        assert_eq!(take_due_one_shot(&mut None, 3), None);
     }
 }
 

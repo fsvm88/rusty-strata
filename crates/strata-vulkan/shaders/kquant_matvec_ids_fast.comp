@@ -1,0 +1,130 @@
+// Device-id indexed k-quant matvec (decode experts): the selected expert ids come straight from the on-device router
+// (`route`) and the weight matrix address from the per-(layer,expert) address table. Q5_K computes a pair of items
+// (the two nibble halves of one 32-value slice) per lane with 16-byte loads of the quant words, halving the weight
+// loads; the other kinds keep the item loop. Grid [ceil(rows / 8), n_slots, 1]; bindings: ids, expert matrix
+// addresses (uvec2 per (flat expert * 3 + mat)), qa, da, y, kvt; push { rows, cols, kind | flags, base_and_mat } where
+// bit 0x100 of kind selects per-slot activations (block base = slot * (cols / 256)).
+
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 256) in;
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer W { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer W4 { uvec4 w4[]; };
+layout(push_constant) uniform Pc { uint rows; uint cols; uint kind; uint base; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufIds { uint ids[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufAddr { uvec2 addr[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufQa { uint qa[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufDa { float da[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufY { float y[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufKv { uint kvt[]; };
+
+#include "kquant_items.glsl"
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint lane = t & 31u;
+    const uint row_local = t >> 5u;
+    const uint row = gl_WorkGroupID.x * 8u + row_local;
+    const uint g = gl_WorkGroupID.y;
+    const uint kind = pc.kind & 0xFFu;
+    const bool per_slot = (pc.kind & 0x100u) != 0u;
+    const uint id = ids[g];
+    W wbuf = W(addr[pc.base + id * 3u]);
+    const uint abase = per_slot ? g * (pc.cols >> 8u) : 0u;
+    float acc = 0.0;
+    const bool in_row = row < pc.rows;
+    if (kind == 0u) {
+        const uint blocks = pc.cols >> 8u;
+        const uint base = row * blocks * 144u;
+        const uint items = blocks * 8u;
+        if (in_row) {
+            for (uint it = lane; it < items; it += 32u) {
+                const uint b = it >> 3u;
+                acc += q4_k_item(wbuf, base + b * 144u, abase + b, it - b * 8u);
+            }
+        }
+    } else if (kind == 1u) {
+        const uint blocks = pc.cols >> 8u;
+        const uint base = row * blocks * 176u;
+        const uint items = blocks * 8u;
+        if (in_row) {
+            W4 wbuf4 = W4(addr[pc.base + id * 3u]);
+            for (uint it = lane; it < items; it += 32u) {
+                const uint b = it >> 3u;
+                const uint sub = it & 7u;
+                const uint j = sub >> 1u;
+                const uint hi = sub & 1u;
+                const uint blk = base + b * 176u;
+                const uint wb = blk >> 2u;
+                const uvec4 qh0 = wbuf4.w4[(blk + 16u) >> 4u];
+                const uvec4 qh1 = wbuf4.w4[(blk + 32u) >> 4u];
+                const uvec4 qs0 = wbuf4.w4[(blk + 48u + j * 32u) >> 4u];
+                const uvec4 qs1 = wbuf4.w4[(blk + 64u + j * 32u) >> 4u];
+                const uint dh = uint(wbuf.w[wb]);
+                const float d = f16_low(dh);
+                const float dmin = unpackHalf2x16(dh).y;
+                const uvec2 dm = k4_scale_min(wbuf, blk, sub);
+                const uint ab = abase + b;
+                const uint qhw[8] = uint[](qh0.x, qh0.y, qh0.z, qh0.w, qh1.x, qh1.y, qh1.z, qh1.w);
+                const uint qsw[8] = uint[](qs0.x, qs0.y, qs0.z, qs0.w, qs1.x, qs1.y, qs1.z, qs1.w);
+                int tot = 0;
+                int sa = 0;
+                [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                    const uint qw = qsw[q];
+                    const uint qhwv = qhw[q];
+                    const uint nib = hi == 1u
+                        ? ((qw >> 4u) & 0x0F0F0F0Fu)
+                        : (qw & 0x0F0F0F0Fu);
+                    const uint au = nib | (((qhwv >> (2u * j + hi)) & 0x01010101u) << 4u);
+                    const uint aw = qa[ab * 64u + j * 16u + hi * 8u + q];
+                    tot += dotPacked4x8EXT(int(au), int(aw));
+                    sa += dotPacked4x8EXT(int(0x01010101u), int(aw));
+                }
+                acc += da[ab] * (d * float(int(dm.x) * tot) - dmin * float(int(dm.y) * sa));
+            }
+        }
+    } else if (kind == 2u) {
+        const uint blocks = pc.cols >> 8u;
+        const uint base = row * blocks * 210u;
+        const uint items = blocks * 16u;
+        if (in_row) {
+            for (uint it = lane; it < items; it += 32u) {
+                const uint b = it >> 4u;
+                acc += q6_k_item(wbuf, base + b * 210u, abase + b, it - b * 16u);
+            }
+        }
+    } else if (kind == 3u) {
+        const uint blocks = pc.cols >> 8u;
+        const uint base = row * blocks * 136u;
+        const uint items = blocks * 8u;
+        if (in_row) {
+            for (uint it = lane; it < items; it += 32u) {
+                const uint b = it >> 3u;
+                acc += iq4_xs_item(wbuf, base + b * 136u, abase + b, it - b * 8u);
+            }
+        }
+    } else if (kind == 4u) {
+        const uint blocks = pc.cols >> 5u;
+        const uint base = row * blocks * 18u;
+        if (in_row) {
+            for (uint it = lane; it < blocks; it += 32u) {
+                acc += iq4_nl_item(wbuf, base + it * 18u, abase + it);
+            }
+        }
+    }
+    acc += subgroupShuffleXor(acc, 16u);
+    acc += subgroupShuffleXor(acc, 8u);
+    acc += subgroupShuffleXor(acc, 4u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
+    if (lane == 0u && in_row) {
+        y[g * pc.rows + row] = acc;
+    }
+}

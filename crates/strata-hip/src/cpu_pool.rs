@@ -172,19 +172,21 @@ unsafe impl Sync for Out {}
 
 /// The spinning pool the CPU experts run on: `STRATA_CPU_SPIN_THREADS` helpers (default 5; the audit measured two threads
 /// at the 50 GB/s DRAM ceiling), created on first use.
-fn spin() -> &'static crate::spin_pool::SpinPool {
-    static POOL: std::sync::OnceLock<crate::spin_pool::SpinPool> = std::sync::OnceLock::new();
+fn spin() -> &'static strata_engine::spin_pool::SpinPool {
+    static POOL: std::sync::OnceLock<strata_engine::spin_pool::SpinPool> =
+        std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let n = strata_gguf::switch::number::<usize>("STRATA_CPU_SPIN_THREADS")
             .unwrap_or(5)
             .min(31);
-        crate::spin_pool::SpinPool::new(n)
+        strata_engine::spin_pool::SpinPool::new(n)
     })
 }
 
-fn coordinator() -> &'static crate::spin_pool::Coordinator {
-    static C: std::sync::OnceLock<crate::spin_pool::Coordinator> = std::sync::OnceLock::new();
-    C.get_or_init(crate::spin_pool::Coordinator::new)
+fn coordinator() -> &'static strata_engine::spin_pool::Coordinator {
+    static C: std::sync::OnceLock<strata_engine::spin_pool::Coordinator> =
+        std::sync::OnceLock::new();
+    C.get_or_init(strata_engine::spin_pool::Coordinator::new)
 }
 
 /// Whether the CPU experts run on the spinning pool: on unless `STRATA_CPU_SPIN=0` (measured +3.5-4.4% decode against the
@@ -194,7 +196,7 @@ pub(crate) fn spin_from_env() -> bool {
 }
 
 /// [`experts`] on the spinning pool: the same row kernels over the same row chunks and the same summation order (so the
-/// result is bit-equal to it), with the work split by [`crate::spin_pool::SpinPool::par_for`] and no per-chunk allocation.
+/// result is bit-equal to it), with the work split by [`strata_engine::spin_pool::SpinPool::par_for`] and no per-chunk allocation.
 ///
 /// # Errors
 /// As [`experts`].

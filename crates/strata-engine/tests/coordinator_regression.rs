@@ -1,8 +1,8 @@
 //! Regression and characterisation tests for the process-global CPU coordinator (ADR 0060 D2) and the
-//! `SpinPool` caller/panic contracts. Host-only: no HIP device or model is touched.
+//! `SpinPool` caller/panic contracts. Host-only: no device or model is touched.
 //!
 //! The coordinator lives in a private module, so the test target includes its source directly (the same way
-//! the external sweep repro did). This keeps the test independent of the crate's HIP build features.
+//! the external sweep repro did). This keeps the test independent of the crates' device features.
 
 #[path = "../src/spin_pool.rs"]
 mod spin_pool;

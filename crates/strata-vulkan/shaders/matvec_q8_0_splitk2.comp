@@ -4,10 +4,11 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
-// Two Q8_0 matrices in one small-row split-K dispatch: workgroup `r` below `rows0` computes row `r` of `w0` into
-// `y0`, the rest compute row `r - rows0` of `w1` into `y1`, each with the exact mapping and reduction tree of
-// `matvec_q8_0_splitk` (same 8 KiB shared reduction buffer and register use, bit-identical outputs). Bindings w0, w1,
-// xq, xd, y0, y1; push { rows0, rows1, nb, 0 }; grid [rows0 + rows1, 1, 1].
+// Two Q8_0 matrices in one small-row split-K dispatch: workgroup `r` below `rows0` computes row `r` of `w0` into `y0`,
+// the rest row `r - rows0` of `w1` into `y1`. Each thread computes its block(s)' eight dot lanes into shared memory;
+// one barrier later warp 0 joins the 256 values in the exact reduction tree of `matvec_q8_0_splitk` (bit-identical
+// outputs, one barrier instead of three). Bindings w0, w1, xq, xd, y0, y1; push { rows0, rows1, nb, 0 };
+// grid [rows0 + rows1, 1, 1].
 layout(local_size_x = 256) in;
 layout(push_constant) uniform Pc { uint rows0; uint rows1; uint nb; uint pad; } pc;
 layout(set = 0, binding = 0, std430) readonly buffer BufW0 { int w0[]; };
@@ -17,7 +18,7 @@ layout(set = 0, binding = 3, std430) readonly buffer BufD { float xd[]; };
 layout(set = 0, binding = 4, std430) writeonly buffer BufY0 { float y0[]; };
 layout(set = 0, binding = 5, std430) writeonly buffer BufY1 { float y1[]; };
 shared float red[8u * 256u];
-
+shared float vout[8];
 void main() {
     const uint t = gl_LocalInvocationID.x;
     const uint g = gl_WorkGroupID.x;
@@ -50,44 +51,37 @@ void main() {
         red[l * 256u + t] = a[l];
     }
     barrier();
-    if (t < 128u) {
-        [[unroll]] for (uint l = 0u; l < 8u; ++l) {
-            red[l * 256u + t] = red[l * 256u + t] + red[l * 256u + t + 128u];
+    // Warp `l` joins the 256 values of dot lane `l` in the same tree as before; lane 0 stores the row's lane sum.
+    const uint warp = t >> 5u;
+    const uint lane = t & 31u;
+    const uint base = warp * 256u;
+    precise float r0 = (red[base + lane] + red[base + lane + 128u])
+        + (red[base + lane + 64u] + red[base + lane + 192u]);
+    precise float r1 = (red[base + lane + 32u] + red[base + lane + 160u])
+        + (red[base + lane + 96u] + red[base + lane + 224u]);
+    precise float vv = r0 + r1;
+    [[unroll]] for (uint h = 16u; h > 0u; h >>= 1u) {
+        const precise float other = subgroupShuffleXor(vv, h);
+        if (lane < h) {
+            vv = vv + other;
         }
     }
-    barrier();
-    if (t < 64u) {
-        [[unroll]] for (uint l = 0u; l < 8u; ++l) {
-            red[l * 256u + t] = red[l * 256u + t] + red[l * 256u + t + 64u];
-        }
+    if (lane == 0u) {
+        vout[warp] = vv;
     }
     barrier();
-    if (t < 32u) {
-        precise float v[8];
-        [[unroll]] for (uint l = 0u; l < 8u; ++l) {
-            v[l] = red[l * 256u + t] + red[l * 256u + t + 32u];
-        }
-        [[unroll]] for (uint h = 16u; h > 0u; h >>= 1u) {
-            [[unroll]] for (uint l = 0u; l < 8u; ++l) {
-                const float other = subgroupShuffleXor(v[l], h);
-                if (t < h) {
-                    v[l] = v[l] + other;
-                }
-            }
-        }
-        if (t == 0u) {
-            precise float s04 = v[0] + v[4];
-            precise float s26 = v[2] + v[6];
-            precise float s15 = v[1] + v[5];
-            precise float s37 = v[3] + v[7];
-            precise float even = s04 + s26;
-            precise float odd = s15 + s37;
-            const float sum = even + odd;
-            if (use0) {
-                y0[r] = sum;
-            } else {
-                y1[r] = sum;
-            }
+    if (t == 0u) {
+        precise float s04 = vout[0] + vout[4];
+        precise float s26 = vout[2] + vout[6];
+        precise float s15 = vout[1] + vout[5];
+        precise float s37 = vout[3] + vout[7];
+        precise float even = s04 + s26;
+        precise float odd = s15 + s37;
+        const float sum = even + odd;
+        if (use0) {
+            y0[r] = sum;
+        } else {
+            y1[r] = sum;
         }
     }
 }

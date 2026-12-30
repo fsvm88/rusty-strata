@@ -11,6 +11,8 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 layout(local_size_x = 256) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer W { uint w[]; };
 layout(push_constant) uniform Pc { uint rows; uint cols; uint kind; uint extra; } pc;
@@ -19,8 +21,6 @@ layout(set = 0, binding = 1, std430) readonly buffer BufQa { uint qa[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufDa { float da[]; };
 layout(set = 0, binding = 3, std430) writeonly buffer BufY { float y[]; };
 layout(set = 0, binding = 4, std430) readonly buffer BufKv { uint kvt[]; };
-
-shared float red[256];
 
 #include "kquant_items.glsl"
 
@@ -84,15 +84,12 @@ void main() {
             }
         }
     }
-    red[t] = acc;
-    barrier();
-    for (uint h = 16u; h > 0u; h >>= 1u) {
-        if (lane < h) {
-            red[t] = red[t] + red[t + h];
-        }
-        barrier();
-    }
+    acc += subgroupShuffleXor(acc, 16u);
+    acc += subgroupShuffleXor(acc, 8u);
+    acc += subgroupShuffleXor(acc, 4u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
     if (lane == 0u && in_row) {
-        y[inf.z * pc.rows + row] = red[t];
+        y[inf.z * pc.rows + row] = acc;
     }
 }

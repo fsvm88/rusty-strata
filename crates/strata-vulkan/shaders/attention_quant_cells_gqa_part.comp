@@ -32,8 +32,8 @@ layout(set = 0, binding = 6, std430) readonly buffer BufKs { float ks[]; };
 layout(set = 0, binding = 7, std430) readonly buffer BufVs { float vs[]; };
 const uint TILE = 8u;
 const uint HD4 = 64u;
-shared vec4 ksh[TILE][HD4];
-shared vec4 vsh[TILE][HD4];
+shared vec4 ksh[TILE][2][32];
+shared vec4 vsh[TILE][2][32];
 
 float exp_ggml(float x) {
     const float n = x * 1.4426950 >= 0.0
@@ -113,26 +113,31 @@ void main() {
                 const uint row = j * nkv + kvh;
                 const uint kbase = row * k_words;
                 const uint vbase = row * v_words;
+                // Half `d4 >> 5`, lane `d4 & 31` so both the shared store and the per-lane reads are
+                // conflict-minimal: compute lane l reads chunks 2l and 2l + 1 (q4[h*64 + 2l], [+1]).
+                const uint half_ = d4 >> 5u;
+                const uint ln = d4 & 31u;
+                const uint chunk = ln * 2u + half_;
                 if (pc.k_kind == 0u) {
-                    ksh[c][d4] = unpack_i8x4(kc[kbase + d4]) * ks[row];
+                    ksh[c][half_][ln] = unpack_i8x4(kc[kbase + chunk]) * ks[row];
                 } else if (pc.k_kind == 1u) {
-                    ksh[c][d4] = unpack_q4x4(kc[kbase + (d4 >> 1u)], (d4 & 1u) * 16u) * ks[row];
+                    ksh[c][half_][ln] = unpack_q4x4(kc[kbase + (chunk >> 1u)], (chunk & 1u) * 16u) * ks[row];
                 } else {
-                    ksh[c][d4] = unpack_half4(kc[kbase + d4 * 2u], kc[kbase + d4 * 2u + 1u]);
+                    ksh[c][half_][ln] = unpack_half4(kc[kbase + chunk * 2u], kc[kbase + chunk * 2u + 1u]);
                 }
                 if (pc.v_kind == 0u) {
-                    vsh[c][d4] = unpack_i8x4(vc[vbase + d4]) * vs[row];
+                    vsh[c][half_][ln] = unpack_i8x4(vc[vbase + chunk]) * vs[row];
                 } else if (pc.v_kind == 1u) {
-                    vsh[c][d4] = unpack_q4x4(vc[vbase + (d4 >> 1u)], (d4 & 1u) * 16u) * vs[row];
+                    vsh[c][half_][ln] = unpack_q4x4(vc[vbase + (chunk >> 1u)], (chunk & 1u) * 16u) * vs[row];
                 } else {
-                    vsh[c][d4] = unpack_half4(vc[vbase + d4 * 2u], vc[vbase + d4 * 2u + 1u]);
+                    vsh[c][half_][ln] = unpack_half4(vc[vbase + chunk * 2u], vc[vbase + chunk * 2u + 1u]);
                 }
             }
         }
         barrier();
         for (uint c = 0u; c < remain; ++c) {
-            const vec4 k0 = ksh[c][lane * 2u];
-            const vec4 k1 = ksh[c][lane * 2u + 1u];
+            const vec4 k0 = ksh[c][0u][lane];
+            const vec4 k1 = ksh[c][1u][lane];
             float dotv = dot(q0, k0) + dot(q1, k1);
             dotv += subgroupShuffleXor(dotv, 16u);
             dotv += subgroupShuffleXor(dotv, 8u);
@@ -140,8 +145,8 @@ void main() {
             dotv += subgroupShuffleXor(dotv, 2u);
             dotv += subgroupShuffleXor(dotv, 1u);
             const float s = dotv * pc.scale;
-            const vec4 v0 = vsh[c][lane * 2u];
-            const vec4 v1 = vsh[c][lane * 2u + 1u];
+            const vec4 v0 = vsh[c][0u][lane];
+            const vec4 v1 = vsh[c][1u][lane];
             if (s > m) {
                 const float alpha = exp_ggml(m - s);
                 l = l * alpha + 1.0;
