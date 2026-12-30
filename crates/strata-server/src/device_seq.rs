@@ -146,6 +146,14 @@ pub trait DeviceSeq {
     }
     /// The most tokens one [`Self::prefill`] call takes, so a cancel is seen between calls.
     fn prefill_piece(&self) -> usize;
+    /// Called once after the prompt is prefilled and before decoding starts. Backends with a layer-major expert scan
+    /// use it to restore the ranked expert placement the prompt evicted; the default does nothing.
+    ///
+    /// # Errors
+    /// A device fault.
+    fn finish_prefill(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
     /// The logits after every token of `tokens`, row after row (a verify window, S19-R115). The default feeds the tokens
     /// one by one.
     ///
@@ -646,6 +654,7 @@ fn run_checked<S: DeviceSeq>(
         req.progress.fetch_add(1, Ordering::Relaxed);
         req.prefill.advance(at);
     }
+    seq.finish_prefill().map_err(|e| seq.engine_error(e))?;
     seq.set_last(logits.clone());
     // The state at the prompt's end is a saved session too (S19-R105): an identical repeat or a shorter follow-up reuses
     // it. `logits` is empty only when nothing was fed (a restored session covering the whole prompt is already saved).

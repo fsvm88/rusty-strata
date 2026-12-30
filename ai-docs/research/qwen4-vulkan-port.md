@@ -513,6 +513,47 @@ below was written before the port; the current state is in this block and in `vu
     matrices are 720,896 B padded to the 860,160 B Q6_K stride, so two size classes would fit ~2,730 experts in the
     same 6,144 MiB instead of 2,496), and the ~11.3 ms GPU base (prefix/head/launch overhead) is ~1 ms above the
     reference's busy time. Full `scripts/ci.sh` has not run since the prefill pass; scoped tests/fmt/clippy are green.
+- **Decode placement, slot packing and post-prefill restore pass (2026-12-30):**
+  - **Per-class slot packing.** The expert pool now keeps one `SlotLayout` per distinct per-layer matrix layout (Q4_K_M and
+    Q5_K_XL have two: layers 0-31 with Q5_K gate/up plus Q6_K down, and layers 32-39 all Q6_K) instead of padding every
+    layer's slot to the largest matrix stride. `plan_class_slots` gives each class a floor of `min_slots` experts, shares
+    the rest in proportion to layer demand, and fills leftover bytes with the smallest slot class: at the 6,144 MiB
+    budget the server reports **2,731 slots** instead of 2,496 (+9.4%). `ExpertCache` resolves every slot's segment and
+    per-matrix offset, and eviction/free-slot search only considers the layer's class (`slot_fits`). A multi-class
+    `resize_expert_cache_bytes` rebuilds the segments and starts empty (the server's `preload_new_slots` then refills from
+    the ranking; the resize server test still passes); the single-class resize path is unchanged. Test:
+    `mixed_layer_layouts_pack_per_class_and_preload_all_slots` (`qwen4_adapt`, using new `Cfg4::layer_kinds` in
+    `strata-testkit`): mixed Q5_K/Q6_K layers pack more slots than a uniform max-stride pool, preload fills every slot,
+    and decode/prefill match the full-cache engine.
+  - **Class-aware placement and pinning.** Profile preload, `preload_hottest` and `adapt_from_counts`' empty-slot fill
+    now respect each class's free slots, so the profile ranking no longer overfills class A and leaves class B slots
+    empty (before the fix the server logged 43 slots loaded after open, churning class A while class B had free slots).
+    `pin_rank` is now a per-class rank and `pin_limit` a per-class vector: profile preload fills each class's slots with
+    its own top ranked experts, the layer-major prefill pins `class_slots - n_expert` experts in **each** class (leaving
+    one whole layer of evictable slots per class for the prefetch scan), and `adapt_from_counts` re-ranks within each
+    class resident-first by counts.
+  - **Post-prefill restore.** The layer-major prefill scan necessarily leaves the last scanned layer's experts in the
+    unpinned slots. New `Qwen4Vk::restore_profile_placement()` reloads the missing top `class_slots` experts of each
+    class (protected with `pin_limit = class_slots`, evicting only unranked slots), and the server calls it once from a
+    new default-no-op `DeviceSeq::finish_prefill()` hook after prompt prefill and before decode (Vulkan `Q4` only; debug
+    log reports the expert count and milliseconds). It adds ~0.1-0.2 s to ttft; prefill stays at ~1,900-2,000 tok/s,
+    still above the recorded HIP harness figure (~1,700-2,000 tok/s).
+  - **Measurements.** Clean server real-prompt harness (8,377 tokens, 200 generated, ctx 16,384, cache 6,144 MiB, int8
+    KV, learned profile blended with a reset copy of `q5xl-learned.bin.counts`, 1,157,760 routed): ttft
+    **4.25 / 4.26 / 4.50 s (~1,861-1,972 tok/s)**, decode **57.1 / 58.1 / 54.8 tok/s** (mean 56.7; reply hashes
+    `5493d633b129`, `5493d633b129`, `c7739522e05c`). With the same reset counts the pre-fix class-pack run measured
+    53.6 / 56.1 / 46.2 tok/s (mean 52.0). Temporary per-token instrumentation (removed) measured **45.7 misses/token**
+    and **4.86 ms/token CPU-miss time at 106.5 us/miss**; the GPU resident-expert phase (~2.1 ms) is hidden under it.
+  - **Tried and reverted:** online expert promotion during decode (promoting experts missed on 2 consecutive tokens into
+    LRU slots, batched into one submission) cut misses only to ~49.8/token while promoting ~20 experts/token at
+    ~157 us/expert (12,170 experts over the 3-rep run, 1.9 s for 600 tokens), giving 47.0 / 46.6 / 51.5 tok/s; server
+    `threads = 32` gave ~48 tok/s and `threads = 8` ~55 tok/s against `threads = 16` ~57 tok/s.
+  - **Open after this pass:** decode remains below HIP (~74-79 tok/s): ~4.9 ms exposed CPU-miss time over the ~2.1 ms
+    GPU resident phase and the ~13 ms GPU base (prefix/combine ~8.8 ms, head ~1.1 ms, submission/recording ~1.5 ms,
+    route/init ~0.3 ms). Next levers are cheaper/batched host miss math and a closer look at the pair-wait/dispatch
+    base. Scoped tests/clippy/fmt green (`qwen4_adapt` 4, `qwen4_prefill` 2, `qwen4_slot` 2, `qwen4_kv` 5,
+    `qwen4_overlap` 2, `qwen4_cpu_pool` 2, server `device_seq` lib 33); full `scripts/ci.sh` not run while item 1 stays
+    open.
 - **Open before item 1 can close (honest list):** prefill is at HIP parity on the 8k prompt (1,805-1,814 tok/s against
   HIP's 1,740-1,768, after the 2026-12-29 prompt pass; 2,060 tokens 1,347 tok/s; the 64k run was not repeated after
   that pass), and after the 2026-12-30 pass it is **4.08-4.12 s direct / 4.15-4.37 s server ttft (~1,915-2,047
@@ -533,10 +574,11 @@ below was written before the port; the current state is in this block and in `vu
   int8/q4/k8v4/f16) and batched non-f32 dense/sparse rows are built (single-row kernels remain for non-production
   shapes and dense non-f32 decode). The 2026-12-30 pass measured the real-prompt harness gap: decode 54-55 tok/s vs
   HIP ~74-79 and prefill ~880 vs ~1,700-2,000 tok/s at ctx 16,384; the 2026-12-30 prefill pass closed the prefill
-  part (above), and the remaining decode gap is the CPU miss compute (~60 misses/token x ~100 us at the host's
-  ~23 GB/s read rate, ~6 ms exposed over the ~2 ms GPU resident phase) and the ~11-12 ms GPU base (prefix, head,
-  launches); the 2026-12-30 placement/CPU-miss pass moved decode from 47.8-47.9 to ~46-55 tok/s (mean 50) and is
-  documented above. The
+  part (above), and the remaining decode gap is the CPU miss compute (~46 misses/token x ~106 us = ~4.9 ms exposed
+  over the ~2.1 ms GPU resident phase) and the ~13 ms GPU base (prefix/combine, head, submission/recording); the
+  2026-12-30 placement/CPU-miss pass moved decode to ~46-55 tok/s, and the slot-packing/class-pin/restore pass
+  documented above measured 57.1/58.1/54.8 tok/s (mean 56.7) with 2,731 slots (was 2,496) and is still below HIP
+  ~74-79. The
   production-width prompt projections are f16-approximate (Q8_0 cooperative GEMM, BF16/indexer and F32 router GEMMs,
   K-quant cooperative expert tiles), so chunk-vs-step is exact on the synthetic fixtures but not bit-identical on those
   production-width matrices; the real long-prompt check stays top-1 equal within its drift floor. Full `scripts/ci.sh` passed after chunk 512, chunk

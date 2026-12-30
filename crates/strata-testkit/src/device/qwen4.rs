@@ -91,6 +91,9 @@ pub struct Cfg4 {
     pub vocab: usize,
     /// Quantised kinds by role.
     pub kinds: Kinds4,
+    /// Per-layer kinds overriding `kinds` (entry `il` for layer `il`; missing entries use `kinds`), so tests can mix
+    /// expert slot layouts across layers.
+    pub layer_kinds: Option<Vec<Kinds4>>,
     /// Type of the hyper-connection and `ssm_alpha`/`ssm_beta` 16-bit tensors (BF16 or F16).
     pub half: GgmlType,
     /// QSA compress ratio of the attention layers (S19-R110; 0 = the file has no indexer).
@@ -158,6 +161,7 @@ impl Cfg4 {
             index_top_k: 64,
             index_tensors: true,
             kinds,
+            layer_kinds: None,
             half,
             sections: None,
             ple_layer: None,
@@ -800,7 +804,12 @@ pub fn write(c: &Cfg4) -> Vec<u8> {
             (0.0, 0.6),
             q,
         );
-        let kd = c.kinds;
+        let kd = c
+            .layer_kinds
+            .as_ref()
+            .and_then(|kinds| kinds.get(il))
+            .copied()
+            .unwrap_or(c.kinds);
         add(
             &mut ts,
             &mut r,

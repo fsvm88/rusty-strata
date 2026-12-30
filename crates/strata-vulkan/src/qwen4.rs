@@ -344,27 +344,46 @@ struct Segment {
     buf: Buffer,
     base: usize,
     slots: usize,
+    /// Byte layout of one expert slot in this segment.
+    layout: SlotLayout,
+    /// Index into `ExpertCache::classes`.
+    class: usize,
 }
 
-/// The routed experts on the device: a pool of fixed-size slots in segment buffers (`max_stride` per matrix, three
-/// matrices per slot), with an LRU eviction and a host read on a miss. A miss uploads all selected experts of a layer
-/// in one submission.
+/// Byte layout of one expert's three matrices in a slot: each matrix starts at a storage-binding-aligned offset.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SlotLayout {
+    offsets: [u64; 3],
+    bytes: u64,
+}
+
+/// The routed experts on the device: a pool of slots in segment buffers (one size class per distinct per-layer matrix
+/// layout, three matrices per slot), with an LRU eviction and a host read on a miss. A miss uploads all selected
+/// experts of a layer in one submission.
 struct ExpertCache {
     /// `(layer * n_expert + expert) -> slot`, or `None` when the expert is not resident.
     slot_of: Vec<Option<usize>>,
     /// Which expert occupies each slot.
     slot_contents: Vec<Option<(u16, u16)>>,
+    /// Slot index -> size class, for matching layers to compatible slots.
+    slot_class: Vec<usize>,
     /// Last use tick of each slot.
     used: Vec<u64>,
     /// Device segments, whose bases are consecutive linear slot indices.
     segments: Vec<Segment>,
     per_segment: usize,
     capacity: usize,
+    /// Slots of each size class (sum of its segments).
+    class_slots: Vec<usize>,
     total_experts: usize,
     n_expert: usize,
     min_slots: usize,
+    /// Largest slot size (reporting and error messages); `classes` holds each layout.
     slot_bytes: u64,
-    max_stride: u64,
+    classes: Vec<SlotLayout>,
+    layer_class: Vec<usize>,
+    layer_layouts: Vec<SlotLayout>,
+    segment_bytes: Option<u64>,
     budget: u64,
     resident: usize,
     bytes: u64,
@@ -374,10 +393,153 @@ struct ExpertCache {
     read_bytes: u64,
 }
 
+/// Plans the per-class slot counts under `budget`: every class first gets `min_slots` (as far as the budget allows),
+/// then the remaining budget is shared in proportion to the layers' demand (`count * slot bytes`) so every layer class
+/// keeps the same share of its experts resident, with any capped class's surplus going to the others and leftover
+/// bytes filling a smaller-slot class for maximum capacity.
+fn plan_class_slots(
+    budget: u64,
+    n_expert: usize,
+    min_slots: usize,
+    classes: &[SlotLayout],
+    layer_class: &[usize],
+) -> Vec<usize> {
+    let n_class = classes.len();
+    let mut caps = vec![0usize; n_class];
+    if n_class == 0 || budget == 0 {
+        return caps;
+    }
+    let counts: Vec<usize> = (0..n_class)
+        .map(|c| layer_class.iter().filter(|&&lc| lc == c).count().max(1))
+        .collect();
+    let totals: Vec<usize> = counts
+        .iter()
+        .map(|&count| count.saturating_mul(n_expert))
+        .collect();
+    let mut spent = 0u128;
+    let budget = u128::from(budget);
+    let floor_bytes: u128 = (0..n_class)
+        .map(|c| u128::from(min_slots.min(totals[c]) as u64) * u128::from(classes[c].bytes))
+        .sum();
+    if floor_bytes <= budget {
+        for c in 0..n_class {
+            caps[c] = min_slots.min(totals[c]);
+            spent += caps[c] as u128 * u128::from(classes[c].bytes);
+        }
+    }
+    let mut open: Vec<usize> = (0..n_class)
+        .filter(|&c| caps[c] < totals[c] && classes[c].bytes > 0)
+        .collect();
+    let mut rem = budget.saturating_sub(spent);
+    loop {
+        if rem == 0 || open.is_empty() {
+            break;
+        }
+        let open_demand: u128 = open
+            .iter()
+            .map(|&c| counts[c] as u128 * u128::from(classes[c].bytes))
+            .sum();
+        if open_demand == 0 {
+            break;
+        }
+        let mut spent_here = 0u128;
+        let mut still_open = Vec::new();
+        for &c in &open {
+            let share_slots = rem * counts[c] as u128 / open_demand;
+            let room = totals[c].saturating_sub(caps[c]);
+            let give = (share_slots as usize).min(room);
+            if give > 0 {
+                let cost = give as u128 * u128::from(classes[c].bytes);
+                if cost <= rem {
+                    caps[c] += give;
+                    spent_here += cost;
+                }
+            }
+            if caps[c] < totals[c] {
+                still_open.push(c);
+            }
+        }
+        if spent_here == 0 {
+            break;
+        }
+        rem -= spent_here;
+        open = still_open;
+    }
+    // Integer shares leave less than one slot per class behind: fill the cheapest slot classes first.
+    loop {
+        let mut best: Option<(usize, u64)> = None;
+        for c in 0..n_class {
+            let bytes = classes[c].bytes;
+            if caps[c] < totals[c]
+                && bytes > 0
+                && u128::from(bytes) <= rem
+                && best.is_none_or(|(_, b)| bytes < b)
+            {
+                best = Some((c, bytes));
+            }
+        }
+        let Some((c, bytes)) = best else {
+            break;
+        };
+        caps[c] += 1;
+        rem -= u128::from(bytes);
+    }
+    caps
+}
+
+fn build_expert_segments(
+    vk: &Vulkan,
+    budget: u64,
+    n_expert: usize,
+    min_slots: usize,
+    classes: &[SlotLayout],
+    layer_class: &[usize],
+    segment_bytes: Option<u64>,
+) -> Result<(Vec<Segment>, usize, usize, Vec<usize>), VkError> {
+    let caps = plan_class_slots(budget, n_expert, min_slots, classes, layer_class);
+    let mut segments = Vec::new();
+    let mut base = 0usize;
+    let mut per_segment = 1usize;
+    for (class, layout) in classes.iter().enumerate() {
+        let count = layer_class.iter().filter(|&&c| c == class).count().max(1);
+        let total_c = count.saturating_mul(n_expert);
+        let capacity_c = caps[class];
+        let seg_c = if let Some(bytes) = segment_bytes {
+            (bytes / layout.bytes.max(1))
+                .max(1)
+                .min(total_c.max(1) as u64) as usize
+        } else {
+            let seg_budget = (512u64 << 20) / layout.bytes.max(1);
+            let seg_cap = 64u64.min((total_c / 4).max(1) as u64).max(1);
+            seg_budget.clamp(1, seg_cap) as usize
+        };
+        if class == 0 {
+            per_segment = seg_c;
+        }
+        let mut made = 0usize;
+        while made < capacity_c {
+            let n = (capacity_c - made).min(seg_c);
+            let size = (n as u64)
+                .checked_mul(layout.bytes)
+                .ok_or_else(|| VkError::new("expert segment size overflows".into()))?;
+            segments.push(Segment {
+                buf: vk.buffer(size)?,
+                base,
+                slots: n,
+                layout: *layout,
+                class,
+            });
+            base += n;
+            made += n;
+        }
+    }
+    Ok((segments, base, per_segment, caps))
+}
+
 impl ExpertCache {
     #[allow(
         clippy::too_many_arguments,
-        reason = "the cache geometry is validated by the caller once (slot stride, slot bytes, segment bytes)"
+        reason = "the cache geometry is validated by the caller once (per-layer layouts and segment bytes)"
     )]
     fn new(
         vk: &Vulkan,
@@ -385,49 +547,49 @@ impl ExpertCache {
         total_experts: usize,
         n_expert: usize,
         min_slots: usize,
-        max_stride: u64,
-        slot_bytes: u64,
+        layer_layouts: &[SlotLayout],
         segment_bytes: Option<u64>,
     ) -> Result<Self, VkError> {
-        let want = (budget / slot_bytes.max(1)) as usize;
-        let capacity = want.min(total_experts);
-        // `device.expert_segment_mib` (S08-R016): a segment holds floor(bytes / slot) experts, at least one; unset
-        // keeps the engine's default (up to 64 experts and 512 MiB per segment).
-        let per_segment = if let Some(bytes) = segment_bytes {
-            (bytes / slot_bytes.max(1))
-                .max(1)
-                .min(total_experts.max(1) as u64) as usize
-        } else {
-            let seg_budget = (512u64 << 20) / slot_bytes.max(1);
-            let seg_cap = 64u64.min((total_experts / 4).max(1) as u64).max(1);
-            seg_budget.clamp(1, seg_cap) as usize
-        };
-        let mut segments = Vec::new();
-        let mut base = 0;
-        while base < capacity {
-            let n = (capacity - base).min(per_segment);
-            let size = (n as u64)
-                .checked_mul(slot_bytes)
-                .ok_or_else(|| VkError::new("expert segment size overflows".into()))?;
-            segments.push(Segment {
-                buf: vk.buffer(size)?,
-                base,
-                slots: n,
+        let mut classes: Vec<SlotLayout> = Vec::new();
+        let mut layer_class = Vec::with_capacity(layer_layouts.len());
+        for layout in layer_layouts {
+            let class = classes.iter().position(|c| c == layout).unwrap_or_else(|| {
+                classes.push(*layout);
+                classes.len() - 1
             });
-            base += n;
+            layer_class.push(class);
         }
+        let (segments, capacity, per_segment, class_slots) = build_expert_segments(
+            vk,
+            budget,
+            n_expert,
+            min_slots,
+            &classes,
+            &layer_class,
+            segment_bytes,
+        )?;
+        let mut slot_class = Vec::with_capacity(capacity);
+        for seg in &segments {
+            slot_class.extend(std::iter::repeat_n(seg.class, seg.slots));
+        }
+        let slot_bytes = classes.iter().map(|c| c.bytes).max().unwrap_or(0);
         Ok(Self {
             slot_of: vec![None; total_experts],
             slot_contents: vec![None; total_experts],
+            slot_class,
             used: vec![0; total_experts],
             segments,
             per_segment,
             capacity,
+            class_slots,
             total_experts,
             n_expert,
             min_slots: min_slots.max(1),
             slot_bytes,
-            max_stride,
+            classes,
+            layer_class,
+            layer_layouts: layer_layouts.to_vec(),
+            segment_bytes,
             budget,
             resident: 0,
             bytes: 0,
@@ -438,13 +600,47 @@ impl ExpertCache {
         })
     }
 
+    fn segment_of(&self, slot: usize) -> Option<&Segment> {
+        self.segments
+            .iter()
+            .find(|s| slot >= s.base && slot < s.base + s.slots)
+    }
+
+    /// Whether `slot` belongs to the size class of layer `il`.
+    fn slot_fits(&self, il: usize, slot: usize) -> bool {
+        self.layer_class.get(il).copied() == self.slot_class.get(slot).copied()
+    }
+
+    /// The slot byte size of layer `il`'s size class.
+    fn layer_slot_bytes(&self, il: usize) -> u64 {
+        self.layer_class
+            .get(il)
+            .and_then(|&c| self.classes.get(c))
+            .map_or(self.slot_bytes, |l| l.bytes)
+    }
+
+    fn slot_size(&self, slot: usize) -> u64 {
+        self.segment_of(slot).map_or(0, |s| s.layout.bytes)
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        (0..self.capacity)
+            .filter(|&s| self.slot_contents[s].is_some())
+            .map(|s| self.slot_size(s))
+            .sum()
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.layer_layouts
+            .iter()
+            .map(|l| l.bytes.saturating_mul(self.n_expert as u64))
+            .sum()
+    }
+
     /// The device buffer and byte offset of matrix `mat` of linear `slot`.
     fn dest(&self, slot: usize, mat: usize) -> Option<(&Buffer, u64)> {
-        let seg = self
-            .segments
-            .iter()
-            .find(|s| slot >= s.base && slot < s.base + s.slots)?;
-        let off = (slot - seg.base) as u64 * self.slot_bytes + mat as u64 * self.max_stride;
+        let seg = self.segment_of(slot)?;
+        let off = (slot - seg.base) as u64 * seg.layout.bytes + seg.layout.offsets[mat];
         Some((&seg.buf, off))
     }
 
@@ -463,15 +659,12 @@ impl ExpertCache {
 
     /// The device byte address of matrix `mat` of linear `slot`, for the slot-indexed kernels (`bufferDeviceAddress`).
     fn slot_address(&self, slot: usize, mat: usize) -> Option<u64> {
-        let seg = self
-            .segments
-            .iter()
-            .find(|s| slot >= s.base && slot < s.base + s.slots)?;
+        let seg = self.segment_of(slot)?;
         let addr = seg.buf.device_address();
         if addr == 0 {
             return None;
         }
-        let off = (slot - seg.base) as u64 * self.slot_bytes + mat as u64 * self.max_stride;
+        let off = (slot - seg.base) as u64 * seg.layout.bytes + seg.layout.offsets[mat];
         Some(addr + off)
     }
 
@@ -485,8 +678,43 @@ impl ExpertCache {
     }
 
     /// Resizes the slot pool to `budget` bytes by adding or dropping whole segments; resident experts in dropped
-    /// segments lose their slots. Returns `(bytes freed, bytes added)`.
+    /// segments lose their slots (a multi-class pool is rebuilt and starts empty). Returns `(bytes freed, bytes added)`.
     fn resize(&mut self, vk: &Vulkan, budget: u64) -> Result<(u64, u64), VkError> {
+        if self.classes.len() > 1 {
+            let old_alloc = self.allocated_bytes();
+            let (segments, capacity, per_segment, class_slots) = build_expert_segments(
+                vk,
+                budget,
+                self.n_expert,
+                self.min_slots,
+                &self.classes,
+                &self.layer_class,
+                self.segment_bytes,
+            )?;
+            let new_alloc: u64 = segments
+                .iter()
+                .map(|s| s.slots as u64 * s.layout.bytes)
+                .sum();
+            let mut slot_class = Vec::with_capacity(capacity);
+            for seg in &segments {
+                slot_class.extend(std::iter::repeat_n(seg.class, seg.slots));
+            }
+            self.segments = segments;
+            self.capacity = capacity;
+            self.per_segment = per_segment;
+            self.class_slots = class_slots;
+            self.slot_class = slot_class;
+            self.slot_of.fill(None);
+            self.slot_contents.fill(None);
+            self.used.fill(0);
+            self.resident = 0;
+            self.bytes = 0;
+            self.budget = budget;
+            return Ok((
+                old_alloc.saturating_sub(new_alloc),
+                new_alloc.saturating_sub(old_alloc),
+            ));
+        }
         let target = ((budget / self.slot_bytes.max(1)) as usize)
             .clamp(self.min_slots.min(self.total_experts), self.total_experts);
         let mut freed = 0u64;
@@ -511,8 +739,11 @@ impl ExpertCache {
                     self.resident = self.resident.saturating_sub(1);
                 }
                 self.used[slot] = 0;
+                if slot < self.slot_class.len() {
+                    self.slot_class.pop();
+                }
             }
-            freed += seg.slots as u64 * self.slot_bytes;
+            freed += seg.slots as u64 * seg.layout.bytes;
             self.capacity = seg.base;
         }
         while self.capacity < target {
@@ -525,17 +756,23 @@ impl ExpertCache {
                 buf: vk.buffer(size)?,
                 base,
                 slots: n,
+                layout: self.classes[0],
+                class: 0,
             });
+            self.slot_class.extend(std::iter::repeat_n(0, n));
             self.capacity += n;
             added += size;
         }
         self.budget = budget;
-        self.bytes = self.resident as u64 * self.slot_bytes;
+        self.bytes = self.resident_bytes();
         Ok((freed, added))
     }
 
     fn allocated_bytes(&self) -> u64 {
-        self.capacity as u64 * self.slot_bytes
+        self.segments
+            .iter()
+            .map(|s| s.slots as u64 * s.layout.bytes)
+            .sum()
     }
 
     fn clear_mappings(&mut self) {
@@ -1095,10 +1332,11 @@ pub struct Qwen4Vk<'a> {
     expert_addrs: RefCell<HostBuffer>,
     /// Routed-expert use counters `(layer * n_expert + expert)`, reset by [`Self::take_route_counts`].
     route_counts: RefCell<Vec<u64>>,
-    /// Profile rank of each `(layer, expert)` (`u32::MAX` when unranked or without a profile).
+    /// Per-class profile rank of each `(layer, expert)` (`u32::MAX` when unranked or without a profile).
     pin_rank: Vec<u32>,
-    /// How many of the top profile ranks are protected from eviction in the current call (see [`Self::set_pin_high`]).
-    pin_limit: Cell<usize>,
+    /// How many of the top ranks of each size class stay protected from eviction in the current call (see
+    /// [`Self::set_pin_high`]).
+    pin_limit: RefCell<Vec<usize>>,
     /// Routed experts per token run on the host (the CPU expert pool; 0 disables it).
     cpu_experts: usize,
     cpu_layers: Vec<Option<CpuLayer<'a>>>,
@@ -1979,40 +2217,56 @@ impl<'a> Qwen4Vk<'a> {
             .max()
             .unwrap_or(chunk);
         let csc = Box::new(ChunkScratch::new(&vk, hp, max_ctx, chunk, max_dense_rows)?);
-        let max_per = layers
-            .iter()
-            .flat_map(|l| l.moe.geom.mats.iter())
-            .map(|m| m.per_expert)
-            .max()
-            .unwrap_or(4);
         let align = vk.storage_offset_alignment().max(256);
-        let max_stride = max_per.max(4).next_multiple_of(align);
-        let slot_bytes = max_stride
-            .checked_mul(3)
-            .ok_or_else(|| VkError::new("expert slot size overflows".into()))?;
+        let mut layer_layouts = Vec::with_capacity(layers.len());
+        for l in &layers {
+            let mut offsets = [0u64; 3];
+            let mut at = 0u64;
+            for (j, m) in l.moe.geom.mats.iter().enumerate() {
+                offsets[j] = at;
+                let len = m.per_expert.max(4).next_multiple_of(align);
+                at = at
+                    .checked_add(len)
+                    .ok_or_else(|| VkError::new("expert slot size overflows".into()))?;
+            }
+            layer_layouts.push(SlotLayout { offsets, bytes: at });
+        }
         let cache = ExpertCache::new(
             &vk,
             expert_cache_bytes,
             hp.n_layer.saturating_mul(hp.n_expert),
             hp.n_expert,
             hp.n_expert_used,
-            max_stride,
-            slot_bytes,
+            &layer_layouts,
             segment_bytes,
         )?;
         let route_len = hp.n_layer.saturating_mul(hp.n_expert);
         let mut pin_rank = vec![u32::MAX; route_len];
+        let n_class = cache.class_slots.len();
         if let Some(prof) = profile {
-            for (rank, &(l, e)) in prof.ranked.iter().enumerate() {
-                let flat = l as usize * hp.n_expert + e as usize;
-                if let Some(slot) = pin_rank.get_mut(flat) {
-                    *slot = rank as u32;
+            let mut next_rank = vec![0u32; n_class];
+            for &(l, e) in &prof.ranked {
+                let li = l as usize;
+                let ei = e as usize;
+                let Some(&class) = cache.layer_class.get(li) else {
+                    continue;
+                };
+                if ei >= hp.n_expert {
+                    continue;
                 }
+                let flat = li * hp.n_expert + ei;
+                let rank = &mut next_rank[class];
+                pin_rank[flat] = *rank;
+                *rank = rank.saturating_add(1);
             }
         }
         let n_layer = hp.n_layer;
         let expert_templates = (0..n_layer).map(|_| None).collect();
-        let pin_limit_init = cache.capacity * 19 / 20;
+        let pin_limit_init: Vec<usize> = cache
+            .class_slots
+            .iter()
+            .map(|&slots| slots * 19 / 20)
+            .collect();
         let tab_entries = (chunk * hp.n_expert_used + 127 * hp.n_expert).max(64);
         let mut slot_tabs = Vec::with_capacity(12);
         for _ in 0..12 {
@@ -2049,7 +2303,7 @@ impl<'a> Qwen4Vk<'a> {
             expert_addrs: RefCell::new(expert_addrs),
             route_counts: RefCell::new(vec![0; route_len]),
             pin_rank,
-            pin_limit: Cell::new(pin_limit_init),
+            pin_limit: RefCell::new(pin_limit_init),
             cpu_experts: 0,
             cpu_layers: (0..n_layer).map(|_| None).collect::<Vec<_>>(),
             cpu_stats: CpuPoolStats::new(),
@@ -2068,11 +2322,14 @@ impl<'a> Qwen4Vk<'a> {
                     prof.n_layers, prof.n_expert, hp.n_layer, hp.n_expert
                 )));
             }
-            let capacity = engine.cache.borrow().capacity;
+            let (class_slots, layer_class) = {
+                let c = engine.cache.borrow();
+                (c.class_slots.clone(), c.layer_class.clone())
+            };
+            let mut used = vec![0usize; class_slots.len()];
             let mut per_layer: Vec<Vec<usize>> = vec![Vec::new(); hp.n_layer];
-            let mut planned = 0usize;
             for &(l, e) in &prof.ranked {
-                if planned >= capacity {
+                if class_slots.iter().zip(&used).all(|(cap, &n)| n >= *cap) {
                     break;
                 }
                 let (li, ei) = (l as usize, e as usize);
@@ -2082,10 +2339,15 @@ impl<'a> Qwen4Vk<'a> {
                         hp.n_layer, hp.n_expert
                     )));
                 }
-                if !per_layer[li].contains(&ei) {
-                    per_layer[li].push(ei);
-                    planned += 1;
+                let class = layer_class[li];
+                if used[class] >= class_slots[class] {
+                    continue;
                 }
+                if per_layer[li].contains(&ei) {
+                    continue;
+                }
+                per_layer[li].push(ei);
+                used[class] += 1;
             }
             for (li, ids) in per_layer.into_iter().enumerate() {
                 if !ids.is_empty() {
@@ -2260,27 +2522,53 @@ impl<'a> Qwen4Vk<'a> {
             return Ok(0);
         }
         let mut swaps = 0usize;
-        // Empty slots: fill the hottest non-resident experts (old free-slot behaviour, capped by max_swaps).
+        // Empty slots: fill the hottest non-resident experts, respecting each size class's free slots (old free-slot
+        // behaviour, capped by max_swaps).
         {
-            let free = {
+            let (mut free_by_class, layer_class) = {
                 let c = self.cache.borrow();
-                c.capacity.saturating_sub(c.resident)
+                let mut free = vec![0usize; c.class_slots.len()];
+                for slot in 0..c.capacity {
+                    if c.slot_contents[slot].is_none() {
+                        free[c.slot_class[slot]] += 1;
+                    }
+                }
+                (free, c.layer_class.clone())
             };
+            let free: usize = free_by_class.iter().sum();
             if free > 0 {
-                let mut candidates: Vec<(u64, usize, usize)> = Vec::new();
+                let mut candidates: Vec<(u64, usize, usize, usize)> = Vec::new();
                 {
                     let c = self.cache.borrow();
                     for (flat, &count) in counts.iter().enumerate() {
                         if count > 0 && c.slot_of[flat].is_none() {
-                            candidates.push((count, flat / nexp, flat % nexp));
+                            let il = flat / nexp;
+                            let class = layer_class[il];
+                            if free_by_class[class] > 0 {
+                                candidates.push((count, class, il, flat % nexp));
+                            }
                         }
                     }
                 }
-                candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-                for (_, il, id) in candidates.into_iter().take(max_swaps.min(free)) {
-                    if self.cache.borrow().slot_of[il * nexp + id].is_none() {
-                        self.ensure_experts(il, &[id], false)?;
-                        swaps += 1;
+                candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+                let limit = max_swaps.min(free);
+                let mut picked = 0usize;
+                let mut per_layer: Vec<Vec<usize>> = vec![Vec::new(); hp.n_layer];
+                for (_, class, il, id) in candidates {
+                    if picked >= limit {
+                        break;
+                    }
+                    if free_by_class[class] == 0 {
+                        continue;
+                    }
+                    free_by_class[class] -= 1;
+                    per_layer[il].push(id);
+                    picked += 1;
+                }
+                for (il, ids) in per_layer.into_iter().enumerate() {
+                    if !ids.is_empty() {
+                        self.ensure_experts(il, &ids, false)?;
+                        swaps += ids.len();
                     }
                 }
             }
@@ -2317,6 +2605,7 @@ impl<'a> Qwen4Vk<'a> {
                         c.resident = c.resident.saturating_sub(1);
                         hots.push(hot);
                     }
+                    c.bytes = c.resident_bytes();
                 }
                 if !hots.is_empty() {
                     self.ensure_experts(il, &hots, false)?;
@@ -2324,24 +2613,81 @@ impl<'a> Qwen4Vk<'a> {
                 }
             }
         }
-        // Rank the resident experts first (by counts, then old profile rank) so a layer scan evicts the coldest.
-        let resident: Vec<bool> = {
+        // Rank the resident experts first (by counts, then old profile rank) within each size class so a layer scan
+        // evicts the coldest of its own class.
+        let (resident, layer_class) = {
             let c = self.cache.borrow();
-            (0..total).map(|flat| c.slot_of[flat].is_some()).collect()
+            (
+                (0..total)
+                    .map(|flat| c.slot_of[flat].is_some())
+                    .collect::<Vec<bool>>(),
+                c.layer_class.clone(),
+            )
         };
         let old_rank = self.pin_rank.clone();
         let mut order: Vec<usize> = (0..total).collect();
         order.sort_by(|&a, &b| {
-            resident[b]
-                .cmp(&resident[a])
+            let ca = layer_class[a / nexp];
+            let cb = layer_class[b / nexp];
+            ca.cmp(&cb)
+                .then_with(|| resident[b].cmp(&resident[a]))
                 .then_with(|| counts[b].cmp(&counts[a]))
                 .then_with(|| old_rank[a].cmp(&old_rank[b]))
                 .then(a.cmp(&b))
         });
-        for (rank, flat) in order.into_iter().enumerate() {
-            self.pin_rank[flat] = rank as u32;
+        let mut next = vec![0u32; layer_class.iter().copied().max().map_or(0, |m| m + 1)];
+        for flat in order {
+            let class = layer_class[flat / nexp];
+            self.pin_rank[flat] = next[class];
+            next[class] = next[class].saturating_add(1);
         }
         Ok(swaps)
+    }
+
+    /// Restores the hottest ranked experts of every size class into the device pool (the reverse of the layer-major
+    /// prefill scan, which leaves a whole layer's experts in the unpinned slots). Uses `pin_rank` (profile or adapted
+    /// counts); a pool with no ranked experts is left unchanged. Returns the number of experts loaded.
+    ///
+    /// # Errors
+    /// [`VkError`] on a device/upload failure.
+    pub fn restore_profile_placement(&mut self) -> Result<usize, VkError> {
+        let hp = self.cpu.hp.clone();
+        let nexp = hp.n_expert;
+        let (class_slots, layer_class) = {
+            let c = self.cache.borrow();
+            (c.class_slots.clone(), c.layer_class.clone())
+        };
+        let mut missing: Vec<Vec<usize>> = vec![Vec::new(); hp.n_layer];
+        {
+            let c = self.cache.borrow();
+            for il in 0..hp.n_layer {
+                let cap = class_slots.get(layer_class[il]).copied().unwrap_or(0);
+                if cap == 0 {
+                    continue;
+                }
+                for id in 0..nexp {
+                    let flat = il * nexp + id;
+                    if (self.pin_rank[flat] as usize) < cap && c.slot_of[flat].is_none() {
+                        missing[il].push(id);
+                    }
+                }
+            }
+        }
+        let total: usize = missing.iter().map(Vec::len).sum();
+        if total == 0 {
+            return Ok(0);
+        }
+        // Protect every top-ranked expert of each class while the missing ones load, so the pass only evicts non-ranked
+        // slots (the prefill scan's leftover layer).
+        *self.pin_limit.borrow_mut() = class_slots;
+        let mut loaded = 0usize;
+        for (il, ids) in missing.into_iter().enumerate() {
+            if !ids.is_empty() {
+                self.ensure_experts(il, &ids, false)?;
+                loaded += ids.len();
+            }
+        }
+        Ok(loaded)
     }
 
     /// Loads the hottest non-resident experts (by `scores`, layer-major `n_layer * n_expert`) into the pool's empty
@@ -2362,28 +2708,48 @@ impl<'a> Qwen4Vk<'a> {
                 scores.len()
             )));
         }
-        let free_slots = {
+        let (free_by_class, layer_class) = {
             let c = self.cache.borrow();
-            c.capacity.saturating_sub(c.resident)
+            let mut free = vec![0usize; c.class_slots.len()];
+            for slot in 0..c.capacity {
+                if c.slot_contents[slot].is_none() {
+                    free[c.slot_class[slot]] += 1;
+                }
+            }
+            (free, c.layer_class.clone())
         };
+        let free_slots: usize = free_by_class.iter().sum();
         let want = max_experts.min(free_slots);
         if want == 0 {
             return Ok(0);
         }
-        let mut candidates: Vec<(u64, usize, usize)> = Vec::new();
+        let mut candidates: Vec<(u64, usize, usize, usize)> = Vec::new();
         {
             let c = self.cache.borrow();
             for (flat, &score) in scores.iter().enumerate() {
                 if score > 0 && c.slot_of[flat].is_none() {
-                    candidates.push((score, flat / nexp, flat % nexp));
+                    let il = flat / nexp;
+                    let class = layer_class[il];
+                    if free_by_class[class] > 0 {
+                        candidates.push((score, class, il, flat % nexp));
+                    }
                 }
             }
         }
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        candidates.truncate(want);
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+        let mut free_left = free_by_class;
         let mut per_layer: Vec<Vec<usize>> = vec![Vec::new(); nlayer];
-        for (_, il, id) in &candidates {
-            per_layer[*il].push(*id);
+        let mut chosen = 0usize;
+        for (_, class, il, id) in candidates {
+            if chosen >= want {
+                break;
+            }
+            if free_left[class] == 0 {
+                continue;
+            }
+            free_left[class] -= 1;
+            per_layer[il].push(id);
+            chosen += 1;
         }
         let mut loaded = 0usize;
         for (il, ids) in per_layer.into_iter().enumerate() {
@@ -2476,8 +2842,7 @@ impl<'a> Qwen4Vk<'a> {
     /// The device bytes the slot pool would hold if every expert were resident (the ceiling for growth).
     #[must_use]
     pub fn expert_total_bytes(&self) -> u64 {
-        let c = self.cache.borrow();
-        c.total_experts as u64 * c.slot_bytes
+        self.cache.borrow().total_bytes()
     }
 
     /// Re-sizes the expert slot pool to `budget` bytes between requests (whole segments are added or dropped), returning
@@ -5589,10 +5954,16 @@ impl<'a> Qwen4Vk<'a> {
         }
         let sub_cap = self.chunk.max(1);
         {
-            // Prefetching loads a whole layer's experts into slots; keep that many slots unpinned so the hottest
-            // profile experts survive the layer scan and are still resident when decode starts.
-            let cap = self.cache.borrow().capacity;
-            self.pin_limit.set(cap.saturating_sub(hp.n_expert));
+            // Prefetching loads a whole layer's experts into slots; keep that many slots unpinned in each size class so
+            // the hottest profile/adapted experts survive the layer scan and are still resident when decode starts.
+            let limits: Vec<usize> = {
+                let c = self.cache.borrow();
+                c.class_slots
+                    .iter()
+                    .map(|&slots| slots.saturating_sub(hp.n_expert))
+                    .collect()
+            };
+            *self.pin_limit.borrow_mut() = limits;
         }
         let use_prefetch = self.can_prefetch_experts(&hp);
         if use_prefetch {
@@ -9417,15 +9788,22 @@ impl<'a> Qwen4Vk<'a> {
     /// workloads (real 8k prompt at 6 GiB: 44.9 -> 35.0 misses/token and 53.3 -> 57.4 tok/s; the 300-token synthetic
     /// workload at 9 GiB: 11.4 -> 10.4 misses/token and ~76.9 -> ~77.9 tok/s).
     fn set_pin_high(&self, high: bool, decode: bool) {
-        let cap = self.cache.borrow().capacity;
-        let limit = if decode {
-            0
-        } else if high {
-            cap * 95 / 100
-        } else {
-            cap / 2
+        let limits: Vec<usize> = {
+            let c = self.cache.borrow();
+            c.class_slots
+                .iter()
+                .map(|&cap| {
+                    if decode {
+                        0
+                    } else if high {
+                        cap * 95 / 100
+                    } else {
+                        cap / 2
+                    }
+                })
+                .collect()
         };
-        self.pin_limit.set(limit.min(cap));
+        *self.pin_limit.borrow_mut() = limits;
     }
 
     /// As [`Self::ensure_experts`], but records the expert uploads into `rec` instead of submitting them on their own.
@@ -9482,7 +9860,11 @@ impl<'a> Qwen4Vk<'a> {
     /// routed experts are k-quants (raw slices, no host preparation), the host expert cache is off, and the slot store
     /// holds a whole layer.
     fn can_prefetch_experts(&self, hp: &Hp4) -> bool {
-        if self.host_cache.borrow().enabled() || self.cache.borrow().capacity < hp.n_expert {
+        let cache_fits_layers = {
+            let c = self.cache.borrow();
+            c.class_slots.iter().all(|&slots| slots >= hp.n_expert)
+        };
+        if self.host_cache.borrow().enabled() || !cache_fits_layers {
             return false;
         }
         self.w.layers.iter().all(|l| {
@@ -9649,21 +10031,25 @@ impl<'a> Qwen4Vk<'a> {
             .mats
             .iter()
             .all(|m| matches!(m.kind, WKind::Quant(_)));
+        let pin_limits = self.pin_limit.borrow();
         for &id in &missing {
             let slot = (0..c.capacity)
-                .find(|&s| c.slot_contents[s].is_none() && !protected[s])
+                .find(|&s| c.slot_contents[s].is_none() && !protected[s] && c.slot_fits(il, s))
                 .or_else(|| {
                     let mut best: Option<(usize, u64)> = None;
                     let mut best_pinned: Option<(usize, u64)> = None;
                     for (s, &is_protected) in protected.iter().enumerate() {
                         if !is_protected
+                            && c.slot_fits(il, s)
                             && let Some((ol, oe)) = c.slot_contents[s]
                         {
                             let used = c.used[s];
+                            let old_class = c.layer_class.get(ol as usize).copied().unwrap_or(0);
+                            let limit = pin_limits.get(old_class).copied().unwrap_or(0);
                             let is_pinned = self
                                 .pin_rank
                                 .get(ol as usize * nexp + oe as usize)
-                                .is_some_and(|&rank| (rank as usize) < self.pin_limit.get());
+                                .is_some_and(|&rank| (rank as usize) < limit);
                             if is_pinned {
                                 if best_pinned.is_none_or(|(_, best_used)| used < best_used) {
                                     best_pinned = Some((s, used));
@@ -9677,8 +10063,10 @@ impl<'a> Qwen4Vk<'a> {
                 })
                 .ok_or_else(|| {
                     VkError::new(format!(
-                        "expert cache budget {} ({} slots of {} bytes) cannot hold layer {il}'s selected experts",
-                        c.budget, c.capacity, c.slot_bytes
+                        "expert cache budget {} ({} slots, {} bytes per layer slot) cannot hold layer {il}'s selected experts",
+                        c.budget,
+                        c.capacity,
+                        c.layer_slot_bytes(il)
                     ))
                 })?;
             protected[slot] = true;
@@ -9893,7 +10281,7 @@ impl<'a> Qwen4Vk<'a> {
                     self.host_cache.borrow_mut().insert(il, id, host);
                 }
             }
-            c.bytes = c.resident as u64 * c.slot_bytes;
+            c.bytes = c.resident_bytes();
             for &slot in &protected_slots {
                 c.tick += 1;
                 c.used[slot] = c.tick;

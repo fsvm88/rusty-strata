@@ -124,6 +124,72 @@ fn segment_size_option_sizes_the_slot_pool_segments() {
 }
 
 #[test]
+fn mixed_layer_layouts_pack_per_class_and_preload_all_slots() {
+    let kinds_a = Kinds4 {
+        mix: GgmlType::Q8_0,
+        exp_gu: GgmlType::Q5K,
+        exp_down: GgmlType::Q6K,
+        sh_gu: GgmlType::Q8_0,
+        sh_down: GgmlType::Q4K,
+    };
+    let kinds_b = Kinds4 {
+        exp_gu: GgmlType::Q6K,
+        ..kinds_a
+    };
+    let cfg = Cfg4 {
+        state: 128,
+        layer_kinds: Some(vec![kinds_a, kinds_a, kinds_b, kinds_b]),
+        ..Cfg4::base(73, kinds_a, GgmlType::Bf16)
+    };
+    let set = set_of(&cfg);
+    let cpu = strata_engine::model4::Qwen4Exp::load(&set).unwrap();
+    let hp = &cpu.hp;
+    let budget = 4u64 << 20;
+    let mut vk = Qwen4Vk::open_with(&set, 64, budget, None).expect("open mixed");
+    // A uniform max-stride pool would hold floor(budget / (3 Q6_K expert matrices)) slots; compact per-class
+    // slots fit more (the layers 0-1 gate/up are Q5_K, 12 KB smaller per expert).
+    let max_slot_bytes = 3 * (hp.n_ff_exp * hp.n_embd / 256 * 210) as u64;
+    let uniform_slots = (budget / max_slot_bytes) as usize;
+    assert!(
+        vk.expert_slots() > uniform_slots,
+        "mixed slots {} are not tighter than uniform {uniform_slots}",
+        vk.expert_slots()
+    );
+    assert!(
+        vk.expert_slots() < hp.n_layer * hp.n_expert,
+        "fixture cache should be smaller than all experts"
+    );
+    assert!(vk.expert_cache_capacity_bytes() <= budget);
+    // Preloading fills every slot of every class without evicting the experts already placed.
+    let scores = vec![1u64; hp.n_layer * hp.n_expert];
+    let loaded = vk.preload_hottest(&scores, usize::MAX).expect("preload");
+    assert_eq!(loaded, vk.expert_slots());
+    assert_eq!(vk.expert_resident_slots(), vk.expert_slots());
+
+    // Mixed-class placement and eviction change residency only, never the logits.
+    let mut full = Qwen4Vk::open_with(&set, 64, 4096 << 20, None).expect("open full");
+    let prompt = [1u32, 2, 3];
+    let want = full.prefill(&prompt).expect("full prefill");
+    let got = vk.prefill(&prompt).expect("mixed prefill");
+    let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+    let d = got.iter().zip(&want).fold(0f64, |m, (x, y)| {
+        m.max(f64::from((x - y).abs()) / f64::from(scale))
+    });
+    assert!(
+        d < 1e-4,
+        "mixed-class small cache differs from full: {d:.3e}"
+    );
+    for tok in [11u32, 27, 43] {
+        let want = full.step(tok).expect("full step");
+        let got = vk.step(tok).expect("mixed step");
+        let d = got.iter().zip(&want).fold(0f64, |m, (x, y)| {
+            m.max(f64::from((x - y).abs()) / f64::from(scale))
+        });
+        assert!(d < 1e-4, "mixed-class decode token {tok} differs: {d:.3e}");
+    }
+}
+
+#[test]
 fn adaptive_pass_swaps_up_to_max_per_layer() {
     let cfg = Cfg4 {
         state: 128,

@@ -803,6 +803,26 @@ impl VulkanModel {
             Self::Bailing(e) => e.n_layer(),
         }
     }
+    /// Restores the ranked expert placement after a prompt prefill; returns how many experts were loaded.
+    fn finish_prefill(&mut self) -> Result<usize, VkError> {
+        match self {
+            Self::Qwen4(e) => e.restore_profile_placement(),
+            Self::Bonsai(_)
+            | Self::Qwen35(_)
+            | Self::Qwen3(_)
+            | Self::Qwen2(_)
+            | Self::Mixtral(_)
+            | Self::GptOss(_)
+            | Self::Deepseek2(_)
+            | Self::Deepseek4(_)
+            | Self::Deepseek41(_)
+            | Self::Gemma4(_)
+            | Self::Nemotron(_)
+            | Self::Lfm2(_)
+            | Self::Granite(_)
+            | Self::Bailing(_) => Ok(0),
+        }
+    }
     fn take_expert_stats(&self) -> Option<strata_engine::expert_plan::ExpertStats> {
         match self {
             Self::Bonsai(_)
@@ -2327,6 +2347,32 @@ impl DeviceSeq for VkSeq<'_> {
 
     fn prefill_piece(&self) -> usize {
         self.live.eng.prefill_piece()
+    }
+
+    fn finish_prefill(&mut self) -> Result<(), VkError> {
+        if self.live.failed {
+            return Err(VkError::new(
+                "an earlier step failed; reset the sequence".into(),
+            ));
+        }
+        let began = std::time::Instant::now();
+        match self.live.eng.finish_prefill() {
+            Ok(experts) => {
+                if experts > 0 {
+                    tracing::debug!(
+                        target: "strata::device",
+                        experts,
+                        ms = (began.elapsed().as_secs_f64() * 1e4).round() / 10.0,
+                        "expert placement restored after prefill"
+                    );
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.live.failed = true;
+                Err(e)
+            }
+        }
     }
 
     /// A verify window: the weights are read once for the whole window (`VkBonsai::window`), in pieces of at most
