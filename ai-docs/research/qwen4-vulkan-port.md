@@ -432,9 +432,61 @@ below was written before the port; the current state is in this block and in `vu
     hidden behind the resident-expert submission; prefill at ctx 16,384 is ~880 vs ~1,700-2,000 tok/s (2,048-row chunks
     and expert staging; the 8k f32 parity number above was at ctx 8,192/4,096-row chunks). `qsa_select` remains ~48 us
     per attention layer.
+- **Long-context prefill pass (2026-12-30):** at ctx 16,384, cache 6,144 MiB, int8 KV the 8,342-token real prompt
+  probe was 9.0-9.9 s (~850-900 tok/s; f32 ~8.5 s) because 2,048-row chunks re-read each layer's ~236-expert set
+  per chunk and staged it serially, and the server's chunked prefill split at `chunk_rows()` = 2,048 and never
+  reached the layer-major path. New work:
+  - **Layer-major macro-chunk prefill** (`Qwen4Vk::prefill`, production width, chunk <= 2,048, context <= 16,384,
+    cache <= 7 GiB): macro chunks up to 12,288 rows (bounded by a 384 MiB temporary residual buffer in `res_all`)
+    run all subchunks of a layer before the next; the residual copies between `res_all` and `csc.res` per subchunk.
+    Deterministic repeats are bit-identical; the cooperative f16 kernel mix differs from the integer-dot slots mix
+    by the same production-approximation margin as before (top-1 unchanged).
+  - **Next-layer expert prefetch:** when every routed expert is a k-quant, the host expert cache is off and the slot
+    store holds a whole layer, all `n_expert` experts of layer `il+1` are staged from the GGUF into the shared upload
+    staging buffer in pieces during the prefix and MoE GPU windows of layer `il`'s substantial subchunks after
+    subchunk 0; subchunk 0 then loads all 256 into slots from the staged layout (`ensure_experts_prestaged_into`, copy
+    commands only) so later subchunks are all-hit. `Vulkan::upload_many_separate` uses a second staging buffer so the
+    per-chunk QSA/PLE uploads cannot overwrite the prefetched layer; `stage_upload_parts`/`record_staged_copies` split
+    the host write from the copy commands (unit test in `src/lib.rs`). `ensure_experts_inner` uses a bool protection
+    mask (the linear `Vec::contains` scan over up to 256 slots cost ~1 s of CPU per prompt), and `moe_chunk` returns
+    through the indexed path before building the unused host group/index buffers. The prefetch path stages all
+    `n_expert` experts of each layer per macro chunk (~23 GB for 40 layers of an 8k prompt; stats report 10,150 slot
+    misses / 22,826 MiB for the real 8,342-token prompt, with 90 profile-preloaded experts already resident), so
+    "misses" is no longer a selected-only count in this mode.
+  - **Sparse cooperative attention for production-width non-f32 KV:** `qsa_attn_cells_coop_qk.comp` (128 threads, four
+    32-lane subgroups each one 16-cell tile, K dequantised in four 64-dim chunks into f16 shared memory, f16
+    cooperative matrix with f32 accumulation against `q_pack`'s f16 rows), `qsa_attn_softmax_f16.comp` (f32 max/sum,
+    unnormalised f16 exponentials and inverse row sums) and `qsa_attn_cells_coop_pv.comp` (three subgroups per
+    64-dim output slice, V staged per 16-cell tile, P from f16 scratch, inverse-sum scaling on store) support
+    int8/q4/k8v4/f16 KV and batch 127 rows at the 2,051-cell width (stride 2,064). `tests/qsa_attn_cells_coop.rs`
+    matches `attention_quant_cells_gqa_rows` at rel 4.2e-5 (int8), 2.4e-5 (q4), 3.9e-5 (k8v4), 2.3e-4 (f16).
+    `ChunkScratch` adds `cells_probs` (+8.4 MiB) and `qsa_sums`, and pads `qg` by 16 rows (device bytes 11,619,763,008
+    int8 / 12,120,458,048 f32 at ctx 16,384). Isolated 16 x 127-row sparse batches took 32.8 ms with the scalar rows
+    kernel against QK 8.4 + softmax 0.6 + PV 7.3 = 15.2-16.3 ms; the int8 attention-layer prefix fell 1.67 -> 1.14 s
+    (f32 path unchanged at ~1.4 s, KV-bandwidth bound).
+  - **Server piece:** `Qwen4Vk::prefill_piece()` returns the macro-chunk height (12,288 when layer-major is on) and
+    `VulkanModel::prefill_piece` uses it, so the server's chunked prefill passes pieces large enough for layer-major
+    and prefetch instead of 2,048 (cancellation is checked between pieces).
+  - **Measurements:** direct real-prompt probe (`realprompt.txt`, 8,342 tokens, ctx 16,384, cache 6,144 MiB, int8 KV,
+    learned profile + counts blend) **4.08/4.11/4.12 s = 2,025-2,047 tok/s** (three runs; f32 4.20 s = 1,988 tok/s).
+    Server real-prompt harness (same context/cache/KV, learned profile, `/tmp/opencode/harn.bin.counts`, 3 x 8,377
+    tokens / 200 generated): ttft **4.15/4.30/4.37 s (prefill ~1,915-2,020 tok/s)**, decode 47.8-47.9 tok/s (same
+    reply hash 94219ba94c87 all three reps; the earlier 54-55 tok/s figure was another profile/run), from 9.3-9.9 s
+    (~850-900 tok/s) before this pass. 13,000 tokens speed-only at ctx 16,384 int8 (two macro chunks 12,288 + 712):
+    6.52 s = 1,995 tok/s, 15,155 misses / 34,081 MiB, peak device 12,022,416,192 bytes, finite logits, 109,490 QSA
+    selections. 2,060-token `qwen4_real_long_prefill` at ctx 16,384 int8: 2.41 s (854 tok/s; the second subchunk has
+    12 rows so the prefetch windows are mostly serial), final logits rel 9.101e-2 top-1 equal CPU (231; CPU 139.8 s,
+    limit 7.24e-1), 90 QSA selections. Reference: recorded HIP harness figure ~4.7 s (~1,700-2,000 tok/s at 8,377
+    tokens), so prefill is at or above it at ctx 16,384.
+  - Open after this pass: the 2-subchunk prompt (2,060 tokens at ctx 16,384) has almost no prefetch overlap window
+    (854 tok/s vs 1,347 at the shorter-context 4,096-row chunk); int8 sparse attention is still ~2x above the
+    bandwidth floor (QK 254 GB/s); decode remains the item-1 gap (real-prompt harness 47.8-55 tok/s against HIP
+    ~74-79). Full `scripts/ci.sh` has not yet run for this pass (scoped tests/clippy/fmt green); item 1 stays open.
 - **Open before item 1 can close (honest list):** prefill is at HIP parity on the 8k prompt (1,805-1,814 tok/s against
   HIP's 1,740-1,768, after the 2026-12-29 prompt pass; 2,060 tokens 1,347 tok/s; the 64k run was not repeated after
-  that pass), while **decode** is still below HIP: the steady 300-token workload (ctx 512, 8,192 MiB cache, f32 KV)
+  that pass), and after the 2026-12-30 pass it is **4.08-4.12 s direct / 4.15-4.37 s server ttft (~1,915-2,047
+  tok/s) for the 8,377-token real prompt at ctx 16,384, cache 6 GiB, int8 KV** (the recorded HIP harness figure is
+  ~4.7 s / ~1,700-2,000 tok/s), while **decode** is still below HIP: the steady 300-token workload (ctx 512, 8,192 MiB cache, f32 KV)
   improved from 46.2-47.6 tok/s to 55.1-55.3 tok/s (17.3 ms at a 9,216 MiB budget, 57.6-57.7 tok/s) in the
   2026-12-29 decode pass, and after the 2026-12-29 decode overlap pass (14.4-14.5 ms at 9,216) and producer
   fusions to **70.3-70.8 tok/s at 9,216 MiB** and **69.3-69.5 tok/s at 8,192 MiB** (14.1-14.2 / 14.4 ms), above
@@ -449,8 +501,9 @@ below was written before the port; the current state is in this block and in `vu
   than off); batched prompt attention/QSA rows, GQA tile-shared split sparse decode attention (f32 and non-f32
   int8/q4/k8v4/f16) and batched non-f32 dense/sparse rows are built (single-row kernels remain for non-production
   shapes and dense non-f32 decode). The 2026-12-30 pass measured the real-prompt harness gap: decode 54-55 tok/s vs
-  HIP ~74-79 and prefill ~880 vs ~1,700-2,000 tok/s at ctx 16,384; the remaining decode gap is real-text expert
-  staging (~35 misses/token at 6 GiB) and base kernel/launch cost. The
+  HIP ~74-79 and prefill ~880 vs ~1,700-2,000 tok/s at ctx 16,384; the 2026-12-30 prefill pass closed the prefill
+  part (above), and the remaining decode gap is real-text expert staging (~35 misses/token at 6 GiB) and base
+  kernel/launch cost. The
   production-width prompt projections are f16-approximate (Q8_0 cooperative GEMM, BF16/indexer and F32 router GEMMs,
   K-quant cooperative expert tiles), so chunk-vs-step is exact on the synthetic fixtures but not bit-identical on those
   production-width matrices; the real long-prompt check stays top-1 equal within its drift floor. Full `scripts/ci.sh` passed after chunk 512, chunk

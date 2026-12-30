@@ -616,6 +616,9 @@ struct ChunkScratch {
     qsa_qn: Buffer,
     qsa_scores: Buffer,
     qsa_cells: Buffer,
+    /// f16 unnormalised probabilities and inverse row sums of the sparse cooperative attention batches.
+    cells_probs: Buffer,
+    qsa_sums: Buffer,
     dense_scores: Buffer,
     cells_scores: Buffer,
     qsa_score_stride: usize,
@@ -700,6 +703,9 @@ impl ChunkScratch {
             .max(1);
         let dense_score_floats = (4usize << 20).max(hp.n_head.saturating_mul(max_ctx));
         let cell_score_floats = (4usize << 20).max(hp.n_head.saturating_mul(qsa_cells_stride));
+        let coop_score_stride = qsa_cells_stride.next_multiple_of(16);
+        let coop_batch_rows =
+            (cell_score_floats / (nh.saturating_mul(coop_score_stride)).max(1)).max(1);
         let max_cols = [
             e,
             he,
@@ -739,7 +745,7 @@ impl ChunkScratch {
             qrot: f(t * qhd)?,
             attn: f(t * qhd)?,
             gdn_qk: vk.buffer((t * 2 * gdn_kd * 4) as u64)?,
-            qg: vk.buffer((2 * nkv * coop_rpad * hd) as u64)?,
+            qg: vk.buffer((2 * nkv * (coop_rpad + 16) * hd) as u64)?,
             og: vk.buffer((4 * nkv * coop_rpad * hd) as u64)?,
             cpart: vk.buffer((4 * COOP_SPLITS_MAX * nkv * coop_rpad * hd) as u64)?,
             cml: vk.buffer((8 * COOP_SPLITS_MAX * nkv * coop_rpad) as u64)?,
@@ -752,6 +758,8 @@ impl ChunkScratch {
             qsa_qn: f((t + 128) * idx_qdim)?,
             qsa_scores: f(t * qsa_score_stride)?,
             qsa_cells: f(t * qsa_cells_stride)?,
+            cells_probs: vk.buffer(((cell_score_floats + 16 * coop_score_stride) * 2) as u64)?,
+            qsa_sums: f(coop_batch_rows * nh + 16)?,
             dense_scores: f(dense_score_floats)?,
             cells_scores: f(cell_score_floats)?,
             qsa_score_stride,
@@ -878,6 +886,9 @@ struct Pipes {
     attention_cells_f16: Pipeline,
     attention_quant_cells: Pipeline,
     attention_quant_cells_gqa_rows: Pipeline,
+    qsa_attn_cells_coop_qk: Pipeline,
+    qsa_attn_softmax_f16: Pipeline,
+    qsa_attn_cells_coop_pv: Pipeline,
     attention_quant_cells_gqa_part: Pipeline,
     quant_q8_0: Pipeline,
     quant_q8_0_fast: Pipeline,
@@ -1644,6 +1655,9 @@ impl<'a> Qwen4Vk<'a> {
                 40,
                 Some(32),
             )?,
+            qsa_attn_cells_coop_qk: glsl(&vk, "qsa_attn_cells_coop_qk", 5, 40, Some(32))?,
+            qsa_attn_softmax_f16: glsl(&vk, "qsa_attn_softmax_f16", 3, 16, None)?,
+            qsa_attn_cells_coop_pv: glsl(&vk, "qsa_attn_cells_coop_pv", 6, 32, Some(32))?,
             quant_q8_0: rust(&vk, "q8k::quant_q8_0", 3, 16, None)?,
             quant_q8_0_fast: glsl(&vk, "quant_q8_0_fast", 3, 16, Some(32))?,
             quant_q8_k: rust(&vk, "q8k::quant_q8_k", 3, 16, None)?,
@@ -3083,6 +3097,30 @@ impl<'a> Qwen4Vk<'a> {
         Ok(out)
     }
 
+    /// The largest layer-major macro-chunk the current shape and memory budget allow (up to 12,288 rows, the 384 MiB
+    /// temporary residual cap), or `None` when layer-major prefill is off (non-production width, longer contexts or a
+    /// cache above 7 GiB where the extra residual and 2,048-row scratch would approach the 13.5 GB device cap).
+    fn layer_major_rows(&self) -> Option<usize> {
+        let hp = &self.cpu.hp;
+        if hp.n_embd < 1024
+            || self.chunk > 2048
+            || self.max_ctx > 16384
+            || self.cache.borrow().budget > (7u64 << 30)
+        {
+            return None;
+        }
+        let he_macro = hp.n_embd * hp.hc;
+        Some(((384usize << 20) / (he_macro * 4)).clamp(self.chunk, 12288))
+    }
+
+    /// The largest prompt piece one [`Self::prefill`] call should take so layer-major prefill and its next-layer
+    /// expert prefetch stay active: the macro-chunk height when layer-major is on, else [`Self::chunk_rows`]. The
+    /// server's chunked prefill uses this as its piece size (a cancellation is seen between pieces).
+    #[must_use]
+    pub fn prefill_piece(&self) -> usize {
+        self.layer_major_rows().unwrap_or(self.chunk)
+    }
+
     /// Feeds a prompt chunk and returns the logits after its last token. The output head runs only for that token.
     ///
     /// # Errors
@@ -3102,6 +3140,27 @@ impl<'a> Qwen4Vk<'a> {
                 tokens.len(),
                 self.max_ctx
             )));
+        }
+        if let Some(max_rows) = self.layer_major_rows()
+            && tokens.len() > self.chunk
+        {
+            let mut last = Vec::new();
+            let mut at = 0usize;
+            while at < tokens.len() {
+                let take = (tokens.len() - at).min(max_rows);
+                let part = &tokens[at..at + take];
+                let is_last = at + take == tokens.len();
+                let l = if part.len() > self.chunk {
+                    self.prefill_layer_major(part, is_last)?.0
+                } else {
+                    self.run_chunk(part, is_last, false)?.0
+                };
+                if let Some(x) = l {
+                    last = x;
+                }
+                at += take;
+            }
+            return Ok(last);
         }
         let n_chunks = tokens.len().div_ceil(self.chunk);
         let mut last = Vec::new();
@@ -3423,7 +3482,7 @@ impl<'a> Qwen4Vk<'a> {
                     && self.cpu.hp.n_embd >= 1024
                     && let Some(kinds) = indexed_kinds
                 {
-                    self.ensure_experts_inner(il, &device_ids, &device_ids, true, None, 0)?;
+                    self.ensure_experts_inner(il, &device_ids, &device_ids, true, None, 0, None)?;
                     self.write_indexed_slot_tables(il, &hp, &ids, &cpu_slots, None, 0)?;
                     if self.expert_templates[il].is_none() {
                         let mut t = self.vk.record()?;
@@ -4216,22 +4275,17 @@ impl<'a> Qwen4Vk<'a> {
                             )?;
                         }
                         if dense_rows < rows as usize {
-                            let n_sp = self
-                                .qsa_sparse_cells_batch(rec, qw, hp, base_pos, rows, dense_rows)?;
-                            self.attention_quant_rows_batch(
+                            self.qsa_sparse_coop_batch(
                                 rec,
+                                qw,
                                 hp,
+                                base_pos,
+                                rows,
+                                dense_rows,
                                 kc,
                                 vc,
                                 ks.as_ref(),
                                 vs.as_ref(),
-                                dense_rows,
-                                0,
-                                n_sp as u32,
-                                false,
-                                base_pos,
-                                width,
-                                self.csc.qsa_cells_stride,
                             )?;
                         }
                         chunk_attn_done = true;
@@ -4798,6 +4852,13 @@ impl<'a> Qwen4Vk<'a> {
         let used = hp.n_expert_used;
         let ff = hp.n_ff_exp;
         let l = &self.w.layers[il];
+        let indexed_kinds = self.indexed_expert_kinds(&l.moe, hp);
+        self.moe_chunk_shared(rec, il, hp, rows)?;
+        if let Some(kinds) = indexed_kinds {
+            self.moe_chunk_routed_indexed(rec, il, hp, ids_rows, rows, kinds)?;
+            self.moe_chunk_finish(rec, hp, rows)?;
+            return Ok(());
+        }
         let mut groups: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         for (t, ids) in ids_rows.iter().enumerate() {
             for (slot, &id) in ids.iter().enumerate() {
@@ -4826,13 +4887,6 @@ impl<'a> Qwen4Vk<'a> {
         }
         self.csc.expert_idx.write(0, &idx)?;
         let cs = &self.csc;
-        self.moe_chunk_shared(rec, il, hp, rows)?;
-        let indexed_kinds = self.indexed_expert_kinds(&l.moe, hp);
-        if let Some(kinds) = indexed_kinds {
-            self.moe_chunk_routed_indexed(rec, il, hp, ids_rows, rows, kinds)?;
-            self.moe_chunk_finish(rec, hp, rows)?;
-            return Ok(());
-        }
         let base = il * hp.n_expert;
         let mut cursor = 0usize;
         {
@@ -4949,6 +5003,641 @@ impl<'a> Qwen4Vk<'a> {
             }
         }
         self.moe_chunk_finish(rec, hp, rows)
+    }
+
+    /// Computes the chunk MoE of layer `il` for the given routed ids, staging missing experts (overlapped with the
+    /// resident/shared phase when the layer has both), and returns a fresh recorder holding the pending MoE commands
+    /// (or an empty one after a staged submission was already waited for). Shared by `run_chunk` and
+    /// `prefill_layer_major`.
+    fn chunk_moe_layer(
+        &mut self,
+        il: usize,
+        hp: &Hp4,
+        rows: u32,
+        ids_rows: &[Vec<usize>],
+    ) -> Result<Recorder, VkError> {
+        let used = hp.n_expert_used;
+        let mut unique: Vec<usize> = Vec::new();
+        let mut seen = vec![false; hp.n_expert];
+        for row in ids_rows {
+            for &id in row {
+                if !seen[id] {
+                    seen[id] = true;
+                    unique.push(id);
+                }
+            }
+        }
+        let base = il * hp.n_expert;
+        let mut hit_pairs = Vec::new();
+        let mut miss_meta: Vec<(u32, u32, usize)> = Vec::new();
+        let mut miss_ids: Vec<usize> = Vec::new();
+        let mut split = None;
+        if let Some(kinds) = self.indexed_expert_kinds(&self.w.layers[il].moe, hp) {
+            let c = self.cache.borrow();
+            for (t_row, ids) in ids_rows.iter().enumerate() {
+                for (s, &id) in ids.iter().enumerate() {
+                    let p = (t_row * used + s) as u32;
+                    match c.slot_of[base + id] {
+                        Some(gslot) => {
+                            let addrs = c.slot_addresses(gslot).ok_or_else(|| {
+                                VkError::new(format!(
+                                    "slot {gslot} of layer {il} is outside the expert segments"
+                                ))
+                            })?;
+                            hit_pairs.push(ChunkPair {
+                                gslot,
+                                p,
+                                t: t_row as u32,
+                                addrs,
+                            });
+                        }
+                        None => miss_meta.push((t_row as u32, p, id)),
+                    }
+                }
+            }
+            for &id in &unique {
+                if c.slot_of[base + id].is_none() {
+                    miss_ids.push(id);
+                }
+            }
+            if !hit_pairs.is_empty() && !miss_meta.is_empty() {
+                split = Some(kinds);
+            }
+        }
+        if let Some(kinds) = split {
+            let use_batches = !self.host_cache.borrow().enabled() && miss_ids.len() >= 8;
+            if use_batches {
+                // Several staging batches: phase 0 runs while the host stages the first batch; each batch's
+                // copies + compute are submitted on the same queue while the host stages the next batch into a
+                // disjoint region of the staging buffer, so most of the missing-expert compute hides under the
+                // host staging.
+                {
+                    let mut c = self.cache.borrow_mut();
+                    let hit_unique = unique.len() - miss_ids.len();
+                    c.hits += hit_unique as u64;
+                    c.misses += miss_ids.len() as u64;
+                    c.read_bytes += miss_ids.len() as u64 * self.w.layers[il].moe.geom.stored_total;
+                }
+                let per_expert: u64 = self.w.layers[il]
+                    .moe
+                    .geom
+                    .mats
+                    .iter()
+                    .map(|m| m.per_expert)
+                    .sum();
+                self.vk
+                    .reserve_upload_staging(miss_ids.len() as u64 * per_expert)?;
+                let n_batches = if miss_ids.len() >= 24 { 3 } else { 2 };
+                let per = miss_ids.len().div_ceil(n_batches);
+                let batches: Vec<Vec<usize>> = miss_ids.chunks(per).map(|c| c.to_vec()).collect();
+                let mut batch_of = vec![u8::MAX; hp.n_expert];
+                for (bi, batch) in batches.iter().enumerate() {
+                    for &id in batch {
+                        batch_of[id] = bi as u8;
+                    }
+                }
+                let mut meta_by_batch: Vec<Vec<(u32, u32, usize)>> =
+                    vec![Vec::new(); batches.len()];
+                for &(t_row, p, id) in &miss_meta {
+                    meta_by_batch[batch_of[id] as usize].push((t_row, p, id));
+                }
+                let mut rec0 = self.vk.record()?;
+                self.moe_chunk_shared(&mut rec0, il, hp, rows)?;
+                self.moe_chunk_routed_subset(&mut rec0, hp, &mut hit_pairs, rows, kinds, 0)?;
+                self.vk.finish(&rec0)?;
+                let pending0 = match self.vk.start(&rec0) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.vk.free_recorder(rec0);
+                        return Err(e);
+                    }
+                };
+                let mut pending: Vec<(crate::Pending, Recorder)> = vec![(pending0, rec0)];
+                let mut stage_off = 0u64;
+                let outcome: Result<(), VkError> = (|| {
+                    for (bi, batch) in batches.iter().enumerate() {
+                        let mut rec_b = self.vk.record()?;
+                        let next_off = match self.ensure_experts_into_at(
+                            &mut rec_b, il, batch, &unique, false, stage_off,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.vk.free_recorder(rec_b);
+                                return Err(e);
+                            }
+                        };
+                        stage_off = next_off;
+                        let built: Result<Vec<ChunkPair>, VkError> = (|| {
+                            let mut pairs = Vec::with_capacity(meta_by_batch[bi].len());
+                            let c = self.cache.borrow();
+                            for &(t_row, p, id) in &meta_by_batch[bi] {
+                                let gslot = c.slot_of[base + id].ok_or_else(|| {
+                                    VkError::new(format!(
+                                        "expert {id} of layer {il} missing after staging"
+                                    ))
+                                })?;
+                                let addrs = c.slot_addresses(gslot).ok_or_else(|| {
+                                    VkError::new(format!(
+                                        "slot {gslot} of layer {il} is outside the expert segments"
+                                    ))
+                                })?;
+                                pairs.push(ChunkPair {
+                                    gslot,
+                                    p,
+                                    t: t_row,
+                                    addrs,
+                                });
+                            }
+                            Ok(pairs)
+                        })();
+                        let mut pairs = match built {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.vk.free_recorder(rec_b);
+                                return Err(e);
+                            }
+                        };
+                        if let Err(e) = self.moe_chunk_routed_subset(
+                            &mut rec_b,
+                            hp,
+                            &mut pairs,
+                            rows,
+                            kinds,
+                            3 + 3 * bi,
+                        ) {
+                            self.vk.free_recorder(rec_b);
+                            return Err(e);
+                        }
+                        if bi + 1 == batches.len()
+                            && let Err(e) = self.moe_chunk_finish(&mut rec_b, hp, rows)
+                        {
+                            self.vk.free_recorder(rec_b);
+                            return Err(e);
+                        }
+                        if let Err(e) = self.vk.finish(&rec_b) {
+                            self.vk.free_recorder(rec_b);
+                            return Err(e);
+                        }
+                        match self.vk.start(&rec_b) {
+                            Ok(p) => pending.push((p, rec_b)),
+                            Err(e) => {
+                                self.vk.free_recorder(rec_b);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                let mut wait_err = None;
+                for (p, r) in pending {
+                    match self.vk.wait(p) {
+                        Ok(()) => self.vk.free_recorder(r),
+                        Err(e) => {
+                            wait_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                outcome?;
+                if let Some(e) = wait_err {
+                    return Err(e);
+                }
+                self.vk.record()
+            } else {
+                // Phase 0: shared expert and the already-resident routed pairs run while the host stages this
+                // layer's missing experts (and records their copy commands) into the next recorder.
+                let mut rec0 = self.vk.record()?;
+                self.moe_chunk_shared(&mut rec0, il, hp, rows)?;
+                self.moe_chunk_routed_subset(&mut rec0, hp, &mut hit_pairs, rows, kinds, 0)?;
+                self.vk.finish(&rec0)?;
+                let pending0 = match self.vk.start(&rec0) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.vk.free_recorder(rec0);
+                        return Err(e);
+                    }
+                };
+                let mut rec1 = match self.vk.record() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = self.vk.wait(pending0);
+                        self.vk.free_recorder(rec0);
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = self.ensure_experts_into(&mut rec1, il, &unique, true) {
+                    let _ = self.vk.wait(pending0);
+                    self.vk.free_recorder(rec0);
+                    self.vk.free_recorder(rec1);
+                    return Err(e);
+                }
+                if let Err(e) = self.vk.wait(pending0) {
+                    self.vk.free_recorder(rec0);
+                    self.vk.free_recorder(rec1);
+                    return Err(e);
+                }
+                self.vk.free_recorder(rec0);
+                let built: Result<Vec<ChunkPair>, VkError> = (|| {
+                    let mut miss_pairs = Vec::with_capacity(miss_meta.len());
+                    let c = self.cache.borrow();
+                    for (t_row, p, id) in miss_meta {
+                        let gslot = c.slot_of[base + id].ok_or_else(|| {
+                            VkError::new(format!("expert {id} of layer {il} missing after staging"))
+                        })?;
+                        let addrs = c.slot_addresses(gslot).ok_or_else(|| {
+                            VkError::new(format!(
+                                "slot {gslot} of layer {il} is outside the expert segments"
+                            ))
+                        })?;
+                        miss_pairs.push(ChunkPair {
+                            gslot,
+                            p,
+                            t: t_row,
+                            addrs,
+                        });
+                    }
+                    Ok(miss_pairs)
+                })();
+                let mut miss_pairs = match built {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.vk.free_recorder(rec1);
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = self
+                    .moe_chunk_routed_subset(&mut rec1, hp, &mut miss_pairs, rows, kinds, 3)
+                    .and_then(|()| self.moe_chunk_finish(&mut rec1, hp, rows))
+                {
+                    self.vk.free_recorder(rec1);
+                    return Err(e);
+                }
+                if let Err(e) = self.vk.finish(&rec1).and_then(|()| self.vk.submit(&rec1)) {
+                    self.vk.free_recorder(rec1);
+                    return Err(e);
+                }
+                self.vk.free_recorder(rec1);
+                self.vk.record()
+            }
+        } else {
+            let mut rec = self.vk.record()?;
+            self.ensure_experts_into(&mut rec, il, &unique, true)?;
+            self.moe_chunk(&mut rec, il, hp, ids_rows, rows)?;
+            Ok(rec)
+        }
+    }
+
+    /// Reads the routed expert ids of one chunk or layer-major subchunk from the mapped route readback buffer.
+    fn read_chunk_routes(&self, t: usize, hp: &Hp4) -> Result<Vec<Vec<usize>>, VkError> {
+        let bytes = t * hp.n_expert_used * 4;
+        let raw = self.csc.route_ids.read(0, bytes)?;
+        let vals = raw.as_chunks::<4>().0;
+        let mut ids_rows = Vec::with_capacity(t);
+        for r in 0..t {
+            let row: Vec<usize> = vals[r * hp.n_expert_used..(r + 1) * hp.n_expert_used]
+                .iter()
+                .map(|c| u32::from_le_bytes(*c) as usize)
+                .collect();
+            ids_rows.push(row);
+        }
+        Ok(ids_rows)
+    }
+
+    /// Layer-major prefill of up to a macro-chunk of tokens (larger than [`Self::chunk`]): for each layer all token
+    /// subchunks run before the next layer, so an expert selected anywhere in the macro-chunk is staged once (the LRU
+    /// keeps the current layer's experts across its subchunks) instead of once per chunk. The residual stream for all
+    /// tokens lives in a temporary global buffer (up to 256 MiB), copied into and out of `csc.res` per subchunk.
+    fn prefill_layer_major(
+        &mut self,
+        tokens: &[u32],
+        want_logits: bool,
+    ) -> Result<LogitsAndResidual, VkError> {
+        let hp = self.cpu.hp.clone();
+        let t = tokens.len();
+        if t == 0 || t > self.max_ctx || self.pos as usize + t > self.max_ctx {
+            return Err(VkError::new(format!(
+                "a layer-major macro-chunk holds 1..={} tokens fitting the context, not {t}",
+                self.max_ctx
+            )));
+        }
+        if let Some(&tok) = tokens.iter().find(|&&x| x as usize >= hp.n_vocab) {
+            return Err(VkError::new(format!("token {tok} out of vocabulary")));
+        }
+        let base_pos = self.pos;
+        let (e, hc, he, rank, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.hc_rank, hp.eps);
+        let rows_total = t as u32;
+        self.set_pin_high(false, true);
+        use rayon::prelude::*;
+        let rows_emb: Vec<Result<Vec<f32>, VkError>> = tokens
+            .par_iter()
+            .map(|&tok| embedding_row(self.set, "token_embd.weight", tok as usize, e))
+            .collect();
+        let mut res = Vec::with_capacity(t * he);
+        for row in rows_emb {
+            let row = row?;
+            for _ in 0..hc {
+                res.extend_from_slice(&row);
+            }
+        }
+        let res_all = self.vk.buffer((t * he * 4) as u64)?;
+        self.vk.upload(&res_all, &f32s(&res))?;
+        let mut prev_local = self.prev.clone();
+        let ple_all = if let Some(ph) = &hp.ple {
+            let mut windows = Vec::with_capacity(t);
+            for &tok in tokens {
+                windows.push((tok, prev_local.clone()));
+                prev_local.push(i64::from(tok));
+                let keep = ph.ngram.saturating_sub(1);
+                if prev_local.len() > keep {
+                    let drop = prev_local.len() - keep;
+                    prev_local.drain(..drop);
+                }
+            }
+            let embs: Vec<Result<Vec<f32>, VkError>> = windows
+                .par_iter()
+                .map(|&(tok, ref prev)| {
+                    let dummy = SeqState4 {
+                        pos: 0,
+                        layers: Vec::new(),
+                        ple_hist: Vec::new(),
+                        prev: prev.clone(),
+                    };
+                    self.cpu
+                        .ple_embedding_for(&dummy, tok)
+                        .ok_or_else(|| VkError::new("the PLE embedding is missing".into()))
+                })
+                .collect();
+            let mut ple_flat = Vec::with_capacity(t * e);
+            for emb in embs {
+                ple_flat.extend_from_slice(&emb?);
+            }
+            Some(ple_flat)
+        } else {
+            prev_local.clear();
+            None
+        };
+        let secs = self.cpu.rope_sections();
+        let cs_len = hp.n_rot.max(1);
+        let mut cs_all = vec![0f32; t * cs_len];
+        for i in 0..t {
+            let cs = rope_pairs(hp.n_rot, base_pos + i as u32, hp.rope_base, secs.as_ref());
+            let n = cs.len().min(cs_len);
+            cs_all[i * cs_len..i * cs_len + n].copy_from_slice(&cs[..n]);
+        }
+        let sub_cap = self.chunk.max(1);
+        let use_prefetch = self.can_prefetch_experts(&hp);
+        if use_prefetch {
+            let max_stage = (0..hp.n_layer)
+                .map(|il| {
+                    let (total, _) = self.expert_stage_layout(il);
+                    total.saturating_mul(self.w.layers[il].moe.expert.nexp as u64)
+                })
+                .max()
+                .unwrap_or(0);
+            self.vk.reserve_upload_staging(max_stage)?;
+        }
+        let n_sub = t.div_ceil(sub_cap);
+        let mut prefetch_windows: Vec<(usize, bool)> = Vec::new();
+        for si in 1..n_sub {
+            let rows_here = t.saturating_sub(si * sub_cap).min(sub_cap);
+            if rows_here * 2 >= sub_cap {
+                prefetch_windows.push((si, false));
+                prefetch_windows.push((si, true));
+            }
+        }
+        if prefetch_windows.is_empty() && n_sub > 1 {
+            prefetch_windows.push((1, false));
+            prefetch_windows.push((1, true));
+        }
+        let n_prefetch_pieces = prefetch_windows.len().max(1);
+        for il in 0..hp.n_layer {
+            let qsa_ratio = match &self.w.layers[il].mixer {
+                MixerW::Attn { qsa: Some(q), .. } => Some(q.ratio),
+                _ => None,
+            };
+            let has_ple = self.w.layers[il].ple.is_some();
+            let mut off = 0usize;
+            let mut sub_idx = 0usize;
+            let mut prefetch_win = 0usize;
+            let has_next_layer = use_prefetch && il + 1 < hp.n_layer;
+            let nexp_next = if has_next_layer {
+                self.w.layers[il + 1].moe.expert.nexp
+            } else {
+                0
+            };
+            while off < t {
+                let rows = (t - off).min(sub_cap);
+                let rows_u = rows as u32;
+                let sub_pos = base_pos + off as u32;
+                let row_floats = rows * he;
+                let row_bytes = (row_floats * 4) as u64;
+                let res_off = (off * he * 4) as u64;
+                let cs_bytes = f32s(&cs_all[off * cs_len..(off + rows) * cs_len]);
+                let ple_bytes = ple_all
+                    .as_ref()
+                    .filter(|_| has_ple)
+                    .map(|p| f32s(&p[off * e..(off + rows) * e]));
+                let key_bytes = qsa_ratio.map(|ratio| {
+                    let mut layer_cs = vec![0f32; rows * cs_len];
+                    for i in 0..rows {
+                        let pos_t = sub_pos + i as u32;
+                        let cells = pos_t + 1;
+                        if cells.is_multiple_of(ratio as u32) {
+                            let first = cells - ratio as u32;
+                            let cs = rope_pairs(hp.n_rot, first, hp.rope_base, None);
+                            let at = i * cs_len;
+                            let n = cs.len().min(cs_len);
+                            layer_cs[at..at + n].copy_from_slice(&cs[..n]);
+                        }
+                    }
+                    f32s(&layer_cs)
+                });
+                let mut parts: Vec<(&Buffer, u64, &[u8])> =
+                    vec![(&self.csc.cs, 0u64, cs_bytes.as_slice())];
+                if let Some(b) = &ple_bytes {
+                    parts.push((&self.csc.ple_emb, 0, b.as_slice()));
+                }
+                let layer_off = (il * rows * cs_len * 4) as u64;
+                if let Some(b) = &key_bytes {
+                    parts.push((&self.csc.qsa_q_cs, 0, cs_bytes.as_slice()));
+                    parts.push((&self.csc.qsa_key_cs, layer_off, b.as_slice()));
+                }
+                if use_prefetch {
+                    self.vk.upload_many_separate(&parts)?;
+                } else {
+                    self.vk.upload_many(&parts)?;
+                }
+                let mut rec = self.vk.record()?;
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::range(&res_all, res_off, row_bytes),
+                    Bind::range(&self.csc.res, 0, row_bytes),
+                    row_bytes,
+                );
+                self.vk.barrier(&mut rec);
+                if il == 0
+                    && let (Some(ph), Some(l)) = (&hp.ple, self.w.layers.first())
+                    && ph.layer == 0
+                    && let Some(p) = &l.ple
+                {
+                    self.ple_apply_rows(&mut rec, p, e, hc, he, eps, rows_u)?;
+                }
+                self.layer_chunk_prefix(&mut rec, il, &hp, sub_pos, rows_u)?;
+                self.vk.finish(&rec)?;
+                let stage_layer0 = use_prefetch && il == 0 && sub_idx == 0;
+                let prefetch_prefix_piece = has_next_layer
+                    && prefetch_win < prefetch_windows.len()
+                    && prefetch_windows[prefetch_win] == (sub_idx, false);
+                if stage_layer0 || prefetch_prefix_piece {
+                    let piece = if prefetch_prefix_piece {
+                        let p = prefetch_win;
+                        prefetch_win += 1;
+                        Some(p)
+                    } else {
+                        None
+                    };
+                    let pending = match self.vk.start(&rec) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.vk.free_recorder(rec);
+                            return Err(e);
+                        }
+                    };
+                    let stage_res = if let Some(piece) = piece {
+                        let start = nexp_next * piece / n_prefetch_pieces;
+                        let end = nexp_next * (piece + 1) / n_prefetch_pieces;
+                        self.stage_layer_experts_range(il + 1, start, end)
+                    } else {
+                        let nexp0 = self.w.layers[0].moe.expert.nexp;
+                        self.stage_layer_experts_range(0, 0, nexp0)
+                    };
+                    let wait_res = self.vk.wait(pending);
+                    self.vk.free_recorder(rec);
+                    stage_res?;
+                    wait_res?;
+                } else {
+                    self.vk.submit(&rec)?;
+                    self.vk.free_recorder(rec);
+                }
+                let ids_rows = self.read_chunk_routes(rows, &hp)?;
+                let mut rec = if use_prefetch && sub_idx == 0 {
+                    let mut r = self.vk.record()?;
+                    let nexp_il = self.w.layers[il].moe.expert.nexp;
+                    let all_ids: Vec<usize> = (0..nexp_il).collect();
+                    if let Err(e) = self.ensure_experts_prestaged_into(&mut r, il, &all_ids, true) {
+                        self.vk.free_recorder(r);
+                        return Err(e);
+                    }
+                    if let Err(e) = self.moe_chunk(&mut r, il, &hp, &ids_rows, rows_u) {
+                        self.vk.free_recorder(r);
+                        return Err(e);
+                    }
+                    r
+                } else {
+                    self.chunk_moe_layer(il, &hp, rows_u, &ids_rows)?
+                };
+                self.vk.barrier(&mut rec);
+                self.vk.copy_range(
+                    &mut rec,
+                    Bind::range(&self.csc.res, 0, row_bytes),
+                    Bind::range(&res_all, res_off, row_bytes),
+                    row_bytes,
+                );
+                self.vk.barrier(&mut rec);
+                self.vk.finish(&rec)?;
+                let prefetch_moe_piece = has_next_layer
+                    && prefetch_win < prefetch_windows.len()
+                    && prefetch_windows[prefetch_win] == (sub_idx, true);
+                if prefetch_moe_piece {
+                    let piece = prefetch_win;
+                    prefetch_win += 1;
+                    let start = nexp_next * piece / n_prefetch_pieces;
+                    let end = nexp_next * (piece + 1) / n_prefetch_pieces;
+                    let pending = match self.vk.start(&rec) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.vk.free_recorder(rec);
+                            return Err(e);
+                        }
+                    };
+                    let stage_res = self.stage_layer_experts_range(il + 1, start, end);
+                    let wait_res = self.vk.wait(pending);
+                    self.vk.free_recorder(rec);
+                    stage_res?;
+                    wait_res?;
+                } else {
+                    self.vk.submit(&rec)?;
+                    self.vk.free_recorder(rec);
+                }
+                sub_idx += 1;
+                off += rows;
+            }
+            if has_next_layer && prefetch_win != prefetch_windows.len() {
+                return Err(VkError::new(
+                    "expert prefetch windows were not all consumed".into(),
+                ));
+            }
+        }
+        self.pos += rows_total;
+        if hp.ple.is_some() {
+            self.prev = prev_local;
+        } else {
+            self.prev.clear();
+        }
+        let logits = if want_logits {
+            let mut rec = self.vk.record()?;
+            let off = ((t - 1) * he * 4) as u64;
+            let bytes = (he * 4) as u64;
+            self.vk.copy_range(
+                &mut rec,
+                Bind::range(&res_all, off, bytes),
+                Bind::all(&self.sc.res),
+                bytes,
+            );
+            self.vk.barrier(&mut rec);
+            let inv = 1.0f32 / hc as f32;
+            self.hc_norm_read(
+                &mut rec,
+                &self.w.head.norm,
+                &self.w.head.down,
+                &self.w.head.up,
+                None,
+                e,
+                hc,
+                he,
+                rank,
+                eps,
+                inv,
+                None,
+                false,
+                None,
+            )?;
+            self.mv(
+                &mut rec,
+                &self.w.output,
+                &self.sc.cur,
+                Bind::all(&self.sc.logits),
+            )?;
+            self.vk.finish(&rec)?;
+            self.vk.submit(&rec)?;
+            self.vk.free_recorder(rec);
+            let raw = self
+                .vk
+                .download_many(&[(&self.sc.logits, (hp.n_vocab * 4) as u64)])?
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            Some(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        Ok((logits, None))
     }
 
     fn run_chunk(
@@ -5090,288 +5779,8 @@ impl<'a> Qwen4Vk<'a> {
             self.vk.finish(&rec)?;
             self.vk.submit(&rec)?;
             self.vk.free_recorder(rec);
-            let bytes = t * hp.n_expert_used * 4;
-            let raw = self.csc.route_ids.read(0, bytes)?;
-            let vals = raw.as_chunks::<4>().0;
-            let mut ids_rows = Vec::with_capacity(t);
-            let mut unique: Vec<usize> = Vec::new();
-            let mut seen = vec![false; hp.n_expert];
-            for r in 0..t {
-                let row: Vec<usize> = vals[r * hp.n_expert_used..(r + 1) * hp.n_expert_used]
-                    .iter()
-                    .map(|c| u32::from_le_bytes(*c) as usize)
-                    .collect();
-                for &id in &row {
-                    if !seen[id] {
-                        seen[id] = true;
-                        unique.push(id);
-                    }
-                }
-                ids_rows.push(row);
-            }
-            let base = il * hp.n_expert;
-            let used = hp.n_expert_used;
-            let mut hit_pairs = Vec::new();
-            let mut miss_meta: Vec<(u32, u32, usize)> = Vec::new();
-            let mut miss_ids: Vec<usize> = Vec::new();
-            let mut split = None;
-            if let Some(kinds) = self.indexed_expert_kinds(&self.w.layers[il].moe, &hp) {
-                let c = self.cache.borrow();
-                for (t_row, ids) in ids_rows.iter().enumerate() {
-                    for (s, &id) in ids.iter().enumerate() {
-                        let p = (t_row * used + s) as u32;
-                        match c.slot_of[base + id] {
-                            Some(gslot) => {
-                                let addrs = c.slot_addresses(gslot).ok_or_else(|| {
-                                    VkError::new(format!(
-                                        "slot {gslot} of layer {il} is outside the expert segments"
-                                    ))
-                                })?;
-                                hit_pairs.push(ChunkPair {
-                                    gslot,
-                                    p,
-                                    t: t_row as u32,
-                                    addrs,
-                                });
-                            }
-                            None => miss_meta.push((t_row as u32, p, id)),
-                        }
-                    }
-                }
-                for &id in &unique {
-                    if c.slot_of[base + id].is_none() {
-                        miss_ids.push(id);
-                    }
-                }
-                if !hit_pairs.is_empty() && !miss_meta.is_empty() {
-                    split = Some(kinds);
-                }
-            }
-            if let Some(kinds) = split {
-                let use_batches = !self.host_cache.borrow().enabled() && miss_ids.len() >= 8;
-                if use_batches {
-                    // Several staging batches: phase 0 runs while the host stages the first batch; each batch's
-                    // copies + compute are submitted on the same queue while the host stages the next batch into a
-                    // disjoint region of the staging buffer, so most of the missing-expert compute hides under the
-                    // host staging.
-                    {
-                        let mut c = self.cache.borrow_mut();
-                        let hit_unique = unique.len() - miss_ids.len();
-                        c.hits += hit_unique as u64;
-                        c.misses += miss_ids.len() as u64;
-                        c.read_bytes +=
-                            miss_ids.len() as u64 * self.w.layers[il].moe.geom.stored_total;
-                    }
-                    let per_expert: u64 = self.w.layers[il]
-                        .moe
-                        .geom
-                        .mats
-                        .iter()
-                        .map(|m| m.per_expert)
-                        .sum();
-                    self.vk
-                        .reserve_upload_staging(miss_ids.len() as u64 * per_expert)?;
-                    let n_batches = if miss_ids.len() >= 24 { 3 } else { 2 };
-                    let per = miss_ids.len().div_ceil(n_batches);
-                    let batches: Vec<Vec<usize>> =
-                        miss_ids.chunks(per).map(|c| c.to_vec()).collect();
-                    let mut batch_of = vec![u8::MAX; hp.n_expert];
-                    for (bi, batch) in batches.iter().enumerate() {
-                        for &id in batch {
-                            batch_of[id] = bi as u8;
-                        }
-                    }
-                    let mut meta_by_batch: Vec<Vec<(u32, u32, usize)>> =
-                        vec![Vec::new(); batches.len()];
-                    for &(t_row, p, id) in &miss_meta {
-                        meta_by_batch[batch_of[id] as usize].push((t_row, p, id));
-                    }
-                    let mut rec0 = self.vk.record()?;
-                    self.moe_chunk_shared(&mut rec0, il, &hp, rows)?;
-                    self.moe_chunk_routed_subset(&mut rec0, &hp, &mut hit_pairs, rows, kinds, 0)?;
-                    self.vk.finish(&rec0)?;
-                    let pending0 = match self.vk.start(&rec0) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            self.vk.free_recorder(rec0);
-                            return Err(e);
-                        }
-                    };
-                    let mut pending: Vec<(crate::Pending, Recorder)> = vec![(pending0, rec0)];
-                    let mut stage_off = 0u64;
-                    let outcome: Result<(), VkError> = (|| {
-                        for (bi, batch) in batches.iter().enumerate() {
-                            let mut rec_b = self.vk.record()?;
-                            let next_off = match self.ensure_experts_into_at(
-                                &mut rec_b, il, batch, &unique, false, stage_off,
-                            ) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    self.vk.free_recorder(rec_b);
-                                    return Err(e);
-                                }
-                            };
-                            stage_off = next_off;
-                            let built: Result<Vec<ChunkPair>, VkError> = (|| {
-                                let mut pairs = Vec::with_capacity(meta_by_batch[bi].len());
-                                let c = self.cache.borrow();
-                                for &(t_row, p, id) in &meta_by_batch[bi] {
-                                    let gslot = c.slot_of[base + id].ok_or_else(|| {
-                                        VkError::new(format!(
-                                            "expert {id} of layer {il} missing after staging"
-                                        ))
-                                    })?;
-                                    let addrs = c.slot_addresses(gslot).ok_or_else(|| {
-                                        VkError::new(format!(
-                                            "slot {gslot} of layer {il} is outside the expert segments"
-                                        ))
-                                    })?;
-                                    pairs.push(ChunkPair {
-                                        gslot,
-                                        p,
-                                        t: t_row,
-                                        addrs,
-                                    });
-                                }
-                                Ok(pairs)
-                            })(
-                            );
-                            let mut pairs = match built {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    self.vk.free_recorder(rec_b);
-                                    return Err(e);
-                                }
-                            };
-                            if let Err(e) = self.moe_chunk_routed_subset(
-                                &mut rec_b,
-                                &hp,
-                                &mut pairs,
-                                rows,
-                                kinds,
-                                3 + 3 * bi,
-                            ) {
-                                self.vk.free_recorder(rec_b);
-                                return Err(e);
-                            }
-                            if bi + 1 == batches.len()
-                                && let Err(e) = self.moe_chunk_finish(&mut rec_b, &hp, rows)
-                            {
-                                self.vk.free_recorder(rec_b);
-                                return Err(e);
-                            }
-                            if let Err(e) = self.vk.finish(&rec_b) {
-                                self.vk.free_recorder(rec_b);
-                                return Err(e);
-                            }
-                            match self.vk.start(&rec_b) {
-                                Ok(p) => pending.push((p, rec_b)),
-                                Err(e) => {
-                                    self.vk.free_recorder(rec_b);
-                                    return Err(e);
-                                }
-                            }
-                        }
-                        Ok(())
-                    })();
-                    let mut wait_err = None;
-                    for (p, r) in pending {
-                        match self.vk.wait(p) {
-                            Ok(()) => self.vk.free_recorder(r),
-                            Err(e) => {
-                                wait_err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    outcome?;
-                    if let Some(e) = wait_err {
-                        return Err(e);
-                    }
-                    rec = self.vk.record()?;
-                } else {
-                    // Phase 0: shared expert and the already-resident routed pairs run while the host stages this
-                    // layer's missing experts (and records their copy commands) into the next recorder.
-                    let mut rec0 = self.vk.record()?;
-                    self.moe_chunk_shared(&mut rec0, il, &hp, rows)?;
-                    self.moe_chunk_routed_subset(&mut rec0, &hp, &mut hit_pairs, rows, kinds, 0)?;
-                    self.vk.finish(&rec0)?;
-                    let pending0 = match self.vk.start(&rec0) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            self.vk.free_recorder(rec0);
-                            return Err(e);
-                        }
-                    };
-                    let mut rec1 = match self.vk.record() {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let _ = self.vk.wait(pending0);
-                            self.vk.free_recorder(rec0);
-                            return Err(e);
-                        }
-                    };
-                    if let Err(e) = self.ensure_experts_into(&mut rec1, il, &unique, true) {
-                        let _ = self.vk.wait(pending0);
-                        self.vk.free_recorder(rec0);
-                        self.vk.free_recorder(rec1);
-                        return Err(e);
-                    }
-                    if let Err(e) = self.vk.wait(pending0) {
-                        self.vk.free_recorder(rec0);
-                        self.vk.free_recorder(rec1);
-                        return Err(e);
-                    }
-                    self.vk.free_recorder(rec0);
-                    let built: Result<Vec<ChunkPair>, VkError> = (|| {
-                        let mut miss_pairs = Vec::with_capacity(miss_meta.len());
-                        let c = self.cache.borrow();
-                        for (t_row, p, id) in miss_meta {
-                            let gslot = c.slot_of[base + id].ok_or_else(|| {
-                                VkError::new(format!(
-                                    "expert {id} of layer {il} missing after staging"
-                                ))
-                            })?;
-                            let addrs = c.slot_addresses(gslot).ok_or_else(|| {
-                                VkError::new(format!(
-                                    "slot {gslot} of layer {il} is outside the expert segments"
-                                ))
-                            })?;
-                            miss_pairs.push(ChunkPair {
-                                gslot,
-                                p,
-                                t: t_row,
-                                addrs,
-                            });
-                        }
-                        Ok(miss_pairs)
-                    })();
-                    let mut miss_pairs = match built {
-                        Ok(v) => v,
-                        Err(e) => {
-                            self.vk.free_recorder(rec1);
-                            return Err(e);
-                        }
-                    };
-                    if let Err(e) = self
-                        .moe_chunk_routed_subset(&mut rec1, &hp, &mut miss_pairs, rows, kinds, 3)
-                        .and_then(|()| self.moe_chunk_finish(&mut rec1, &hp, rows))
-                    {
-                        self.vk.free_recorder(rec1);
-                        return Err(e);
-                    }
-                    if let Err(e) = self.vk.finish(&rec1).and_then(|()| self.vk.submit(&rec1)) {
-                        self.vk.free_recorder(rec1);
-                        return Err(e);
-                    }
-                    self.vk.free_recorder(rec1);
-                    rec = self.vk.record()?;
-                }
-            } else {
-                rec = self.vk.record()?;
-                self.ensure_experts_into(&mut rec, il, &unique, true)?;
-                self.moe_chunk(&mut rec, il, &hp, &ids_rows, rows)?;
-            }
+            let ids_rows = self.read_chunk_routes(t, &hp)?;
+            rec = self.chunk_moe_layer(il, &hp, rows, &ids_rows)?;
         }
         if want_logits {
             let off = ((t - 1) * he * 4) as u64;
@@ -8068,6 +8477,157 @@ impl<'a> Qwen4Vk<'a> {
         Ok(())
     }
 
+    /// Sparse QSA attention for a production-width non-f32 KV chunk through the cooperative-matrix kernels: `q_pack`
+    /// of the chunk's rotated queries, then per batch of rows `qsa_attn_cells_coop_qk`, `qsa_attn_softmax_f16` and
+    /// `qsa_attn_cells_coop_pv`. Returns the number of sparse rows.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shape, row range, KV cache and scales are all in scope"
+    )]
+    fn qsa_sparse_coop_batch(
+        &self,
+        rec: &mut Recorder,
+        q: &QsaW,
+        hp: &Hp4,
+        base_pos: u32,
+        rows: u32,
+        s0: usize,
+        kc: &Buffer,
+        vc: &Buffer,
+        ks: Option<&Buffer>,
+        vs: Option<&Buffer>,
+    ) -> Result<usize, VkError> {
+        let n_sp = self.qsa_sparse_cells_batch(rec, q, hp, base_pos, rows, s0)?;
+        if n_sp == 0 {
+            return Ok(0);
+        }
+        let cs = &self.csc;
+        let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
+        let qhd = nh * hd;
+        let g = nh / nkv;
+        let rpad = (rows as usize * g).next_multiple_of(128) + 16;
+        let mut push = Vec::new();
+        for w in [nh as u32, nkv as u32, hd as u32, rows, rpad as u32] {
+            push.extend_from_slice(&w.to_le_bytes());
+        }
+        run(
+            &self.vk,
+            rec,
+            &self.pipes.q_pack,
+            &[Bind::all(&cs.qrot), Bind::all(&cs.qg)],
+            &push,
+            [((nkv * rpad * hd) as u32).div_ceil(256), 1, 1],
+        )?;
+        let width = q.top_k + q.ratio - 1;
+        let n_sel = width as u32;
+        let cells_stride = cs.qsa_cells_stride as u32;
+        let score_stride = width.next_multiple_of(16);
+        let tiles = width.div_ceil(16) as u32;
+        let per_row = nh * score_stride;
+        let cap = cs.cells_scores.size() as usize / 4;
+        let batch = (cap / per_row).clamp(1, n_sp);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let k_kind = match self.kv {
+            KvKind::F16 => 2u32,
+            KvKind::Q4 => 1u32,
+            _ => 0u32,
+        };
+        let v_kind = match self.kv {
+            KvKind::F16 => 2u32,
+            KvKind::Int8 => 0u32,
+            _ => 1u32,
+        };
+        let zero = &self.sc.zero;
+        let ks_b = ks.unwrap_or(zero);
+        let vs_b = vs.unwrap_or(zero);
+        let mut r0 = 0usize;
+        while r0 < n_sp {
+            let tl = (n_sp - r0).min(batch) as u32;
+            let qr = s0 + r0;
+            let cells_off = (r0 * cells_stride as usize * 4) as u64;
+            let cells_len = (tl as usize * cells_stride as usize * 4) as u64;
+            let mut push = Vec::new();
+            for w in [
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                qr as u32,
+                cells_stride,
+                n_sel,
+                score_stride as u32,
+                rpad as u32,
+                k_kind,
+            ] {
+                push.extend_from_slice(&w.to_le_bytes());
+            }
+            push.extend_from_slice(&scale.to_bits().to_le_bytes());
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.qsa_attn_cells_coop_qk,
+                &[
+                    Bind::all(&cs.qg),
+                    Bind::all(kc),
+                    Bind::range(&cs.qsa_cells, cells_off, cells_len),
+                    Bind::all(&cs.cells_scores),
+                    Bind::all(ks_b),
+                ],
+                &push,
+                [tiles.div_ceil(4), nkv as u32, tl],
+            )?;
+            let mut push = Vec::new();
+            for w in [nh as u32, n_sel, score_stride as u32, 0u32] {
+                push.extend_from_slice(&w.to_le_bytes());
+            }
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.qsa_attn_softmax_f16,
+                &[
+                    Bind::all(&cs.cells_scores),
+                    Bind::all(&cs.cells_probs),
+                    Bind::all(&cs.qsa_sums),
+                ],
+                &push,
+                [tl, nh as u32, 1],
+            )?;
+            let mut push = Vec::new();
+            for w in [
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                n_sel,
+                cells_stride,
+                score_stride as u32,
+                v_kind,
+                0u32,
+            ] {
+                push.extend_from_slice(&w.to_le_bytes());
+            }
+            run(
+                &self.vk,
+                rec,
+                &self.pipes.qsa_attn_cells_coop_pv,
+                &[
+                    Bind::all(&cs.cells_probs),
+                    Bind::all(vc),
+                    Bind::range(&cs.qsa_cells, cells_off, cells_len),
+                    Bind::all(vs_b),
+                    Bind::all(&cs.qsa_sums),
+                    Bind::range(
+                        &cs.attn,
+                        (qr * qhd * 4) as u64,
+                        (tl as usize * qhd * 4) as u64,
+                    ),
+                ],
+                &push,
+                [nkv as u32, tl, 1],
+            )?;
+            r0 += tl as usize;
+        }
+        Ok(n_sp)
+    }
+
     /// Batched QSA rows for the sparse suffix (`s0..rows`) of an f32-KV prompt chunk: the cell selection plus tiled
     /// `attention_cells_rows` launches over the selected cell lists.
     #[allow(
@@ -8626,7 +9186,7 @@ impl<'a> Qwen4Vk<'a> {
     /// slot not selected now; all misses of the layer are uploaded in one submission) and updates the LRU ticks and
     /// request counters.
     fn ensure_experts(&self, il: usize, ids: &[usize], count_stats: bool) -> Result<(), VkError> {
-        self.ensure_experts_inner(il, ids, ids, count_stats, None, 0)
+        self.ensure_experts_inner(il, ids, ids, count_stats, None, 0, None)
             .map(|_| ())
     }
 
@@ -8642,7 +9202,7 @@ impl<'a> Qwen4Vk<'a> {
         let limit = if decode {
             0
         } else if high {
-            cap * 19 / 20
+            cap * 95 / 100
         } else {
             cap / 2
         };
@@ -8659,8 +9219,123 @@ impl<'a> Qwen4Vk<'a> {
         ids: &[usize],
         count_stats: bool,
     ) -> Result<(), VkError> {
-        self.ensure_experts_inner(il, ids, ids, count_stats, Some(rec), 0)
+        self.ensure_experts_inner(il, ids, ids, count_stats, Some(rec), 0, None)
             .map(|_| ())
+    }
+
+    /// As [`Self::ensure_experts_into`], but the experts' padded matrix bytes are already staged sequentially in the
+    /// shared upload staging buffer by [`Self::stage_layer_experts_range`]; only the device copies into the slots are
+    /// recorded. Requires the quant-only prefetch path (`all_quant` weights, host expert cache off).
+    fn ensure_experts_prestaged_into(
+        &self,
+        rec: &mut Recorder,
+        il: usize,
+        ids: &[usize],
+        count_stats: bool,
+    ) -> Result<(), VkError> {
+        let (total, prefixes) = self.expert_stage_layout(il);
+        self.ensure_experts_inner(
+            il,
+            ids,
+            ids,
+            count_stats,
+            Some(rec),
+            0,
+            Some((total, prefixes)),
+        )
+        .map(|_| ())
+    }
+
+    /// The padded per-expert byte layout of layer `il` in the expert staging buffer: `(total, [prefix; 3])`, where
+    /// expert `id`'s matrix `j` starts at `id * total + prefix[j]` and holds `moe.geom.mats[j].per_expert` bytes.
+    fn expert_stage_layout(&self, il: usize) -> (u64, [u64; 3]) {
+        let moe = &self.w.layers[il].moe;
+        let mut prefixes = [0u64; 3];
+        let mut total = 0u64;
+        for (j, m) in moe.geom.mats.iter().enumerate() {
+            prefixes[j] = total;
+            total = total.saturating_add(m.per_expert);
+        }
+        (total, prefixes)
+    }
+
+    /// Whether the layer-major prefill can prefetch whole layers of experts into the staging buffer: every layer's
+    /// routed experts are k-quants (raw slices, no host preparation), the host expert cache is off, and the slot store
+    /// holds a whole layer.
+    fn can_prefetch_experts(&self, hp: &Hp4) -> bool {
+        if self.host_cache.borrow().enabled() || self.cache.borrow().capacity < hp.n_expert {
+            return false;
+        }
+        self.w.layers.iter().all(|l| {
+            l.moe
+                .geom
+                .mats
+                .iter()
+                .all(|m| matches!(m.kind, WKind::Quant(_)))
+        })
+    }
+
+    /// Copies experts `start..end` of layer `il` from the GGUF pack into the shared upload staging buffer at the fixed
+    /// layout of [`Self::expert_stage_layout`] (raw slices for the quant-only path, padded to each matrix's slot
+    /// size). Host-side only; the caller records the device copies later with [`Self::ensure_experts_prestaged_into`].
+    fn stage_layer_experts_range(
+        &self,
+        il: usize,
+        start: usize,
+        end: usize,
+    ) -> Result<(), VkError> {
+        let moe = &self.w.layers[il].moe;
+        let nexp = moe.expert.nexp;
+        if start > end || end > nexp {
+            return Err(VkError::new(format!(
+                "expert prefetch range {start}..{end} outside layer {il}'s {nexp} experts"
+            )));
+        }
+        let (total, _) = self.expert_stage_layout(il);
+        let mut parts: Vec<(&[u8], u64)> = Vec::with_capacity((end - start) * 3);
+        for id in start..end {
+            let mats = [
+                raw_expert_slice(
+                    self.set,
+                    &moe.expert.gate,
+                    moe.expert.e,
+                    moe.expert.ff,
+                    id,
+                    nexp,
+                )?,
+                raw_expert_slice(
+                    self.set,
+                    &moe.expert.up,
+                    moe.expert.e,
+                    moe.expert.ff,
+                    id,
+                    nexp,
+                )?,
+                raw_expert_slice(
+                    self.set,
+                    &moe.expert.down,
+                    moe.expert.ff,
+                    moe.expert.e,
+                    id,
+                    nexp,
+                )?,
+            ];
+            for (j, bytes) in mats.iter().enumerate() {
+                let dst_len = moe.geom.mats[j].per_expert;
+                if bytes.len() as u64 > dst_len {
+                    return Err(VkError::new(format!(
+                        "expert {id} matrix {j} has {} stored bytes, the slot holds {dst_len}",
+                        bytes.len()
+                    )));
+                }
+                parts.push((bytes, dst_len));
+            }
+        }
+        let offset = (start as u64)
+            .checked_mul(total)
+            .ok_or_else(|| VkError::new("expert staging offset overflows".into()))?;
+        self.vk.stage_upload_parts(offset, &parts)?;
+        Ok(())
     }
 
     /// As [`Self::ensure_experts_into`], but loads only `ids` into the staging region starting at `stage_offset` while
@@ -8675,9 +9350,21 @@ impl<'a> Qwen4Vk<'a> {
         count_stats: bool,
         stage_offset: u64,
     ) -> Result<u64, VkError> {
-        self.ensure_experts_inner(il, ids, protect_ids, count_stats, Some(rec), stage_offset)
+        self.ensure_experts_inner(
+            il,
+            ids,
+            protect_ids,
+            count_stats,
+            Some(rec),
+            stage_offset,
+            None,
+        )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "layer, ids, protection set, stats, recorder, staging offset and prestaged layout are all in scope"
+    )]
     fn ensure_experts_inner(
         &self,
         il: usize,
@@ -8686,6 +9373,7 @@ impl<'a> Qwen4Vk<'a> {
         count_stats: bool,
         rec: Option<&mut Recorder>,
         stage_offset: u64,
+        prestaged: Option<(u64, [u64; 3])>,
     ) -> Result<u64, VkError> {
         let moe = &self.w.layers[il].moe;
         let nexp = moe.expert.nexp;
@@ -8702,13 +9390,15 @@ impl<'a> Qwen4Vk<'a> {
         }
         let base = il * nexp;
         let mut c = self.cache.borrow_mut();
-        let mut protected: Vec<usize> = Vec::new();
+        let mut protected = vec![false; c.capacity];
+        let mut protected_slots: Vec<usize> = Vec::new();
         for &id in protect_ids {
             if id < nexp
                 && let Some(slot) = c.slot_of[base + id]
-                && !protected.contains(&slot)
+                && !protected[slot]
             {
-                protected.push(slot);
+                protected[slot] = true;
+                protected_slots.push(slot);
             }
         }
         let mut missing = Vec::new();
@@ -8731,6 +9421,7 @@ impl<'a> Qwen4Vk<'a> {
         enum Source<'a> {
             Owned { host: Arc<HostExpert>, new: bool },
             Borrowed([&'a [u8]; 3]),
+            Prestaged,
         }
         let mut pending: Vec<(usize, usize, Source<'_>)> = Vec::with_capacity(missing.len());
         let host_enabled = self.host_cache.borrow().enabled();
@@ -8741,13 +9432,13 @@ impl<'a> Qwen4Vk<'a> {
             .all(|m| matches!(m.kind, WKind::Quant(_)));
         for &id in &missing {
             let slot = (0..c.capacity)
-                .find(|&s| c.slot_contents[s].is_none() && !protected.contains(&s))
+                .find(|&s| c.slot_contents[s].is_none() && !protected[s])
                 .or_else(|| {
                     let mut best: Option<(usize, u64)> = None;
                     let mut best_pinned: Option<(usize, u64)> = None;
-                    for s in 0..c.capacity {
-                        if let Some((ol, oe)) = c.slot_contents[s]
-                            && !protected.contains(&s)
+                    for (s, &is_protected) in protected.iter().enumerate() {
+                        if !is_protected
+                            && let Some((ol, oe)) = c.slot_contents[s]
                         {
                             let used = c.used[s];
                             let is_pinned = self
@@ -8771,7 +9462,12 @@ impl<'a> Qwen4Vk<'a> {
                         c.budget, c.capacity, c.slot_bytes
                     ))
                 })?;
-            protected.push(slot);
+            protected[slot] = true;
+            protected_slots.push(slot);
+            if prestaged.is_some() {
+                pending.push((slot, id, Source::Prestaged));
+                continue;
+            }
             if let Some(host) = self.host_cache.borrow_mut().get(il, id) {
                 pending.push((slot, id, Source::Owned { host, new: false }));
                 continue;
@@ -8868,49 +9564,91 @@ impl<'a> Qwen4Vk<'a> {
         }
         let mut end_offset = stage_offset;
         if !pending.is_empty() {
-            {
-                let mut parts: Vec<(&Buffer, u64, &[u8], u64)> =
+            if let Some((per_expert, prefixes)) = prestaged {
+                let mut parts: Vec<(&Buffer, u64, u64, u64)> =
                     Vec::with_capacity(pending.len() * 3);
-                let mut total = 0u64;
-                for (slot, _, source) in &pending {
-                    for j in 0..3 {
+                for (slot, id, _) in &pending {
+                    for (j, (len, &prefix)) in moe
+                        .geom
+                        .mats
+                        .iter()
+                        .map(|m| m.per_expert)
+                        .zip(prefixes.iter())
+                        .enumerate()
+                    {
                         let Some((buf, off)) = c.dest(*slot, j) else {
                             return Err(VkError::new(format!(
                                 "slot {slot} is outside the expert segments"
                             )));
                         };
-                        let dst_len = moe.geom.mats[j].per_expert;
-                        let data = match source {
-                            Source::Owned { host, .. } => host.mats[j].as_slice(),
-                            Source::Borrowed(mats) => mats[j],
-                        };
-                        total = total
-                            .checked_add(dst_len)
-                            .ok_or_else(|| VkError::new("expert staging size overflows".into()))?;
-                        parts.push((buf, off, data, dst_len));
+                        let stage_off = (*id as u64)
+                            .checked_mul(per_expert)
+                            .and_then(|v| v.checked_add(prefix))
+                            .ok_or_else(|| {
+                                VkError::new("expert staging offset overflows".into())
+                            })?;
+                        parts.push((buf, off, stage_off, len));
                     }
                 }
-                let uploaded = match rec {
-                    Some(rec) => {
-                        if let Err(e) = self.vk.reserve_upload_staging(stage_offset + total) {
+                let Some(rec) = rec else {
+                    return Err(VkError::new(
+                        "prestaged expert load needs a recorder".into(),
+                    ));
+                };
+                if let Err(e) = self.vk.record_staged_copies(rec, &parts) {
+                    c.clear_mappings();
+                    return Err(e);
+                }
+            } else {
+                {
+                    let mut parts: Vec<(&Buffer, u64, &[u8], u64)> =
+                        Vec::with_capacity(pending.len() * 3);
+                    let mut total = 0u64;
+                    for (slot, _, source) in &pending {
+                        for j in 0..3 {
+                            let Some((buf, off)) = c.dest(*slot, j) else {
+                                return Err(VkError::new(format!(
+                                    "slot {slot} is outside the expert segments"
+                                )));
+                            };
+                            let dst_len = moe.geom.mats[j].per_expert;
+                            let data = match source {
+                                Source::Owned { host, .. } => host.mats[j].as_slice(),
+                                Source::Borrowed(mats) => mats[j],
+                                Source::Prestaged => {
+                                    return Err(VkError::new(
+                                        "prestaged expert source without a staging layout".into(),
+                                    ));
+                                }
+                            };
+                            total = total.checked_add(dst_len).ok_or_else(|| {
+                                VkError::new("expert staging size overflows".into())
+                            })?;
+                            parts.push((buf, off, data, dst_len));
+                        }
+                    }
+                    let uploaded = match rec {
+                        Some(rec) => {
+                            if let Err(e) = self.vk.reserve_upload_staging(stage_offset + total) {
+                                c.clear_mappings();
+                                return Err(e);
+                            }
+                            self.vk
+                                .record_upload_many_padded_at(rec, stage_offset, &parts)
+                        }
+                        None => self
+                            .vk
+                            .upload_many_padded(&parts)
+                            .map(|()| stage_offset + total),
+                    };
+                    match uploaded {
+                        Ok(end) => end_offset = end,
+                        Err(e) => {
+                            // A partially written victim slot can no longer be trusted: drop all mappings so the next
+                            // request reloads what it uses.
                             c.clear_mappings();
                             return Err(e);
                         }
-                        self.vk
-                            .record_upload_many_padded_at(rec, stage_offset, &parts)
-                    }
-                    None => self
-                        .vk
-                        .upload_many_padded(&parts)
-                        .map(|()| stage_offset + total),
-                };
-                match uploaded {
-                    Ok(end) => end_offset = end,
-                    Err(e) => {
-                        // A partially written victim slot can no longer be trusted: drop all mappings so the next
-                        // request reloads what it uses.
-                        c.clear_mappings();
-                        return Err(e);
                     }
                 }
             }
@@ -8937,7 +9675,7 @@ impl<'a> Qwen4Vk<'a> {
                 }
             }
             c.bytes = c.resident as u64 * c.slot_bytes;
-            for &slot in &protected {
+            for &slot in &protected_slots {
                 c.tick += 1;
                 c.used[slot] = c.tick;
             }
@@ -8955,7 +9693,7 @@ impl<'a> Qwen4Vk<'a> {
             }
             return Ok(end_offset);
         }
-        for &slot in &protected {
+        for &slot in &protected_slots {
             c.tick += 1;
             c.used[slot] = c.tick;
         }

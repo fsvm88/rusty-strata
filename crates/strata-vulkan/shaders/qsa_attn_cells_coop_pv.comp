@@ -1,0 +1,156 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+// Sparse QSA prompt attention, value pass on the matrix cores (head_dim 256, 8 query heads per KV head): one
+// 128-thread workgroup (four 32-lane subgroups, one per 64-dim slice of the output) walks all 16-cell tiles of one
+// batch row and KV head. Per tile every subgroup stages its 64 value dims of the 16 selected V cells as f16 from
+// int8/q4/f16 into shared memory, then multiplies the unnormalised f16 probabilities (from `qsa_attn_softmax_f16`)
+// by V tile with f32 accumulation; the row's inverse sum scales the stored output. Grid [n_kv, rows, 1]; push
+// { n_head, n_kv, hd, n_sel, cells_stride, score_stride, v_kind, _p0 }.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Pc {
+    uint n_head;
+    uint n_kv;
+    uint hd;
+    uint n_sel;
+    uint cells_stride;
+    uint score_stride;
+    uint v_kind;
+    uint _p0;
+} pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufP { float16_t p[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufV { uint vc[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufC { uint cells[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufVs { float vs[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufSum { float sums[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer BufO { float outv[]; };
+
+const uint HD = 256u;
+const uint VS = 72u;
+shared float16_t shv[4u * 16u * VS];
+shared float sho[4u * 16u * 16u];
+
+vec4 unpack_i8x4(uint w) {
+    return vec4(
+        float(int(w << 24u) >> 24),
+        float(int(w << 16u) >> 24),
+        float(int(w << 8u) >> 24),
+        float(int(w) >> 24)
+    );
+}
+
+vec4 unpack_q4x4(uint w, uint shift) {
+    const uint s = w >> shift;
+    return vec4(
+        float(int(s & 15u) - 8),
+        float(int((s >> 4u) & 15u) - 8),
+        float(int((s >> 8u) & 15u) - 8),
+        float(int((s >> 12u) & 15u) - 8)
+    );
+}
+
+void main() {
+    const uint kvh = gl_WorkGroupID.x;
+    const uint row = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint G = pc.n_head / pc.n_kv;
+    const uint kv_head_base = kvh * G;
+    const uint cell_base = row * pc.cells_stride;
+    const uint tiles = (pc.n_sel + 15u) >> 4u;
+    const uint dim_off = sg * 64u;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4];
+    [[unroll]] for (uint dt = 0u; dt < 4u; ++dt) {
+        acc[dt] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    }
+    const uint pbase = (row * pc.n_head + kv_head_base) * pc.score_stride;
+    const uint shbase = sg * 16u * VS;
+    for (uint tile = 0u; tile < tiles; ++tile) {
+        const uint idx0 = tile * 16u;
+        if (pc.v_kind == 0u) {
+            for (uint i = lane; i < 16u * 16u; i += 32u) {
+                const uint cell = i >> 4u;
+                const uint w = i & 15u;
+                const uint idx = idx0 + cell;
+                vec4 v = vec4(0.0);
+                if (idx < pc.n_sel) {
+                    const uint c = cells[cell_base + idx];
+                    const uint kv_row = c * pc.n_kv + kvh;
+                    v = unpack_i8x4(vc[kv_row * 64u + sg * 16u + w]) * vs[kv_row];
+                }
+                const uint dst = shbase + cell * VS + w * 4u;
+                shv[dst] = float16_t(v.x);
+                shv[dst + 1u] = float16_t(v.y);
+                shv[dst + 2u] = float16_t(v.z);
+                shv[dst + 3u] = float16_t(v.w);
+            }
+        } else if (pc.v_kind == 1u) {
+            for (uint i = lane; i < 16u * 8u; i += 32u) {
+                const uint cell = i >> 3u;
+                const uint w = i & 7u;
+                const uint idx = idx0 + cell;
+                vec4 v0 = vec4(0.0);
+                vec4 v1 = vec4(0.0);
+                if (idx < pc.n_sel) {
+                    const uint c = cells[cell_base + idx];
+                    const uint kv_row = c * pc.n_kv + kvh;
+                    const uint word = vc[kv_row * 32u + sg * 8u + w];
+                    const float s = vs[kv_row];
+                    v0 = unpack_q4x4(word, 0u) * s;
+                    v1 = unpack_q4x4(word, 16u) * s;
+                }
+                const uint dst = shbase + cell * VS + w * 8u;
+                [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                    shv[dst + b] = float16_t(v0[b]);
+                    shv[dst + 4u + b] = float16_t(v1[b]);
+                }
+            }
+        } else {
+            for (uint i = lane; i < 16u * 32u; i += 32u) {
+                const uint cell = i >> 5u;
+                const uint w = i & 31u;
+                const uint idx = idx0 + cell;
+                vec2 v = vec2(0.0);
+                if (idx < pc.n_sel) {
+                    const uint c = cells[cell_base + idx];
+                    const uint kv_row = c * pc.n_kv + kvh;
+                    v = unpackHalf2x16(vc[kv_row * 128u + sg * 32u + w]);
+                }
+                const uint dst = shbase + cell * VS + w * 2u;
+                shv[dst] = float16_t(v.x);
+                shv[dst + 1u] = float16_t(v.y);
+            }
+        }
+        barrier();
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa;
+        coopMatLoad(pa, p, pbase + tile * 16u, pc.score_stride, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint dt = 0u; dt < 4u; ++dt) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb;
+            coopMatLoad(vb, shv, shbase + dt * 16u, VS, gl_CooperativeMatrixLayoutRowMajor);
+            acc[dt] = coopMatMulAdd(pa, vb, acc[dt]);
+        }
+        barrier();
+    }
+    float inv[8];
+    [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+        inv[h] = sums[row * pc.n_head + kv_head_base + h];
+    }
+    const uint shouth = sg * 16u * 16u;
+    [[unroll]] for (uint dt = 0u; dt < 4u; ++dt) {
+        coopMatStore(acc[dt], sho, shouth, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        for (uint i = lane; i < 8u * 16u; i += 32u) {
+            const uint h = i >> 4u;
+            const uint c = i & 15u;
+            outv[(row * pc.n_head + kv_head_base + h) * HD + dim_off + dt * 16u + c] =
+                sho[shouth + h * 16u + c] * inv[h];
+        }
+        barrier();
+    }
+}

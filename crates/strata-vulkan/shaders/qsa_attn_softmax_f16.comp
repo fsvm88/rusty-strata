@@ -1,0 +1,78 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+
+// Softmax over one sparse QSA row's scores for all query heads: one 256-thread workgroup per (row, head) computes
+// the max, stores the unnormalised f32 exponentials as f16 probabilities for the cooperative-matrix value pass, and
+// writes the inverse row sum (`sums[row][head]`) that pass multiplies into its output. The exponent follows
+// `exp_ggml` like the scalar attention kernels. Padding columns to the 16-cell tile boundary are zeroed. Push
+// { n_head, n_sel, score_stride, _p0 }; grid [rows, n_head, 1].
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc {
+    uint n_head;
+    uint n_sel;
+    uint score_stride;
+    uint _p0;
+} pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufS { float sc[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufP { float16_t p[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufSum { float sums[]; };
+shared float red[256];
+
+float exp_ggml(float x) {
+    const float n = x * 1.4426950 >= 0.0
+        ? floor(x * 1.4426950 + 0.5)
+        : ceil(x * 1.4426950 - 0.5);
+    float b = -n * 0.69314575 + x;
+    b = -n * 1.4286068e-6 + b;
+    if (abs(n) > 126.0) {
+        return exp(x);
+    }
+    const float k = uintBitsToFloat(uint(int(n) + 127) << 23u);
+    const float u = b * b;
+    const float t1 = 0.00824739 * b + 0.041899767;
+    const float t2 = 0.16668396 * b + 0.49999127;
+    const float j = (t1 * u + t2) * u + 0.9999994 * b;
+    return j * k + k;
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint head = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint base = (row * pc.n_head + head) * pc.score_stride;
+    float mx = -3.0e38;
+    for (uint i = tid; i < pc.n_sel; i += 256u) {
+        mx = max(mx, sc[base + i]);
+    }
+    red[tid] = mx;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            red[tid] = max(red[tid], red[tid + s]);
+        }
+        barrier();
+    }
+    mx = red[0];
+    float sum = 0.0;
+    for (uint i = tid; i < pc.n_sel; i += 256u) {
+        const float e = exp_ggml(sc[base + i] - mx);
+        p[base + i] = float16_t(e);
+        sum += e;
+    }
+    const uint padded = (pc.n_sel + 15u) & ~15u;
+    for (uint i = pc.n_sel + tid; i < padded; i += 256u) {
+        p[base + i] = float16_t(0.0);
+    }
+    red[tid] = sum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            red[tid] = red[tid] + red[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        sums[row * pc.n_head + head] = 1.0 / red[0];
+    }
+}

@@ -165,6 +165,8 @@ pub struct Vulkan {
     readback: std::cell::RefCell<Option<HostBuffer>>,
     /// The staging buffer of [`Vulkan::upload_many`], kept and grown between calls.
     upload_stage: std::cell::RefCell<Option<HostBuffer>>,
+    /// The staging buffer of [`Vulkan::upload_many_separate`], kept apart from the expert staging buffer.
+    upload_many_stage: std::cell::RefCell<Option<HostBuffer>>,
     /// Command buffers of freed recorders, reused by [`Vulkan::record`].
     rec_pool: std::cell::RefCell<Vec<vk::CommandBuffer>>,
     /// Submission fences of waited submissions, reused by [`Vulkan::start`].
@@ -660,6 +662,7 @@ impl Vulkan {
             subgroup_range,
             readback: std::cell::RefCell::new(None),
             upload_stage: std::cell::RefCell::new(None),
+            upload_many_stage: std::cell::RefCell::new(None),
             rec_pool: std::cell::RefCell::new(Vec::new()),
             fence_pool: std::cell::RefCell::new(Vec::new()),
             float64,
@@ -890,6 +893,23 @@ impl Vulkan {
     /// # Errors
     /// [`VkError`] when a range is out of bounds or misaligned, or an API call fails.
     pub fn upload_many(&self, parts: &[(&Buffer, u64, &[u8])]) -> Result<(), VkError> {
+        self.upload_many_using(&self.upload_stage, parts)
+    }
+
+    /// As [`Vulkan::upload_many`] but through its own staging buffer, so it does not overwrite a prefetched layer's
+    /// expert data in the expert staging buffer. For the layer-major prefill's per-chunk uploads.
+    pub(crate) fn upload_many_separate(
+        &self,
+        parts: &[(&Buffer, u64, &[u8])],
+    ) -> Result<(), VkError> {
+        self.upload_many_using(&self.upload_many_stage, parts)
+    }
+
+    fn upload_many_using(
+        &self,
+        cell: &std::cell::RefCell<Option<HostBuffer>>,
+        parts: &[(&Buffer, u64, &[u8])],
+    ) -> Result<(), VkError> {
         if parts.is_empty() {
             return Ok(());
         }
@@ -912,7 +932,7 @@ impl Vulkan {
             total += len;
         }
         {
-            let mut st = self.upload_stage.borrow_mut();
+            let mut st = cell.borrow_mut();
             let need = total.max(1 << 20);
             if st.as_ref().is_some_and(|b| b.buffer().size < need) {
                 *st = None;
@@ -926,7 +946,7 @@ impl Vulkan {
                 *st = Some(self.device_buffer_mapped(size)?);
             }
         }
-        let mut st = self.upload_stage.borrow_mut();
+        let mut st = cell.borrow_mut();
         let stage = st
             .as_mut()
             .ok_or_else(|| VkError::new("upload staging buffer missing".into()))?;
@@ -965,6 +985,110 @@ impl Vulkan {
             *st = None;
             *st = Some(self.device_buffer_mapped(size)?);
         }
+        Ok(())
+    }
+
+    /// Writes `(data, padded_len)` parts sequentially into the shared staging buffer starting at `offset` (zero-filling
+    /// each part's padding) without recording any GPU copy, for a later [`Vulkan::record_staged_copies`]. Returns the
+    /// end offset.
+    ///
+    /// # Errors
+    /// [`VkError`] when a range leaves the staging buffer, is misaligned, or the staging buffer is missing.
+    pub(crate) fn stage_upload_parts(
+        &self,
+        offset: u64,
+        parts: &[(&[u8], u64)],
+    ) -> Result<u64, VkError> {
+        if parts.is_empty() {
+            return Ok(offset);
+        }
+        if !offset.is_multiple_of(4) {
+            return Err(VkError::new(
+                "staged upload offsets must be multiples of 4".into(),
+            ));
+        }
+        let mut layout = Vec::with_capacity(parts.len());
+        let mut at = offset;
+        for &(data, dst_len) in parts {
+            if !dst_len.is_multiple_of(4) || data.len() as u64 > dst_len {
+                return Err(VkError::new(
+                    "staged upload parts must be word aligned and hold the data".into(),
+                ));
+            }
+            layout.push((at, dst_len));
+            at = at
+                .checked_add(dst_len)
+                .ok_or_else(|| VkError::new("upload staging layout overflows".into()))?;
+        }
+        let mut st = self.upload_stage.borrow_mut();
+        let stage = st
+            .as_mut()
+            .ok_or_else(|| VkError::new("upload staging buffer missing".into()))?;
+        if at > stage.buf.size {
+            return Err(VkError::new(
+                "upload staging buffer is smaller than the requested offset".into(),
+            ));
+        }
+        let base = stage.ptr as usize;
+        let stage_size = stage.buf.size as usize;
+        use rayon::prelude::*;
+        layout.par_iter().zip(parts.par_iter()).try_for_each(
+            |((off, dst_len), &(data, _))| -> Result<(), VkError> {
+                let start = *off as usize;
+                let end = start
+                    .checked_add(*dst_len as usize)
+                    .filter(|&e| e <= stage_size)
+                    .ok_or_else(|| VkError::new("upload part leaves the staging buffer".into()))?;
+                let n = data.len();
+                // SAFETY: the layout ranges are disjoint and within the mapped staging buffer; only this job writes
+                // `dst`, and the jobs finish before the function returns.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((base + start) as *mut u8, end - start)
+                };
+                dst[..n].copy_from_slice(data);
+                dst[n..].fill(0);
+                Ok(())
+            },
+        )?;
+        Ok(at)
+    }
+
+    /// Records copies from the already staged regions (`dst`, `dst_off`, `stage_off`, `len`) into `rec` and adds a
+    /// barrier, without writing host data (the data was placed by [`Vulkan::stage_upload_parts`]). The staging buffer
+    /// must hold the ranges.
+    ///
+    /// # Errors
+    /// [`VkError`] when a range is out of bounds or misaligned, or the staging buffer is missing.
+    pub(crate) fn record_staged_copies(
+        &self,
+        rec: &mut Recorder,
+        parts: &[(&Buffer, u64, u64, u64)],
+    ) -> Result<(), VkError> {
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let st = self.upload_stage.borrow();
+        let stage = st
+            .as_ref()
+            .ok_or_else(|| VkError::new("upload staging buffer missing".into()))?;
+        for &(dst, dst_off, stage_off, len) in parts {
+            if !dst_off.is_multiple_of(4) || !stage_off.is_multiple_of(4) || !len.is_multiple_of(4)
+            {
+                return Err(VkError::new("staged copies must be word aligned".into()));
+            }
+            if dst_off + len > dst.size || stage_off + len > stage.buf.size {
+                return Err(VkError::new(
+                    "staged copy leaves its source or destination buffer".into(),
+                ));
+            }
+            self.copy_range(
+                rec,
+                Bind::range(&stage.buf, stage_off, len),
+                Bind::range(dst, dst_off, len),
+                len,
+            );
+        }
+        self.barrier(rec);
         Ok(())
     }
 
@@ -2192,6 +2316,7 @@ impl Drop for Vulkan {
             let _ = self.device.device_wait_idle();
             self.readback.borrow_mut().take();
             self.upload_stage.borrow_mut().take();
+            self.upload_many_stage.borrow_mut().take();
             self.rec_pool.borrow_mut().clear();
             for f in self.fence_pool.borrow_mut().drain(..) {
                 self.device.destroy_fence(f, None);
@@ -2205,8 +2330,35 @@ impl Drop for Vulkan {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryPolicy, select_memory_type};
+    use super::{MemoryPolicy, Vulkan, select_memory_type};
     use ash::vk::{MemoryPropertyFlags as F, PhysicalDeviceMemoryProperties as Props};
+
+    #[test]
+    fn staged_parts_copy_with_padding_and_keep_the_separate_upload_stage_apart() {
+        let Ok(vk) = Vulkan::new() else { return };
+        vk.reserve_upload_staging(64).unwrap();
+        let end = vk
+            .stage_upload_parts(8, &[(&[1u8, 2, 3], 8), (&[4u8, 5, 6, 7, 8], 8)])
+            .unwrap();
+        assert_eq!(end, 24);
+        // A separate small upload must not overwrite the staged expert bytes.
+        let c = vk.buffer(32).unwrap();
+        vk.upload_many_separate(&[(&c, 0, &[7u8; 16])]).unwrap();
+        let a = vk.buffer(32).unwrap();
+        let b = vk.buffer(32).unwrap();
+        let mut rec = vk.record().unwrap();
+        vk.record_staged_copies(&mut rec, &[(&a, 4, 8, 8), (&b, 0, 16, 8)])
+            .unwrap();
+        vk.finish(&rec).unwrap();
+        vk.submit(&rec).unwrap();
+        vk.free_recorder(rec);
+        assert_eq!(
+            vk.download(&a, 12).unwrap(),
+            [0, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(vk.download(&b, 8).unwrap(), [4, 5, 6, 7, 8, 0, 0, 0]);
+        assert_eq!(vk.download(&c, 16).unwrap(), [7u8; 16]);
+    }
 
     #[test]
     fn memory_types_follow_the_policy_without_a_card() {
