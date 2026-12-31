@@ -1,7 +1,16 @@
 # ADR 0062: Vulkan is the shared engine; one trait for its architectures
 
 Status: **accepted**. The order of work is built (`strata-vulkan/src/vk_engine.rs`,
-`strata-vulkan/tests/engine_contract.rs`); no real model file has run on it yet.
+`strata-vulkan/tests/engine_contract.rs`).
+
+Real files, `main` against this branch, 2026-12-31 on the RX 9070 XT: two greedy chats (48 tokens each) gave the same
+text on `qwen3`, `qwen2moe`, `qwen3moe`, `qwen35` (9B and 35B), `gpt-oss`, `deepseek2` (V2-Lite), `granite`, `lfm2`,
+`bailingmoe3`, Bonsai (PTQ1_0 and Q2_0) and `qwen4exp` (13.5 GB cap). The only `/metrics` differences in KV, layer and
+expert-cache series were the split of decision 8 (`granite` 57.6 to 2.25 MiB of `kv_bytes`, `ling` 20.6 to 1.29, `lfm2`
+2.23 to 1.95). On Bonsai and `qwen4exp` a prompt-lookup drafting run with a slot save and restore also matched, with
+byte-identical slot files, and so did a `qwen4exp` shrink and grow through `/v1/vram` with the governor on. Not run on a
+real file: `nemotron_h_moe`, `mixtral` and `gemma4` (both builds refuse the files here: weight type, missing tensor,
+head width), `deepseek4`, `deepseek41` and `deepseek32` (too large to try here).
 
 ## Context
 
@@ -57,8 +66,8 @@ model or a new measurement means editing all of them, and there is no place to w
    copies of the refusal test and adds parity, slot and capability checks for every engine. The per-engine parity tests
    (quantised kinds, long prompts, mixer and layer checks) stay. For Bonsai it checks refusals, KV placement and
    capabilities only: on a synthetic folded file with 2-bit weights the device returns all-zero logits where the CPU
-   does not. The cause has not been looked for (the Bonsai engine and shaders are unchanged); the real-file test
-   `bonsai_real.rs` covers its logits.
+   does not. The cause has not been looked for. The real `Q2_0` and `PTQ1_0` files give the same normal text as on `main`,
+   so the synthetic file is the likely cause.
 5. The metrics struct (decision 6). Built: `strata_engine::metrics::EngineMetrics`, returned by `VkEngine::take_metrics`.
    `DeviceSeq` takes it in one `take_metrics` call in place of `take_expert_stats`, `layers_on_device` and `kv_usage`
    (an exception to "`DeviceSeq` stays as it is"). The host cache and CPU pool figures are logged, not on `/metrics`.
