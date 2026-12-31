@@ -23,7 +23,7 @@ measured on the retired HIP backend; the rule carries over, the number does not.
 
 ## CPU engine
 
-- Qwen3-30B-A3B decode on the 5950X is best with 8 threads on one CCD (the default); more threads, SMT or the second CCD are slower, and DRAM tops out around 50 GB/s.
+- Qwen3-30B-A3B decode on the 5950X is best with 8 threads on one CCD (not the default: set `cpu_set = "ccd"`); more threads, SMT or the second CCD are slower, and DRAM tops out around 50 GB/s.
 - A longer rayon spin before sleeping is worth only about 3% there.
 
 ## Code

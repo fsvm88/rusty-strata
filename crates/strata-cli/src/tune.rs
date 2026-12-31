@@ -217,7 +217,7 @@ pub fn bench_args(
         "--device".into(),
         c.device.clone(),
     ];
-    // an unpinned candidate says so, because the default is to pin (cpuset::apply)
+    // an unpinned candidate says so, whatever the default is
     args.push("--cpu-set".into());
     args.push(c.cpu_set.clone().unwrap_or_else(|| "none".into()));
     if let Some(n) = c.kv_resident {

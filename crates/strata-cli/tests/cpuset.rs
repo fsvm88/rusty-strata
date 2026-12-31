@@ -1,6 +1,8 @@
 //! `--cpu-set` placement (spec S13-R010, S14-R024): topology grouping, the named sets and the tune layouts.
 
-use strata_cli::cpuset::{apply, default_layouts, domains_from, parse_cpu_list, resolve};
+use strata_cli::cpuset::{
+    Domain, apply, default_layouts, domains_from, parse_cpu_list, placement, resolve,
+};
 
 /// 16 logical CPUs, 8 cores (cpu n and n+8 are siblings), two L3 domains of 4 cores: cores 0-3 and 4-7.
 fn two_ccds() -> Vec<(String, String)> {
@@ -104,4 +106,28 @@ fn a_device_offload_defaults_to_three_quarters_of_the_cores_unpinned() {
         strata_cli::cpuset::offload_defaults(&[], None, None),
         (None, None)
     );
+}
+
+// covers S13-R010
+#[test]
+fn nothing_is_pinned_unless_a_set_is_named() {
+    let dom = |a: usize, b: usize| Domain {
+        cpus: (a..b).collect(),
+        cores: (a..b).collect(),
+    };
+    for domains in [vec![], vec![dom(0, 8)], vec![dom(0, 8), dom(8, 16)]] {
+        for threads in [None, Some(4), Some(64)] {
+            assert_eq!(placement(None, threads, &domains), Ok((None, threads)));
+            assert_eq!(
+                placement(Some("none"), threads, &domains),
+                Ok((None, threads))
+            );
+        }
+    }
+    let two = [dom(0, 8), dom(8, 16)];
+    assert_eq!(
+        placement(Some("ccd"), None, &two),
+        Ok((Some((0..8).collect()), Some(8)))
+    );
+    assert!(placement(Some("ccd"), Some(9), &two).is_err());
 }

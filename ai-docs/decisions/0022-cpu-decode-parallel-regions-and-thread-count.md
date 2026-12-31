@@ -27,12 +27,15 @@ is flat from 8 up.
 ## Addendum: cache-domain pinning (`--cpu-set`, `model.cpu_set`; S13-R010, S14-R024)
 
 `ccd` is one thread per core of the first L3 domain, `ccd-smt` every logical CPU of it, `none` no pinning; the process is
-pinned before the worker pool exists (`strata-cli/src/cpuset.rs`). With nothing set, a machine with **several** domains
-defaults to `ccd`, unless `--threads` asks for more than the domain's cores; a machine with one domain, or none reported,
-keeps rayon's default (one thread per logical CPU). **The code differs from the recorded decision:** the user asked
-for a one-domain machine to be pinned too (all its cores, one thread each); `cpuset::apply` leaves it unpinned. An explicit count above an explicit set's size is an error. When a
-device computes part of the model and nothing is set, the default is unpinned with three quarters of the physical cores
+pinned before the worker pool exists (`strata-cli/src/cpuset.rs`). **Nothing is pinned by default** (user decision,
+2026-12-31), on any number of domains: the thread count stays rayon's default, one per logical CPU, and pinning is asked
+for with `--cpu-set` or `model.cpu_set`. An explicit count above an explicit set's size is an error. When a device
+computes part of the model and nothing is set, the default is three quarters of the physical cores, unpinned
 (`offload_defaults`, ADR 0058). `strata tune` sweeps both pinned and unpinned layouts.
+
+This replaces a default of `ccd` on several-domain machines. The user judges the earlier rayon thread-scaling results an
+artifact of the architecture rather than a general conclusion (not re-measured). The cost on record: pinned `ccd` decoded
+faster than the unpinned default on this machine (figures below), so a CPU-engine user who wants that speed sets it.
 
 Measured decode tok/s, 64 prompt and 32 generated tokens: `ccd` 15.0, unpinned 32 threads 10.1 (Qwen3-30B); 20.3 against
 17.4 (Qwen1.5-MoE).

@@ -25,9 +25,7 @@ Unmet requirements are marked **Not met** in their specs; this list is only what
    do not count against the request cap, against its own comment.
 5. `engine_scope` in `strata-server/src/device.rs`: the refusal text omits four families and cites queue items.
 6. Vulkan fence waits have no bound (S19-R038).
-7. **Question for the user:** ADR 0022 records that a one-domain machine is pinned too; `cpuset::apply` leaves it
-   unpinned. Change the code or the decision?
-8. S06-R030 is defined twice (prompt lookup, in-file MTP block), so the coverage count hides one requirement.
+7. S06-R030 is defined twice (prompt lookup, in-file MTP block), so the coverage count hides one requirement.
 
 Candidates the user has not picked: device/CPU layer split (S19-R071, R094), resident KV window (S07-R005), whole-model
 memory plan before upload (S19-R053).

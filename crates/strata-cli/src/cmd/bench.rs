@@ -35,7 +35,7 @@ pub(crate) struct BenchArgs {
     /// `nemochonk` runs a side pool beside them, half as many and at most 6 (none at 1 thread; spec S27-R024).
     #[arg(long)]
     threads: Option<usize>,
-    /// Pin the worker threads to one L3 cache domain: `ccd`, `ccd-smt` or `none` (default `ccd`; see `strata tune`).
+    /// Pin the worker threads to one L3 cache domain: `ccd`, `ccd-smt` or `none` (default: no pinning; see `strata tune`).
     #[arg(long, value_name = "SET")]
     cpu_set: Option<String>,
     /// Prompt tokens per prefill pass: a number, or `auto` (default).
