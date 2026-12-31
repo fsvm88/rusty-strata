@@ -1103,34 +1103,6 @@ mod tests {
     }
 
     #[test]
-    fn mixtral_engine_refuses_bad_tokens_context_and_empty_prefill() {
-        let bytes = model_bytes(false);
-        let set = set_of(&bytes);
-        let mut dev = MixtralVk::open(&set, 2).unwrap();
-        assert!(
-            dev.prefill(&[])
-                .unwrap_err()
-                .to_string()
-                .contains("no tokens")
-        );
-        assert!(
-            dev.step(9999)
-                .unwrap_err()
-                .to_string()
-                .contains("vocabulary")
-        );
-        dev.step(7).unwrap();
-        dev.step(19).unwrap();
-        assert!(dev.step(3).unwrap_err().to_string().contains("context"));
-        assert!(
-            dev.prefill(&[3])
-                .unwrap_err()
-                .to_string()
-                .contains("context")
-        );
-    }
-
-    #[test]
     fn mixtral_engine_refuses_another_architecture() {
         let dense = testkit::tiny_qwen3_dense_opts(11, &testkit::MixtralOpts::default());
         let set = set_of(&dense);

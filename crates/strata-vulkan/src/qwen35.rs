@@ -3458,20 +3458,4 @@ mod tests {
         let err = worst(&got, &want[2]);
         assert!(err < 2e-4, "nextn trunk prefill error {err:e}");
     }
-
-    #[test]
-    fn qwen35_engine_refuses_bad_tokens_context_and_empty_prefill() {
-        let set = set_of(&config(false));
-        let mut dev = Qwen35Vk::open(&set, 2).unwrap();
-        let e = dev.prefill(&[]).unwrap_err().to_string();
-        assert!(e.contains("no tokens"), "{e}");
-        let e = dev.step(9999).unwrap_err().to_string();
-        assert!(e.contains("vocabulary"), "{e}");
-        dev.step(7).unwrap();
-        dev.step(19).unwrap();
-        let e = dev.step(3).unwrap_err().to_string();
-        assert!(e.contains("context"), "{e}");
-        let e = dev.prefill(&[3]).unwrap_err().to_string();
-        assert!(e.contains("context"), "{e}");
-    }
 }

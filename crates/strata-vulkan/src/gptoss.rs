@@ -2324,34 +2324,6 @@ mod tests {
     }
 
     #[test]
-    fn gptoss_engine_refuses_bad_tokens_context_and_empty_prefill() {
-        let bytes = model_bytes();
-        let set = set_of(&bytes);
-        let mut dev = GptOssVk::open(&set, 2).unwrap();
-        assert!(
-            dev.prefill(&[])
-                .unwrap_err()
-                .to_string()
-                .contains("no tokens")
-        );
-        assert!(
-            dev.step(9999)
-                .unwrap_err()
-                .to_string()
-                .contains("vocabulary")
-        );
-        dev.step(7).unwrap();
-        dev.step(19).unwrap();
-        assert!(dev.step(3).unwrap_err().to_string().contains("context"));
-        assert!(
-            dev.prefill(&[3])
-                .unwrap_err()
-                .to_string()
-                .contains("context")
-        );
-    }
-
-    #[test]
     fn gptoss_engine_refuses_another_architecture() {
         let other = testkit::tiny_qwen2moe_opts(11, &testkit::Qwen2Opts::default());
         let set = set_of(&other);

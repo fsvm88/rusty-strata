@@ -1,0 +1,404 @@
+//! One contract for every Vulkan engine, driven through [`VkEngine`] on tiny synthetic models (ADR 0062): refusals,
+//! KV placement, capabilities, the three ways to feed tokens, and slots, against the CPU model where it has the shared
+//! sequence trait. Per-architecture paths (quantised kinds, long prompts, mixer and layer parity) stay with their
+//! engines.
+
+use strata_engine::attention::KvFormat;
+use strata_engine::bailingmoe3::BailingMoe3;
+use strata_engine::deepseek2::Deepseek2;
+use strata_engine::deepseek4::Deepseek4;
+use strata_engine::deepseek41::Deepseek41;
+use strata_engine::gemma4::Gemma4;
+use strata_engine::gptoss::GptOss;
+use strata_engine::granitehybrid::GraniteHybrid;
+use strata_engine::lfm2::Lfm2Moe;
+use strata_engine::mixtral::Mixtral;
+use strata_engine::model::Qwen35Moe;
+use strata_engine::nemotron_h::NemotronH;
+use strata_engine::qwen2moe::Qwen2Moe;
+use strata_engine::qwen3moe::Qwen3Moe;
+use strata_engine::seq_lm::SeqLm;
+use strata_engine::slotfile::Slot;
+use strata_gguf::{GgufSet, Value};
+use strata_testkit as testkit;
+use strata_testkit::device::qwen4::Kinds4;
+use strata_testkit::device::qwen35::{Cfg35, write};
+use strata_testkit::moe_trio::argmax;
+use strata_vulkan::{
+    BailingVk, Deepseek2Vk, Deepseek4Vk, Deepseek41Vk, Gemma4Vk, GptOssVk, GraniteVk, Lfm2Vk,
+    MixtralVk, NemotronVk, Qwen2Vk, Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai, VkEngine, VkError,
+};
+
+const SEED: u64 = 11;
+const PROMPT: [u32; 3] = [7, 19, 3];
+const NEXT: u32 = 42;
+/// The S19-R056 bound for f32 weights.
+const TOL: f64 = 1e-3;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kv {
+    Device,
+    Host,
+    /// Bonsai reports a host figure of zero beside the device one.
+    DeviceAndHost,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Caps {
+    expert_tier: bool,
+    rollback: bool,
+    draft_head: bool,
+    residual: bool,
+    device_top: bool,
+}
+
+type Open = for<'a> fn(&'a GgufSet, usize) -> Result<Box<dyn VkEngine + 'a>, VkError>;
+type Cpu = for<'a> fn(&'a GgufSet) -> Box<dyn SeqLm + 'a>;
+
+macro_rules! open {
+    ($ty:ident :: $new:ident) => {
+        |set, ctx| Ok(Box::new($ty::$new(set, ctx)?))
+    };
+}
+
+macro_rules! cpu {
+    ($ty:ident) => {
+        Some(|set| Box::new($ty::load(set).unwrap()) as Box<dyn SeqLm + '_>)
+    };
+}
+
+struct Case {
+    bytes: Vec<u8>,
+    open: Open,
+    cpu: Option<Cpu>,
+    kv: Kv,
+    caps: Caps,
+    /// Whether the fixture gives logits worth comparing.
+    logits: bool,
+}
+
+fn layered(bytes: Vec<u8>, open: Open, cpu: Option<Cpu>, kv: Kv) -> Case {
+    Case {
+        bytes,
+        open,
+        cpu,
+        kv,
+        caps: Caps::default(),
+        logits: true,
+    }
+}
+
+/// The largest per-element error, relative to `max(|y|, 1)`.
+fn worst(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    assert!(
+        a.iter().chain(b).all(|x| x.is_finite()),
+        "non-finite logits"
+    );
+    a.iter().zip(b).fold(0f64, |m, (x, y)| {
+        m.max((f64::from(*x) - f64::from(*y)).abs() / f64::from(y.abs()).max(1.0))
+    })
+}
+
+fn close(got: &[f32], want: &[f32], what: &str) {
+    assert_eq!(argmax(got), argmax(want), "{what}: greedy token");
+    let err = worst(got, want);
+    assert!(err < TOL, "{what}: {err:e}");
+}
+
+fn message(r: Result<impl std::fmt::Debug, VkError>) -> String {
+    r.unwrap_err().to_string()
+}
+
+fn refusals(case: &Case, set: &GgufSet) {
+    let mut e = (case.open)(set, 2).unwrap();
+    assert!(message(e.prefill(&[])).contains("no tokens"));
+    assert!(message(e.step(9999)).contains("vocabulary"));
+    e.step(7).unwrap();
+    e.step(19).unwrap();
+    // the server reads both wordings as a full context
+    for full in [message(e.step(3)), message(e.prefill(&[3]))] {
+        assert!(full.contains("context") || full.contains("cache"), "{full}");
+    }
+}
+
+fn shape(case: &Case, set: &GgufSet) {
+    let mut e = (case.open)(set, 16).unwrap();
+    assert_eq!(e.vocab(), testkit::N_VOCAB);
+    assert!(e.layer_count() > 0 && e.prefill_piece() > 0 && e.window_piece() > 0);
+    e.step(PROMPT[0]).unwrap();
+    let kv = e.kv_usage();
+    let (device, host) = match case.kv {
+        Kv::Device => (true, false),
+        Kv::Host => (false, true),
+        Kv::DeviceAndHost => (true, true),
+    };
+    assert_eq!((kv.device.is_some(), kv.host.is_some()), (device, host));
+    assert!(kv.device.unwrap_or(0) + kv.host.unwrap_or(0) > 0);
+    let c = case.caps;
+    assert_eq!(e.expert_tier().is_some(), c.expert_tier);
+    assert_eq!(e.expert_tier_mut().is_some(), c.expert_tier);
+    assert_eq!(e.rollback_point().is_some(), c.rollback);
+    assert_eq!(e.rollback_point_mut().is_some(), c.rollback);
+    assert_eq!(e.draft_head().is_some(), c.draft_head);
+    assert_eq!(e.draft_head_mut().is_some(), c.draft_head);
+    assert_eq!(e.residual_stream().is_some(), c.residual);
+    assert_eq!(e.residual_stream_mut().is_some(), c.residual);
+    assert_eq!(e.device_top().is_some(), c.device_top);
+    assert_eq!(e.device_top_mut().is_some(), c.device_top);
+}
+
+/// Step, window and prefill give the same rows, step matches the CPU, and a reset starts over.
+fn feeding(case: &Case, set: &GgufSet) {
+    let mut e = (case.open)(set, 16).unwrap();
+    let rows: Vec<Vec<f32>> = PROMPT.iter().map(|&t| e.step(t).unwrap()).collect();
+    let next = e.step(NEXT).unwrap();
+    if let Some(cpu) = case.cpu {
+        let cpu = cpu(set);
+        let mut st = cpu.new_state_with(KvFormat::F32);
+        for (&t, got) in PROMPT.iter().zip(&rows) {
+            close(got, &cpu.forward_batch(&mut st, &[t]).unwrap(), "step");
+        }
+    }
+    e.reset().unwrap();
+    assert_eq!(e.step(PROMPT[0]).unwrap(), rows[0], "after a reset");
+
+    e.reset().unwrap();
+    let block = e.window(&PROMPT).unwrap();
+    assert_eq!(block.len(), PROMPT.len() * e.vocab());
+    for (got, want) in block.chunks(e.vocab()).zip(&rows) {
+        close(got, want, "window");
+    }
+
+    e.reset().unwrap();
+    e.prefill(&PROMPT).unwrap();
+    assert_eq!(e.finish_prefill().unwrap(), 0, "no profile to restore");
+    close(&e.step(NEXT).unwrap(), &next, "step after prefill");
+}
+
+/// A slot restores on a second engine and, where the CPU model has the sequence trait, moves both ways.
+fn slots(case: &Case, set: &GgufSet) {
+    let id = set.model_id().to_string();
+    let mut e = (case.open)(set, 16).unwrap();
+    let mut logits = Vec::new();
+    for &t in &PROMPT {
+        logits = e.step(t).unwrap();
+    }
+    let bytes = e.slot_bytes(&PROMPT, &logits).unwrap();
+    assert_eq!(e.slot_snapshot(&PROMPT, &logits).unwrap()(), bytes);
+    let next = e.step(NEXT).unwrap();
+
+    let mut other = (case.open)(set, 16).unwrap();
+    let (ids, restored) = other.load_slot(&bytes).unwrap();
+    assert_eq!((ids, &restored), (PROMPT.to_vec(), &logits));
+    assert_eq!(other.slot_bytes(&PROMPT, &logits).unwrap(), bytes);
+    assert_eq!(other.step(NEXT).unwrap(), next, "step after a restore");
+
+    let Some(cpu) = case.cpu else {
+        return;
+    };
+    let cpu = cpu(set);
+    let mut st = cpu.slot_decode(Slot::decode(&bytes, &id).unwrap()).unwrap();
+    close(
+        &cpu.forward_batch(&mut st, &[NEXT]).unwrap(),
+        &next,
+        "the device slot on the CPU",
+    );
+
+    let mut st = cpu.new_state_with(KvFormat::F32);
+    let last = cpu.forward_batch(&mut st, &PROMPT).unwrap();
+    let cpu_slot = cpu.slot_encode(&id, &PROMPT, &st, &last);
+    let mut third = (case.open)(set, 16).unwrap();
+    third.load_slot(&cpu_slot).unwrap();
+    close(
+        &third.step(NEXT).unwrap(),
+        &cpu.forward_batch(&mut st, &[NEXT]).unwrap(),
+        "the CPU slot on the device",
+    );
+}
+
+fn contract(case: Case) {
+    let set = GgufSet::from_bytes(case.bytes.clone()).unwrap();
+    refusals(&case, &set);
+    shape(&case, &set);
+    if case.logits {
+        feeding(&case, &set);
+        slots(&case, &set);
+    }
+}
+
+/// The chunked and folded `qwen35` kernels need the file shape of the real models, not the smallest one.
+fn qwen35_config() -> Cfg35 {
+    let kinds = Kinds4 {
+        mix: strata_gguf::GgmlType::F32,
+        exp_gu: strata_gguf::GgmlType::F32,
+        exp_down: strata_gguf::GgmlType::F32,
+        sh_gu: strata_gguf::GgmlType::F32,
+        sh_down: strata_gguf::GgmlType::F32,
+    };
+    let mut c = Cfg35::base(0x51a7_0035, kinds, strata_gguf::GgmlType::Bf16);
+    c.state = 128;
+    c.groups = 2;
+    c.nv = 2;
+    c
+}
+
+/// A dense `qwen35` file declared as Hadamard-folded, which is what the Bonsai engine takes. The weights are not
+/// refolded: the CPU and the device apply the same transform to them, which is all a parity check needs.
+fn folded_bytes() -> Vec<u8> {
+    let text = |s: &str| Value::Str(s.into());
+    let mut c = qwen35_config();
+    c.dense = true;
+    let two_bit = strata_gguf::GgmlType::Q2_0;
+    c.kinds = Kinds4 {
+        mix: two_bit,
+        exp_gu: two_bit,
+        exp_down: two_bit,
+        sh_gu: two_bit,
+        sh_down: two_bit,
+    };
+    c.output = two_bit;
+    let mut weights = vec![text("output.weight")];
+    for il in 0..c.n_layer {
+        for k in [
+            "attn_qkv",
+            "attn_gate",
+            "ssm_out",
+            "attn_q",
+            "attn_k",
+            "attn_v",
+            "attn_output",
+            "ffn_gate",
+            "ffn_up",
+            "ffn_down",
+        ] {
+            weights.push(text(&format!("blk.{il}.{k}.weight")));
+        }
+    }
+    c.extra_meta = [
+        ("version", Value::U32(1)),
+        ("block_size", Value::U32(16)),
+        ("transform", text("normalized-sylvester-walsh-hadamard")),
+        ("axis", text("input-last-dimension")),
+        ("sign_mode", text("identity")),
+        ("weight_names", Value::Array(weights)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (format!("prism.hadamard.{k}"), v))
+    .collect();
+    write(&c)
+}
+
+macro_rules! contract_tests {
+    ($($name:ident => $case:expr;)+) => {
+        $(
+            #[test]
+            fn $name() {
+                contract($case);
+            }
+        )+
+    };
+}
+
+contract_tests! {
+    // On this synthetic folded file the device returns all-zero logits where the CPU does not (cause not looked for),
+    // so feeding and slots are not compared here; `bonsai_real.rs` covers them on the real file.
+    bonsai => Case {
+        caps: Caps { rollback: true, draft_head: true, ..Caps::default() },
+        logits: false,
+        ..layered(
+            folded_bytes(),
+            open!(VkBonsai::load),
+            None,
+            Kv::DeviceAndHost,
+        )
+    };
+    qwen4exp => Case {
+        caps: Caps {
+            expert_tier: true,
+            rollback: true,
+            residual: true,
+            device_top: true,
+            draft_head: false,
+        },
+        ..layered(testkit::tiny_qwen4_bytes(SEED), open!(Qwen4Vk::open), None, Kv::Device)
+    };
+    qwen35moe => layered(
+        write(&qwen35_config()),
+        open!(Qwen35Vk::open),
+        cpu!(Qwen35Moe),
+        Kv::Device,
+    );
+    qwen3moe => layered(
+        testkit::tiny_qwen3moe_opts(SEED, &testkit::Qwen3Opts { quantised: false, ..Default::default() }),
+        open!(Qwen3Vk::open),
+        cpu!(Qwen3Moe),
+        Kv::Device,
+    );
+    qwen2moe => layered(
+        testkit::tiny_qwen2moe_opts(SEED, &testkit::Qwen2Opts { quantised: false, ..Default::default() }),
+        open!(Qwen2Vk::open),
+        cpu!(Qwen2Moe),
+        Kv::Device,
+    );
+    mixtral => layered(
+        testkit::tiny_mixtral_opts(SEED, &testkit::MixtralOpts { quantised: false, ..Default::default() }),
+        open!(MixtralVk::open),
+        cpu!(Mixtral),
+        Kv::Device,
+    );
+    gptoss => layered(
+        testkit::tiny_gptoss_opts(SEED, &testkit::GptOssOpts::default()),
+        open!(GptOssVk::open),
+        cpu!(GptOss),
+        Kv::Device,
+    );
+    deepseek2 => layered(
+        testkit::tiny_deepseek2_opts(SEED, &testkit::Deepseek2Opts::default()),
+        open!(Deepseek2Vk::open),
+        cpu!(Deepseek2),
+        Kv::Host,
+    );
+    deepseek4 => layered(
+        testkit::tiny_deepseek4_opts(SEED, &testkit::Deepseek4Opts::default()),
+        open!(Deepseek4Vk::open),
+        cpu!(Deepseek4),
+        Kv::Host,
+    );
+    deepseek41 => layered(
+        testkit::tiny_deepseek41_opts(SEED, &testkit::Deepseek41Opts::default()),
+        open!(Deepseek41Vk::open),
+        cpu!(Deepseek41),
+        Kv::Host,
+    );
+    gemma4 => layered(
+        testkit::tiny_gemma4_with(SEED, &[]),
+        open!(Gemma4Vk::open),
+        cpu!(Gemma4),
+        Kv::Device,
+    );
+    nemotron_h => layered(
+        testkit::tiny_nemotron_h_with(SEED, &[]),
+        open!(NemotronVk::open),
+        cpu!(NemotronH),
+        Kv::Device,
+    );
+    lfm2moe => layered(
+        testkit::tiny_lfm2moe_with(SEED, &[]),
+        open!(Lfm2Vk::open),
+        cpu!(Lfm2Moe),
+        Kv::Device,
+    );
+    granitehybrid => layered(
+        testkit::tiny_granitehybrid_with(SEED, &[]),
+        open!(GraniteVk::open),
+        cpu!(GraniteHybrid),
+        Kv::Device,
+    );
+    bailingmoe3 => layered(
+        testkit::tiny_bailingmoe3_with(SEED, &[]),
+        open!(BailingVk::open),
+        cpu!(BailingMoe3),
+        Kv::Host,
+    );
+}

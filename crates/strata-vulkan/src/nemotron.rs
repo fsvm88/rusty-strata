@@ -1348,26 +1348,4 @@ mod tests {
         assert_eq!(argmax(&next), argmax(&want_next));
         assert!(worst(&next, &want_next) < 2e-4);
     }
-
-    #[test]
-    fn nemotron_engine_refuses_bad_tokens_and_context() {
-        let bytes = model_bytes();
-        let set = set_of(&bytes);
-        let mut dev = NemotronVk::open(&set, 2).unwrap();
-        assert!(
-            dev.prefill(&[])
-                .unwrap_err()
-                .to_string()
-                .contains("no tokens")
-        );
-        assert!(
-            dev.step(9999)
-                .unwrap_err()
-                .to_string()
-                .contains("vocabulary")
-        );
-        dev.step(7).unwrap();
-        dev.step(19).unwrap();
-        assert!(dev.step(3).unwrap_err().to_string().contains("context"));
-    }
 }

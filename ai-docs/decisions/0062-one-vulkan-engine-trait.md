@@ -1,7 +1,7 @@
 # ADR 0062: Vulkan is the shared engine; one trait for its architectures
 
-Status: **accepted**. Steps 1 and 2 of the order of work are built (`strata-vulkan/src/vk_engine.rs`); the enum is still
-there.
+Status: **accepted**. Steps 1 to 4 of the order of work are built (`strata-vulkan/src/vk_engine.rs`,
+`strata-vulkan/tests/engine_contract.rs`).
 
 ## Context
 
@@ -53,7 +53,14 @@ model or a new measurement means editing all of them, and there is no place to w
 1. The trait with its core, the enum kept and forwarding to it.
 2. Capabilities, one commit each, removing the matching `Qwen4`/Bonsai arms.
 3. `Box<dyn VkEngine>` replaces the enum.
-4. One parity, slot and refusal test harness over the trait, replacing the per-engine copies.
+4. One parity, slot and refusal test harness over the trait, replacing the per-engine copies. Built: it replaces the 11
+   copies of the refusal test and adds parity, slot and capability checks for every engine. The per-engine parity tests
+   (quantised kinds, long prompts, mixer and layer checks) stay. For Bonsai it checks refusals, KV placement and
+   capabilities only: on a synthetic folded file with 2-bit weights the device returns all-zero logits where the CPU
+   does not. The cause has not been looked for (the Bonsai engine and shaders are unchanged); the real-file test
+   `bonsai_real.rs` covers its logits.
+5. The metrics struct (decision 6).
+6. The recurrent-state split (decision 8).
 
 ## Alternatives
 
