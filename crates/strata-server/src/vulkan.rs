@@ -21,6 +21,7 @@ use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
+use strata_vulkan::topk::TopK;
 use strata_vulkan::{
     BailingVk, Deepseek2Vk, Deepseek4Vk, Deepseek41Vk, Gemma4Vk, GptOssVk, GraniteVk, Lfm2Vk,
     MixtralVk, NemotronVk, Qwen2Vk, Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai, VkError,
@@ -28,7 +29,8 @@ use strata_vulkan::{
 
 use crate::device::Refusal;
 use crate::device_seq::{
-    DeviceSeq, MtpSource, RequestCtx, SNAPSHOT_ENTRIES, check_request, run_request, snapshot_budget,
+    DeviceSeq, MtpSource, RequestCtx, SNAPSHOT_ENTRIES, TopStep, check_request, run_request,
+    snapshot_budget,
 };
 use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFail, SlotInfo};
 use crate::slots::vocab_rows;
@@ -1085,6 +1087,9 @@ fn counts_path(profile_save: &Path) -> std::path::PathBuf {
 
 /// A model on the Vulkan device behind the server's `Engine` trait.
 pub struct VulkanBackedEngine {
+    /// Device top-K for plain decoding (`STRATA_DEVICE_TOPK`, S05-R014), and the steps it has served.
+    device_top_k: AtomicBool,
+    device_top_steps: AtomicU64,
     /// Declared before `set`: the device buffers drop first.
     live: Mutex<Option<Live>>,
     arch: Arch,
@@ -1259,6 +1264,8 @@ impl VulkanBackedEngine {
         }
         let governor_reserve = AtomicU64::new(options.vram_reserve_mib << 20);
         let engine = Self {
+            device_top_k: AtomicBool::new(strata_gguf::switch::default_on("STRATA_DEVICE_TOPK")),
+            device_top_steps: AtomicU64::new(0),
             live: Mutex::new(None),
             arch,
             set,
@@ -1968,6 +1975,17 @@ impl VulkanBackedEngine {
         self.save_profile_if_due();
     }
 
+    /// Switches device top-K for the following requests (S05-R014).
+    pub fn set_device_top_k(&self, on: bool) {
+        self.device_top_k.store(on, Ordering::Relaxed);
+    }
+
+    /// Decode steps that read back candidates instead of the row.
+    #[must_use]
+    pub fn device_top_steps(&self) -> u64 {
+        self.device_top_steps.load(Ordering::Relaxed)
+    }
+
     /// Learned cumulative routed-expert counts per layer (`n_layers` rows of `n_expert`), empty when none folded.
     #[must_use]
     pub fn expert_counts(&self) -> Vec<Vec<u64>> {
@@ -2295,6 +2313,9 @@ impl Engine for VulkanBackedEngine {
             model: None,
             one_shot_adapt: None,
             decoded: 0,
+            pending_top: false,
+            device_top_k: self.device_top_k.load(Ordering::Relaxed),
+            top_steps: 0,
         };
         seq.reset();
         let mut at = 0;
@@ -2390,9 +2411,14 @@ impl Engine for VulkanBackedEngine {
             model,
             one_shot_adapt,
             decoded: 0,
+            pending_top: false,
+            device_top_k: self.device_top_k.load(Ordering::Relaxed),
+            top_steps: 0,
         };
         let mut device_steps = 0;
         let out = run_request(&ctx, &mut seq, req, cancel, on_token, &mut device_steps);
+        self.device_top_steps
+            .fetch_add(seq.top_steps, Ordering::Relaxed);
         let VkSeq { last, .. } = seq;
         *lock(&self.session) = Some(last);
         if self.tier_counts() {
@@ -2452,6 +2478,36 @@ struct VkSeq<'a> {
     /// max swaps)`. Later requests adapt at their start and skip this.
     one_shot_adapt: Option<(u64, usize)>,
     decoded: u64,
+    /// The last step returned candidates only (S05-R014): `last` is empty and the row is still on the device.
+    pending_top: bool,
+    /// `STRATA_DEVICE_TOPK` (on unless 0).
+    device_top_k: bool,
+    /// Steps that returned candidates.
+    top_steps: u64,
+}
+
+impl VkSeq<'_> {
+    /// The bookkeeping of one decoded token, and the one-shot adaptive pass when it falls due.
+    fn after_token(&mut self, token: u32) {
+        self.live.history.push(token);
+        self.decoded = self.decoded.saturating_add(1);
+        if let Some(max_swaps) = take_due_one_shot(&mut self.one_shot_adapt, self.decoded)
+            && let Some(counts) = self.live.eng.route_counts_snapshot()
+            && counts.iter().any(|&c| c > 0)
+        {
+            match self.live.eng.adapt_from_counts(&counts, max_swaps) {
+                Ok(swaps) if swaps > 0 => tracing::info!(
+                    target: "strata::engine",
+                    swaps,
+                    tokens = self.live.history.len(),
+                    "expert tier adapted during decode"
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(target: "strata::engine", error = %e,
+                    "mid-request expert tier pass failed"),
+            }
+        }
+    }
 }
 
 impl DeviceSeq for VkSeq<'_> {
@@ -2526,24 +2582,7 @@ impl DeviceSeq for VkSeq<'_> {
         }
         match self.live.eng.step(token) {
             Ok(l) => {
-                self.live.history.push(token);
-                self.decoded = self.decoded.saturating_add(1);
-                if let Some(max_swaps) = take_due_one_shot(&mut self.one_shot_adapt, self.decoded)
-                    && let Some(counts) = self.live.eng.route_counts_snapshot()
-                    && counts.iter().any(|&c| c > 0)
-                {
-                    match self.live.eng.adapt_from_counts(&counts, max_swaps) {
-                        Ok(swaps) if swaps > 0 => tracing::info!(
-                            target: "strata::engine",
-                            swaps,
-                            tokens = self.live.history.len(),
-                            "expert tier adapted during decode"
-                        ),
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!(target: "strata::engine", error = %e,
-                            "mid-request expert tier pass failed"),
-                    }
-                }
+                self.after_token(token);
                 Ok(l)
             }
             Err(e) => {
@@ -2688,6 +2727,7 @@ impl DeviceSeq for VkSeq<'_> {
         self.live.history.clear();
         self.live.mark_len.set(0);
         self.last.clear();
+        self.pending_top = false;
     }
 
     fn history(&self) -> &[u32] {
@@ -2732,6 +2772,7 @@ impl DeviceSeq for VkSeq<'_> {
         let (ids, logits) = self.live.eng.load_slot(bytes)?;
         self.live.history.clone_from(&ids);
         self.live.failed = false;
+        self.pending_top = false;
         self.live.mark_len.set(0);
         Ok((ids, logits))
     }
@@ -2742,6 +2783,45 @@ impl DeviceSeq for VkSeq<'_> {
 
     fn set_last(&mut self, logits: Vec<f32>) {
         self.last = logits;
+        self.pending_top = false;
+    }
+
+    /// Only `qwen4exp` selects on the device; `STRATA_DEVICE_TOPK=0` keeps the full row.
+    fn step_top(&mut self, token: u32, k: usize) -> Option<Result<TopStep, VkError>> {
+        if !self.device_top_k || self.live.failed || k > TopK::MAX_K {
+            return None;
+        }
+        let VulkanModel::Qwen4(e) = &mut self.live.eng else {
+            return None;
+        };
+        let n_vocab = e.vocab();
+        match e.step_top(token, k) {
+            Ok(top) => {
+                self.after_token(token);
+                self.last.clear();
+                self.pending_top = true;
+                self.top_steps += 1;
+                Some(Ok(TopStep {
+                    n_vocab,
+                    candidates: top.candidates,
+                    first_bad: top.first_bad,
+                }))
+            }
+            Err(e) => {
+                self.live.failed = true;
+                Some(Err(e))
+            }
+        }
+    }
+
+    fn sync_last(&mut self) -> Result<(), VkError> {
+        if self.pending_top
+            && let VulkanModel::Qwen4(e) = &self.live.eng
+        {
+            self.last = e.last_row()?;
+            self.pending_top = false;
+        }
+        Ok(())
     }
 
     fn take_phase_secs(&mut self) -> Option<[f64; 4]> {

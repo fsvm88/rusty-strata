@@ -30,6 +30,7 @@ pub mod qsa;
 pub mod qsa_select;
 pub mod round_act;
 pub mod route;
+pub mod topk;
 
 use spirv_std::glam::UVec3;
 use spirv_std::num_traits::Float;

@@ -490,3 +490,50 @@ fn qwen4exp_vulkan_cpu_pool_counters_and_tokens() {
         assert_eq!(out, off_tokens);
     }
 }
+
+// covers S05-R014
+/// Replies with device candidates and with the full row are the same tokens, greedy and sampled, through a follow-up
+/// on the reply, the restored session and a slot round trip (the row a save stores is read back after the loop).
+#[test]
+fn qwen4exp_vulkan_device_top_k_gives_the_full_rows_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen4(dir.path());
+    let run = |device_top_k: bool| {
+        let vk = VulkanBackedEngine::open(&path, "m", 64, VulkanOptions::default(), &[]).unwrap();
+        vk.set_device_top_k(device_top_k);
+        let go = |req: &strata_server::engine::GenRequest| {
+            let mut out = Vec::new();
+            vk.generate(req, &AtomicBool::new(false), &mut |t| out.push(t))
+                .expect("generate");
+            out
+        };
+        let sampled = |mut r: strata_server::engine::GenRequest| {
+            r.sampling.temperature = 1.0;
+            r.sampling.top_k = 20;
+            r.sampling.seed = 7;
+            r
+        };
+        let mut replies = Vec::new();
+        for make in [|r| r, sampled] {
+            let first = go(&make(request_greedy(PROMPT.to_vec(), 6)));
+            let mut follow = PROMPT.to_vec();
+            follow.extend(&first);
+            follow.push(65);
+            replies.push(go(&make(request_greedy(follow, 6))));
+            replies.push(first);
+        }
+        let slot = dir.path().join(format!("slot-{device_top_k}"));
+        vk.slot_save(&slot).expect("save");
+        (
+            replies,
+            std::fs::read(&slot).unwrap(),
+            vk.device_top_steps(),
+        )
+    };
+    let (full, full_slot, full_steps) = run(false);
+    let (top, top_slot, top_steps) = run(true);
+    assert_eq!(full_steps, 0);
+    assert!(top_steps > 0, "the candidate path ran");
+    assert_eq!(top, full);
+    assert_eq!(top_slot, full_slot, "the saved state and its logits row");
+}

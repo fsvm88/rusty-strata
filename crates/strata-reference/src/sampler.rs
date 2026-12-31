@@ -433,6 +433,60 @@ pub fn sample_token(
     Ok(draw_from(&ids, &ex, params, row))
 }
 
+/// How many candidates [`sample_token_top`] needs for `params` (S05-R014): 1 for greedy decoding, else the sampled
+/// chain's `k` (`top_k` when `0 < top_k < 64`, else 64). `None` when the penalties are not neutral: the penalised row
+/// is then not the row's own top list.
+#[must_use]
+pub fn top_k_for(params: &SamplerParams) -> Option<usize> {
+    let neutral =
+        params.penalty_repeat == 1.0 && params.penalty_freq == 0.0 && params.penalty_present == 0.0;
+    if !neutral {
+        return None;
+    }
+    Some(if params.temperature <= 0.0 {
+        1
+    } else {
+        chain_k(params)
+    })
+}
+
+/// [`sample_token`] from the row's candidates alone (S05-R014): `candidates` are the row's first `top_k_for(params)`
+/// candidates (fewer when the row has fewer) as (value, id) in the selection order (larger value first, lower id on
+/// ties; NaN and -inf left out), and `n_vocab` the row's length. The same token as [`sample_token`] on the full row with
+/// any history, because the penalties are neutral.
+///
+/// # Errors
+/// Invalid parameters, penalties that are not neutral, or an empty vocabulary.
+pub fn sample_token_top(
+    candidates: &[(f32, u32)],
+    n_vocab: usize,
+    params: &SamplerParams,
+    row: u64,
+) -> Result<u32, SamplerError> {
+    params.validate()?;
+    if n_vocab == 0 {
+        return Err(SamplerError::EmptyVocab);
+    }
+    let Some(want) = top_k_for(params) else {
+        return Err(SamplerError::BadParam {
+            name: "penalty",
+            why: "the candidate list needs neutral penalties",
+        });
+    };
+    if params.temperature <= 0.0 {
+        // greedy: the first candidate; 0 when the row has none (as `greedy_plain`)
+        return Ok(candidates.first().map_or(0, |c| c.1));
+    }
+    let k = want.min(n_vocab);
+    let top: Vec<(f32, usize)> = candidates
+        .iter()
+        .take(k)
+        .map(|&(v, id)| (v, id as usize))
+        .collect();
+    let (ids, ex) = chain_from_top(top, k, params);
+    Ok(draw_from(&ids, &ex, params, row))
+}
+
 /// The draw of [`sample_token`] over the kept candidates `(ids, ex)` (S05-R007, S05-R010).
 fn draw_from(ids: &[usize], ex: &[f64], params: &SamplerParams, row: u64) -> u32 {
     let last = ids.last().copied().unwrap_or(0);
@@ -592,5 +646,106 @@ mod tests {
             }
         }
         assert!(cases > 700, "{cases}");
+    }
+
+    // covers S05-R014
+    #[test]
+    fn the_candidate_list_samples_the_token_the_full_row_does() {
+        let mut rng = Rng(0x7091_5a3b_0c0d_e001);
+        let mut checks = 0;
+        let grid = [
+            SamplerParams {
+                temperature: 0.0,
+                ..SamplerParams::default()
+            },
+            SamplerParams {
+                temperature: 1.0,
+                top_k: 20,
+                top_p: 0.95,
+                ..SamplerParams::default()
+            },
+            SamplerParams {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 1.0,
+                ..SamplerParams::default()
+            },
+            SamplerParams {
+                temperature: 0.7,
+                top_k: 64,
+                top_p: 0.5,
+                min_p: 0.05,
+                ..SamplerParams::default()
+            },
+            SamplerParams {
+                temperature: 1.5,
+                top_k: 100,
+                top_p: 0.9,
+                min_keep: 5,
+                ..SamplerParams::default()
+            },
+            SamplerParams {
+                temperature: 1.0,
+                top_k: 3,
+                gumbel: true,
+                ..SamplerParams::default()
+            },
+            SamplerParams {
+                temperature: 1e-30,
+                top_k: 8,
+                ..SamplerParams::default()
+            },
+        ];
+        for n in [1usize, 3, 20, 63, 64, 65, 1000, 248_320] {
+            for mode in 0..5 {
+                let logits: Vec<f32> = (0..n)
+                    .map(|_| {
+                        let u = (rng.next() >> 40) as f32 / (1u64 << 24) as f32;
+                        match mode {
+                            0 => u * 30.0 - 10.0,
+                            1 => (u * 3.0).floor(),
+                            2 => match rng.next() % 5 {
+                                0 => f32::NEG_INFINITY,
+                                1 => -0.0,
+                                2 => 0.0,
+                                _ => u,
+                            },
+                            3 => f32::NEG_INFINITY,
+                            _ => 2.0,
+                        }
+                    })
+                    .collect();
+                let history: Vec<i32> = (0..32).map(|i| (i * 13) % n as i32).collect();
+                for (pi, base) in grid.iter().enumerate() {
+                    for row in 0..3u64 {
+                        let p = SamplerParams {
+                            seed: 11 + row,
+                            counter: 5 * row,
+                            ..*base
+                        };
+                        let k = top_k_for(&p).expect("neutral");
+                        let cands: Vec<(f32, u32)> =
+                            top_candidates(&logits, &history, &p, k.min(n))
+                                .into_iter()
+                                .map(|(v, id)| (v, id as u32))
+                                .collect();
+                        assert_eq!(
+                            sample_token_top(&cands, n, &p, row).expect("top"),
+                            sample_token(&logits, &history, &p, row).expect("full"),
+                            "n {n} mode {mode} params {pi} row {row}"
+                        );
+                        checks += 1;
+                    }
+                }
+            }
+        }
+        assert!(checks > 800, "{checks}");
+        // penalties: no list
+        let p = SamplerParams {
+            penalty_repeat: 1.1,
+            ..SamplerParams::default()
+        };
+        assert_eq!(top_k_for(&p), None);
+        assert!(sample_token_top(&[(1.0, 0)], 4, &p, 0).is_err());
     }
 }

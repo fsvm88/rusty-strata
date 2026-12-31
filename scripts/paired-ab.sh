@@ -14,7 +14,7 @@ GGUF=${STRATA_GGUF:-$M/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf}
 PROFILE=${STRATA_PROFILE:-$M/q5xl-profile.bin}
 [ -f "$GGUF" ] || { echo "no model file $GGUF (set STRATA_GGUF)"; exit 1; }
 rm -rf /tmp/strata-exp; mkdir -p /tmp/strata-exp; : > $OUT
-$BIN serve --device vulkan --model $GGUF --context 8192 --kv int8 --threads 16 --cpu-set none --port 8099 --set device.vram_budget_mib=3072 --set device.vram_governor=false --set device.expert_cache_mib=6144 --set device.expert_profile=$PROFILE --set device.expert_adapt_every=128 > $LOG/serve.log 2>&1 &
+$BIN serve --device vulkan --model $GGUF --context 8192 --kv int8 --threads 16 --cpu-set none --port 8099 --set device.vram_budget_mib=13824 --set device.vram_governor=false --set device.expert_cache_mib=6144 --set device.expert_profile=$PROFILE --set device.expert_adapt_every=128 > $LOG/serve.log 2>&1 &
 PID=$!
 until curl -s localhost:8099/health | grep -q '"status":"ok"'; do sleep 2; done
 curl -s -X POST -H 'Content-Type: application/json' -d '{}' localhost:8099/load >/dev/null

@@ -149,6 +149,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "CPU expert pool (S08-R014, upstream's CPU pool): on a one-token `qwen4exp` step with the host expert cache on, the CPU computes up to this many of each layer's host-resident routed experts (the highest slots) while the device computes the rest; on the Vulkan engine the synchronous host path is slower and the server's automatic default is 0. A set value (0 included) overrides the server's automatic choice. The CPU sums in another order, so text can differ from the pool-off path. Measured +5-10% decode at 3 on Qwen4 Q5_K_XL and Q6_K (s10/s12 in `research/qwen4-35b-a3b.md`) and +4% on IQ2_XS; 2 was slower on IQ2_XS.",
     },
     EnvVar {
+        name: "STRATA_DEVICE_TOPK",
+        default: "1",
+        doc: "Plain decoding on the Vulkan qwen4exp engine reads back only the sampler's candidates of the logits row (S05-R014); 0 reads the whole row.",
+    },
+    EnvVar {
         name: "STRATA_Q4_SPIN_THREADS",
         default: "one fewer than the configured workers, capped at 7 helpers (8 threads with the caller)",
         doc: "Helper threads of the Vulkan Qwen4 CPU-miss spin pool (the calling thread works too). Read on the first CPU miss through the engine's persistent pool (`qwen4.rs`); process-wide.",

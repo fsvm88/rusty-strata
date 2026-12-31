@@ -11,7 +11,7 @@ for KV in int8 q4_0; do
   env "$@" $BIN serve --device vulkan \
     --model $GGUF --context 8192 --kv $KV \
     --threads 16 --cpu-set none --port 8099 \
-    --set device.vram_budget_mib=3072 --set device.vram_governor=false --set device.expert_cache_mib=6144 \
+    --set device.vram_budget_mib=13824 --set device.vram_governor=false --set device.expert_cache_mib=6144 \
     --set device.expert_profile=$PROFILE --set device.expert_adapt_every=128 \
     > $S/serve-$TAG-$KV.log 2>&1 &
   PID=$!

@@ -1542,6 +1542,11 @@ pub struct Qwen4Vk<'a> {
     /// Mapped readback targets for the output logits and the last residual stream (copied inside the step's own
     /// submission, so the host reads them without a second submission).
     logits_host: HostBuffer,
+    /// The device top-K kernel and its mapped readback (S05-R014).
+    topk: crate::topk::TopK,
+    topk_host: HostBuffer,
+    /// Candidates wanted instead of the row by the token being run; 0 = the row.
+    want_top: usize,
     residual_host: HostBuffer,
     /// Host-visible staging of the decode CPU-miss per-slot down outputs, read by the copy commands after the host gate.
     miss_stage: RefCell<HostBuffer>,
@@ -2574,6 +2579,11 @@ impl<'a> Qwen4Vk<'a> {
         let n_vocab_out = hp.n_vocab;
         let he_out = hp.n_embd * hp.hc;
         let logits_host = vk.host_readback_mapped((n_vocab_out * 4).max(4) as u64)?;
+        let topk = crate::topk::TopK::new(&vk, n_vocab_out.max(1))?;
+        let topk_host = vk.host_readback_mapped(crate::topk::TopK::out_bytes(
+            n_vocab_out.max(1),
+            crate::topk::TopK::MAX_K,
+        ))?;
         let residual_host = vk.host_readback_mapped((he_out * 4).max(4) as u64)?;
         let miss_stage = vk.host_buffer_mapped((hp.n_expert_used * e * 4).max(4) as u64)?;
         let join_event = vk.new_signal()?;
@@ -2610,6 +2620,9 @@ impl<'a> Qwen4Vk<'a> {
             cpu_stats: CpuPoolStats::new(),
             qsa_selections: AtomicU64::new(0),
             logits_host,
+            topk,
+            topk_host,
+            want_top: 0,
             residual_host,
             miss_stage: RefCell::new(miss_stage),
             join_event,
@@ -3951,6 +3964,84 @@ impl<'a> Qwen4Vk<'a> {
         Ok(p)
     }
 
+    /// Records where the head's row goes: to the host, or through the top-K kernel when [`Self::step_top`] runs.
+    fn record_row_out(&self, rec: &mut Recorder, n_vocab: usize) -> Result<(), VkError> {
+        let (src, dst, bytes) = if self.want_top == 0 {
+            (
+                &self.sc.logits,
+                self.logits_host.buffer(),
+                (n_vocab * 4) as u64,
+            )
+        } else {
+            self.vk.barrier(rec);
+            self.topk
+                .record(&self.vk, rec, &self.sc.logits, n_vocab, self.want_top)?;
+            self.vk.barrier(rec);
+            (
+                self.topk.output(),
+                self.topk_host.buffer(),
+                crate::topk::TopK::out_bytes(n_vocab, self.want_top),
+            )
+        };
+        self.vk
+            .copy_range(rec, Bind::all(src), Bind::all(dst), bytes);
+        self.vk.barrier(rec);
+        Ok(())
+    }
+
+    /// The row the last submission copied out, or `None` when it took the candidates instead.
+    fn read_row(&self, n_vocab: usize) -> Result<Option<Vec<f32>>, VkError> {
+        if self.want_top == 0 {
+            Ok(Some(self.logits_host.read_f32(n_vocab)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Feeds one token and returns the first `k` candidates of its logits (S05-R014); the row stays on the device until
+    /// [`Self::last_row`] reads it, and the next token overwrites it.
+    ///
+    /// # Errors
+    /// As [`Self::step`], or `k` above [`crate::topk::TopK::MAX_K`].
+    pub fn step_top(&mut self, token: u32, k: usize) -> Result<crate::topk::Top, VkError> {
+        if k == 0 || k > crate::topk::TopK::MAX_K {
+            return Err(VkError::new(format!("top-{k} is out of range")));
+        }
+        self.want_top = k;
+        let done = self.run_token(token, true, false);
+        self.want_top = 0;
+        done?;
+        let n = self.cpu.hp.n_vocab;
+        let words = (crate::topk::TopK::out_bytes(n, k) / 4) as usize;
+        let words: Vec<u32> = self
+            .topk_host
+            .read_f32(words)?
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        let mut top = crate::topk::TopK::merge(&words, k);
+        if let Some((i, v)) = &mut top.first_bad {
+            *v = self.last_row()?[*i];
+        }
+        Ok(top)
+    }
+
+    /// The logits row of the last token, read from the device.
+    ///
+    /// # Errors
+    /// The readback failed.
+    pub fn last_row(&self) -> Result<Vec<f32>, VkError> {
+        let n = self.cpu.hp.n_vocab;
+        Ok(self
+            .vk
+            .download(&self.sc.logits, (n * 4) as u64)?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect())
+    }
+
     /// Feeds one token and returns its logits (`n_vocab` values).
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
         self.run_token(token, true, false)?
@@ -4405,13 +4496,7 @@ impl<'a> Qwen4Vk<'a> {
                     Bind::all(&self.sc.logits),
                 )?;
             }
-            self.vk.copy_range(
-                &mut rec,
-                Bind::all(&self.sc.logits),
-                Bind::all(self.logits_host.buffer()),
-                (hp.n_vocab * 4) as u64,
-            );
-            self.vk.barrier(&mut rec);
+            self.record_row_out(&mut rec, hp.n_vocab)?;
             if want_residual {
                 self.vk.copy_range(
                     &mut rec,
@@ -4725,13 +4810,13 @@ impl<'a> Qwen4Vk<'a> {
                 let _ = next_join;
             }
             self.vk.wait_ordered(std::mem::take(&mut pendings))?;
-            let logits = self.logits_host.read_f32(hp.n_vocab)?;
+            let logits = self.read_row(hp.n_vocab)?;
             let residual = if want_residual {
                 Some(self.residual_host.read_f32(he)?)
             } else {
                 None
             };
-            Ok((Some(logits), residual))
+            Ok((logits, residual))
         })();
         match result {
             Ok(v) => {
@@ -5584,13 +5669,7 @@ impl<'a> Qwen4Vk<'a> {
             }
         }
         if want_logits {
-            self.vk.copy_range(
-                &mut rec,
-                Bind::all(&self.sc.logits),
-                Bind::all(self.logits_host.buffer()),
-                (hp.n_vocab * 4) as u64,
-            );
-            self.vk.barrier(&mut rec);
+            self.record_row_out(&mut rec, hp.n_vocab)?;
         }
         if want_residual {
             self.vk.copy_range(
@@ -5605,7 +5684,7 @@ impl<'a> Qwen4Vk<'a> {
         self.vk.submit(&rec)?;
         self.vk.free_recorder(rec);
         let logits = if want_logits {
-            Some(self.logits_host.read_f32(hp.n_vocab)?)
+            self.read_row(hp.n_vocab)?
         } else {
             None
         };
