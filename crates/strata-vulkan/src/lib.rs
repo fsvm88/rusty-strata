@@ -31,6 +31,7 @@ mod qwen3;
 mod qwen35;
 pub mod qwen4;
 mod qwen4_host_cache;
+mod seq;
 pub mod topk;
 mod weights;
 pub use bailing::BailingVk;
