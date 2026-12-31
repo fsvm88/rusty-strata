@@ -1,6 +1,7 @@
 # ADR 0062: Vulkan is the shared engine; one trait for its architectures
 
-Status: **accepted direction, trait not implemented**. The shared helpers (`strata-vulkan/src/seq.rs`) are in place.
+Status: **accepted**. Steps 1 and 2 of the order of work are built (`strata-vulkan/src/vk_engine.rs`); the enum is still
+there.
 
 ## Context
 
@@ -18,21 +19,22 @@ model or a new measurement means editing all of them, and there is no place to w
    generic device engine; ... the expert tier stay[s] in `vulkan.rs`". Load, unload and locking stay in `vulkan.rs`, and
    `DeviceSeq` stays as it is.
 2. The core every engine implements: `step`, `prefill`, `window` (default: a step per token), `prefill_piece`,
-   `window_piece`, `finish_prefill` (default: nothing), `reset`, `vocab`, `layer_count`, `n_expert`, `kv_usage`,
-   `slot_estimate`, `slot_snapshot`, `load_slot`.
+   `window_piece`, `finish_prefill` (default: nothing), `reset`, `vocab`, `layer_count`, `kv_usage`,
+   `slot_estimate`, `slot_snapshot`, `slot_bytes`, `load_slot`.
 3. What only some engines do is a capability: an accessor returning `Option`, with a `&self` and a `&mut self` form
    because callers read through `&self`. Default `None`, so no downcasting.
 
    | Capability | Engines | Covers |
    | --- | --- | --- |
-   | `ExpertTier` | `qwen4exp` | cache size and resize, slots, preload, route counts, adapt, residency, device memory, expert counters, host cache (enabled, preload, counters), CPU pool |
+   | `ExpertTier` | `qwen4exp` | routed experts per layer, cache size and resize, slots, preload, route counts, adapt, residency, device memory, expert counters, host cache (enabled, preload, counters), CPU pool |
    | `Rollback` | `qwen4exp`, Bonsai | mark, rollback; rewind rows (Bonsai) |
    | `DraftHead` | Bonsai | length, ready, propose |
    | `ResidualStream` | `qwen4exp` | step and prefill with residuals |
    | `DeviceTopK` | `qwen4exp` | `step_top`, `last_row` |
 
 4. Every `VulkanModel::Qwen4` use outside the enum (governor tick, resize, residency, device top-K, `has_residual`) goes
-   through a capability. `build_qwen4` stays a concrete constructor, as the other `build_*` do. `mtp_model` is the CPU
+   through a capability. An engine without a rollback point now reports one common error text instead of one per
+   architecture. `build_qwen4` stays a concrete constructor, as the other `build_*` do. `mtp_model` is the CPU
    draft model held by the server and is not an engine capability.
 5. `SlotEncoder` moves from `strata-server` to `strata-engine` (`device_seq.rs` also builds without the `vulkan`
    feature, so it cannot take it from `strata-vulkan`).

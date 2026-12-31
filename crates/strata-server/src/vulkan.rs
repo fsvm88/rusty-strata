@@ -22,8 +22,9 @@ use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
 use strata_vulkan::topk::TopK;
 use strata_vulkan::{
-    BailingVk, Deepseek2Vk, Deepseek4Vk, Deepseek41Vk, Gemma4Vk, GptOssVk, GraniteVk, Lfm2Vk,
-    MixtralVk, NemotronVk, Qwen2Vk, Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai, VkEngine, VkError,
+    BailingVk, Deepseek2Vk, Deepseek4Vk, Deepseek41Vk, ExpertTier, Gemma4Vk, GptOssVk, GraniteVk,
+    Lfm2Vk, MixtralVk, NemotronVk, Qwen2Vk, Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai, VkEngine,
+    VkError,
 };
 
 use crate::device::Refusal;
@@ -50,7 +51,7 @@ const DEFAULT_HOST_EXPERT_PRELOAD_MIB: u64 = 16384;
 /// Stages the profile's hottest non-resident experts into the Vulkan host cache at load
 /// (`STRATA_HOST_EXPERT_PRELOAD_MIB`, 0 disables), so the first requests' device misses come from RAM.
 fn preload_host_cache(
-    e: &Qwen4Vk,
+    e: &dyn ExpertTier,
 ) -> Result<strata_vulkan::qwen4::HostPreloadReport, strata_vulkan::VkError> {
     let mib = strata_gguf::switch::number::<u64>("STRATA_HOST_EXPERT_PRELOAD_MIB")
         .unwrap_or(DEFAULT_HOST_EXPERT_PRELOAD_MIB);
@@ -173,353 +174,6 @@ impl std::ops::DerefMut for VulkanModel {
             Self::Lfm2(e) => e.as_mut(),
             Self::Granite(e) => e.as_mut(),
             Self::Bailing(e) => e.as_mut(),
-        }
-    }
-}
-
-impl VulkanModel {
-    fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), VkError> {
-        match self {
-            Self::Qwen4(e) => e.step_residual(token),
-            Self::Bonsai(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => Err(VkError::new(
-                "only qwen4exp has a residual stream for the MTP draft head".into(),
-            )),
-        }
-    }
-    fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
-        match self {
-            Self::Qwen4(e) => e.prefill_residual(tokens),
-            Self::Bonsai(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => Err(VkError::new(
-                "only qwen4exp has a residual stream for the MTP draft head".into(),
-            )),
-        }
-    }
-    fn mark(&self) -> bool {
-        match self {
-            Self::Bonsai(e) => e.mark().is_ok(),
-            Self::Qwen4(e) => e.mark().is_ok(),
-            Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => false,
-        }
-    }
-    fn rollback(&mut self) -> Result<(), VkError> {
-        match self {
-            Self::Bonsai(e) => e.rollback().map(|_| ()),
-            Self::Qwen4(e) => e.rollback().map(|_| ()),
-            Self::Qwen35(_) => Err(VkError::new(
-                "qwen35moe has no device rollback point".into(),
-            )),
-            Self::Qwen3(_) => Err(VkError::new(
-                "qwen3/qwen3moe has no device rollback point".into(),
-            )),
-            Self::Qwen2(_) => Err(VkError::new("qwen2moe has no device rollback point".into())),
-            Self::Mixtral(_) => Err(VkError::new("mixtral has no device rollback point".into())),
-            Self::GptOss(_) => Err(VkError::new("gpt-oss has no device rollback point".into())),
-            Self::Deepseek2(_) => Err(VkError::new(
-                "deepseek2 has no device rollback point".into(),
-            )),
-            Self::Deepseek4(_) => Err(VkError::new(
-                "deepseek4 has no device rollback point".into(),
-            )),
-            Self::Deepseek41(_) => Err(VkError::new(
-                "deepseek41 has no device rollback point".into(),
-            )),
-            Self::Gemma4(_) => Err(VkError::new("gemma4 has no device rollback point".into())),
-            Self::Nemotron(_) => Err(VkError::new(
-                "nemotron_h_moe has no device rollback point".into(),
-            )),
-            Self::Lfm2(_) => Err(VkError::new("lfm2moe has no device rollback point".into())),
-            Self::Granite(_) => Err(VkError::new(
-                "granitehybrid has no device rollback point".into(),
-            )),
-            Self::Bailing(_) => Err(VkError::new(
-                "bailingmoe3 has no device rollback point".into(),
-            )),
-        }
-    }
-    fn rewind_rows(&mut self, rows: usize) -> Result<bool, VkError> {
-        match self {
-            Self::Bonsai(e) => e.rewind_rows(rows),
-            Self::Qwen4(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => Ok(false),
-        }
-    }
-    fn mtp_len(&self) -> usize {
-        match self {
-            Self::Bonsai(e) => e.mtp_len(),
-            Self::Qwen4(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => 0,
-        }
-    }
-    fn mtp_ready(&self) -> bool {
-        match self {
-            Self::Bonsai(e) => e.mtp_ready(),
-            Self::Qwen4(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => false,
-        }
-    }
-    fn mtp_propose(&mut self, next: u32, max_draft: usize) -> Result<Vec<u32>, VkError> {
-        match self {
-            Self::Bonsai(e) => e.mtp_propose(next, max_draft),
-            Self::Qwen4(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => Ok(Vec::new()),
-        }
-    }
-    fn take_expert_stats(&self) -> Option<strata_engine::expert_plan::ExpertStats> {
-        match self {
-            Self::Bonsai(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => None,
-            Self::Qwen4(e) => Some(e.take_expert_stats()),
-        }
-    }
-    /// Logs the Qwen4 host cache counters at request end (the HIP engine's policy line up to the staging clause).
-    fn log_host_cache_stats(&self) {
-        let Self::Qwen4(e) = self else {
-            return;
-        };
-        if !e.host_expert_cache_enabled() {
-            return;
-        }
-        let (hits, misses, resident, soft) = e.host_expert_cache_stats();
-        let (copy_ns, copy_bytes, _) = e.take_host_copy();
-        tracing::info!(
-            target: "strata::engine",
-            "host expert cache: {hits} hits, {misses} misses, {} MiB resident, soft {} MiB; \
-             staged {} MiB from the file in {:.2} s",
-            resident >> 20,
-            soft >> 20,
-            copy_bytes >> 20,
-            copy_ns as f64 / 1e9
-        );
-    }
-    fn n_expert(&self) -> usize {
-        match self {
-            Self::Bonsai(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => 0,
-            Self::Deepseek4(e) => e.n_expert(),
-            Self::Deepseek41(e) => e.n_expert(),
-            Self::Qwen4(e) => e.n_expert(),
-        }
-    }
-    fn expert_slots(&self) -> usize {
-        match self {
-            Self::Bonsai(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => 0,
-            Self::Qwen4(e) => e.expert_slots(),
-        }
-    }
-    fn take_route_counts(&self) -> Option<Vec<u64>> {
-        match self {
-            Self::Bonsai(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => None,
-            Self::Qwen4(e) => Some(e.take_route_counts()),
-        }
-    }
-    fn route_counts_snapshot(&self) -> Option<Vec<u64>> {
-        match self {
-            Self::Qwen4(e) => Some(e.route_counts_snapshot()),
-            Self::Bonsai(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => None,
-        }
-    }
-    fn adapt_from_counts(&mut self, counts: &[u64], max_swaps: usize) -> Result<usize, VkError> {
-        match self {
-            Self::Bonsai(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => Ok(0),
-            Self::Qwen4(e) => e.adapt_from_counts(counts, max_swaps),
-        }
-    }
-    fn set_cpu_experts(&mut self, k: usize) -> Result<(), VkError> {
-        match self {
-            Self::Bonsai(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => Ok(()),
-            Self::Qwen4(e) => e.set_cpu_experts(k),
-        }
-    }
-    fn cpu_pool_counts(&self) -> strata_vulkan::CpuPoolCounts {
-        match self {
-            Self::Bonsai(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => strata_vulkan::CpuPoolCounts::default(),
-            Self::Qwen4(e) => e.cpu_pool_counts(),
         }
     }
 }
@@ -804,10 +458,8 @@ impl VulkanBackedEngine {
     #[must_use]
     pub fn expert_cache_residency(&self) -> Option<(Vec<bool>, Vec<bool>)> {
         let guard = lock(&self.live);
-        match &guard.as_ref()?.eng {
-            VulkanModel::Qwen4(e) => Some(e.expert_residency()),
-            _ => None,
-        }
+        let tier = guard.as_ref()?.eng.expert_tier()?;
+        Some(tier.expert_residency())
     }
 
     /// Test hook (S19-R158): sets the governor's reserve the way `resize_expert_cache` does, but does not resize the
@@ -907,7 +559,7 @@ impl VulkanBackedEngine {
 
     /// Fills the empty expert slots with the hottest non-resident experts of the current ranking (a profile preload
     /// before the first request, or the experts a governor grow just made room for).
-    fn preload_new_slots(&self, e: &mut Qwen4Vk) -> Result<usize, strata_vulkan::VkError> {
+    fn preload_new_slots(&self, e: &mut dyn ExpertTier) -> Result<usize, strata_vulkan::VkError> {
         let free = e.expert_slots().saturating_sub(e.expert_resident_slots());
         if free == 0 {
             return Ok(0);
@@ -933,7 +585,7 @@ impl VulkanBackedEngine {
     /// correction pass.
     fn apply_resize(
         &self,
-        e: &mut Qwen4Vk,
+        e: &mut dyn ExpertTier,
         target: u64,
         reserve: u64,
         correct_overshoot: bool,
@@ -1372,8 +1024,8 @@ impl VulkanBackedEngine {
     }
 
     fn fold_routes(&self, model: &VulkanModel) {
-        if let Some(counts) = model.take_route_counts() {
-            self.fold_counts(&counts, model.expert_slots() as u64);
+        if let Some(tier) = model.expert_tier() {
+            self.fold_counts(&tier.take_route_counts(), tier.expert_slots() as u64);
         }
     }
 
@@ -1452,7 +1104,10 @@ impl VulkanBackedEngine {
         } else {
             self.options.expert_adapt_max_swaps
         };
-        match live.eng.adapt_from_counts(&counts, max) {
+        let Some(tier) = live.eng.expert_tier_mut() else {
+            return;
+        };
+        match tier.adapt_from_counts(&counts, max) {
             Ok(swaps) => {
                 if swaps > 0 {
                     self.expert_swaps.fetch_add(swaps as u64, Ordering::Relaxed);
@@ -1466,10 +1121,11 @@ impl VulkanBackedEngine {
     }
 
     fn end_request(&self, live: &mut Live, device_steps: u64) {
-        if let Some(counts) = live.eng.take_route_counts() {
-            let slots = live.eng.expert_slots() as u64;
-            let n_layers = live.eng.layer_count();
-            let n_expert = live.eng.n_expert();
+        let n_layers = live.eng.layer_count();
+        if let Some(tier) = live.eng.expert_tier() {
+            let counts = tier.take_route_counts();
+            let slots = tier.expert_slots() as u64;
+            let n_expert = tier.n_expert();
             let mut r = lock(&self.routes);
             if r.n_layers == 0 {
                 r.n_layers = n_layers;
@@ -1484,7 +1140,11 @@ impl VulkanBackedEngine {
         if self.options.expert_adapt_every.is_some() {
             self.adapt_tokens.fetch_add(device_steps, Ordering::Relaxed);
         }
-        let c = live.eng.cpu_pool_counts();
+        let c = live
+            .eng
+            .expert_tier()
+            .map(|t| t.cpu_pool_counts())
+            .unwrap_or_default();
         if c.layers > 0 {
             tracing::debug!(target: "strata::engine", layers = c.layers, routed = c.routed,
                 taken = c.taken, left = c.left_to_device(), job_ms = c.job_ns / 1_000_000,
@@ -1525,7 +1185,8 @@ impl VulkanBackedEngine {
     pub fn cpu_pool_counts(&self) -> strata_vulkan::CpuPoolCounts {
         lock(&self.live)
             .as_ref()
-            .map(|l| l.eng.cpu_pool_counts())
+            .and_then(|l| l.eng.expert_tier())
+            .map(|t| t.cpu_pool_counts())
             .unwrap_or_default()
     }
 
@@ -1536,8 +1197,10 @@ impl VulkanBackedEngine {
     /// # Errors
     /// [`VkError`] when the host views cannot be loaded.
     pub fn set_cpu_experts(&self, k: usize) -> Result<(), VkError> {
-        if let Some(live) = lock(&self.live).as_mut() {
-            live.eng.set_cpu_experts(k)?;
+        if let Some(live) = lock(&self.live).as_mut()
+            && let Some(tier) = live.eng.expert_tier_mut()
+        {
+            tier.set_cpu_experts(k)?;
         }
         Ok(())
     }
@@ -1589,7 +1252,7 @@ impl Engine for VulkanBackedEngine {
         let Some(l) = guard.as_mut() else {
             return;
         };
-        let VulkanModel::Qwen4(e) = &mut l.eng else {
+        let Some(e) = l.eng.expert_tier_mut() else {
             return;
         };
         let Some((free, card_total)) = e.device_memory_bytes() else {
@@ -1674,7 +1337,7 @@ impl Engine for VulkanBackedEngine {
                 "note": "the next load sizes the expert cache to this reserve"
             }));
         };
-        let VulkanModel::Qwen4(e) = &mut l.eng else {
+        let Some(e) = l.eng.expert_tier_mut() else {
             return Err("VRAM needs a qwen4exp engine on Vulkan".to_owned());
         };
         let free = e
@@ -1866,7 +1529,9 @@ impl Engine for VulkanBackedEngine {
             .as_mut()
             .ok_or_else(|| EngineError::Failed("the Vulkan engine is not loaded".into()))?;
         // Counters left by a preload or a failed request must not leak into this one.
-        let _ = live.eng.take_expert_stats();
+        if let Some(tier) = live.eng.expert_tier() {
+            let _ = tier.take_expert_stats();
+        }
         let mtp = if self.arch == Arch::Qwen4Exp && self.options.spec_draft > 0 {
             self.mtp
                 .or_else(|| {
@@ -1942,7 +1607,9 @@ impl Engine for VulkanBackedEngine {
         if self.tier_counts() {
             self.end_request(live, device_steps);
         } else {
-            let _ = live.eng.take_route_counts();
+            if let Some(tier) = live.eng.expert_tier() {
+                let _ = tier.take_route_counts();
+            }
         }
         if let Err(EngineError::Failed(msg)) = &out
             && is_device_lost(msg)
@@ -1986,6 +1653,32 @@ fn take_due_one_shot(one_shot: &mut Option<(u64, usize)>, decoded: u64) -> Optio
     }
 }
 
+fn no_residual_stream() -> VkError {
+    VkError::new("only qwen4exp has a residual stream for the MTP draft head".into())
+}
+
+fn no_rollback_point() -> VkError {
+    VkError::new("this architecture has no device rollback point".into())
+}
+
+/// Logs the Qwen4 host cache counters at request end (the HIP engine's policy line up to the staging clause).
+fn log_host_cache_stats(e: &dyn ExpertTier) {
+    if !e.host_expert_cache_enabled() {
+        return;
+    }
+    let (hits, misses, resident, soft) = e.host_expert_cache_stats();
+    let (copy_ns, copy_bytes, _) = e.take_host_copy();
+    tracing::info!(
+        target: "strata::engine",
+        "host expert cache: {hits} hits, {misses} misses, {} MiB resident, soft {} MiB; \
+         staged {} MiB from the file in {:.2} s",
+        resident >> 20,
+        soft >> 20,
+        copy_bytes >> 20,
+        copy_ns as f64 / 1e9
+    );
+}
+
 /// One live Vulkan sequence for the shared request path.
 struct VkSeq<'a> {
     live: &'a mut Live,
@@ -2010,10 +1703,13 @@ impl VkSeq<'_> {
         self.live.history.push(token);
         self.decoded = self.decoded.saturating_add(1);
         if let Some(max_swaps) = take_due_one_shot(&mut self.one_shot_adapt, self.decoded)
-            && let Some(counts) = self.live.eng.route_counts_snapshot()
-            && counts.iter().any(|&c| c > 0)
+            && let Some(tier) = self.live.eng.expert_tier_mut()
         {
-            match self.live.eng.adapt_from_counts(&counts, max_swaps) {
+            let counts = tier.route_counts_snapshot();
+            if !counts.iter().any(|&c| c > 0) {
+                return;
+            }
+            match tier.adapt_from_counts(&counts, max_swaps) {
                 Ok(swaps) if swaps > 0 => tracing::info!(
                     target: "strata::engine",
                     swaps,
@@ -2042,7 +1738,7 @@ impl DeviceSeq for VkSeq<'_> {
     }
 
     fn has_residual(&self) -> bool {
-        matches!(self.live.eng, VulkanModel::Qwen4(_))
+        self.live.eng.residual_stream().is_some()
     }
 
     fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), VkError> {
@@ -2051,7 +1747,13 @@ impl DeviceSeq for VkSeq<'_> {
                 "an earlier step failed; reset the sequence".into(),
             ));
         }
-        match self.live.eng.step_residual(token) {
+        match self
+            .live
+            .eng
+            .residual_stream_mut()
+            .ok_or_else(no_residual_stream)
+            .and_then(|r| r.step_residual(token))
+        {
             Ok(r) => {
                 self.live.history.push(token);
                 Ok(r)
@@ -2072,7 +1774,13 @@ impl DeviceSeq for VkSeq<'_> {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
-        match self.live.eng.prefill_residual(tokens) {
+        match self
+            .live
+            .eng
+            .residual_stream_mut()
+            .ok_or_else(no_residual_stream)
+            .and_then(|r| r.prefill_residual(tokens))
+        {
             Ok(r) => {
                 self.live.history.extend_from_slice(tokens);
                 Ok(r)
@@ -2188,7 +1896,12 @@ impl DeviceSeq for VkSeq<'_> {
 
     /// A device-side rollback point: the recurrent state copied device to device (no host transfer).
     fn device_mark(&self) -> bool {
-        if self.live.eng.mark() {
+        if self
+            .live
+            .eng
+            .rollback_point()
+            .is_some_and(|r| r.mark().is_ok())
+        {
             self.live.mark_len.set(self.live.history.len());
             true
         } else {
@@ -2204,12 +1917,17 @@ impl DeviceSeq for VkSeq<'_> {
             return Ok(false);
         }
         // the window saved a rewind point after each of its first rows: no row runs again
-        if rows_kept > 0 && self.live.eng.rewind_rows(rows_kept)? {
+        let point = self
+            .live
+            .eng
+            .rollback_point_mut()
+            .ok_or_else(no_rollback_point)?;
+        if rows_kept > 0 && point.rewind_rows(rows_kept)? {
             self.live.history.truncate(mark + rows_kept);
             return Ok(true);
         }
         let kept: Vec<u32> = self.live.history[mark..mark + rows_kept].to_vec();
-        self.live.eng.rollback()?;
+        point.rollback()?;
         self.live.history.truncate(mark);
         if !kept.is_empty() {
             self.prefill(&kept)?;
@@ -2218,20 +1936,26 @@ impl DeviceSeq for VkSeq<'_> {
     }
 
     fn device_rollback(&mut self) -> Result<(), VkError> {
-        self.live.eng.rollback()?;
+        self.live
+            .eng
+            .rollback_point_mut()
+            .ok_or_else(no_rollback_point)?
+            .rollback()?;
         self.live.history.truncate(self.live.mark_len.get());
         Ok(())
     }
 
     fn self_draft_len(&self) -> usize {
-        self.live.eng.mtp_len()
+        self.live.eng.draft_head().map_or(0, |d| d.mtp_len())
     }
 
     fn self_draft(&mut self, next: u32, max_draft: usize) -> Option<Vec<u32>> {
-        if !self.live.eng.mtp_ready() || self.live.failed {
+        let failed = self.live.failed;
+        let head = self.live.eng.draft_head_mut()?;
+        if !head.mtp_ready() || failed {
             return None;
         }
-        match self.live.eng.mtp_propose(next, max_draft) {
+        match head.mtp_propose(next, max_draft) {
             Ok(d) => Some(d),
             Err(e) => {
                 tracing::warn!(target: "strata::request", "the MTP draft head failed: {e}");
@@ -2309,11 +2033,8 @@ impl DeviceSeq for VkSeq<'_> {
         if !self.device_top_k || self.live.failed || k > TopK::MAX_K {
             return None;
         }
-        let VulkanModel::Qwen4(e) = &mut self.live.eng else {
-            return None;
-        };
-        let n_vocab = e.vocab();
-        match e.step_top(token, k) {
+        let n_vocab = self.live.eng.vocab();
+        match self.live.eng.device_top_mut()?.step_top(token, k) {
             Ok(top) => {
                 self.after_token(token);
                 self.last.clear();
@@ -2334,9 +2055,9 @@ impl DeviceSeq for VkSeq<'_> {
 
     fn sync_last(&mut self) -> Result<(), VkError> {
         if self.pending_top
-            && let VulkanModel::Qwen4(e) = &self.live.eng
+            && let Some(top) = self.live.eng.device_top()
         {
-            self.last = e.last_row()?;
+            self.last = top.last_row()?;
             self.pending_top = false;
         }
         Ok(())
@@ -2347,8 +2068,9 @@ impl DeviceSeq for VkSeq<'_> {
     }
 
     fn take_expert_stats(&mut self) -> Option<strata_engine::expert_plan::ExpertStats> {
-        self.live.eng.log_host_cache_stats();
-        self.live.eng.take_expert_stats()
+        let tier = self.live.eng.expert_tier()?;
+        log_host_cache_stats(tier);
+        Some(tier.take_expert_stats())
     }
 
     fn layers_on_device(&self) -> usize {
