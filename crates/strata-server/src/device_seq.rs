@@ -13,6 +13,7 @@ use strata_engine::model::ModelError;
 use strata_engine::model4::Qwen4Exp;
 use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpSubsetHead, MtpTuning};
 use strata_engine::sampler::SamplerParams;
+pub use strata_engine::slotfile::SlotEncoder;
 use strata_engine::speculate::{
     DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, TopRow, decode,
 };
@@ -57,11 +58,6 @@ pub fn snapshot_budget() -> usize {
         std::fs::read_to_string("/proc/meminfo").ok().as_deref(),
     )
 }
-
-/// One live sequence on a device model, as the request path uses it. The Vulkan backend implements it for its own
-/// sequence type (`Seq` in `vulkan.rs`).
-/// A session read from the sequence and still to be encoded into slot bytes ([`DeviceSeq::slot_encoder`], S19-R125).
-pub type SlotEncoder = Box<dyn FnOnce() -> Vec<u8> + Send>;
 
 /// The sessions a request read on its prompt path, encoding on worker threads (S19-R125). [`Self::flush`], or the drop at
 /// any other exit of the request, waits for them and puts them in the session cache in the order they were read, as the
@@ -116,6 +112,8 @@ impl Drop for Deferred<'_> {
     }
 }
 
+/// One live sequence on a device model, as the request path uses it. The Vulkan backend implements it for its own
+/// sequence type (`VkSeq` in `vulkan.rs`).
 pub trait DeviceSeq {
     /// The backend's error.
     type Error: std::fmt::Display;

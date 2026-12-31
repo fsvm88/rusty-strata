@@ -17,14 +17,13 @@ use strata_engine::arch::Arch;
 use strata_engine::attention::KvUsage;
 use strata_engine::model4::Qwen4Exp;
 use strata_engine::mtp::MtpTuning;
-use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 use strata_template::ChatTemplate;
 use strata_tok::{SpecialTokens, Tokenizer};
 use strata_vulkan::topk::TopK;
 use strata_vulkan::{
     BailingVk, Deepseek2Vk, Deepseek4Vk, Deepseek41Vk, Gemma4Vk, GptOssVk, GraniteVk, Lfm2Vk,
-    MixtralVk, NemotronVk, Qwen2Vk, Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai, VkError,
+    MixtralVk, NemotronVk, Qwen2Vk, Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai, VkEngine, VkError,
 };
 
 use crate::device::Refusal;
@@ -131,87 +130,54 @@ enum VulkanModel {
     Bailing(Box<BailingVk<'static>>),
 }
 
+/// The methods every engine has ([`VkEngine`]) are called through this.
+impl std::ops::Deref for VulkanModel {
+    type Target = dyn VkEngine;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Bonsai(e) => e.as_ref(),
+            Self::Qwen4(e) => e.as_ref(),
+            Self::Qwen35(e) => e.as_ref(),
+            Self::Qwen3(e) => e.as_ref(),
+            Self::Qwen2(e) => e.as_ref(),
+            Self::Mixtral(e) => e.as_ref(),
+            Self::GptOss(e) => e.as_ref(),
+            Self::Deepseek2(e) => e.as_ref(),
+            Self::Deepseek4(e) => e.as_ref(),
+            Self::Deepseek41(e) => e.as_ref(),
+            Self::Gemma4(e) => e.as_ref(),
+            Self::Nemotron(e) => e.as_ref(),
+            Self::Lfm2(e) => e.as_ref(),
+            Self::Granite(e) => e.as_ref(),
+            Self::Bailing(e) => e.as_ref(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for VulkanModel {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Bonsai(e) => e.as_mut(),
+            Self::Qwen4(e) => e.as_mut(),
+            Self::Qwen35(e) => e.as_mut(),
+            Self::Qwen3(e) => e.as_mut(),
+            Self::Qwen2(e) => e.as_mut(),
+            Self::Mixtral(e) => e.as_mut(),
+            Self::GptOss(e) => e.as_mut(),
+            Self::Deepseek2(e) => e.as_mut(),
+            Self::Deepseek4(e) => e.as_mut(),
+            Self::Deepseek41(e) => e.as_mut(),
+            Self::Gemma4(e) => e.as_mut(),
+            Self::Nemotron(e) => e.as_mut(),
+            Self::Lfm2(e) => e.as_mut(),
+            Self::Granite(e) => e.as_mut(),
+            Self::Bailing(e) => e.as_mut(),
+        }
+    }
+}
+
 impl VulkanModel {
-    fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
-        match self {
-            Self::Bonsai(e) => e.forward(token),
-            Self::Qwen4(e) => e.step(token),
-            Self::Qwen35(e) => e.step(token),
-            Self::Qwen3(e) => e.step(token),
-            Self::Qwen2(e) => e.step(token),
-            Self::Mixtral(e) => e.step(token),
-            Self::GptOss(e) => e.step(token),
-            Self::Deepseek2(e) => e.step(token),
-            Self::Deepseek4(e) => e.step(token),
-            Self::Deepseek41(e) => e.step(token),
-            Self::Gemma4(e) => e.step(token),
-            Self::Nemotron(e) => e.step(token),
-            Self::Lfm2(e) => e.step(token),
-            Self::Granite(e) => e.step(token),
-            Self::Bailing(e) => e.step(token),
-        }
-    }
-    fn prefill(&mut self, tokens: &[u32]) -> Result<(), VkError> {
-        match self {
-            Self::Bonsai(e) => e.prefill(tokens).map(|_| ()),
-            Self::Qwen4(e) => {
-                e.prefill(tokens)?;
-                Ok(())
-            }
-            Self::Qwen35(e) => {
-                e.prefill(tokens)?;
-                Ok(())
-            }
-            Self::Qwen3(e) => {
-                e.prefill(tokens)?;
-                Ok(())
-            }
-            Self::Qwen2(e) => {
-                e.prefill(tokens)?;
-                Ok(())
-            }
-            Self::Mixtral(e) => {
-                e.prefill(tokens)?;
-                Ok(())
-            }
-            Self::GptOss(e) => {
-                e.prefill(tokens)?;
-                Ok(())
-            }
-            Self::Deepseek2(e) => {
-                e.prefill(tokens)?;
-                Ok(())
-            }
-            Self::Deepseek4(e) => {
-                e.prefill(tokens)?;
-                Ok(())
-            }
-            Self::Deepseek41(e) => {
-                e.prefill(tokens)?;
-                Ok(())
-            }
-            Self::Gemma4(e) => {
-                e.prefill(tokens)?;
-                Ok(())
-            }
-            Self::Nemotron(e) => {
-                e.prefill(tokens)?;
-                Ok(())
-            }
-            Self::Lfm2(e) => {
-                e.prefill(tokens)?;
-                Ok(())
-            }
-            Self::Granite(e) => {
-                e.prefill(tokens)?;
-                Ok(())
-            }
-            Self::Bailing(e) => {
-                e.prefill(tokens)?;
-                Ok(())
-            }
-        }
-    }
     fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), VkError> {
         match self {
             Self::Qwen4(e) => e.step_residual(token),
@@ -252,166 +218,6 @@ impl VulkanModel {
             | Self::Bailing(_) => Err(VkError::new(
                 "only qwen4exp has a residual stream for the MTP draft head".into(),
             )),
-        }
-    }
-    fn window(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
-        match self {
-            Self::Bonsai(e) => e.window(tokens),
-            Self::Qwen4(e) => {
-                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
-                for &t in tokens {
-                    rows.extend(e.step(t)?);
-                }
-                Ok(rows)
-            }
-            Self::Qwen35(e) => {
-                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
-                for &t in tokens {
-                    rows.extend(e.step(t)?);
-                }
-                Ok(rows)
-            }
-            Self::Qwen3(e) => {
-                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
-                for &t in tokens {
-                    rows.extend(e.step(t)?);
-                }
-                Ok(rows)
-            }
-            Self::Qwen2(e) => {
-                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
-                for &t in tokens {
-                    rows.extend(e.step(t)?);
-                }
-                Ok(rows)
-            }
-            Self::Mixtral(e) => {
-                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
-                for &t in tokens {
-                    rows.extend(e.step(t)?);
-                }
-                Ok(rows)
-            }
-            Self::GptOss(e) => {
-                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
-                for &t in tokens {
-                    rows.extend(e.step(t)?);
-                }
-                Ok(rows)
-            }
-            Self::Deepseek2(e) => {
-                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
-                for &t in tokens {
-                    rows.extend(e.step(t)?);
-                }
-                Ok(rows)
-            }
-            Self::Deepseek4(e) => {
-                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
-                for &t in tokens {
-                    rows.extend(e.step(t)?);
-                }
-                Ok(rows)
-            }
-            Self::Deepseek41(e) => {
-                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
-                for &t in tokens {
-                    rows.extend(e.step(t)?);
-                }
-                Ok(rows)
-            }
-            Self::Gemma4(e) => {
-                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
-                for &t in tokens {
-                    rows.extend(e.step(t)?);
-                }
-                Ok(rows)
-            }
-            Self::Nemotron(e) => {
-                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
-                for &t in tokens {
-                    rows.extend(e.step(t)?);
-                }
-                Ok(rows)
-            }
-            Self::Lfm2(e) => {
-                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
-                for &t in tokens {
-                    rows.extend(e.step(t)?);
-                }
-                Ok(rows)
-            }
-            Self::Granite(e) => {
-                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
-                for &t in tokens {
-                    rows.extend(e.step(t)?);
-                }
-                Ok(rows)
-            }
-            Self::Bailing(e) => {
-                let mut rows = Vec::with_capacity(tokens.len() * e.vocab());
-                for &t in tokens {
-                    rows.extend(e.step(t)?);
-                }
-                Ok(rows)
-            }
-        }
-    }
-    fn prefill_piece(&self) -> usize {
-        match self {
-            Self::Bonsai(_) => strata_vulkan::CHUNK,
-            Self::Qwen4(e) => e.prefill_piece(),
-            Self::Qwen35(e) => e.chunk_rows(),
-            Self::Qwen3(e) => e.chunk_rows(),
-            Self::Qwen2(e) => e.chunk_rows(),
-            Self::Mixtral(e) => e.chunk_rows(),
-            Self::GptOss(e) => e.chunk_rows(),
-            Self::Deepseek2(e) => e.chunk_rows(),
-            Self::Deepseek4(e) => e.chunk_rows(),
-            Self::Deepseek41(e) => e.chunk_rows(),
-            Self::Gemma4(e) => e.chunk_rows(),
-            Self::Nemotron(e) => e.chunk_rows(),
-            Self::Lfm2(e) => e.chunk_rows(),
-            Self::Granite(e) => e.chunk_rows(),
-            Self::Bailing(e) => e.chunk_rows(),
-        }
-    }
-    fn window_piece(&self) -> usize {
-        match self {
-            Self::Bonsai(_) => strata_vulkan::WINDOW_MAX,
-            Self::Qwen4(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => usize::MAX,
-        }
-    }
-    fn reset(&mut self) -> Result<(), VkError> {
-        match self {
-            Self::Bonsai(e) => e.reset(),
-            Self::Qwen4(e) => e.reset(),
-            Self::Qwen35(e) => e.reset(),
-            Self::Qwen3(e) => e.reset(),
-            Self::Qwen2(e) => e.reset(),
-            Self::Mixtral(e) => e.reset(),
-            Self::GptOss(e) => e.reset(),
-            Self::Deepseek2(e) => e.reset(),
-            Self::Deepseek4(e) => e.reset(),
-            Self::Deepseek41(e) => e.reset(),
-            Self::Gemma4(e) => e.reset(),
-            Self::Nemotron(e) => e.reset(),
-            Self::Lfm2(e) => e.reset(),
-            Self::Granite(e) => e.reset(),
-            Self::Bailing(e) => e.reset(),
         }
     }
     fn mark(&self) -> bool {
@@ -542,323 +348,6 @@ impl VulkanModel {
             | Self::Lfm2(_)
             | Self::Granite(_)
             | Self::Bailing(_) => Ok(Vec::new()),
-        }
-    }
-    fn slot_bytes(&self, history: &[u32], logits: &[f32]) -> Result<Vec<u8>, VkError> {
-        match self {
-            Self::Bonsai(e) => e.slot_bytes(history, logits),
-            Self::Qwen4(e) => e.slot_bytes(history, logits),
-            Self::Qwen35(e) => e.slot_bytes(history, logits),
-            Self::Qwen3(e) => e.slot_bytes(history, logits),
-            Self::Qwen2(e) => e.slot_bytes(history, logits),
-            Self::Mixtral(e) => e.slot_bytes(history, logits),
-            Self::GptOss(e) => e.slot_bytes(history, logits),
-            Self::Deepseek2(e) => e.slot_bytes(history, logits),
-            Self::Deepseek4(e) => e.slot_bytes(history, logits),
-            Self::Deepseek41(e) => e.slot_bytes(history, logits),
-            Self::Gemma4(e) => e.slot_bytes(history, logits),
-            Self::Nemotron(e) => e.slot_bytes(history, logits),
-            Self::Lfm2(e) => e.slot_bytes(history, logits),
-            Self::Granite(e) => e.slot_bytes(history, logits),
-            Self::Bailing(e) => e.slot_bytes(history, logits),
-        }
-    }
-    fn load_slot(&mut self, bytes: &[u8]) -> Result<(Vec<u32>, Vec<f32>), VkError> {
-        match self {
-            Self::Bonsai(e) => e.load_slot(bytes),
-            Self::Qwen4(e) => e.load_slot(bytes),
-            Self::Qwen35(e) => e.load_slot(bytes),
-            Self::Qwen3(e) => e.load_slot(bytes),
-            Self::Qwen2(e) => e.load_slot(bytes),
-            Self::Mixtral(e) => e.load_slot(bytes),
-            Self::GptOss(e) => e.load_slot(bytes),
-            Self::Deepseek2(e) => e.load_slot(bytes),
-            Self::Deepseek4(e) => e.load_slot(bytes),
-            Self::Deepseek41(e) => e.load_slot(bytes),
-            Self::Gemma4(e) => e.load_slot(bytes),
-            Self::Nemotron(e) => e.load_slot(bytes),
-            Self::Lfm2(e) => e.load_slot(bytes),
-            Self::Granite(e) => e.load_slot(bytes),
-            Self::Bailing(e) => e.load_slot(bytes),
-        }
-    }
-    fn slot_encoder(
-        &self,
-        history: &[u32],
-        logits: &[f32],
-    ) -> Result<crate::device_seq::SlotEncoder, VkError> {
-        match self {
-            Self::Bonsai(e) => {
-                let bytes = e.slot_bytes(history, logits)?;
-                Ok(Box::new(move || bytes))
-            }
-            Self::Qwen4(e) => {
-                let id = e.model_id();
-                let state = e.state()?;
-                let ids = history.to_vec();
-                let logits = logits.to_vec();
-                Ok(Box::new(move || {
-                    Slot::encode_qwen4(&id, &ids, &state, &logits)
-                }))
-            }
-            Self::Qwen35(e) => {
-                let id = e.model_id();
-                let state = e.state()?;
-                let ids = history.to_vec();
-                let logits = logits.to_vec();
-                Ok(Box::new(move || {
-                    Slot::encode_qwen35(&id, &ids, &state, &logits)
-                }))
-            }
-            Self::Qwen3(e) => {
-                let id = e.model_id();
-                let state = e.state()?;
-                let ids = history.to_vec();
-                let logits = logits.to_vec();
-                Ok(Box::new(move || {
-                    Slot::encode_qwen3(&id, &ids, &state, &logits)
-                }))
-            }
-            Self::Qwen2(e) => {
-                let id = e.model_id();
-                let state = e.state()?;
-                let ids = history.to_vec();
-                let logits = logits.to_vec();
-                Ok(Box::new(move || {
-                    Slot::encode_qwen2(&id, &ids, &state, &logits)
-                }))
-            }
-            Self::Mixtral(e) => {
-                let id = e.model_id();
-                let state = e.state()?;
-                let ids = history.to_vec();
-                let logits = logits.to_vec();
-                Ok(Box::new(move || {
-                    Slot::encode_mixtral(&id, &ids, &state, &logits)
-                }))
-            }
-            Self::GptOss(e) => {
-                let id = e.model_id();
-                let state = e.state()?;
-                let ids = history.to_vec();
-                let logits = logits.to_vec();
-                Ok(Box::new(move || {
-                    Slot::encode_gptoss(&id, &ids, &state, &logits)
-                }))
-            }
-            Self::Deepseek2(e) => {
-                let id = e.model_id();
-                let state = e.state()?;
-                let ids = history.to_vec();
-                let logits = logits.to_vec();
-                Ok(Box::new(move || {
-                    Slot::encode_deepseek2(&id, &ids, &state, &logits)
-                }))
-            }
-            Self::Deepseek4(e) => {
-                let id = e.model_id();
-                let state = e.state()?;
-                let ids = history.to_vec();
-                let logits = logits.to_vec();
-                Ok(Box::new(move || {
-                    Slot::encode_deepseek4(&id, &ids, &state, &logits)
-                }))
-            }
-            Self::Deepseek41(e) => {
-                let id = e.model_id();
-                let state = e.state()?;
-                let ids = history.to_vec();
-                let logits = logits.to_vec();
-                Ok(Box::new(move || {
-                    Slot::encode_deepseek41(&id, &ids, &state, &logits)
-                }))
-            }
-            Self::Gemma4(e) => {
-                let id = e.model_id();
-                let state = e.state()?;
-                let ids = history.to_vec();
-                let logits = logits.to_vec();
-                Ok(Box::new(move || {
-                    Slot::encode_gemma4(&id, &ids, &state, &logits)
-                }))
-            }
-            Self::Nemotron(e) => {
-                let id = e.model_id();
-                let state = e.state()?;
-                let ids = history.to_vec();
-                let logits = logits.to_vec();
-                Ok(Box::new(move || {
-                    Slot::encode_nemotron_h(&id, &ids, &state, &logits)
-                }))
-            }
-            Self::Lfm2(e) => {
-                let id = e.model_id();
-                let state = e.state()?;
-                let ids = history.to_vec();
-                let logits = logits.to_vec();
-                Ok(Box::new(move || {
-                    Slot::encode_lfm2(&id, &ids, &state, &logits)
-                }))
-            }
-            Self::Granite(e) => {
-                let id = e.model_id();
-                let state = e.state()?;
-                let ids = history.to_vec();
-                let logits = logits.to_vec();
-                Ok(Box::new(move || {
-                    Slot::encode_granitehybrid(&id, &ids, &state, &logits)
-                }))
-            }
-            Self::Bailing(e) => {
-                let id = e.model_id();
-                let state = e.state()?;
-                let ids = history.to_vec();
-                let logits = logits.to_vec();
-                Ok(Box::new(move || {
-                    Slot::encode_bailingmoe3(&id, &ids, &state, &logits)
-                }))
-            }
-        }
-    }
-    fn slot_bytes_estimate(&self) -> usize {
-        match self {
-            Self::Bonsai(_) => 0,
-            Self::Qwen4(e) => e.slot_bytes_estimate(),
-            Self::Qwen35(e) => e.slot_bytes_estimate(),
-            Self::Qwen3(e) => e.slot_bytes_estimate(),
-            Self::Qwen2(e) => e.slot_bytes_estimate(),
-            Self::Mixtral(e) => e.slot_bytes_estimate(),
-            Self::GptOss(e) => e.slot_bytes_estimate(),
-            Self::Deepseek2(e) => e.slot_bytes_estimate(),
-            Self::Deepseek4(e) => e.slot_bytes_estimate(),
-            Self::Deepseek41(e) => e.slot_bytes_estimate(),
-            Self::Gemma4(e) => e.slot_bytes_estimate(),
-            Self::Nemotron(e) => e.slot_bytes_estimate(),
-            Self::Lfm2(e) => e.slot_bytes_estimate(),
-            Self::Granite(e) => e.slot_bytes_estimate(),
-            Self::Bailing(e) => e.slot_bytes_estimate(),
-        }
-    }
-    fn kv_usage(&self) -> KvUsage {
-        match self {
-            Self::Bonsai(e) => KvUsage {
-                device: Some(e.kv_bytes()),
-                host: Some(0),
-            },
-            Self::Qwen4(e) => KvUsage {
-                device: Some(e.kv_bytes() as u64),
-                host: None,
-            },
-            Self::Qwen35(e) => KvUsage {
-                device: Some(e.kv_bytes() as u64),
-                host: None,
-            },
-            Self::Qwen3(e) => KvUsage {
-                device: Some(e.kv_bytes() as u64),
-                host: None,
-            },
-            Self::Qwen2(e) => KvUsage {
-                device: Some(e.kv_bytes() as u64),
-                host: None,
-            },
-            Self::Mixtral(e) => KvUsage {
-                device: Some(e.kv_bytes() as u64),
-                host: None,
-            },
-            Self::GptOss(e) => KvUsage {
-                device: Some(e.kv_bytes() as u64),
-                host: None,
-            },
-            Self::Deepseek2(e) => KvUsage {
-                device: None,
-                host: Some(e.kv_bytes() as u64),
-            },
-            Self::Deepseek4(e) => KvUsage {
-                device: None,
-                host: Some(e.kv_bytes() as u64),
-            },
-            Self::Deepseek41(e) => KvUsage {
-                device: None,
-                host: Some(e.kv_bytes() as u64),
-            },
-            Self::Gemma4(e) => KvUsage {
-                device: Some(e.kv_bytes() as u64),
-                host: None,
-            },
-            Self::Nemotron(e) => KvUsage {
-                device: Some(e.kv_bytes() as u64),
-                host: None,
-            },
-            Self::Lfm2(e) => KvUsage {
-                device: Some(e.kv_bytes() as u64),
-                host: None,
-            },
-            Self::Granite(e) => KvUsage {
-                device: Some(e.kv_bytes() as u64),
-                host: None,
-            },
-            Self::Bailing(e) => KvUsage {
-                device: None,
-                host: Some(e.kv_bytes() as u64),
-            },
-        }
-    }
-    fn vocab(&self) -> usize {
-        match self {
-            Self::Bonsai(e) => e.vocab(),
-            Self::Qwen4(e) => e.vocab(),
-            Self::Qwen35(e) => e.vocab(),
-            Self::Qwen3(e) => e.vocab(),
-            Self::Qwen2(e) => e.vocab(),
-            Self::Mixtral(e) => e.vocab(),
-            Self::GptOss(e) => e.vocab(),
-            Self::Deepseek2(e) => e.vocab(),
-            Self::Deepseek4(e) => e.vocab(),
-            Self::Deepseek41(e) => e.vocab(),
-            Self::Gemma4(e) => e.vocab(),
-            Self::Nemotron(e) => e.vocab(),
-            Self::Lfm2(e) => e.vocab(),
-            Self::Granite(e) => e.vocab(),
-            Self::Bailing(e) => e.vocab(),
-        }
-    }
-    fn layer_count(&self) -> usize {
-        match self {
-            Self::Bonsai(e) => e.layer_count(),
-            Self::Qwen4(e) => e.n_layer(),
-            Self::Qwen35(e) => e.n_layer(),
-            Self::Qwen3(e) => e.n_layer(),
-            Self::Qwen2(e) => e.n_layer(),
-            Self::Mixtral(e) => e.n_layer(),
-            Self::GptOss(e) => e.n_layer(),
-            Self::Deepseek2(e) => e.n_layer(),
-            Self::Deepseek4(e) => e.n_layer(),
-            Self::Deepseek41(e) => e.n_layer(),
-            Self::Gemma4(e) => e.n_layer(),
-            Self::Nemotron(e) => e.n_layer(),
-            Self::Lfm2(e) => e.n_layer(),
-            Self::Granite(e) => e.n_layer(),
-            Self::Bailing(e) => e.n_layer(),
-        }
-    }
-    /// Restores the ranked expert placement after a prompt prefill; returns how many experts were loaded.
-    fn finish_prefill(&mut self) -> Result<usize, VkError> {
-        match self {
-            Self::Qwen4(e) => e.restore_profile_placement(),
-            Self::Bonsai(_)
-            | Self::Qwen35(_)
-            | Self::Qwen3(_)
-            | Self::Qwen2(_)
-            | Self::Mixtral(_)
-            | Self::GptOss(_)
-            | Self::Deepseek2(_)
-            | Self::Deepseek4(_)
-            | Self::Deepseek41(_)
-            | Self::Gemma4(_)
-            | Self::Nemotron(_)
-            | Self::Lfm2(_)
-            | Self::Granite(_)
-            | Self::Bailing(_) => Ok(0),
         }
     }
     fn take_expert_stats(&self) -> Option<strata_engine::expert_plan::ExpertStats> {
@@ -2786,13 +2275,13 @@ impl DeviceSeq for VkSeq<'_> {
     }
 
     fn slot_encoder(&self, logits: &[f32]) -> Result<crate::device_seq::SlotEncoder, VkError> {
-        self.live.eng.slot_encoder(&self.live.history, logits)
+        self.live.eng.slot_snapshot(&self.live.history, logits)
     }
 
     fn slot_bytes_estimate(&self) -> usize {
         self.live
             .eng
-            .slot_bytes_estimate()
+            .slot_estimate()
             .saturating_add(self.live.history.len() * 4)
             .saturating_add(self.last.len() * 4)
     }

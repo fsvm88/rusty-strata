@@ -78,6 +78,9 @@ pub enum SlotError {
     Mismatch(String),
 }
 
+/// A session read from an engine and still to be encoded into slot bytes (S19-R125).
+pub type SlotEncoder = Box<dyn FnOnce() -> Vec<u8> + Send>;
+
 /// A decoded session, not yet bound to a model.
 #[derive(Debug)]
 pub struct Slot {

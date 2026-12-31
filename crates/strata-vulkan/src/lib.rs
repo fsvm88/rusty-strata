@@ -33,6 +33,7 @@ pub mod qwen4;
 mod qwen4_host_cache;
 mod seq;
 pub mod topk;
+mod vk_engine;
 mod weights;
 pub use bailing::BailingVk;
 pub use deepseek2::Deepseek2Vk;
@@ -47,6 +48,7 @@ pub use qwen2::Qwen2Vk;
 pub use qwen3::Qwen3Vk;
 pub use qwen4::{CpuPoolCounts, Qwen4Vk};
 pub use qwen35::Qwen35Vk;
+pub use vk_engine::VkEngine;
 
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 include!(concat!(env!("OUT_DIR"), "/shaders_rust.rs"));
