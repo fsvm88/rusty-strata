@@ -945,8 +945,7 @@ impl VulkanBackedEngine {
 
     #[inline(never)]
     fn build_deepseek2(&self) -> Result<Box<dyn VkEngine>, Refusal> {
-        let eng = Deepseek2Vk::open(self.set, self.context).map_err(refusal)?;
-        Ok(Box::new(eng))
+        self.build_pooled(|budget| Deepseek2Vk::open_pooled(self.set, self.context, budget))
     }
 
     #[inline(never)]

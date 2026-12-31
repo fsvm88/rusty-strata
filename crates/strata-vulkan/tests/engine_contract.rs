@@ -354,7 +354,21 @@ fn rows(e: &mut dyn VkEngine) -> Vec<Vec<f32>> {
 
 /// The pool's size changes where the experts are, never the bits (S19-R173).
 // covers S19-R172, S19-R173
-fn pooled(bytes: Vec<u8>, open: OpenPooled) {
+///
+/// `two_paths`: the engine routes in the shader while every expert is resident and on the host otherwise. The two
+/// kernels differ in the last bits, so rows of different paths are compared within a tolerance.
+fn pooled(bytes: Vec<u8>, open: OpenPooled, two_paths: bool) {
+    let same = |got: &[Vec<f32>], want: &[Vec<f32>], what: &str| {
+        if !two_paths {
+            assert_eq!(got, want, "{what}");
+            return;
+        }
+        assert_eq!(got.len(), want.len(), "{what}");
+        for (g, w) in got.iter().zip(want) {
+            let err = worst(g, w);
+            assert!(err < 2e-5, "{what}: {err:e}");
+        }
+    };
     let set = GgufSet::from_bytes(bytes).unwrap();
     let mut full = open(&set, 32, u64::MAX).unwrap();
     let want = rows(full.as_mut());
@@ -367,45 +381,94 @@ fn pooled(bytes: Vec<u8>, open: OpenPooled) {
 
     let mut one = open(&set, 32, 0).unwrap();
     assert_eq!(one.expert_tier().unwrap().expert_resident_slots(), 0);
-    assert_eq!(rows(one.as_mut()), want, "one expert at a time");
+    let single = rows(one.as_mut());
+    same(&single, &want, "one expert at a time");
     let tier = one.expert_tier().unwrap();
     assert_eq!(tier.expert_resident_slots(), 1);
     assert!(tier.take_expert_stats().misses > 1);
     assert!(tier.take_route_counts().iter().any(|&c| c > 0));
+    // the host path at another size: the same kernels, so the same bits
+    let mut few = open(&set, 32, total / 3).unwrap();
+    assert_eq!(rows(few.as_mut()), single, "a third of the experts");
 
     let tier = full.expert_tier_mut().unwrap();
     let (freed, added) = tier.resize_expert_cache_bytes(total / 3).unwrap();
     assert!(freed > 0 && added == 0);
     assert!(tier.expert_resident_slots() < all);
-    assert_eq!(rows(full.as_mut()), want, "after a shrink");
+    same(&rows(full.as_mut()), &want, "after a shrink");
     let tier = full.expert_tier_mut().unwrap();
     let (freed, added) = tier.resize_expert_cache_bytes(total).unwrap();
     assert!(freed == 0 && added > 0);
     tier.preload_hottest(&[], usize::MAX).unwrap();
     assert_eq!(tier.expert_resident_slots(), all);
-    assert_eq!(rows(full.as_mut()), want, "after a grow");
+    same(&rows(full.as_mut()), &want, "after a grow");
+
+    // the governor resizes between the turns of one sequence: no reset in between
+    let turns = |e: &mut dyn VkEngine, resize: bool| -> Vec<Vec<f32>> {
+        e.reset().unwrap();
+        e.prefill(&LONG[..4]).unwrap();
+        let mut out = vec![e.step(NEXT).unwrap()];
+        if resize {
+            let tier = e.expert_tier_mut().unwrap();
+            tier.resize_expert_cache_bytes(0).unwrap();
+        }
+        out.push(e.step(7).unwrap());
+        e.prefill(&LONG[4..]).unwrap();
+        out.push(e.step(19).unwrap());
+        if resize {
+            let tier = e.expert_tier_mut().unwrap();
+            tier.resize_expert_cache_bytes(total).unwrap();
+            tier.preload_hottest(&[], usize::MAX).unwrap();
+        }
+        out.push(e.step(3).unwrap());
+        e.prefill(&LONG[..3]).unwrap();
+        out.push(e.step(42).unwrap());
+        out
+    };
+    let steady = turns(full.as_mut(), false);
+    same(&turns(full.as_mut(), true), &steady, "resized mid-sequence");
 
     let tier = full.expert_tier_mut().unwrap();
     tier.resize_expert_cache_bytes(total / 2).unwrap();
     let hot: Vec<u64> = (0..all as u64).collect();
     tier.adapt_from_counts(&hot, 4).unwrap();
-    assert_eq!(rows(full.as_mut()), want, "after an adaptive pass");
+    same(&rows(full.as_mut()), &want, "after an adaptive pass");
 }
 
 macro_rules! pooled_tests {
-    ($($name:ident => $ty:ident, $bytes:expr;)+) => {
+    ($($name:ident => $ty:ident, $bytes:expr $(, $two_paths:ident)?;)+) => {
         $(
             #[test]
             fn $name() {
+                let two_paths = false $(|| stringify!($two_paths) == "two_paths")?;
                 pooled($bytes, |set, ctx, budget| {
                     Ok(Box::new($ty::open_pooled(set, ctx, budget)?))
-                });
+                }, two_paths);
             }
         )+
     };
 }
 
 pooled_tests! {
+    // quantised experts: with everything resident the shader routes, with less the host does
+    deepseek2_shader_pool => Deepseek2Vk, testkit::tiny_deepseek2_opts(SEED, &testkit::Deepseek2Opts {
+        wide_mla: true,
+        mla_f32: true,
+        ..testkit::Deepseek2Opts::default()
+    }), two_paths;
+    deepseek2_v3_shader_pool => Deepseek2Vk, testkit::tiny_deepseek2_opts(SEED, &testkit::Deepseek2Opts {
+        wide_mla: true,
+        mla_f32: true,
+        v3: true,
+        ..testkit::Deepseek2Opts::default()
+    }), two_paths;
+    deepseek32_pool => Deepseek2Vk, testkit::tiny_deepseek2_opts(SEED, &testkit::Deepseek2Opts {
+        wide_mla: true,
+        mla_f32: true,
+        dsa: true,
+        ..testkit::Deepseek2Opts::default()
+    }), two_paths;
+    deepseek2_pool => Deepseek2Vk, testkit::tiny_deepseek2_opts(SEED, &testkit::Deepseek2Opts::default());
     bailingmoe3_pool => BailingVk, testkit::tiny_bailingmoe3_with(SEED, &[]);
     gemma4_pool => Gemma4Vk, testkit::tiny_gemma4_with(SEED, &[]);
     granitehybrid_pool => GraniteVk, testkit::tiny_granitehybrid_with(SEED, &[]);
@@ -493,12 +556,12 @@ contract_tests! {
         cpu!(GptOss),
         Kv::Device,
     );
-    deepseek2 => layered(
+    deepseek2 => Case { caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
         testkit::tiny_deepseek2_opts(SEED, &testkit::Deepseek2Opts::default()),
         open!(Deepseek2Vk::open),
         cpu!(Deepseek2),
         Kv::Host,
-    );
+    ) };
     deepseek4 => layered(
         testkit::tiny_deepseek4_opts(SEED, &testkit::Deepseek4Opts::default()),
         open!(Deepseek4Vk::open),

@@ -469,6 +469,12 @@ impl PooledEngine for BailingVk<'_> {
     }
 }
 
+impl PooledEngine for Deepseek2Vk<'_> {
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
+        self.pooled_parts()
+    }
+}
+
 /// An engine with chunked prefill and its KV cells in one place, `device` or `host`.
 macro_rules! chunked_engine {
     ($ty:ident, $encode:ident, $place:ident $(, $recurrent:ident)? $(; pooled $tier:ident)?) => {
@@ -516,7 +522,7 @@ chunked_engine!(Qwen3Vk, encode_qwen3, device; pooled expert_tier_mut);
 chunked_engine!(Qwen2Vk, encode_qwen2, device; pooled expert_tier_mut);
 chunked_engine!(MixtralVk, encode_mixtral, device; pooled expert_tier_mut);
 chunked_engine!(GptOssVk, encode_gptoss, device);
-chunked_engine!(Deepseek2Vk, encode_deepseek2, host);
+chunked_engine!(Deepseek2Vk, encode_deepseek2, host; pooled expert_tier_mut);
 chunked_engine!(Deepseek4Vk, encode_deepseek4, host);
 chunked_engine!(Deepseek41Vk, encode_deepseek41, host);
 chunked_engine!(Gemma4Vk, encode_gemma4, device; pooled expert_tier_mut);

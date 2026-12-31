@@ -20,6 +20,7 @@ pub(crate) struct ExpertPool<W> {
     tick: u64,
     stats: ExpertStats,
     routes: Vec<u64>,
+    generation: u64,
 }
 
 impl<W> ExpertPool<W> {
@@ -36,7 +37,21 @@ impl<W> ExpertPool<W> {
             tick: 0,
             stats: ExpertStats::default(),
             routes: vec![0; total],
+            generation: 0,
         }
+    }
+
+    /// Changes with every load and eviction: whoever keeps the experts' addresses rebuilds them.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether every expert of every layer that has experts is resident.
+    pub(crate) fn is_full(&self) -> bool {
+        self.held
+            .iter()
+            .enumerate()
+            .all(|(flat, h)| h.is_some() || self.bytes[flat / self.n_expert] == 0)
     }
 
     pub(crate) fn n_expert(&self) -> usize {
@@ -118,6 +133,7 @@ impl<W> ExpertPool<W> {
     fn evict(&mut self, flat: usize) -> Option<W> {
         let held = self.held[flat].take()?;
         self.used -= self.bytes[flat / self.n_expert];
+        self.generation += 1;
         Some(held.weights)
     }
 
@@ -159,6 +175,7 @@ impl<W> ExpertPool<W> {
                 weights,
                 used: self.tick,
             });
+            self.generation += 1;
             self.used += size;
             self.stats.misses += 1;
             self.stats.read_bytes += size;
@@ -204,6 +221,7 @@ impl<W> ExpertPool<W> {
             }
             let weights = load(il, id, None)?;
             self.held[flat] = Some(Held { weights, used: 0 });
+            self.generation += 1;
             self.used += size;
             loaded += 1;
         }
@@ -342,6 +360,19 @@ mod tests {
         assert!(p.is_resident(0, 3) && !p.is_resident(1, 1));
         assert_eq!(pool(1000).total_bytes(), 120);
         assert_eq!(pool(60).slots(), 4);
+    }
+
+    #[test]
+    fn every_load_and_eviction_changes_the_generation_and_full_skips_empty_layers() {
+        let mut p: ExpertPool<W> = ExpertPool::new(2, vec![10, 0], 20);
+        assert!(!p.is_full());
+        p.fill(0..4, usize::MAX, load).unwrap();
+        assert!(p.is_full());
+        let g = p.generation();
+        p.ensure(0, &[0, 1], load).unwrap();
+        assert_eq!(p.generation(), g, "hits move nothing");
+        p.set_budget(10);
+        assert!(p.generation() > g && !p.is_full());
     }
 
     #[test]
