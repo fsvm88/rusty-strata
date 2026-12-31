@@ -35,6 +35,7 @@ Retired entries are stubs: code and specs still cite their numbers.
   [0022](decisions/0022-cpu-decode-parallel-regions-and-thread-count.md) decode parallelism,
   [0039](decisions/0039-cpu-legacy-quant-simd-and-batched-forward-for-gemma4-and-nemotron.md) legacy quants
 - Device: [0061](decisions/0061-vulkan-only-backend-and-rust-gpu-kernels.md) Vulkan only,
+  [0062](decisions/0062-one-vulkan-engine-trait.md) one engine trait (not implemented),
   [0047](decisions/0047-native-vulkan-backend.md) the backend, [0015](decisions/0015-device-selection-and-server-engine.md)
   device selection, [0018](decisions/0018-expert-cache-on-the-device.md) and
   [0021](decisions/0021-hip-per-expert-placement.md) expert cache and slot pool,

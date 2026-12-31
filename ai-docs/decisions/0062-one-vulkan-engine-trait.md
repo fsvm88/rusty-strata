@@ -1,0 +1,63 @@
+# ADR 0062: Vulkan is the shared engine; one trait for its architectures
+
+Status: **accepted direction, trait not implemented**. The shared helpers (`strata-vulkan/src/seq.rs`) are in place.
+
+## Context
+
+Vulkan is the one device engine across all vendors and platforms (user decision, 2026-12-31; ADR 0061). Only an
+RX 9070 XT on RADV has been tested.
+
+The architectures have their own engine types with matching method names and no trait. The server holds them in a
+15-variant `VulkanModel` enum (`strata-server/src/vulkan.rs`) and repeats a `match` for nearly every operation. A new
+model or a new measurement means editing all of them, and there is no place to write one test for every engine.
+
+## Decision
+
+1. `strata-vulkan` defines `VkEngine: Send` (the server keeps it behind a mutex; `Qwen4Vk` uses `RefCell`, so not
+   `Sync`). The server holds `Box<dyn VkEngine>` in place of the enum. This replaces one line of ADR 0026, "there is no
+   generic device engine; ... the expert tier stay[s] in `vulkan.rs`". Load, unload and locking stay in `vulkan.rs`, and
+   `DeviceSeq` stays as it is.
+2. The core every engine implements: `step`, `prefill`, `window` (default: a step per token), `prefill_piece`,
+   `window_piece`, `finish_prefill` (default: nothing), `reset`, `vocab`, `layer_count`, `n_expert`, `kv_usage`,
+   `slot_estimate`, `slot_snapshot`, `load_slot`.
+3. What only some engines do is a capability: an accessor returning `Option`, with a `&self` and a `&mut self` form
+   because callers read through `&self`. Default `None`, so no downcasting.
+
+   | Capability | Engines | Covers |
+   | --- | --- | --- |
+   | `ExpertTier` | `qwen4exp` | cache size and resize, slots, preload, route counts, adapt, residency, device memory, expert counters, host cache (enabled, preload, counters), CPU pool |
+   | `Rollback` | `qwen4exp`, Bonsai | mark, rollback; rewind rows (Bonsai) |
+   | `DraftHead` | Bonsai | length, ready, propose |
+   | `ResidualStream` | `qwen4exp` | step and prefill with residuals |
+   | `DeviceTopK` | `qwen4exp` | `step_top`, `last_row` |
+
+4. Every `VulkanModel::Qwen4` use outside the enum (governor tick, resize, residency, device top-K, `has_residual`) goes
+   through a capability. `build_qwen4` stays a concrete constructor, as the other `build_*` do. `mtp_model` is the CPU
+   draft model held by the server and is not an engine capability.
+5. `SlotEncoder` moves from `strata-server` to `strata-engine` (`device_seq.rs` also builds without the `vulkan`
+   feature, so it cannot take it from `strata-vulkan`).
+6. **Metrics:** one struct in `strata-engine` (`strata-vulkan` cannot see the server's `StepStats`) with every metric
+   any engine has, filled by each engine. A metric an engine does not measure stays `None` and is not rendered, as
+   S23-R010 requires. Rendering it as 0 instead would change `/metrics` and S23; it is left out of this refactor.
+7. **No functional change** in the trait steps: the same output and the same `/metrics`. The memory governor's logic is
+   out of scope; only the way it reaches the engine changes.
+8. **One deliberate exception, in its own commit with an S23 update:** split recurrent-state bytes from attention KV.
+   `kv_bytes` of `granite`, `nemotron`, `lfm2` and `bailing` adds recurrent state today, against the "attention KV"
+   wording of `StepStats` (`qwen35` counts attention only). After the split the KV figure of those four drops and a
+   new figure reports the rest.
+
+## Order of work
+
+1. The trait with its core, the enum kept and forwarding to it.
+2. Capabilities, one commit each, removing the matching `Qwen4`/Bonsai arms.
+3. `Box<dyn VkEngine>` replaces the enum.
+4. One parity, slot and refusal test harness over the trait, replacing the per-engine copies.
+
+## Alternatives
+
+- Keep the enum and generate the arms with a macro: less change, but still one list per operation and no shared tests.
+- One wide trait with no-op defaults for everything: a missing implementation would then pass silently.
+
+## Invalidation
+
+A second device backend, or an engine that needs several live sequences per model.

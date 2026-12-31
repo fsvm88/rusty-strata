@@ -2,6 +2,7 @@
 
 Status: **accepted; the two-backend premise ended with [0061](0061-vulkan-only-backend-and-rust-gpu-kernels.md)**, and
 what survives is below.
+[0062](0062-one-vulkan-engine-trait.md) replaces "there is no generic device engine".
 
 **Context:** the two former backends implemented the same request algorithm twice (reuse, drafting, prefill, snapshots),
 while their kernel code shared nothing.
