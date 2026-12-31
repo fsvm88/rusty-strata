@@ -238,7 +238,7 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
 
 - **S19-R114 Window logits.** A verify window returns the logits after every token, row after row, and advances the sequence
   exactly as feeding the tokens one by one would. **Not met:** only the Bonsai engine has a window pass; the other engines
-  feed the window token by token (`VulkanModel::window`), so the rows are returned but nothing is batched.
+  feed the window token by token (`VkEngine::window`), so the rows are returned but nothing is batched.
 - **S19-R115 Server device speculation.** With `model.lookup_draft` / `--lookup-draft` above 0 the server's decode loop drafts
   by prompt lookup on every device architecture and verifies with windows. A rejected round restores the device rollback point
   (`qwen4exp`, folded `qwen35`) or a full state snapshot. Text never changes (S06-R001/R002). `qwen4exp` also drafts with MTP;

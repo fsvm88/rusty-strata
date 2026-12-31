@@ -112,75 +112,9 @@ pub struct VulkanOptions {
     pub expert_segment_mib: Option<u64>,
 }
 
-/// The loaded native Vulkan model.
-enum VulkanModel {
-    Bonsai(Box<VkBonsai<'static>>),
-    Qwen4(Box<Qwen4Vk<'static>>),
-    Qwen35(Box<Qwen35Vk<'static>>),
-    Qwen3(Box<Qwen3Vk<'static>>),
-    Qwen2(Box<Qwen2Vk<'static>>),
-    Mixtral(Box<MixtralVk<'static>>),
-    GptOss(Box<GptOssVk<'static>>),
-    Deepseek2(Box<Deepseek2Vk<'static>>),
-    Deepseek4(Box<Deepseek4Vk<'static>>),
-    Deepseek41(Box<Deepseek41Vk<'static>>),
-    Gemma4(Box<Gemma4Vk<'static>>),
-    Nemotron(Box<NemotronVk<'static>>),
-    Lfm2(Box<Lfm2Vk<'static>>),
-    Granite(Box<GraniteVk<'static>>),
-    Bailing(Box<BailingVk<'static>>),
-}
-
-/// The methods every engine has ([`VkEngine`]) are called through this.
-impl std::ops::Deref for VulkanModel {
-    type Target = dyn VkEngine;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Bonsai(e) => e.as_ref(),
-            Self::Qwen4(e) => e.as_ref(),
-            Self::Qwen35(e) => e.as_ref(),
-            Self::Qwen3(e) => e.as_ref(),
-            Self::Qwen2(e) => e.as_ref(),
-            Self::Mixtral(e) => e.as_ref(),
-            Self::GptOss(e) => e.as_ref(),
-            Self::Deepseek2(e) => e.as_ref(),
-            Self::Deepseek4(e) => e.as_ref(),
-            Self::Deepseek41(e) => e.as_ref(),
-            Self::Gemma4(e) => e.as_ref(),
-            Self::Nemotron(e) => e.as_ref(),
-            Self::Lfm2(e) => e.as_ref(),
-            Self::Granite(e) => e.as_ref(),
-            Self::Bailing(e) => e.as_ref(),
-        }
-    }
-}
-
-impl std::ops::DerefMut for VulkanModel {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Bonsai(e) => e.as_mut(),
-            Self::Qwen4(e) => e.as_mut(),
-            Self::Qwen35(e) => e.as_mut(),
-            Self::Qwen3(e) => e.as_mut(),
-            Self::Qwen2(e) => e.as_mut(),
-            Self::Mixtral(e) => e.as_mut(),
-            Self::GptOss(e) => e.as_mut(),
-            Self::Deepseek2(e) => e.as_mut(),
-            Self::Deepseek4(e) => e.as_mut(),
-            Self::Deepseek41(e) => e.as_mut(),
-            Self::Gemma4(e) => e.as_mut(),
-            Self::Nemotron(e) => e.as_mut(),
-            Self::Lfm2(e) => e.as_mut(),
-            Self::Granite(e) => e.as_mut(),
-            Self::Bailing(e) => e.as_mut(),
-        }
-    }
-}
-
 /// The live sequence: the engine and the token history it holds (the engine keeps only positions).
 struct Live {
-    eng: VulkanModel,
+    eng: Box<dyn VkEngine>,
     history: Vec<u32>,
     failed: bool,
     /// The history length at the last device rollback point ([`DeviceSeq::device_mark`]).
@@ -668,7 +602,7 @@ impl VulkanBackedEngine {
     // Each engine constructor lives in its own non-inlined frame: keeping every engine's local value on `build`'s
     // frame summed ~1 MB and pushed the Qwen35 open path over the 2 MiB test-thread stack.
     #[inline(never)]
-    fn build_qwen4(&self) -> Result<VulkanModel, Refusal> {
+    fn build_qwen4(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let ceiling_bytes = self
             .options
             .expert_cache_mib
@@ -890,89 +824,89 @@ impl VulkanBackedEngine {
             }
             let _ = eng.take_host_copy();
         }
-        Ok(VulkanModel::Qwen4(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     #[inline(never)]
-    fn build_qwen35(&self) -> Result<VulkanModel, Refusal> {
+    fn build_qwen35(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let eng = Qwen35Vk::open(self.set, self.context).map_err(refusal)?;
-        Ok(VulkanModel::Qwen35(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     #[inline(never)]
-    fn build_qwen3(&self) -> Result<VulkanModel, Refusal> {
+    fn build_qwen3(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let eng = Qwen3Vk::open(self.set, self.context).map_err(refusal)?;
-        Ok(VulkanModel::Qwen3(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     #[inline(never)]
-    fn build_qwen2(&self) -> Result<VulkanModel, Refusal> {
+    fn build_qwen2(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let eng = Qwen2Vk::open(self.set, self.context).map_err(refusal)?;
-        Ok(VulkanModel::Qwen2(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     #[inline(never)]
-    fn build_mixtral(&self) -> Result<VulkanModel, Refusal> {
+    fn build_mixtral(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let eng = MixtralVk::open(self.set, self.context).map_err(refusal)?;
-        Ok(VulkanModel::Mixtral(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     #[inline(never)]
-    fn build_gptoss(&self) -> Result<VulkanModel, Refusal> {
+    fn build_gptoss(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let eng = GptOssVk::open(self.set, self.context).map_err(refusal)?;
-        Ok(VulkanModel::GptOss(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     #[inline(never)]
-    fn build_deepseek2(&self) -> Result<VulkanModel, Refusal> {
+    fn build_deepseek2(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let eng = Deepseek2Vk::open(self.set, self.context).map_err(refusal)?;
-        Ok(VulkanModel::Deepseek2(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     #[inline(never)]
-    fn build_deepseek4(&self) -> Result<VulkanModel, Refusal> {
+    fn build_deepseek4(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let eng = Deepseek4Vk::open(self.set, self.context).map_err(refusal)?;
-        Ok(VulkanModel::Deepseek4(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     #[inline(never)]
-    fn build_deepseek41(&self) -> Result<VulkanModel, Refusal> {
+    fn build_deepseek41(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let eng = Deepseek41Vk::open(self.set, self.context).map_err(refusal)?;
-        Ok(VulkanModel::Deepseek41(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     #[inline(never)]
-    fn build_gemma4(&self) -> Result<VulkanModel, Refusal> {
+    fn build_gemma4(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let eng = Gemma4Vk::open(self.set, self.context).map_err(refusal)?;
-        Ok(VulkanModel::Gemma4(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     #[inline(never)]
-    fn build_nemotron(&self) -> Result<VulkanModel, Refusal> {
+    fn build_nemotron(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let eng = NemotronVk::open(self.set, self.context).map_err(refusal)?;
-        Ok(VulkanModel::Nemotron(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     #[inline(never)]
-    fn build_lfm2(&self) -> Result<VulkanModel, Refusal> {
+    fn build_lfm2(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let eng = Lfm2Vk::open(self.set, self.context).map_err(refusal)?;
-        Ok(VulkanModel::Lfm2(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     #[inline(never)]
-    fn build_granite(&self) -> Result<VulkanModel, Refusal> {
+    fn build_granite(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let eng = GraniteVk::open(self.set, self.context).map_err(refusal)?;
-        Ok(VulkanModel::Granite(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     #[inline(never)]
-    fn build_bailing(&self) -> Result<VulkanModel, Refusal> {
+    fn build_bailing(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let eng = BailingVk::open(self.set, self.context).map_err(refusal)?;
-        Ok(VulkanModel::Bailing(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     #[inline(never)]
-    fn build_bonsai(&self) -> Result<VulkanModel, Refusal> {
+    fn build_bonsai(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let mut eng =
             VkBonsai::load_kv(self.set, self.context, self.options.kv).map_err(refusal)?;
         // the MTP draft head of a file that carries one: drafts of up to `STRATA_QWEN35_MTP` tokens (default 3, 0 = off), as the HIP engine.
@@ -988,7 +922,7 @@ impl VulkanBackedEngine {
                 Err(e) => return Err(refusal(e)),
             }
         }
-        Ok(VulkanModel::Bonsai(Box::new(eng)))
+        Ok(Box::new(eng))
     }
 
     fn record_load(&self, seconds: f64) {
@@ -1023,7 +957,7 @@ impl VulkanBackedEngine {
         r.slots = slots;
     }
 
-    fn fold_routes(&self, model: &VulkanModel) {
+    fn fold_routes(&self, model: &dyn VkEngine) {
         if let Some(tier) = model.expert_tier() {
             self.fold_counts(&tier.take_route_counts(), tier.expert_slots() as u64);
         }
@@ -1404,7 +1338,7 @@ impl Engine for VulkanBackedEngine {
         if let Some(live) = &taken
             && self.tier_counts()
         {
-            self.fold_routes(&live.eng);
+            self.fold_routes(live.eng.as_ref());
             self.save_profile("unload");
         }
         drop(taken);
