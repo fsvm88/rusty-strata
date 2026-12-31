@@ -1,45 +1,53 @@
-# Spec backlog
+# Specs
 
-"Sources" = where to study first. Order = suggested exploration order (dependencies first).
-Status of this table is the source of truth for Gate 1.
+The one place for per-spec status; the specs themselves hold requirements and limits. Engines are CPU (the reference) and
+Vulkan (`--device vulkan`). "Real" means compared on a real model file, "synthetic" on generated files or fakes only.
+Requirement ids are written in bold where defined; `cargo run -p xtask -- spec-coverage` counts them against the tests.
+Design order: the spec (and its ADR) before the tests and the code.
 
-| ID | Area | Primary sources | Status |
-| --- | --- | --- | --- |
-| S01 | GGUF container + quant block layouts (every type used by target packs, incl. custom Q2_0=42) | `include/strata/artifact/gguf_reader.hpp`, `third_party/llama.cpp/ggml/src/ggml-quants.*`, ggml.h | **implemented** ([S01](S01-gguf-and-quant-formats.md)); `strata-gguf` |
-| S02 | Tokenizer: gpt2 BPE with `qwen35`, `qwen2`, `llama-bpe` pre-tokenizers (registry), special tokens, detokenization (incl. partial-UTF8 streaming) | llama.cpp `llama-vocab.cpp`, `serve/test_detok.py`, pack `tokenizer/`, `tools/strata_tokenizer.py` | **implemented** ([S02](S02-tokenizer.md)) |
-| S03 | Chat template (Jinja subset used), tool-call/reasoning formatting | `serve/chat_template.jinja`, `serve/chat_golden.json`, `serve/frontend.py`, pack `chat_template.jinja` | **implemented** ([S03](S03-chat-template.md)) |
-| S04 | `qwen4exp` forward pass: embeddings, hyper-connections, full attention + indexer + mrope, DeltaNet/SSM layers, MoE router/experts/shared expert, PLE, norms, output head | `src/core/layer.cpp`, `graph.cpp`, `src/kernels/*`, `include/strata/kernels/{mrope,gr,native_ple_postops}.hpp`, paper PDF | **implemented** ([S04](S04-qwen4exp-forward.md)): `qwen35moe` and `qwen4exp` verified against llama.cpp on the real packs; QSA a function of every sparse layer's indexer; the spec lists what is not compared |
-| S05 | Sampling: temperature/top-k/top-p/min-p/penalties/seed, logprobs | `src/kernels/cuda/sampler.cu`, `include/strata/kernels/sampler.hpp`, `serve/server.py` | **implemented** ([S05](S05-sampling.md)) |
-| S06 | Speculative decoding: MTP draft layer, prompt-lookup n-gram, verification/acceptance | `src/core/mtp.cpp`, `verify.cpp`, `src/spec` | **implemented** ([S06](S06-speculative-decoding.md)): prompt lookup, the MTP draft layer, the verify window and the opt-in coupled/probabilistic acceptance (R020/R021); see the spec's status for limits |
-| S07 | KV cache + recurrent state: int8 KV, resident window, long-context behavior | `docs/KV_PREFETCH.md`, `src/core/session.cpp` | **implemented in part** ([S07](S07-kv-and-state.md)): KV formats, rollback and slots; R005 (kv-resident window) is built for the dense device engines (wgpu, HIP) |
-| S08 | Expert placement/cache/offload: VRAM cache, pinned RAM, CPU co-compute, profile file, elastic VRAM | `docs/{VRAM_ELASTIC,DISJOINT_EXPERT_CACHE,BATCHED_DMA}.md`, `src/core/expert_*.cpp` | **implemented in part** ([S08](S08-expert-placement.md)): profile, planner, residency table and the CPU expert path (R001, R011, R012, R014, R015 pure); not wired into an engine; R013/R016 deferred (ADR 0014) |
-| S09 | Prefill pipeline (chunked, layer streaming, CPU share) | `src/prefill`, `docs/DETAILS.md` | **implemented** ([S09](S09-prefill.md)): chunked prefill, progress and the OOM retry-smaller rule; R007 (upstream speed targets) is informative |
-| S10 | Conversation/prompt cache, snapshots, message-boundary cache, save/restore | `src/core/conversation_*`, `docs/{MESSAGE_BOUNDARY_CACHE,PROMPT_CACHE_TAIL}.md` | **implemented** ([S10](S10-conversation-cache.md)): prompt snapshots with the upstream retention policy and checkpoint kinds, the `strata_prefix`/`strata_checkpoint` hints; no disk form |
-| S11 | Backend abstraction + kernel catalogue + numerics policy; HIP kernel-language spike | `src/kernels`, `docs/AMD_HIP*.md` | **partly implemented** ([S11](S11-backend-and-numerics.md)): activation quantisers + quantised matmul contract verified; AVX2 for every integer-kernel type (Q4_K, Q5_K, Q6_K, IQ4_XS, IQ2_XXS, IQ3_XXS, IQ2_S, IQ3_S, IQ1_M, Q8_0, IQ4_NL, Q2_0) and the f32 dot, bit-identical to scalar (R010, ADR 0007); no AVX-512 or NEON |
-| S12 | Server API: OpenAI chat/completions/models, Anthropic messages, Responses, SSE, tools, MCP client, structured output, reasoning handling, slots/parallel, cancel, errors | `serve/*.py` + tests | **partly implemented** ([S12](S12-server-api.md)): [S12a](S12a-openai-chat.md) OpenAI chat, [S12b](S12b-anthropic-messages.md) Anthropic Messages (+count_tokens), [S12c](S12c-responses.md) Responses (Codex subset), [S12d](S12d-tool-calls.md) tool calls: implemented and tested; [S12f](S12f-slots.md) slots save/restore implemented; [S12e](S12e-structured-output.md) structured output implemented (mock-tested); [S12g](S12g-mcp-client.md) MCP client hub implemented (opt-in chat tool loop, `GET /mcp`; [ADR 0006](../decisions/0006-mcp-and-web-app-out-of-scope.md) amended, web page deferred then, built in [S21](S21-web-app.md)); [S12h](S12h-security.md) Host/Origin/CORS protection implemented |
-| S12g | MCP client hub: stdio and Streamable HTTP servers, tool namespacing, the chat-completions tool loop, `/mcp` status, own-page rule | `serve/mcp.py`, `serve/test_mcp.py` (25), `serve/mcp_fake_server.py`, the MCP regions of `serve/server.py` | **implemented and tested** ([S12g](S12g-mcp-client.md)); ADR 0006 amended; the web page is built separately (S21); the request capture (S15-R007) was built and serves the card's fields |
-| S13 | Config/run-config/presets, lazy load + idle unload, VRAM reserve | `serve/runconfig.py`, `strata-*.json` | **implemented in part** ([S13](S13-config-and-lifecycle.md)): config, lifecycle and the device VRAM reserve; the upstream `STRATA_*` inventory (R012) |
-| S14 | CLI: launch/plan/status/stop/show-key/connect/monitor, pack download, hardware detection | GitHub `strata_cli/`, `strata_control/`, `docs/TERMINAL_LAUNCH.md` | **implemented in part** ([S14](S14-cli.md)): serve, launch, doctor, models, connect, config, `monitor` and `mcp`; omp/pi/Hermes/OpenClaw print only; upstream's Python monitor was never read |
-| S15 | Observability: Prometheus, telemetry, logs | `serve/{prometheus,telemetry}.py`, `docs/monitoring` | **implemented in part** ([S15](S15-observability.md)): Prometheus families, live status and the opt-in request records (R007); the Monitor card's fields are served |
-| S16 | Pack format + model catalog + HF download | `setup.py`, packs dir, `docs/MODELS.md` | **implemented in part** ([S16](S16-packs-and-catalog.md)): downloads with resume/hash/space checks (R004) and the catalog; R007 data assets skipped (release packaging) |
-| S17 | Multi-architecture strategy for "any MoE" (arch registry, GGUF key mapping per arch) | llama.cpp `llama-arch.*`, `llama-model.cpp` | **implemented in part** ([S17](S17-multi-architecture.md)): the arch registry, shared blocks passes 1-2 and the draft-head report (R006, wired); the attention/linear arm extraction is open |
-| S17b | `qwen3moe` (M3): plain GQA with QK-norm + softmax-routed MoE, no shared expert, no delta-net | llama.cpp `src/models/qwen3moe.cpp`, `llama-graph.cpp` `build_moe_ffn`, `llama-model.cpp` | **implemented** ([S17b](S17b-qwen3moe.md)); llama.cpp oracle on synthetic files and a real Qwen3-30B-A3B |
-| S17c | `qwen2moe` (M3): GQA with QKV biases and no QK-norm, unnormalised top-k routing, sigmoid-gated shared expert; `output.weight` required | llama.cpp `src/models/qwen2moe.cpp`, `llama-graph.cpp` `build_moe_ffn` (`norm_w = false`), `llama-model.cpp` | **implemented** ([S17c](S17c-qwen2moe.md)); llama.cpp oracle on synthetic files and a real Qwen1.5-MoE |
-| S17d | Mixtral: `general.architecture = llama` with `llama.expert_count > 0` (dense llama refused with a typed error); NORM RoPE, renormalised softmax top-k, no shared expert; output tied fallback | llama.cpp `src/models/llama.cpp` (MoE branch, `norm_w = true`), `llama-model.cpp` (`LLM_ARCH_LLAMA` rope NORM), `llama-graph.cpp` `build_moe_ffn` | **implemented** ([S17d](S17d-mixtral.md)); llama.cpp oracle on synthetic files and a real Mixtral-8x7B |
-| S17e | `gpt-oss`: sink attention, sliding window on every other layer, biased router and experts, `swiglu_oai`, MXFP4 experts | llama.cpp `src/models/openai-moe.cpp` | **implemented** ([S17e](S17e-gptoss.md)), CPU and HIP (S24); synthetic oracle and real gpt-oss files |
-| S17f | DeepSeek V2/V3 (`deepseek2`): MLA attention (absorbed), grouped biased sigmoid/softmax routing, shared expert, leading dense layers | llama.cpp `src/models/deepseek2.cpp` | **implemented** ([S17f](S17f-deepseek2.md)), CPU and HIP (S24); synthetic oracle and a real V2-Lite; V3 not run |
-| S17h | DeepSeek V4 (`deepseek4`): hyper-connections with Sinkhorn mixing, windowed + compressed multi-query attention (ratios 4 and 128) with an indexer, grouped output projection, hash and biased sqrt-softplus routing with clamped SwiGLU | llama.cpp `src/models/deepseek4.cpp` | **implemented** ([S17h](S17h-deepseek4.md)), CPU only; synthetic oracle and five tokens of a real V4-Flash |
-| S17i | DeepSeek V4.1 (`deepseek41`): V4's structure with a lagged pre-mix, shared source layers and an optional n-gram embedding | llama.cpp `src/models/deepseek41.cpp` | **implemented** ([S17i](S17i-deepseek41.md)), CPU only; synthetic oracle and up to 1,100 tokens of a real file |
-| S17g | DeepSeek V3.2 (`deepseek32`): the V3 graph plus a lightning indexer that selects the positions each token reads (sparse attention) | llama.cpp `src/models/deepseek32.cpp` | **implemented** ([S17g](S17g-deepseek32.md)), CPU and HIP (S24); synthetic oracle and a real 4-layer file |
-| S18 | Vision input (images) | `docs/DETAILS.md#images`, `serve` | **deferred** (not requested; revisit) |
-| S19 | GPU backend: device graph (one submission per token), wgpu/WGSL op list for qwen3moe-class models, numerics contract, memory budget, milestones G1-G5 | **implemented**, wired to the server: G1, G2, G2b, G2c/G3a, G3b, G3d, G3e, G4 (real file), G5 (`--device cpu\|gpu\|auto`, server engine) and G6/G7 plus the later S19-R100..R116 features ([S19](S19-gpu-backend.md)); some real-file and speed exits are pending (see the spec's status) |
-| S20 | Rope scaling (`none`/`linear`/`yarn`): the ggml math, model-file keys, config (`model.rope_*`/`model.yarn_*`), CLI flags, the `none` bit-identity gate, the device refusal | upstream's `rope_scaling.hpp`, `rope_parity.cpp` | **implemented and tested** on synthetic models; `none` bitwise, `linear`/`yarn` vs independent f64 references; no real file with scaling keys ([S20](S20-rope-scaling.md)) |
-| S21 | Built-in web app: the upstream HTML/CSS/JS/SVG/font files embedded unchanged, the static routes (`/`, `/web/*`, `/fonts/*`, `/api-monitor`) and `/settings` (the shared sampling defaults) | `serve/server.py` (`do_GET`/`do_POST`, `_settings`, `clean_shared_defaults`, `with_shared`), `serve/web/*`, `serve/test_monitor.py` | **implemented and tested** ([S21](S21-web-app.md)); assets third-party, embedded under ADR 0017; image input, the speed-projection control, shared-settings persistence and the monitor's prompt/answer capture not covered (listed in the spec) |
-| S22 | `strata mcp`: Strata as an MCP server (stdio, JSON-RPC 2.0) for the user's AI assistant: status, models, catalog pull, start/stop, logs, a speed test and connect info, mapped onto the CLI's `launch`, `doctor`, `models`, `connect` and the server's HTTP surface | `tools/strata_mcp.py`, `tools/test_strata_mcp.py`, `docs/MCP_SERVER.md` (upstream; the tools, schemas, errors, safety rules); the S12g server-side protocol-version rule | **implemented and tested** ([S22](S22-mcp-server.md)); upstream's installer, setup tables and separate engine/setup logs are not offered (reasons in the spec); tests use synthetic files and fake servers, not a real model start |
-| S23 | Logging: `[log]` config, shared init, JSON format, rotated file sink, `[metrics]` per-request records | `serve/server.py` logging | **implemented** ([S23](S23-logging.md)); steps 1-4 of the logging and metrics plan (`[metrics] file`: per-request JSON-lines records, S23-R019..R025) |
-| S24 | HIP device paths for `deepseek2`, `deepseek32` and `gpt-oss` | ADR 0025 | **implemented** ([S24](S24-hip-new-architectures.md)); `deepseek4`/`deepseek41` removed on 2026-12-27 |
-| S25 | DSpark drafter for `deepseek4` | ADR 0027 | **removed** on 2026-12-27 ([S25](S25-dspark.md)) |
-| S26 | Mistral 5 Nano (`nemochonk`), CPU engine | llama.cpp `src/models/nemochonk.cpp`, ADR 0057 | **implemented** ([S26](S26-nemochonk.md)); real file checked against llama.cpp |
-| S27 | `nemochonk` on HIP and Vulkan | ADR 0058 | **implemented in part** ([S27](S27-nemochonk-hip.md)): routing curve, matvec offload and expert store; N1-N7 not built |
+| Spec | Area | Status |
+| --- | --- | --- |
+| [S01](S01-gguf-and-quant-formats.md) | GGUF container and quant layouts | Built (`strata-gguf`); upstream's repacked pack format is out of scope |
+| [S02](S02-tokenizer.md) | Tokenizers | Built (BPE, SentencePiece, Gemma 4); no real `llama-bpe` file checked |
+| [S03](S03-chat-template.md) | Chat templates | Built (`strata-template`, minijinja) |
+| [S04](S04-qwen4exp-forward.md) | `qwen4exp` forward pass | CPU and Vulkan, CPU checked on real files; single text sequence only (no 2-D positions) |
+| [S05](S05-sampling.md) | Sampling | Built |
+| [S06](S06-speculative-decoding.md) | Speculative decoding | Prompt lookup and MTP built; MTP for `qwen4exp` only |
+| [S07](S07-kv-and-state.md) | KV cache and state | KV formats, rollback, slots built; the resident KV window (R005) is not built |
+| [S08](S08-expert-placement.md) | Expert placement and cache | Vulkan expert cache, profile and governor for `qwen4exp`; no in-request guard |
+| [S09](S09-prefill.md) | Prefill | Chunked prefill built |
+| [S10](S10-conversation-cache.md) | Conversation and prompt cache | In-memory cache built; no disk form (slot files are S12f) |
+| [S11](S11-backend-and-numerics.md) | Numerics and CPU kernels | AVX2 kernels and the scalar reference; no AVX-512 or NEON |
+| [S12](S12-server-api.md) | Server API, endpoint inventory | Built except the paths it marks not built |
+| [S12a](S12a-openai-chat.md) | OpenAI chat | Built; no images, `n` or `logprobs` |
+| [S12b](S12b-anthropic-messages.md) | Anthropic Messages | Built; no images or server tools |
+| [S12c](S12c-responses.md) | Responses API | Built, stateless, Codex subset |
+| [S12d](S12d-tool-calls.md) | Tool calls | Built |
+| [S12e](S12e-structured-output.md) | Structured output | Built; tests use a mock engine |
+| [S12f](S12f-slots.md) | Slot save and restore | CPU and Vulkan; no `erase` |
+| [S12g](S12g-mcp-client.md) | MCP client hub | Built, opt-in, chat completions only |
+| [S12h](S12h-security.md) | Host, Origin, auth | Built; one rule in R007 not met |
+| [S13](S13-config-and-lifecycle.md) | Config and lifecycle | Built |
+| [S14](S14-cli.md) | CLI | No `plan`, `status`, `stop` or `show-key` commands |
+| [S15](S15-observability.md) | Metrics, status, request records, monitor | Built; the request-record drop count is not exported to `/metrics` |
+| [S16](S16-packs-and-catalog.md) | Downloads, catalog, data assets | Built |
+| [S17](S17-multi-architecture.md) | Architecture registry | CPU and Vulkan; `LayerPlan` does not drive the forward pass; no extra-tensor warning |
+| [S17b](S17b-qwen3moe.md) | `qwen3moe` | CPU real, Vulkan synthetic; Vulkan has f32 KV only |
+| [S17c](S17c-qwen2moe.md) | `qwen2moe` | CPU real, Vulkan real (approximate); no Q2_K/Q3_K on Vulkan |
+| [S17d](S17d-mixtral.md) | Mixtral | CPU real, Vulkan synthetic; Q2_K does not load on Vulkan |
+| [S17e](S17e-gptoss.md) | `gpt-oss` | CPU and Vulkan, real; f32 KV on Vulkan |
+| [S17f](S17f-deepseek2.md) | `deepseek2` | CPU and Vulkan, real V2-Lite (weak bound); full V2/V3 not run |
+| [S17g](S17g-deepseek32.md) | `deepseek32` | CPU real 4-layer file, Vulkan synthetic; full model not run |
+| [S17h](S17h-deepseek4.md) | `deepseek4` | CPU (real, weak bound) plus Vulkan F32 matvec offload (synthetic); speed unmeasured |
+| [S17i](S17i-deepseek41.md) | `deepseek41` | CPU (real, loose bound) plus Vulkan F32 matvec offload (synthetic) |
+| S18 | Vision input | Not built, no spec (ADR 0023) |
+| [S19](S19-gpu-backend.md) | Vulkan device backend | Built; not met: no layer split, no device-loss replay, no rollback by position, parts of the governor |
+| [S20](S20-rope-scaling.md) | Rope scaling | CPU only, synthetic; some Vulkan families refuse a scaled file, `qwen4exp` and `qwen35`/`qwen35moe` ignore its keys |
+| [S21](S21-web-app.md) | Web app | Built; synthetic tests, not checked in a real browser; shared settings not persisted |
+| [S22](S22-mcp-server.md) | `strata mcp` server | Built; fakes plus one real-file hand run; no real assistant client connected |
+| [S23](S23-logging.md) | Logging and metrics records | Built; no Vulkan phase split or load span |
+| [S24](S24-hip-new-architectures.md) | Vulkan paths for `gpt-oss`, `deepseek2`/`32`, hybrid models | CPU and Vulkan; synthetic in the spec; no layer split, no general `Q4_0` kind |
+| [S26](S26-nemochonk.md) | `nemochonk`, CPU engine | Real file checked against llama.cpp; long prompts slow on the CPU; no MTP or vision |
+| [S27](S27-nemochonk-hip.md) | `nemochonk` offload and expert store | Vulkan offload and store, part real-file; no whole-model device engine; store takes `MXFP4` only |
 
-Cross-cutting open question: how much of upstream's behavior is specified only by the (unpublished-in-repo?) paper vs code.
+S25 (DSpark) was removed with its code (ADR 0027). Kernel and per-model evidence: [vulkan-engines](../research/vulkan-engines.md).

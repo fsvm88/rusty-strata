@@ -1,9 +1,7 @@
 # S17c: `qwen2moe` (M3, plain GQA with QKV biases and a shared expert)
 
-Status: **implemented and tested, including a real file; reviewed**. `strata_engine::qwen2moe`. **11/11** requirement ids have tests. The "no real file" limit is **closed**: Qwen1.5-MoE-A2.7B-Chat Q2_K (5.9 GB, a quant mix of 169 F32, 145 Q2_K, 72 Q3_K, 24 IQ4_NL and 1 Q6_K tensors) loads end to end, and `tests/qwen2moe_real_oracle.rs` compares it against llama.cpp on five prompt tokens — **all 151,936 logits per row** — with **top-1 equal on every token**, worst relative error **9.511e-2 = 0.97x the file's own float-order floor** (9.835e-2, measured by the same test over 1e-7/1e-6/1e-5 nudges; re-run after U12). Reaching it needed **Q2_K and Q3_K support**, which was added (S01-R026/R027). The synthetic **Q8_0** oracle is now **bit-identical** to llama.cpp on all eight sampled models (U12 fixed: the CPU reference follows llama.cpp's compiled Q8_0/f32 dot, RoPE, softmax and SiLU orders).
-Implementation: `strata_engine::qwen2moe`. Parent: [S17](S17-multi-architecture.md) (R004, M3). Sibling: [S17b](S17b-qwen3moe.md)
-(`qwen3moe`, the template this spec follows). Test status: see "Test status" below; R010 is a committed oracle test against
-llama.cpp in the F32-KV, no-flash-attention configuration.
+Implementation: `strata_engine::qwen2moe` (CPU) and `strata_vulkan::Qwen2Vk`. Parent: [S17](S17-multi-architecture.md) (R004, M3). Sibling: [S17b](S17b-qwen3moe.md)
+(`qwen3moe`, the template this spec follows).
 
 ## Purpose
 Third plain-attention MoE after `qwen3moe` (S17b). It adds three things `qwen3moe` does not have, and drops one:
@@ -60,7 +58,7 @@ Reference (read-only, MIT, the llama.cpp fork vendored by upstream Strata, `thir
 | `expert_feed_forward_length` | `n_ff_exp` | no | `feed_forward_length / expert_used_count` (fork fallback); if neither key exists: error. Array-valued: error (U4) |
 | `expert_shared_feed_forward_length` | `n_ff_shexp` | no | `feed_forward_length` (fork fallback `n_ff`); if neither key exists: error |
 | `feed_forward_length` | only as the fallback above | no | |
-| `rope.scaling.type`, `rope.scaling.factor`, `rope.scaling.original_context_length`, `rope.scaling.yarn_*` | rope scaling | no | read as defaults under [S20](S20-rope-scaling.md) (type `none`/`linear`/`yarn`; other names `Unsupported`); formerly refused |
+| `rope.scaling.type`, `rope.scaling.factor`, `rope.scaling.original_context_length`, `rope.scaling.yarn_*` | rope scaling | no | read as defaults under [S20](S20-rope-scaling.md) (type `none`/`linear`/`yarn`; other names `Unsupported`) |
 | `expert_weights_scale`, `expert_weights_norm`, `expert_gating_func` | | | **not read** by the loader (see Sources); the router scale is 0 and the normalisation is off (`norm_w = false` in the graph) |
 | `attention.clamp_kqv` | | | not read for this arch |
 
@@ -128,7 +126,7 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
   per tensor: a file with some of them, or none, runs with the ones present (llama.cpp does the same).
 - **S17c-R003 Unsupported features are refused:** fused QKV, `attn_output.bias`, QK-norm tensors, per-layer expert
   widths, `value_length != key_length`, `rope.dimension_count != key_length`: each gives an `Unsupported` or `Hparam` error, never
-  a silent approximation. **Amended (S20):** rope scaling is accepted when configured (the keys are read
+  a silent approximation. Rope scaling is accepted when configured (the keys are read
   and resolved under [S20](S20-rope-scaling.md)); an unknown scaling type name is still refused.
 - **S17c-R004 Forward equals the reference:** the logits of every position of a tiny random model with biases and a shared expert
   match an independent f64 implementation of the graph above within `1e-4 * (1 + |want|)` (`tests/qwen2moe_reference.rs`).
@@ -140,11 +138,9 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
   chunk-invariant. The size of the error versus F32 is **not** measured here (unverified).
 - **S17c-R008 Quantised weights:** Q8_0 matrices and expert stacks run the same graph, with ggml's Q8_0 activation rule. Three
   checks. (a) Kernel as S17b-R008. (b) Oracle: the quantised synthetic with seed 55 (committed fixture
-  `testdata/oracle/qwen2moe_synth_q8_f32.txt`) agrees with llama.cpp on the same bytes to 4.8e-7 absolute, top-1 at every position
-  (`tests/qwen2moe_oracle.rs::quantised_logits_match_the_llama_cpp_oracle`). **Partly met:** a seed sweep (7 distinct models,
-  seeds 1, 2, 4, 6, 8, 10, 12, since `seed | 1` pairs them; reproducible, tools/oracle/README.md section 8) shows five models
-  within 1.1e-6 of llama.cpp and two that differ by more than 1e-5 at one position each: 9.5e-3 (seed 2 = model 3, position 4)
-  and 2.8e-3 (seed 12 = model 13, position 1). Both come from one Q8_0 rounding flip at the output head; see U12. (c) f64 reference with the Q8_0 activation
+  `testdata/oracle/qwen2moe_synth_q8_f32.txt`) is bit-identical to llama.cpp on the same bytes at every position
+  (`tests/qwen2moe_oracle.rs::quantised_logits_match_the_llama_cpp_oracle`), as is a seed sweep of seven distinct models
+  (seeds 1, 2, 4, 6, 8, 10, 12, since `seed | 1` pairs them; reproducible, tools/oracle/README.md section 8; see U12). (c) f64 reference with the Q8_0 activation
   rule: within 10% of the largest logit (measured 7.8e-8; without the rule 7.5%, S17d-U6), with greedy flips only inside the margin.
 - **S17c-R009 Router without normalisation:** the selected experts' weights are the softmax probabilities and are not divided by
   their sum (`norm_w = false`). Checked by the reference (R004), and by a direct test that the engine's routed output for a
@@ -170,13 +166,14 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
 
 ## Unverified items (honest list)
 - **U1** ggml `argsort_top_k` tie order: this engine breaks ties by lower index (same as S17b-U1). Not checked against ggml.
-- **U2** Real `qwen2moe` GGUF files: none on this machine. The tensor names and shapes come from the fork loader, not from a real
-  file's header. Real Qwen1.5/Qwen2 MoE files are expected to carry `expert_shared_feed_forward_length` and the QKV biases, but this
-  is not checked.
+- **U2** One real file checked: `Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf` (a mix of F32, Q2_K, Q3_K, IQ4_NL and Q6_K tensors,
+  S01-R026/R027) with `tests/qwen2moe_real_oracle.rs` (ignored; `STRATA_REAL_QWEN2MOE`, `STRATA_LLAMA_LOGITS`): five
+  prompt tokens, all 151,936 logits per row, top-1 equal on every token, worst relative error 9.511e-2 = 0.97x the
+  file's own float-order floor (9.835e-2). One prompt, one file.
 - **U3** Whether real files carry `attention.key_length`: the fallback `n_embd / n_head` is used when the key is absent, as in S17b-U3.
 - **U4** Per-layer (array) `expert_feed_forward_length`: the fork accepts it; this engine rejects it.
-- **U5** Pre-tokenizer: real qwen2-family files are expected to name the tokenizer `pre` value `qwen2` (not checked: no such file
-  here). Resolved: the tokenizer registry accepts `qwen2` (S02-R017, verified against llama.cpp by S02-R019). Before that date the server rejected it; the synthetic test uses `qwen35` and was never affected.
+- **U5** Real qwen2-family files name the tokenizer `pre` value `qwen2`, which the registry accepts (S02-R017, checked
+  against llama.cpp, S02-R019); the synthetic test uses `qwen35`.
 - **U6** Refusal versus the fork's behaviour: the fork ignores `attn_output.bias`, `attn_q_norm`/`attn_k_norm` and other unused
   tensors with a warning; this engine refuses them. Deliberate (a file with these is not the graph described here).
 - **U7** `attention.value_length != attention.key_length`: the fork's graph asserts the head widths are equal for this arch;
@@ -184,89 +181,39 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
 - **U8** `output.weight` absent: the fork requires it (no tied fallback). **Checked against the fork** (the oracle
   harness on a copy of the file without it): llama.cpp fails to load with `check_tensor_dims: tensor 'output.weight' not found`.
   This engine refuses with a named error.
-- **U9** Shared-expert gate numerics (**measured; not the cause of U12**). llama.cpp computes `silu(z) / z`, which
-  equals `sigmoid(z)` up to rounding, and at exactly `z = 0` the quotient alone is `0 / 0 = NaN` (by reading of the fork, not run).
-  Since the U12 arithmetic-order pass this engine computes the same quotient (not the old `sigmoid(z)`); the
-  CPU engine, the HIP host path and the HIP `axpy_silu_gate` kernel take the `z = 0` limit **0.5** instead of NaN (a zeroed or
-  orthogonal `ffn_gate_inp_shexp` row must not poison the residual stream), with a zero-gate-row unit test in `moe.rs` and a
-  kernel test in `strata-hip/tests/shared_gate_hip.rs`. Measured on the seven sampled Q8_0 models (traces of every layer and
-  position): the traced gate differs from llama.cpp by at most 1.1e-6 relative, and the logit `z` by at most 1.9e-6 absolute.
-  A temporary switch of the engine to `silu(z)/z` (since kept) changes the traced gate by at most one ulp (on `z = 1.39` both
-  give 0.8005326) and leaves the seed-2 and seed-12 logit deviations unchanged to the printed digits (9.499e-3, 2.828e-3). The
-  exact `z = 0` case is now covered here (0.5); llama.cpp's NaN was not run.
+- **U9** Shared-expert gate numerics. llama.cpp computes `silu(z) / z`, which equals `sigmoid(z)` up to rounding and is
+  `0 / 0 = NaN` at exactly `z = 0` (by reading of the fork, not run). The CPU engine computes the same quotient and takes
+  the `z = 0` limit 0.5, so a zeroed or orthogonal `ffn_gate_inp_shexp` row cannot poison the residual stream
+  (zero-gate-row unit test in `moe.rs`). The Vulkan combine kernel computes `sigmoid(z)`.
 - **U10** Performance: the per-token path is the reference (same style as `qwen3moe`); no speed claim.
 - **U11** The oracle comparison covers one synthetic file, 9 positions, F32 KV, flash attention off, CPU. It does not cover llama.cpp's
   default configuration (F16 KV, flash attention on), which differs from the engine at the 1e-3 level on other models (S17b-U5).
 
-- **U12 Fixed: the CPU reference reproduces llama.cpp bit for bit on every sampled model.** The history:
-  Q8_0 oracle agreement was not uniform (five models within 1.1e-6, seed 2 9.50e-3, seed 12 2.83e-3); the deviations were
-  traced to one rounding flip of the output head's Q8_0 input, itself caused by the engine's float-operation order
-  differing from the oracle's. Two earlier partial attempts (S17c-U12) fixed some orders but
-  still left seed 6 at 2.79e-2, so they were reverted. The complete set below removes every difference.
-  - **The exact compiled orders** (recovered from `libggml-cpu.so` of the oracle build; `tools/oracle/README.md` section 8):
-    - **Q8_0 dot** (`ggml_vec_dot_q8_0_q8_0`): per 32-value block, the 8 lane sums of four exact products
-      (`mul_sum_i8_pairs_float`'s `maddubs`+`madd` grouping), `acc = fma(d, lane, acc)` into 8 float lanes, reduced by
-      `hsum_float_8` — `((a0+a4)+(a2+a6)) + ((a1+a5)+(a3+a7))` — not one exact sum per block.
-    - **RoPE** (`rotate_pairs<float>`): GCC contracts `x0*c - x1*s` to `fma(x0, c, -(x1*s))` and `x0*s + x1*c` to
-      `fma(x0, s, x1*c)` (one `vfmaddsub` for the pair).
-    - **f32 dot** (`ggml_vec_dot_f32`, `GGML_F32_STEP=32`, `GGML_F32_ARR=4`): 32 elements per step into four 8-lane
-      accumulators with `vfmadd231ps`; reduce `x0 += x2`, `x1 += x3`, `x0 += x1`, then two `vhaddps`. The leftovers have
-      two compiled forms: **8 or more** remaining elements are products (`vmulps`) followed by sequential non-fused adds;
-      **fewer than 8** are a fused `vfmadd231ss` chain. The attention score dot (16) and V dot (cells) hit different forms.
-    - **Attention V**: one f32 dot per output dimension over the cells (`mul_mat`), not a per-cell accumulate of `w * v`.
-    - **Softmax** (`ggml_vec_soft_max_f32`): full 8-element groups use ggml's AVX2 `ggml_v_expf` polynomial (fma order and
-      the two special-case bit paths), their f32 horizontal sum accumulated in double; the tail uses libm `expf`, also in
-      double; `1.0/sum` (double) scales in f32.
-    - **SiLU** (`ggml_vec_swiglu_f32`, `ggml_v_silu`): full 8-element groups use the same vector `expf`, the tail libm;
-      the shared-expert gate is `silu(z)/z` (llama.cpp), not the engine's old `sigmoid(z)`.
-  - **Result (measured):** all seven sampled models (seeds 1, 2, 4, 6, 8, 10, 12 = models 1, 3, 5, 7, 9, 11, 13)
-    **and the committed seed 55 are bit-identical to llama.cpp**: 0 differing logits at every position (previously seed 55
-    4.77e-7, five models <=1.1e-6, seed 2 9.4986e-3, seed 12 2.8281e-3). The full battery is
-    `quantised_logits_match_the_llama_cpp_oracle` (seed 55) plus the seed-2 and seed-12 fixtures, all at the general 1e-4
-    bound; the sweep itself is reproduced with `STRATA_ORACLE_SEED` and `dump_trace` (the `{:.9e}` trace round trips f32).
-  - **Former known-deviation fixtures:** `testdata/oracle/qwen2moe_synth_q8_seed2_f32.txt` and
-    `..._seed12_f32.txt` are still committed, but their tests (`the_seed_2_fixture_matches_the_llama_cpp_oracle`,
-    `the_seed_12_fixture_matches_the_llama_cpp_oracle`) now use the general 1e-4 bound and no longer assert that a
-    deviation must exist; both measure 0. The 2e-2/5e-3 bounds are gone.
-  - **Device note:** the device softmax/SiLU kernels use the same polynomial (WGSL `fma`/`round`/`ldexp`; a few ulp from
-    the CPU's fused form), so the synthetic quantized corpus bound moved from 5e-2 to 6e-2 (the soft bound and flip count
-    are unchanged); S19-R083's real-file 5e-2 criterion is untouched.
-  - **U9 (shared-expert gate):** the engine now computes `silu(z)/z` with the same rounding as llama.cpp; the old
-    `sigmoid(z)` difference is gone.
-  Mixtral and qwen3moe showed no such case in the same sweep (S17d-U6, S17b-R008).
+- **U12** The CPU reference follows the float-operation orders of the oracle's compiled `libggml-cpu.so`
+  (`tools/oracle/README.md` section 8), and on Q8_0 weights is bit-identical to llama.cpp on every sampled model (seeds
+  1, 2, 4, 6, 8, 10, 12 and the committed seed 55). Any one of these orders done differently can flip one int8 rounding
+  of the output head's input and move a logit by 1e-3 to 1e-2, so keep them all:
+  - **Q8_0 dot** (`ggml_vec_dot_q8_0_q8_0`): per 32-value block, the 8 lane sums of four exact products
+    (`mul_sum_i8_pairs_float`'s `maddubs`+`madd` grouping), `acc = fma(d, lane, acc)` into 8 float lanes, reduced by
+    `hsum_float_8`, `((a0+a4)+(a2+a6)) + ((a1+a5)+(a3+a7))`, not one exact sum per block.
+  - **RoPE** (`rotate_pairs<float>`): GCC contracts `x0*c - x1*s` to `fma(x0, c, -(x1*s))` and `x0*s + x1*c` to
+    `fma(x0, s, x1*c)` (one `vfmaddsub` for the pair).
+  - **f32 dot** (`ggml_vec_dot_f32`, `GGML_F32_STEP=32`, `GGML_F32_ARR=4`): 32 elements per step into four 8-lane
+    accumulators with `vfmadd231ps`; reduce `x0 += x2`, `x1 += x3`, `x0 += x1`, then two `vhaddps`. The leftovers have
+    two compiled forms: 8 or more remaining elements are products (`vmulps`) followed by sequential non-fused adds;
+    fewer than 8 are a fused `vfmadd231ss` chain. The attention score dot (16) and V dot (cells) hit different forms.
+  - **Attention V**: one f32 dot per output dimension over the cells (`mul_mat`), not a per-cell accumulate of `w * v`.
+  - **Softmax** (`ggml_vec_soft_max_f32`): full 8-element groups use ggml's AVX2 `ggml_v_expf` polynomial (fma order and
+    the two special-case bit paths), their f32 horizontal sum accumulated in double; the tail uses libm `expf`, also in
+    double; `1.0/sum` (double) scales in f32.
+  - **SiLU** (`ggml_vec_swiglu_f32`, `ggml_v_silu`): full 8-element groups use the same vector `expf`, the tail libm; the
+    shared-expert gate is `silu(z)/z` (U9).
+  The seed-2 and seed-12 fixtures (`testdata/oracle/qwen2moe_synth_q8_seed{2,12}_f32.txt`) are the committed regression
+  cases.
 
-## Test status
-- R001, R002, R003, R005, R006, R007, R009: `crates/strata-engine/tests/qwen2moe.rs` (13 tests, all pass). R009 is
-  checked directly: the selected weights are the raw probabilities (`moe_forward_with(norm = false)` equals the sum of the
-  experts weighted by probabilities plus the gated shared expert, within 1e-5), and the normalised variant differs by more than
-  1e-3, so the flag is not ignored.
-- R004, R008(c): `crates/strata-engine/tests/qwen2moe_reference.rs` (3 tests, pass). Two seeds agree with the f64 reference to
-  1.7e-6 relative. The quantised model agrees to 7.8e-8 of the largest logit with the Q8_0 activation rule (7.5% without it), with
-  0 greedy flips in 9 positions.
-- R008(b): `tests/qwen2moe_oracle.rs::quantised_logits_match_the_llama_cpp_oracle` (seed 55, passes, **0** since U12's fix) plus
-  the seed-2 and seed-12 fixtures (both **0**, general 1e-4 bound). The full seven-seed sweep is also 0 at every logit (U12,
-Reproduced with `STRATA_ORACLE_SEED` and `dump_trace`).
-- R010: `crates/strata-server/tests/qwen2moe.rs` (3 tests, pass): greedy tokens equal the engine loop; `--mtp` is refused
-  with a qwen2moe message; a saved session restores into a second engine and serves the same tokens.
-  `crates/strata-engine/tests/slotfile.rs` (`qwen2moe_sessions_round_trip`, pass): the slot resumes bit-identically and
-  re-encodes to the same bytes.
-- R011: `crates/strata-engine/tests/qwen2moe_oracle.rs` (1 test, passes): the GGUF bytes match the fixture's SHA-256; logits
-  within 1e-4 of the committed llama.cpp output at all 9 positions; top-1 equal at every position. **Worst absolute difference
-  4.5e-6** (F32 KV, flash attention off, CPU; the same harness build whose qwen3moe body reproduces the committed fixture byte
-  for byte). Coverage in the xtask report: 11 of 11 for S17c.
-- Diagnostics (trace only; the output is unchanged): `Qwen2Moe::forward_traced` passes the intermediate activations
-  to a `Tracer` under llama.cpp's node names (the same names as the other models' traces); `moe::moe_forward_with` now also reports
-  the routed sum as `ffn_moe_routed`. Ignored test `dump_trace` writes a trace (tools/oracle/README.md section 8).
-- Mutation checks on the oracle (run and reverted): renormalising the top-k weights gives 866 mismatches; dropping
-  the shared expert (zeroing the routed+shared output) gives 869; removing the QKV bias of the query gives 769. The oracle
-  therefore sees each of the three differences from qwen3moe.
-- R011 (real file): `crates/strata-engine/tests/qwen2moe_real_oracle.rs` (ignored by default; run by hand with
-  `STRATA_REAL_QWEN2MOE` and `STRATA_LLAMA_LOGITS`) on `Qwen1.5-MoE-A2.7B-Chat-Q2_K.gguf`, the first real file that exercises
-  the Q2_K and Q3_K weight types: top-1 equal on all 5 prompt tokens, worst relative logit 9.511e-2 at token 0 = 0.97x the
-  model's own float-order noise floor (9.835e-2, measured by the same test; re-run after U12), 0 top-1 mismatches; passes.
-- Not run: speed (U10); llama.cpp's default configuration (U11).
-
-## Open questions
-- Q1 Slot files for `qwen2moe`: **closed.** Slot kind 4 (`Slot::encode_qwen2`/`into_qwen2`) stores the
-  attention-only `SeqState`; the CPU engine saves and restores it (same encoding as S17b-Q2).
-- Q2 Tokenizer `pre = qwen2` (U5): needed before real files can be served; the S02 spec owns it.
+## Vulkan engine
+`Qwen2Vk` (`strata-vulkan/src/qwen2.rs`): the same graph with resident experts, f32 KV only, 64-token prompt chunks,
+the CPU engine's slot kind 4; a file with rope scaling is refused; Q2_K and Q3_K weights are not supported. Parity with
+the CPU engine is tested on synthetic files, with a hand-run real-file check in `strata-vulkan/tests/moe_real.rs`
+(`qwen2moe_real_matches_cpu`, approximate parity, not bit identity). See
+[vulkan-engines.md](../research/vulkan-engines.md).

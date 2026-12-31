@@ -1,36 +1,13 @@
 # S20: Rope scaling (`none` / `linear` / `yarn`) for context extension
 
-Status: **implemented and tested on synthetic models; reviewed**. The three types, the model-file keys, the
-config keys and the CLI flags exist; `none` is bit-identical to the pre-S20 rotation (the regression gate passes
-over many bases, widths, positions, both pairings and imrope sections); `linear` and `yarn` match independent
-f64 references. Not verified: any real file that carries `rope.scaling.*` keys, and upstream's own measured losses
-(they are quoted, not reproduced). The device path (`strata-gpu`) refuses a file with scaling configured
-(S20-R009). Tests: `crates/strata-engine/tests/rope_scaling.rs` (11), the `rope` module tests in
-`crates/strata-engine/src/rope.rs` (11, 3 new), `crates/strata-server/tests/rope_scaling.rs` (2),
-`crates/strata-cli/tests/rope_flags.rs` (2), `crates/strata-config/tests/config.rs` (1),
-`crates/strata-gpu/tests/hybrid_model.rs::a_scaled_rope_file_is_refused_on_the_device` (1),
-`crates/strata-server/tests/device_select.rs::rope_scaling_is_refused_on_the_device_and_auto_falls_back` (1).
-
 ## Purpose
-Teach the engine llama.cpp's opt-in context extension: rescale the rope rotation angles so that positions past
-the trained context stay usable, with llama.cpp's three types and flag names. Upstream's docs call it
-"experimental, off unless you pick it": **without the flags an unscaled run computes exactly what it computed
-before, bit for bit** (S20-R005). Upstream's measured loss improvement (yarn factor 2 at 293K tokens) is quoted in
-upstream's `rope-docs.md` (a local copy, not in this repository); we have not reproduced it.
+llama.cpp's opt-in context extension: rescale the rope rotation angles so that positions past the trained context stay
+usable, with llama.cpp's three types and flag names. Upstream's docs call it "experimental, off unless you pick it":
+without the flags (and without scaling keys in the file) a run computes the trained rotation (S20-R005).
 
-## Sources studied
-- `.claude/delegate/upstream/rope_scaling.hpp`: the struct, `freq_scale`, `mscale`, `corr_dims`, the ramp and
-  `rope_scaled_angle` ("the math is ggml's, transcribed"; the numerical contract).
-- `.claude/delegate/upstream/rope_parity.cpp`: the parity checks (none bit-identical to the unscaled builder;
-  linear as position interpolation; yarn against a float64 transcription of `rope_yarn`; the structural checks).
-- `.claude/delegate/upstream/rope-docs.md`: the user-facing behaviour (flag names, defaults, precedence,
-  "fixed for the whole run", "within the trained range the scaled angles still apply").
-- `.claude/delegate/upstream/generate.cpp` lines 343-356, 705-715, 1596-1604, 2210-2248 and 2415-2520: the flags,
-  their ranges, and the resolution (explicit flag > model file's rope keys > struct defaults; `none` resets the
-  knobs and keeps the base).
-- The engine's own rope code before this spec: `crates/strata-engine/src/rope.rs` (pair indexing, f32-accumulated
-  angles), its callers (`blocks.rs`, `qsa.rs`, `model.rs`, `model4.rs`, `qwen3moe.rs`, `qwen2moe.rs`,
-  `mixtral.rs`, `mtp.rs`) and `S04-R021` (imrope), `S17b-R003` (which this spec amends).
+Sources (MIT, upstream Strata): `rope_scaling.hpp` (the math, "ggml's, transcribed"; the numerical contract),
+`rope_parity.cpp`, `rope-docs.md` and the flag handling in `generate.cpp`. The types and math are in
+`strata-reference/src/rope.rs`, the file keys and flag resolution in `strata-engine/src/rope.rs`.
 
 ## Requirements
 
@@ -54,11 +31,11 @@ upstream's `rope-docs.md` (a local copy, not in this repository); we have not re
   explicitly). A `none` type resets the scaling knobs and keeps the base, so they are inert there. The factor is
   taken as given: the engine never derives it from the served context (upstream's setup script does that, outside
   the engine). The model loader stores the file-resolved configuration; the server resolves the run configuration
-  over it at load (`RopeScalingArgs::resolve`), before any token. This reads the keys the loaders formerly refused
-  and amends S17b-R003 (and the R003 of S17c and S17d): only an unknown type name is still an error.
+  over it at load (`RopeScalingArgs::resolve`), before any token. Only an unknown type name in the file is an error
+  (this amends S17b-R003 and the R003 of S17c and S17d).
 
 - **S20-R003 The math (ggml's, transcribed).** The unscaled angle of pair `i` stays `pos * theta_scale^i` with
-  `theta_scale = freq_base^(-2/n_rot)` accumulated by repeated f32 multiplication (unchanged). `linear` and `yarn`
+  `theta_scale = freq_base^(-2/n_rot)` accumulated by repeated f32 multiplication. `linear` and `yarn`
   then apply ggml's `rope_yarn` to that accumulated angle: `angle = freq_scale * theta_extrap`; if
   `ext_factor != 0`, `ramp_mix = rope_yarn_ramp(corr_low, corr_high, pair) * ext_factor`, `angle = angle * (1 -
   ramp_mix) + theta_extrap * ramp_mix`, and `mscale *= 1 + 0.1*ln(1/freq_scale)`; finally
@@ -71,21 +48,21 @@ upstream's `rope-docs.md` (a local copy, not in this repository); we have not re
   arithmetic is f32, as ggml's analytic kernels are.
 
 - **S20-R004 Interactions and invariants.** (a) *imrope sections*: a pair on the extra track keeps angle 0; with
-  scaling its `(cos, sin)` is `(mscale, 0)` like any other pair at angle 0, exactly as upstream's check that "at
-  position 0 ... cos_tab[0] == mscale" implies. **Decision, not read from upstream**: upstream's imrope table
-  behaviour is not in the checkout; marked U2. (b) *NORM pairing* (`llama`, Mixtral): unchanged semantics; the
-  scaled NORM rotation is the scaled NEOX rotation of the de-interleaved layout. (c) *qwen4exp's indexer keys*:
-  the indexer's pooled keys and queries rotate under the **same** scaling as the main attention (they run through
-  the same `norm_rope_heads`); llama.cpp rotates indexer keys at the block's first position on all tracks (S04's
-  status), so no extra-track rule applies to keys and the scaling applies to both. (d) The MTP draft layer follows
-  the main model's scaling. (e) *Fixed for the whole run*: the KV cache holds keys after rotation, so the scaling
-  cannot change mid-run; `RopeScalingArgs` is resolved once per load, and nothing in the request path can touch
-  it. (f) Chunk invariance (S09-R001) is preserved: the rotation is per token and position, unchanged in shape.
+  scaling its `(cos, sin)` is `(mscale, 0)` like any other pair at angle 0, as upstream's check that "at
+  position 0 ... cos_tab[0] == mscale" implies. This is our decision: upstream's imrope table behaviour was not
+  compared. (b) *NORM pairing* (`llama`, Mixtral): unchanged semantics; the scaled NORM rotation is the scaled NEOX
+  rotation of the de-interleaved layout. (c) *qwen4exp's indexer keys*: the indexer's pooled keys and queries rotate
+  under the **same** scaling as the main attention (they run through the same `norm_rope_heads`); llama.cpp rotates
+  indexer keys at the block's first position on all tracks, so no extra-track rule applies to keys. (d) The MTP
+  draft layer follows the main model's scaling. (e) *Fixed for the whole run*: the KV cache holds keys after
+  rotation, so the scaling cannot change mid-run; `RopeScalingArgs` is resolved once per load, and nothing in the
+  request path can touch it. (f) Chunk invariance (S09-R001) is preserved: the rotation is per token and position,
+  unchanged in shape.
 
-- **S20-R005 `none` is bit-identical to the pre-S20 engine.** For every base, `n_rot`, position, both pairings
+- **S20-R005 `none` is bit-identical to the unscaled engine.** For every base, `n_rot`, position, both pairings
   and every sections layout, `RopeScaling::none()`/`unscaled(base)` produces angles and rotated values whose
-  bits equal the pre-S20 code's (transcribed in the test as the reference). A model file with no scaling keys
-  loads with `none` (the training-time rotation), so existing files are unaffected.
+  bits equal the plain rotation's (transcribed in the test as the reference). A model file with no scaling keys
+  loads with `none` (the training-time rotation).
 
 - **S20-R006 Config keys** (S13's field table; the same `[model]` table that holds `model.threads`):
   `model.rope_scaling` (`none|linear|yarn`), `model.rope_scale` (>= 1), `model.rope_freq_base` (> 1),
@@ -99,7 +76,7 @@ upstream's `rope-docs.md` (a local copy, not in this repository); we have not re
   `--yarn-ext-factor F` (< 0 = auto, >= 0 explicit), `--yarn-attn-factor F`, `--yarn-beta-fast F`,
   `--yarn-beta-slow F`. The flag overrides the config key; no flag means "no override" (the config, then the
   model file, then the defaults decide). An unknown `--rope-scaling` spelling or an out-of-range value is a usage
-  error (exit 2) **before any model work**. `strata launch` has no new flags: pass the config keys (it forwards
+  error (exit 2) **before any model work**. `strata launch` has no rope flags: pass the config keys (it forwards
   its config to `serve`). `--rope-scaling none` and an explicit `--rope-scale 1` are the opt-outs, kept as given.
 
 - **S20-R008 Validation errors.** One rule shared by the flags, the config and the file load
@@ -110,53 +87,33 @@ upstream's `rope-docs.md` (a local copy, not in this repository); we have not re
   wraps it with `rope scaling:`. Flag/config values are rejected at startup (S20-R007); file values fail the load
   (lazily, at engine load, if the engine is lazy).
 
-- **S20-R009 The device path refuses scaled models.** `strata-gpu`'s loader (`Spec::from_set`) returns
-  `Unsupported` for a file whose rope scaling is configured (the device has no scaled-rope kernels; its rope
-  takes only a base). The engine choice also refuses explicit rope settings (flags or `model.rope_*`/`model.yarn_*`
-  config keys) on the device
-  (`strata_server::device::Refusal::RopeScaling`, checked before any adapter is probed): `--device gpu` fails
-  with that reason, `--device auto` falls back to the CPU engine and prints it. The CPU engine is the only
-  implementation of S20.
-  **Coverage (2026-12-31; HIP wording above is historical):** A RoPE-scaled request is refused on Vulkan and `auto` falls back with that reason. Untested: the explicit rope flags and config keys.
+- **S20-R009 The device path refuses scaled models.** A Vulkan engine does not run a scaled configuration with the
+  unscaled rotation. Explicit rope settings (flags or `model.rope_*`/`model.yarn_*` config keys) are refused at the
+  engine choice (`strata_server::device::Refusal::RopeScaling`, checked before any adapter is probed):
+  `--device vulkan` fails with that reason, `--device auto` falls back to the CPU engine and prints it. Untested: that
+  the explicit rope flags and config keys reach that refusal. For scaling keys in the model file (no flag or config
+  key): `qwen2moe`, `qwen3`/`qwen3moe` and `mixtral` refuse the file; `gptoss`, `deepseek2`/`deepseek32`,
+  `granitehybrid`, `lfm2moe`, `nemotron_h_moe` and `bailingmoe3` build their rope tables with the file's scaling, and
+  `deepseek4`/`deepseek41` run attention in the CPU engine (all untested with scaled files).
+  **Not met:** `qwen4exp` and `qwen35`/`qwen35moe` (dense Hadamard-folded included) neither refuse nor apply the
+  file's scaling on Vulkan; their tables use the frequency base alone, while the CPU engine applies it.
+  `gemma4` reads no scaling keys on either engine and refuses a non-default override on the CPU engine.
 
-## Unverified items (honest list)
-- **U1** No real file carrying `rope.scaling.*` keys has been loaded; all evidence is synthetic.
-- **U2** The imrope extra-track magnitude under scaling (S20-R004 a) is our reading of upstream's position-0
-  check ("cos_tab[0] == mscale"), not a comparison with upstream's imrope table.
-- **U3** Upstream's measured NLL gains (docs: yarn factor 2 lowers NLL by 0.18 nats at 293K tokens) are quoted,
-  not reproduced on this engine.
-- **U4** The `--rope-freq-scale` and `--yarn-*` raw knobs are tested for their formulas (the references implement
-  them) but no real run used them.
-- **U5** Pictures (image positions) are out of scope (S18); the docs' "pictures read the same scaled table" is
-  untested here.
-- **U6** The memory note of upstream's docs (rope tables, ~13 KB + 0.26 KB/token) does not apply to this engine:
-  angles are computed per token, no table is stored.
+## Limits
+- No real file carrying `rope.scaling.*` keys has been loaded; all evidence is synthetic.
+- Upstream's measured NLL gain (yarn factor 2 lowers NLL by 0.18 nats at 293K tokens) is quoted from its docs, not
+  reproduced here. No real run used the raw `--rope-freq-scale` and `--yarn-*` knobs.
+- Image positions are out of scope (S18). Angles are computed per token; no rope table memory cost as upstream's docs
+  describe.
+- `model.rope_*` is file-only because the scaling is fixed for the run and the settings view is for
+  request-affecting settings.
 
-## Test plan
-- `crates/strata-engine/tests/rope_scaling.rs`: S20-R005 bitwise none (angles and both pairings, many bases,
-  widths, positions 0..999999, sections layouts); S20-R003 linear against the f64 hand formula, yarn against an
-  independent f64 transcription of corr dims/ramp/mscale up to position 1M, plus the structural checks (every pair
-  at position 0 has `cos == mscale`; the first pair extrapolates and the last interpolates far out); S20-R004 the
-  extra-track rule and the scaled NORM/NEOX equivalence; S20-R002 file keys read (full yarn set, auto ext, none
-  reset, legacy `rope.scale_linear`) and flag/config precedence; S20-R008 invalid file values and flag values;
-  S20-R005+R003 an end-to-end tiny-model run where `none` equals the unscaled logits bit for bit and a scaled run
-  moves them.
-- `crates/strata-engine/src/rope.rs` unit tests: type spellings, the validity rule (including NaN), the correction
-  window bounds.
-- `crates/strata-server/tests/rope_scaling.rs`: the file's keys reach the engine (greedy tokens change; an
-  explicit `none` equals the plain file; the flag override equals the file's keys), and an invalid override fails
-  the load with a message.
-- `crates/strata-cli/tests/rope_flags.rs`: invalid flags exit 2 before the model opens, on `serve` and
-  `generate`; a yarn `generate` run changes the greedy text and an explicit `none` does not.
-- `crates/strata-config/tests/config.rs`: the keys parse, range-check and stay out of the settings view.
-- `crates/strata-gpu/tests/hybrid_model.rs`: a scaled file is refused as `Unsupported` for all three device
-  families; `none` loads. `crates/strata-server/tests/device_select.rs`: explicit rope flags refuse on the device
-  and `auto` falls back with the reason (no adapter needed).
-
-## Open questions
-- Q1 Real fine-tunes that ship `rope.scaling.*`: none available here (U1); the loader's key names are from
-  llama.cpp, its default values from upstream's generate.cpp.
-- Q2 Should `model.rope_*` be editable through the settings view? Today the scaling is fixed for the run and the
-  view is for request-affecting settings; leave file-only until a use appears.
-- Q3 `strata launch` flag forwarding (`--rope-*`): deferred; the config keys work and `launch --config` is the
-  supported path.
+## Tests
+- `crates/strata-engine/tests/rope_scaling.rs`: R005 bitwise `none`; R003 `linear` against the f64 hand formula and
+  `yarn` against an independent f64 transcription; R004; R002 file keys and precedence; R008; an end-to-end
+  tiny-model run.
+- `crates/strata-engine/src/rope.rs` unit tests (type spellings, validity rule, correction window),
+  `crates/strata-server/tests/rope_scaling.rs` (file keys reach the CPU engine; invalid override fails the load),
+  `crates/strata-cli/tests/rope_flags.rs` (exit 2 before the model opens), `crates/strata-config/tests/config.rs`,
+  `crates/strata-server/tests/device_select.rs::rope_scaling_is_refused_on_the_device_and_auto_falls_back` (the
+  refusal and the `auto` fallback; the flag and config plumbing into it is untested).

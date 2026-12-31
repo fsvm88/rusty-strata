@@ -1,11 +1,7 @@
 # S17b: `qwen3moe` (M3, first plain-attention MoE)
 
-Status: **implemented and tested; reviewed**. `strata_engine::qwen3moe`. **10/10** requirement ids have tests: the synthetic llama.cpp oracle (R010) and, a **real-file comparison on Qwen3-30B-A3B Q4_K_M** (`tests/qwen3moe_real_oracle.rs`: top-1 equal on all five prompt tokens, worst logit 5.093e-2 relative = 0.61x the file's own float-order floor of 8.309e-2 (re-run after U12)), plus the real slot round trip. Honest limits: five tokens on one prompt, one file; the tensor names/shapes were not compared against the fork loader's header reader (U2).
-Implementation: `strata_engine::qwen3moe`. Parent: [S17](S17-multi-architecture.md) (R004, M3). Test status: R001-R009
-have tests (see Test plan). R010 is a committed oracle test against llama.cpp: met at 1e-4 absolute, top-1 at every
-position, in the configuration with F32 KV cache and flash attention disabled; not met with llama.cpp's defaults (see U5).
-**Amended ([S20](S20-rope-scaling.md)):** R003's rope-scaling refusal is lifted; the keys are read and
-resolved as defaults under S20.
+Implementation: `strata_engine::qwen3moe` (CPU) and `strata_vulkan::Qwen3Vk`. Parent: [S17](S17-multi-architecture.md) (R004, M3).
+Rope-scaling keys are read and resolved under [S20](S20-rope-scaling.md).
 
 ## Purpose
 Second family after `qwen35moe` and `qwen4exp` for the "any MoE" goal (ADR 0003 item 4). `qwen3moe` is the
@@ -120,9 +116,9 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
   gives the same logits as an explicit copy of `token_embd.weight`.
 - **S17b-R003 Unsupported features are refused:** fused QKV, attention biases, shared-expert tensors,
   per-layer expert widths, `value_length != key_length`, `rope.dimension_count != key_length`: each gives
-  `Unsupported`/`Hparam` error, never a silent approximation. **Amended (S20):** rope scaling is now
-  accepted when configured: the `<arch>.rope.scaling.*` keys the loader refused before are read and resolved under
-  [S20](S20-rope-scaling.md); an unknown scaling type name is still refused.
+  `Unsupported`/`Hparam` error, never a silent approximation. Rope scaling is
+  accepted when configured: the `<arch>.rope.scaling.*` keys are read and resolved under
+  [S20](S20-rope-scaling.md); an unknown scaling type name is refused.
 - **S17b-R004 Forward equals the reference:** the logits of every position of a tiny random model match an
   independent f64 implementation of the graph above within `1e-4 * (1 + |want|)` (`tests/qwen3moe_reference.rs`).
 - **S17b-R005 Chunk invariance:** `forward_batch` (last row) and `forward_batch_all` (every row) are bit-identical to
@@ -137,18 +133,17 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
   `testdata/oracle/qwen3moe_synth_q8_f32.txt`) agrees with llama.cpp on the same bytes to 4.8e-7 absolute, top-1 at every position
   (`tests/qwen3moe_oracle.rs::quantised_logits_match_the_llama_cpp_oracle`). (c) f64 reference with the Q8_0 activation rule: the
   quantised model stays within 10% of the largest logit (measured 8.4e-8; without the rule 8.5%, the same finding as S17d-U6), with
-  greedy flips only inside the margin. **Met** on the committed seed. A seed sweep (not committed; seeds 1-12, 7 distinct models)
+  greedy flips only inside the margin. A seed sweep (not committed; seeds 1-12, 7 distinct models)
   agrees with llama.cpp to under 1e-6 at every position.
 - **S17b-R009 Server:** `serve` (CPU engine) loads a `qwen3moe` file and generates greedy tokens equal to the
   engine's own greedy loop; `--mtp` is refused for this arch; slot save/restore round-trips the attention-only state
   (slot kind 3; see the test plan); an unknown architecture is still refused with the supported list (S17-R001).
-  **Status: met on the synthetic server fixture, and the slot round trip also on a real Qwen3-30B-A3B Q4_K_M file
-  (8-token prompt, model dropped and reloaded, same four greedy tokens after the restore).**
+  Tested on the synthetic server fixture; the slot round trip also on a real Qwen3-30B-A3B Q4_K_M file
+  (`tests/slotfile_real.rs`, ignored).
 - **S17b-R010 Oracle (llama.cpp):** logits of the synthetic model from `libllama` (CPU, the fork built from a copy,
   `tools/oracle/`) agree with this engine within 1e-4 absolute, and the top-1 token agrees at every position, in a
-  configuration where both sides use full-precision KV and no flash attention. **Status: met (committed test
-  `tests/qwen3moe_oracle.rs`, fixture `testdata/oracle/qwen3moe_synth_f32.txt` with provenance, worst
-  difference 1.5e-6); not met with llama.cpp's default configuration (U5).**
+  configuration where both sides use full-precision KV and no flash attention. Test: `tests/qwen3moe_oracle.rs`, fixture `testdata/oracle/qwen3moe_synth_f32.txt` with provenance, worst
+  difference 1.5e-6. Agreement at 1e-4 does not hold with llama.cpp's default configuration (U5).
 
 ## Test plan
 - Synthetic tiny model (`tests/common/mod.rs::tiny_qwen3moe_*`, F32; Q8_0 variant for R008): 3 layers, `n_embd=64`,
@@ -164,15 +159,12 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
 ## Unverified items (honest list)
 - **U1** ggml `argsort_top_k` tie order: this engine breaks ties by lower index. Ties need exactly equal f32 probabilities,
   which is rare with real router logits, but it is not checked against ggml.
-- **U2** Real `qwen3moe` GGUF files: one is on this machine (`/var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf`,
-  Q4_K_M). It loads and generates, its slot round trip is tested (`tests/slotfile_real.rs`), and **llama.cpp logits were
-  taken on it** (`tests/qwen3moe_real_oracle.rs`, hand-run, recipe in `tools/oracle/README.md` section 9):
-  five prompt tokens, every one of 151,936 logits compared, top-1 equal on all five, worst relative error 5.093e-2
-  against a floor of 8.309e-2 — the file's own float-order sensitivity under a 1e-5 relative nudge of its layer inputs,
-  measured by the same test (re-run after U12) — i.e. **0.61x the model's own noise**. Two Q4_K implementations cannot be bit-equal
-  (llama.cpp's `vec_dot` and the engine's AVX2 kernels accumulate in different orders), so the bound is the envelope, not
-  a fixed absolute; a real bug would sit far outside it. Still not compared: the file's tensor names and shapes against
-  the fork loader's header reader. Five tokens, one prompt, one file.
+- **U2** One real file checked: Qwen3-30B-A3B Q4_K_M (`tests/qwen3moe_real_oracle.rs`, ignored, recipe in
+  `tools/oracle/README.md` section 9): five prompt tokens, every one of 151,936 logits compared, top-1 equal on all five,
+  worst relative error 5.093e-2 = 0.61x the file's own float-order floor (8.309e-2, a 1e-5 relative nudge of the layer
+  inputs). Two Q4_K implementations cannot be bit-equal (llama.cpp's `vec_dot` and the engine's AVX2 kernels accumulate
+  in different orders), so the bound is the envelope, not a fixed absolute. Not compared: the file's tensor names and
+  shapes against the fork loader's header reader. Five tokens, one prompt, one file.
 - **U3** Whether real Qwen3-MoE files carry `attention.key_length`: the fallback `n_embd / n_head` is used only when the
   key is absent; for models where `head_dim != n_embd/n_head` a missing key would be a silent misread in llama.cpp too.
 - **U4** Per-layer (array) `expert_feed_forward_length`: the fork accepts it; this engine rejects it.
@@ -188,26 +180,7 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
   No further attribution was done.
 - **U6** Performance: the per-token path is the reference (same style as `qwen35moe`); no speed claim.
 
-## Test status
-- R001, R002, R003, R005, R006, R007, R008: `crates/strata-engine/tests/qwen3moe.rs` (9 tests, all pass).
-- R004, R008(c): `crates/strata-engine/tests/qwen3moe_reference.rs` (3 tests, all pass). Untied and tied models agree with
-  the f64 reference to about 1e-6 relative. The quantised model agrees to 8.4e-8 of the largest logit with the Q8_0 activation
-  rule (8.5% without it).
-- R008(b): `tests/qwen3moe_oracle.rs::quantised_logits_match_the_llama_cpp_oracle` (passes, worst 4.8e-7 over 9 positions).
-- R009: `crates/strata-server/tests/qwen3moe.rs` (3 tests, pass): greedy tokens equal the engine loop; `--mtp` is
-  refused with a qwen3moe message; a saved session restores into a second engine and serves the same tokens.
-  `crates/strata-engine/tests/slotfile.rs` (`qwen3moe_sessions_round_trip`, pass): the slot resumes bit-identically
-  and re-encodes to the same bytes.
-- R010: `tests/qwen3moe_oracle.rs` (1 test, passes): the GGUF bytes must match the fixture's SHA-256; logits within
-  1e-4 absolute of the committed llama.cpp output at all 9 positions; top-1 equal at every position. Met in the
-  F32-KV, no-flash-attention configuration (U5). Coverage in the xtask report: 10 of 10 for S17b.
-- Real file: `tests/slotfile_real.rs::real_qwen3moe_session_survives_a_save_reload_restore` (ignored, release)
-  loads `/var/lib/strata/Strata-data/models/qwen3moe-30b/Qwen3-30B-A3B-Q4_K_M.gguf`, reads 8 tokens, saves a 2,182,011-byte slot, drops and
-  reloads the model, restores and gets the same continuation `[1196, 760, 3253, 1196]`; 5.9 s. Not run: llama.cpp logits
-  or a quant check on this file (U2). No speed numbers (U6).
-
-## Open questions
-- Q1 Whether to share the `model::SeqState`/`Checkpoint` types (done: `qwen3moe` uses them, all layers `LayerState::Attn`).
-- Q2 Slot files for `qwen3moe`: **closed.** Slot kind 3 (`Slot::encode_qwen3`/`into_qwen3`) stores the
-  attention-only `SeqState`; the CPU engine saves and restores it. Covered by `tests/slotfile.rs`,
-  `crates/strata-server/tests/qwen3moe.rs`, and the real-file round trip in `tests/slotfile_real.rs`.
+## Vulkan engine
+`Qwen3Vk` (`strata-vulkan/src/qwen3.rs`): the same graph with resident experts, f32 KV only, 64-token prompt chunks,
+the CPU engine's slot kind 3; a file with rope scaling is refused. Parity with the CPU engine is tested on synthetic files
+only (the real 30B file exceeds the 16 GB card). See [vulkan-engines.md](../research/vulkan-engines.md).

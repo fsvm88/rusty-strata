@@ -1,7 +1,6 @@
 # S17h: DeepSeek V4 (`general.architecture = deepseek4`)
 
-Status: **built for the CPU engine; oracle-tested on synthetic files; one real file run (DeepSeek-V4-Flash-0731 UD-Q4_K_XL, U1)**.
-`strata_engine::deepseek4`. Parent: [S17](S17-multi-architecture.md). Siblings: [S17f](S17f-deepseek2.md), [S17g](S17g-deepseek32.md). Decision
+Implementation: `strata_engine::deepseek4`; Vulkan: `strata_vulkan::Deepseek4Vk` (U3). Parent: [S17](S17-multi-architecture.md). Siblings: [S17f](S17f-deepseek2.md), [S17g](S17g-deepseek32.md). Decision
 record: [ADR 0024](../decisions/0024-new-architectures-cpu-first-synthetic-oracle.md). Reference (read-only, MIT, the llama.cpp fork vendored
 by upstream Strata): `src/models/deepseek4.cpp`, `src/llama-kv-cache-dsv4.cpp` (`dsv4_build_comp_plan`), `src/llama-graph.cpp`
 (`build_moe_ffn`, the compressed-block masks), `ggml/src/ggml-cpu/ops.cpp` (`swiglu_clamp`, `top_k`).
@@ -78,14 +77,14 @@ by upstream Strata): `src/models/deepseek4.cpp`, `src/llama-kv-cache-dsv4.cpp` (
   Sinkhorn, the grouped output).
 - **S17h-R010 llama.cpp oracle:** logits and top-1 agree with llama.cpp (CPU, one thread, F32 KV, flash attention off, one batch of 300 tokens)
   at 55 positions (the start, the window edge, the first 4-ratio blocks, the first and second 128-ratio blocks, the tail) of a synthetic model within
-  1e-4 absolute, for two cases: plain (`deepseek4_synth_base`) and YaRN factor 4 (`_yarn`). Measured worst differences,: 9.8e-6 and
+  1e-4 absolute, for two cases: plain (`deepseek4_synth_base`) and YaRN factor 4 (`_yarn`). Measured worst differences: 9.8e-6 and
   9.3e-6. 22 mutants die (each run and reverted): no window, bias instead of hash routing, no 128-ratio blocks, no indexer selection, `top_k + 1`,
   lowest-index ties in the indexer, no previous window in the overlap, rope at the token instead of the block start, no output de-rotation, one
   fewer Sinkhorn iteration, clamps ignored, no sinks, no `ape`, transposed `comb`, no per-head query norm, indexer query rotated at position 0,
   the wrong channel half for the current window, one block too few visible, a changed `pre` epsilon, the wrong output group, the selection bias
   dropped.
 - **S17h-R011 Registry and server:** `general.architecture = deepseek4` resolves to `Arch::Deepseek4`; the CPU server engine runs it (greedy
-  tokens equal the engine's loop over a 150-token prompt); the HIP and wgpu engines refuse it by name (a HIP matvec offload was slower than the CPU engine and was removed, S24); `--mtp` is refused with a sentence.
+  tokens equal the engine's loop over a 150-token prompt); the Vulkan engine runs it as a matvec offload (U3); `--mtp` is refused with a sentence.
 - **S17h-R012 Session files:** a `deepseek4` session saves as slot kind 8 (per layer the raw window, and each compressor's first pooling position,
   pooling rows, scores and blocks, as f32) and restores bit-exactly; every layer is checked against what `pos` positions leave (the window has
   `min(pos, sliding_window)` rows, a compressor `min(pos, 2r)` pooling rows ending at `pos - 1` and `pos / r` blocks, state only on layers that have
@@ -93,11 +92,23 @@ by upstream Strata): `src/models/deepseek4.cpp`, `src/llama-kv-cache-dsv4.cpp` (
   another and continues across the first 128-ratio block boundary, equal to a third engine's fresh run.
 
 ## Unknowns and limits (honest state)
-- **U1 One real file, five tokens.** `unsloth/DeepSeek-V4-Flash-0731-GGUF` `UD-Q4_K_XL` (5 shards, 155 GB: 43 layers, width 4096, 64 heads of 512, 256 experts with 6 used, q-LoRA 1024, window 128, compress ratios 4/128, indexer top-k 512, 4 hyper-connection streams, 3 hash layers; experts MXFP4, the rest Q8_0/F32/BF16, hash tables I32; tokenizer `joyai-llm`) loads on the first try with no loader change, and `strata generate --chat` answers "Paris" to the capital-of-France prompt (23 s wall on a 62 GB machine reading the file through the page cache; no speed claim). `tests/moe_real_oracle.rs` (`real_deepseek4_logits_match_llama_cpp`, ignored, by hand, `Deepseek4::forward_nudged` for the noise floor) compares five prompt positions with llama.cpp: top-1 identical at all five, worst relative logit error 4.58e-2 of the row maximum = **1.00x** the model's own float-order sensitivity (4.57e-2; a 1e-7 nudge already gives 3.2e-2): weak evidence by construction, and the closest to the 2x bound of the three real families. **Not checked on the real file:** anything past five tokens, so the 128-token window, the compression blocks (ratio 4 closes its first block at the fourth token, so only one block was read) and the indexer selection (needs more than 512 blocks) never bit; a 400-token llama.cpp run (`oracle_rows`) was started and the system killed it for low memory (the 155 GB file with a 400-token batch on 62 GB), so it was not repeated. The longer-context behaviour is therefore verified on the synthetic 300-token files only. Not run: V4-Flash at other quantisations, V4-Pro, V4.1 is a different architecture (`deepseek41`, [S17i](S17i-deepseek41.md)). **Against llama.cpp master** the synthetic YaRN case differs by up to 1.8e-4 (base: 9.5e-6): rounding differences of ggml's CPU expert matmul between the two builds (about 1e-7 at layer 0's routed output, bit-identical inputs), amplified by the YaRN model's attention; not a changed rule (ADR 0024, follow-up).
-  **140 tokens (later):** the first long attempts (400 tokens) were killed by the system's memory guard and a second one thrashed, because llama.cpp's CPU weight repacking copies the expert tensors into anonymous memory; with repacking off (`STRATA_ORACLE_NO_REPACK=1` in `oracle_rows.c`, `use_extra_bufts = false`) a 140-token decode of the 155 GB file takes 2.5 minutes inside a 36 GB cgroup. Engine against llama.cpp at positions 5, 100, 130, 139: top-1 identical at 100, 130 and 139 (past the 128-token window, so the raw window is full and the ratio-4 layers have 25 to 35 blocks), position 5 differs inside the noise bound (a near tie in llama.cpp's logits); worst relative logit error 4.5e-2 = 1.00x the model's own sensitivity (4.6e-2). Still unchecked on the real file: the first ratio-128 block needs 128 positions and was crossed (127 < 130), but the indexer's selection (512 blocks, about 2048 tokens) and the second ratio-128 block (255) were not reached.
-- **U2 Speed and memory.** One token at a time, no batching, no head or layer parallelism beyond the routed experts; a layer's state holds
-  every closed block and pooling rows as f32 (V4's own cache is far leaner); a checkpoint clones the whole state. All unmeasured.
-- **U3 Session files** exist (R012) but are the whole state in f32, so a long context writes a large file; and there is no device path (S24).
+- **U1 One real file.** `unsloth/DeepSeek-V4-Flash-0731-GGUF` `UD-Q4_K_XL` (5 shards, 155 GB: 43 layers, width 4096, 64
+  heads of 512, 256 experts with 6 used, q-LoRA 1024, window 128, compress ratios 4/128, indexer top-k 512, 3 hash
+  layers; experts MXFP4, the rest Q8_0/F32/BF16; tokenizer `joyai-llm`) loads and answers a factual question. Against
+  llama.cpp (`tests/moe_real_oracle.rs`, `real_deepseek4_logits_match_llama_cpp`, ignored): top-1 identical at five
+  prompt positions, and on a 140-token decode (llama.cpp with `STRATA_ORACLE_NO_REPACK=1`, else its weight repacking
+  runs the machine out of memory) top-1 identical at positions 100, 130 and 139, past the 128-token window; worst
+  relative logit error 4.5e-2 of the row maximum = **1.00x** the model's own float-order sensitivity, so weak evidence.
+  Not reached on the real file: the indexer selection (needs more than 512 blocks, about 2048 tokens) and the second
+  ratio-128 block. Not run: other quantisations, V4-Pro. Against llama.cpp master the synthetic YaRN case differs by up
+  to 1.8e-4 (base: 9.5e-6): rounding differences of ggml's CPU expert matmul between the two builds, amplified by that
+  model's attention (ADR 0024).
+- **U2 Speed and memory.** No head or layer parallelism beyond the routed experts; a layer's state holds every closed
+  block and pooling rows as f32 (V4's own cache is far leaner); a checkpoint clones the whole state. All unmeasured.
+- **U3 Session files** (R012) are the whole state in f32, so a long context writes a large file. **Vulkan**
+  (`Deepseek4Vk`) is a matvec offload: the graph stays the CPU engine's code, only F32 matrices run on the device (one
+  over the device budget stays on the CPU); synthetic only, speed unmeasured. See
+  [vulkan-engines.md](../research/vulkan-engines.md).
 - **U4 KV formats:** `--kv-type` is ignored (f32).
 - **U5 Not implemented:** the next-token-prediction block (refused), image-token routing (`exp_probs_b_vl`, refused), `hyper_connection.count` other
   than 4, compression ratios other than 0, 4, 128, Kimi-style or other attention temperature, the `DFLASH` and `HY_V4` variants that reuse parts

@@ -1,10 +1,8 @@
 # S17d: Mixtral (`general.architecture = llama` with experts)
 
-Status: **implemented and tested, including a real file; reviewed**. `strata_engine::mixtral` (`general.architecture = llama` with experts; a dense llama file is refused with a typed error). **12/12** requirement ids have tests. The "no real file" limit is **closed**: Mixtral-8x7B-Instruct-v0.1 Q2_K (mradermacher's conversion, 17.3 GB, modern `ffn_*_exps.weight` layout) loads and `tests/mixtral_real_oracle.rs` compares it against llama.cpp on five prompt tokens, all 32,000 logits per row: **top-1 equal on every token**, worst relative error **5.685e-2 = 0.32x the file's own float-order floor** (1.804e-1; re-run after U12). The Q8_0 drift finding stays closed (ADR 0008) and the SentencePiece tokenizer it needs is implemented (S02).
 `strata_engine::mixtral` (engine), `strata_engine::arch::Arch::Mixtral` (registry, `Arch::from_gguf`), `strata_engine::rope::rope_text_interleaved`
 (shared NORM RoPE). Parent: [S17](S17-multi-architecture.md) (R004, M3). Siblings: [S17b](S17b-qwen3moe.md) (`qwen3moe`, the template),
-[S17c](S17c-qwen2moe.md) (`qwen2moe`). Test status: see "Test status"; R011 is a committed llama.cpp oracle test (F32 KV, no flash
-attention, CPU), for F32 and for Q8_0 weights. The Q8_0 drift finding (U6) is closed: the f64 reference lacked ggml's Q8_0 activation rule.
+[S17c](S17c-qwen2moe.md) (`qwen2moe`). Vulkan engine: `strata_vulkan::MixtralVk`.
 
 ## Purpose
 Mixtral is the dense `llama` graph with its feed-forward replaced by a routed MoE. In GGUF it is **not** a separate architecture name: the
@@ -63,7 +61,7 @@ Reference (read-only, MIT, the llama.cpp fork vendored by upstream Strata, `thir
 | `rope.freq_base` | RoPE base | no | `10000` (fork default) |
 | `attention.layer_norm_rms_epsilon` | RMS eps | yes | |
 | `context_length` | not used by the arithmetic | yes for llama.cpp's loader | this engine does not read it |
-| `rope.scaling.type`, `rope.scaling.factor`, `rope.scaling.original_context_length`, `rope.scaling.yarn_*` | rope scaling | no | read as defaults under [S20](S20-rope-scaling.md) (type `none`/`linear`/`yarn`; other names `Unsupported`); formerly refused (U11, closed) |
+| `rope.scaling.type`, `rope.scaling.factor`, `rope.scaling.original_context_length`, `rope.scaling.yarn_*` | rope scaling | no | read as defaults under [S20](S20-rope-scaling.md) (type `none`/`linear`/`yarn`; other names `Unsupported`) |
 | `expert_weights_scale` | | | must be 0 (or absent); otherwise refused (U3) |
 | `expert_weights_norm` | | | `true` or absent; `false` refused (U2) |
 | `expert_gating_func` | | | `1` (softmax) or absent; any other value refused (U3) |
@@ -134,7 +132,7 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 - **S17d-R003 Unsupported features are refused:** the list above (fused QKV, the output bias, QK-norm, RoPE factors and tensors, shared expert,
   `.scale` tensors, the MoE gate-up fused tensor, the router bias), array-valued `feed_forward_length` / `head_count` /
   `expert_used_count`, `expert_weights_norm = false`, a non-zero `expert_weights_scale`, a gating function other than softmax. Each gives an
-  `Unsupported` or `Hparam` error naming the item, never a silent approximation. **Amended (S20):** rope scaling is accepted
+  `Unsupported` or `Hparam` error naming the item, never a silent approximation. Rope scaling is accepted
   when configured (the keys are read and resolved under [S20](S20-rope-scaling.md)); an unknown scaling type name is still refused.
 - **S17d-R004 Forward equals the reference:** the logits of every position of a tiny random model (biases, untied output and tied output)
   match an independent f64 implementation of the graph above within `1e-4 * (1 + |want|)` (`tests/mixtral_reference.rs`, two seeds). Measured
@@ -153,7 +151,7 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
   position (`testdata/oracle/mixtral_synth_q8_routes.txt`). Measured: 4.8e-7 maximum logit difference, 27 of 27 routing decisions equal,
   weights within 3e-7. (c) f64 reference: the full quantised model stays within 10% of the largest logit of an f64 reference of the dequantised
   weights that applies the same Q8_0 activation rule (`q8_0_activation` in `tests/mixtral_reference.rs`), with greedy flips only inside the
-  margin. Measured 5.6e-8 with the rule; 27% without it (U6). **Met** for the committed synthetic (seed 55) and, in a sweep not committed, for
+  margin. Measured 5.6e-8 with the rule; 27% without it (U6). Holds for the committed synthetic (seed 55) and, in a sweep not committed, for
   the seeds 1-12 (7 distinct models: `seed | 1` pairs them): every Q8_0 position within 1e-6 of llama.cpp.
 - **S17d-R009 Renormalised router:** the selected experts' weights are the softmax probabilities divided by their sum. Checked against an
   f64 expectation computed from the raw tensors (tests/mixtral.rs), and the unnormalised variant differs by more than 1e-3, so the flag is not ignored.
@@ -193,53 +191,33 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
   engine does the same; it refuses only the array form (`reject_unsupported_keys`, a conservative extra refusal).
 - **U5** `.scale` tensors (NVFP4-style per-tensor scales): loaded by the reference's generic pass; the graph multiplies by them (by reading of the
   `build_lora_mm` and `build_moe_ffn` scale arguments, not run). This engine refuses them. Not tested with a real file.
-- **U6Closed: not a bug in the engine.** The first report: the Q8_0 synthetic differed from the f64 reference of its dequantised
-  weights by 27% of the largest logit (bound 10%). Cause: the reference multiplied the dequantised weights by unquantised activations. ggml (and this
-  engine, `quantize_q8_0`) quantises the activation of every Q8_0 product to Q8_0 first (vec_dot_type), so the f64 reference was not computing the
-  same function. Evidence, all on the same bytes (seed 55 unless stated): (1) llama.cpp oracle vs engine: 4.8e-7 logits, 27/27 routing decisions
-  equal, top-1 9/9; (2) the f64 reference with the Q8_0 activation rule: 5.6e-8 (27% without); the same experiment on the `qwen3moe` (8.5% -> 8.4e-8)
-  and `qwen2moe` (7.5% -> 7.8e-8) synthetic models; (3) a seed sweep of 7 distinct models (the generator uses `seed | 1`, so seeds 2 and 3 are the same
-  model) agrees with llama.cpp to under 1e-6 at every position. The f64 reference is therefore only a check of the arithmetic of F32 weights, or of
-  Q8_0 weights with the rule applied. Caveat, not Mixtral-specific: an activation flip (one int8 value rounded the other way, because the upstream
-  f32 value differs by float-summation order) can move a logit by ~1e-3 of its scale; see S17c for the one case observed.
-- **U7** Real Mixtral files: none on this machine. The SPM tokenizer (`tokenizer.ggml.model = llama`) is implemented (S02-R025..R045): tested against llama.cpp on a synthetic SPM vocabulary and on llama.cpp's own `ggml-vocab-llama-spm.gguf` (gated, passes). The server serves a Mixtral file with that tokenizer through one prompt encoder with the BOS rule (S02-R044; `strata-server/tests/spm_mixtral.rs`, synthetic model). Not run: a real Mixtral file (none on disk), so the model's output with that tokenizer is still unchecked against a real file. Stop and turn tokens come from the metadata (S02-R020..R024), so a `</s>` EOS in the file stops generation.
+- **U6** The Q8_0 activation rule is part of the function: ggml (and this engine, `quantize_q8_0`) quantises the
+  activation of every Q8_0 product first, so an f64 reference that multiplies the dequantised weights by unquantised
+  activations differs by 27% of the largest logit here (8.5% on `qwen3moe`, 7.5% on `qwen2moe`). Such a reference is only
+  a check of F32 weights, or of Q8_0 weights with the rule applied. An activation flip (one int8 value rounded the other
+  way because the upstream f32 value differs by float-summation order) can move a logit by ~1e-3 of its scale (S17c U12).
+- **U7** One real file checked: Mixtral-8x7B-Instruct-v0.1 Q2_K (mradermacher's conversion, `ffn_*_exps.weight` layout)
+  with `tests/mixtral_real_oracle.rs` (ignored): five prompt tokens, all 32,000 logits per row, top-1 equal on every
+  token, worst relative error 5.685e-2 = 0.32x the file's own float-order floor (1.804e-1). Conversions with the
+  pre-2024 3-D expert layout (`blk.N.ffn_gate.weight`, e.g. TheBloke's) do not load, here or in the reference fork. The
+  SPM tokenizer is implemented (S02-R025..R045) and served through `strata-server/tests/spm_mixtral.rs` on a synthetic
+  model; a real Mixtral file has not been served through the server. Stop and turn tokens come from the metadata
+  (S02-R020..R024).
 - **U8** Non-square attention (`head_count * head_dim != embedding_length`): the code and the f64 reference handle it as the reference does, but no
   test exercises it. Unverified.
 - **U9** The default RoPE base 10000 is the fork's default. Real Mixtral files carry a larger base (1e6 in the public files, from memory, not
   checked on this machine). The base is read from the file when present.
 - **U10** `attn_output.bias`: the reference loads it and applies it. This engine refuses it (not implemented; no real Mixtral file needs it).
-- **U11 (closed)** Rope scaling: `rope.scaling.type = "linear"` with factor 1 is a no-op in the reference; this engine formerly
-  refused every scaling key and now reads them under [S20](S20-rope-scaling.md) (`none` stays the bit-identical trained rotation).
+- **U11** Rope scaling: `rope.scaling.type = "linear"` with factor 1 is a no-op in the reference; this engine reads the keys
+  under [S20](S20-rope-scaling.md) (`none` stays the bit-identical trained rotation).
 - **U12** `rope_freqs.weight` (llama3-style frequency factors): refused. The reference applies it when present.
 - **U13** Performance: the per-token path is the reference (same style as `qwen3moe`); no speed claim.
 - **U14** `ffn_gate_exps.weight` is `TENSOR_NOT_REQUIRED` in the reference; a file with fused `ffn_gate_up_exps` (and no `ffn_gate_exps`) is
   refused here as a missing tensor, and that case is named explicitly in R003.
 - **U15** llama.cpp's default configuration (F16 KV, flash attention on) is not compared (as S17c-U11).
 
-## Test status
-- R001-R003, R005, R006, R007, R009: `crates/strata-engine/tests/mixtral.rs` (all pass).
-- R004 (two seeds and the tied output): `crates/strata-engine/tests/mixtral_reference.rs` (pass, worst relative error 2.7e-6).
-- R008(a) kernel: `tests/mixtral.rs` (pass, 0.3-0.5% of the largest output). R008(b) oracle, Q8_0: `tests/mixtral_oracle.rs`
-  (`quantised_logits_match_the_llama_cpp_oracle` 4.8e-7; `quantised_routing_matches_the_llama_cpp_oracle` 27 of 27 equal, weights within 3e-7).
-  R008(c) f64 reference with the rule: `tests/mixtral_reference.rs` (pass, 5.6e-8; un-ignored).
-- R010: `crates/strata-server/tests/mixtral.rs` (3 tests, pass): greedy tokens equal the engine loop; `--mtp` is refused with a
-  mixtral message; a saved session restores into a second engine and serves the same tokens. `crates/strata-engine/tests/slotfile.rs`
-  (`mixtral_sessions_round_trip`, pass): the slot resumes bit-identically and re-encodes to the same bytes. The dense llama refusal
-  is in `tests/arch.rs` (existing, unchanged, pass).
-- R011: `crates/strata-engine/tests/mixtral_oracle.rs` (pass, F32 worst absolute difference 2.1e-6; Q8_0 4.8e-7; top-1 equal at 9 of 9 positions).
-- R012: `rope.rs` unit tests (pass).
-- Not run: any real Mixtral file (U7); speed (U13); llama.cpp's default configuration (U15).
-
-## Open questions
-- Q1 Slot files for Mixtral: **closed.** Slot kind 5 (`Slot::encode_mixtral`/`into_mixtral`) stores the
-  attention-only `SeqState`; the CPU engine saves and restores it (same encoding as S17b-Q2, S17c-Q1).
-- Q2 (closed with U6) The quantised-MoE check: the f64 reference applies the Q8_0 activation rule; the oracle is the precision check. Real Q8
-  Mixtral files still need a real-file run (Q3: the tokenizer is done).
-- Q3 (tokenizer part closed, S02-R025..R045) The SPM tokenizer is implemented. A real Mixtral file has still not been served or compared.
-
-**Real-file attempt.** Two files were tried. `TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF` Q2_K (15.6 GB) **does not
-load in either engine**: it carries the pre-2024 3-D expert layout (`blk.N.ffn_gate.weight` with `llama.expert_count`), while the
-reference fork's `llama.cpp` arch requires `blk.N.ffn_gate_exps.weight` (`third_party/llama.cpp/src/llama-model.cpp`,
-`LLM_TENSOR_FFN_GATE_EXPS`; the fork has no 3-D mapping) and this engine follows the fork — so that refusal is parity with the
-reference, and the file was deleted. A modern conversion (`mradermacher/Mixtral-8x7B-Instruct-v0.1-GGUF` Q2_K, `ffn_*_exps`
-names) loads in both, and its comparison is the one recorded in the status line above.
+## Vulkan engine
+`MixtralVk` (`strata-vulkan/src/mixtral.rs`): the same graph with resident experts, f32 KV only, 64-token prompt
+chunks, the CPU engine's slot kind 5; a file with rope scaling is refused. Parity with the CPU engine is tested on
+synthetic files only: the real Q2_K file cannot load there (Q2_K/Q3_K weights are not supported). See
+[vulkan-engines.md](../research/vulkan-engines.md).

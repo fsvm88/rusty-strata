@@ -1,11 +1,11 @@
 # S17f: DeepSeek V2 / V3 (`general.architecture = deepseek2`)
 
-Status: **built for the CPU engine; oracle-tested on synthetic files; one real file run (DeepSeek-Coder-V2-Lite Q4_K_M, U4)**. `strata_engine::deepseek2`.
 Parent: [S17](S17-multi-architecture.md) (R004, "M4"). Siblings: [S17e](S17e-gptoss.md) and the attention-only MoEs. Decision record:
 [ADR 0024](../decisions/0024-new-architectures-cpu-first-synthetic-oracle.md). Reference (read-only, MIT, the llama.cpp fork vendored by
 upstream Strata): `src/models/deepseek2.cpp` (`llama_model_deepseek2`, the `is_mla` branch of `graph`), `src/llama-graph.cpp`
 (`build_moe_ffn`), `src/llama-context.cpp` (the YaRN `attn_factor` set-up), `src/llama-model.cpp` (`llama_model_rope_type`: NORM).
 DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) is [S17g](S17g-deepseek32.md), built in this module; V4 (`deepseek4`) is [S17h](S17h-deepseek4.md), its own module.
+Vulkan engine: `strata_vulkan::Deepseek2Vk`.
 
 ## Purpose and what differs from the other MoEs
 - **Multi-head latent attention, absorbed form** (the layout of current GGUF converters: `attn_k_b` and `attn_v_b` present, `key_length_mla`
@@ -22,7 +22,7 @@ DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) is [S17g](S17g
   `a` is `get_mscale(f, 1)` when `log_mul` is 0, else 1 for `deepseek2` (its `mscale` and `mscale_all_dim` are equal and cancel) and
   `get_mscale(f, 1) / get_mscale(f, log_mul)` for `deepseek32`; `get_mscale(s, m)` is 1 for `s <= 1` and `0.1 m ln s + 1` otherwise. The two
   agree at a `log_mul` of 1, the only value the llama.cpp oracle cases use: a `deepseek32` file with another one is checked against
-  llama.cpp's source only (read 2026-12-27), not against its output.
+  llama.cpp's source only, not against its output.
 - **FFN:** the first `leading_dense_block_count` layers are a dense SwiGLU of `feed_forward_length`; the others are a routed MoE plus a shared
   expert (`expert_shared_count * expert_feed_forward_length` wide), outputs added.
 - **Router:** logits `ffn_gate_inp . x`; probabilities by `expert_gating_func` (absent or 1: softmax, 2: sigmoid); a selection bias
@@ -59,30 +59,46 @@ DeepSeek V3 uses this same architecture name; V3.2 (`deepseek32`) is [S17g](S17g
   consumes nothing.
 - **S17f-R010 llama.cpp oracle:** logits and top-1 agree with llama.cpp (CPU, one thread, F32 KV, flash attention off) at nine positions of a
   synthetic model within 1e-4 absolute, for four cases: V2 routing (`deepseek2_synth_v2`), V3 routing with sigmoid, bias, groups, normalisation
-  and scale (`_v3`), the lite variant with 27 layers (`_lite`) and V3 with YaRN and a log multiplier (`_yarn`). Measured worst differences,
-: 4.1e-6, 4.7e-6, 2.6e-5, 3.8e-6. Seven mutants die: no group masking, no selection bias, weights from the biased scores, no
+  and scale (`_v3`), the lite variant with 27 layers (`_lite`) and V3 with YaRN and a log multiplier (`_yarn`). Measured worst differences: 4.1e-6, 4.7e-6, 2.6e-5, 3.8e-6. Seven mutants die: no group masking, no selection bias, weights from the biased scores, no
   log multiplier in the score scale (yarn case only), NEOX instead of NORM for `k_pe`, no shared expert, the wrong head's `wk_b`.
-- **S17f-R011 Registry and server:** `general.architecture = deepseek2` resolves to `Arch::Deepseek2`; the CPU server engine runs it; the device
-  engines refuse it by name.
+- **S17f-R011 Registry and server:** `general.architecture = deepseek2` resolves to `Arch::Deepseek2`; the CPU server engine runs it, and so does the
+  Vulkan engine (`Deepseek2Vk`).
 - **S17f-R012 Session files:** a `deepseek2` / `deepseek32` session saves as slot kind 7 (the attention-only state: per layer the key rows and an empty value side)
   and restores bit-exactly (the continuation of the restored state equals the continuation of the live one); a file whose rows are not `pos` rows of the
   model's row width, a file of another model or architecture, a position that disagrees with the prompt, and a damaged file are refused with a sentence
   (S10 slot rules). The server test saves on one engine, restores on another and checks the continuation against a third that never saw the first request.
 
-## Unknowns and limits (honest state)
-- **U1 No real file.** Every number above is a synthetic model (width 64, 4 heads, latent 24). The real models' sizes are **[UNVERIFIED, recalled, not in this repository]**
-  (V2-Lite around 27 layers with 64 routed experts and softmax routing, V3 around 61 layers with 256 experts, sigmoid routing, expert groups and 128
-  heads; only the layer counts 61 and 27 appear in the llama.cpp loader's `switch`) and so are their quantisation mixes. None of them has been run.
-  No such file is on this machine.
-- **U2 Batched prefill (built; also `deepseek32`).** A chunk runs in blocks of `prefill_rows` rows (default 256, `set_prefill_rows`): the query, latent key/value and indexer projections, `wo`, the router, every expert and the shared and dense FFN matrices run once per block (`matmul`); the stateful part (rope, cache append, indexer selection, attention) runs row by row in order. Bit-identical to token-by-token for any block size (`any_prefill_block_size_gives_the_same_bits`: V2, lite, V3, V3.2 with the indexer, legacy `attn_kv_b`; 40 tokens, blocks 1, 7, 16, 256). Single-token `forward` is unchanged (it still uses `matvec`). Measured on the real DeepSeek-Coder-V2-Lite Q4_K_M (`strata bench`, CPU, 8 threads pinned to one CCD, 128-token prompt, 16 generated, 2 reps): prefill 22.6 tok/s (min 20.1), decode 15.1 tok/s; the pre-change prefill was **not measured** here (it ran token by token, so it was at decode speed or below). The heads of a token still run as rayon tasks (results independent of the schedule). The V3.2 real indexer file (4 layers) was not re-run after this change; only the synthetic oracle tests were.
-- **U3 Session files** (built, R012): the slot file stores the key rows (`kv_lora + rope` values per cell, one more indexer key on V3.2) and an empty value side. Not
-  run against a real model; the file size is the whole cache, f32.
-- **U4 Legacy files and the one real run.** Older conversions (the real `bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF` `Q4_K_M`, 10.4 GB: unsplit `attn_kv_b.weight`, no `*_mla` keys, `attention.key_length` 192 / `value_length` 128, Q5_0 expert tensors) are accepted: the loader splits `attn_kv_b` per head (key rows dequantised once to f32 and applied absorbed, value rows read in place), the same values as llama.cpp's non-absorbed path with different rounding; a synthetic legacy file gives the split model's logits within 1e-4. The real file generates coherent code (`strata generate --chat`, 80 tokens, 9 s wall including load; no speed claim) and `tests/moe_real_oracle.rs` (`real_deepseek2_logits_match_llama_cpp`, ignored, by hand) compares five prompt positions with llama.cpp: worst relative logit error 4.4e-2 of the row maximum, 0.83x the model's own float-order sensitivity (5.4e-2; even a 1e-7 nudge moves the logits by 3.5e-2 here, probably routing flips); top-1 agrees at four positions and differs at one where llama.cpp's own gap between the two picks (0.11) is inside that noise. Weak evidence by construction.
-  **V3-scale:** `unsloth/DeepSeek-V3.2-GGUF` `DeepSeek-V3.2-UD-TQ1_0.gguf` (161 GB single file, the split `attn_k_b`/`attn_v_b` layout, 61 layers, 256 experts, q-LoRA, mixes IQ1_S, IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q2_K, Q4_K, Q5_K, Q6_K, Q8_0, F16, F32) loads and runs through this module after IQ1_S was added (S01-R031; the first real IQ1_S data): `strata generate --chat` reasons to "Paris" (120 s wall including load on a 62 GB machine; no speed claim), and the five-position llama.cpp comparison gives top-1 identical at all five, worst relative logit error 4.6e-2 = 0.18x the model's float-order sensitivity (2.5e-1: a 1.6-bit pack is very sensitive, so the bound is very loose). **The file's architecture key is `deepseek2` and it has no indexer tensors**, so it exercises V3 attention and routing, not the `deepseek32` indexer (S17g): the real V3.2 indexer path is still untested on a real file. Not run: V2 (236B), DeepSeek-V3 proper, a q-LoRA model (V2-Lite has the plain query), long contexts, speed.
-- **U5 `deepseek2-ocr`, GLM-4.7 Lite (a sigmoid default chosen by layer count and vocabulary in llama.cpp), Kimi and Mistral-large attention
-  temperature scaling** (`attention.temperature_scale`) are not implemented. A file relying on them is refused only where a key or tensor says so;
-  the GLM default (sigmoid when `expert_gating_func` is absent) is *not* applied here, so such a file would run with softmax: write the key.
-- **U6 The DeepSeek tokenizer** (`pre` values `deepseek-llm`, `deepseek-coder`, `deepseek-v3`) is built (S02-R048): splits equal
-  llama.cpp's, ids equal on its llm and coder vocabularies; `deepseek-v3` has no vocabulary to check ids against, and the DeepSeek chat templates (V3.1, V3.2, V4, V4-Flash, R1-Distill-Qwen) render byte-identically to the Python reference (S03-R012)
-  but have not been run against a real file or vocabulary (special tokens such as `<｜User｜>` unchecked).
-- **U7 No device path** (wgpu, HIP): refused by architecture.
+## Unknowns and limits
+- **U1 Model shapes.** The oracle numbers above are a synthetic model (width 64, 4 heads, latent 24). The V2 (236B) and
+  DeepSeek-V3 shapes and quantisation mixes are unverified: neither has been run.
+- **U2 Batched prefill** (also `deepseek32`). A chunk runs in blocks of `prefill_rows` rows (default 256,
+  `set_prefill_rows`): the query, latent key/value and indexer projections, `wo`, the router, every expert and the shared
+  and dense FFN matrices run once per block (`matmul`); the stateful part (rope, cache append, indexer selection,
+  attention) runs row by row in order. Bit-identical to token by token for any block size
+  (`any_prefill_block_size_gives_the_same_bits`: V2, lite, V3, V3.2 with the indexer, legacy `attn_kv_b`). Single-token
+  `forward` uses `matvec`. On the real DeepSeek-Coder-V2-Lite Q4_K_M (`strata bench`, CPU, 8 threads pinned to one CCD,
+  128-token prompt, 16 generated, 2 reps): prefill 22.6 tok/s (min 20.1), decode 15.1 tok/s.
+- **U3 Session files** (R012): the slot file stores the key rows (`kv_lora + rope` values per cell, one more indexer key
+  on V3.2) and an empty value side; the file is the whole cache in f32. Not run against a real model.
+- **U4 Real files.** Older conversions (`bartowski/DeepSeek-Coder-V2-Lite-Instruct-GGUF` `Q4_K_M`, 10.4 GB: unsplit
+  `attn_kv_b.weight`, no `*_mla` keys, Q5_0 expert tensors) are accepted: the loader splits `attn_kv_b` per head, the
+  same values as llama.cpp's non-absorbed path with different rounding; a synthetic legacy file gives the split model's
+  logits within 1e-4. This file generates coherent code, and `tests/moe_real_oracle.rs`
+  (`real_deepseek2_logits_match_llama_cpp`, ignored) compares five prompt positions with llama.cpp: worst relative logit
+  error 4.4e-2 of the row maximum, 0.83x the model's own float-order sensitivity (5.4e-2); top-1 agrees at four positions
+  and differs at one where llama.cpp's own gap is inside that noise. Weak evidence by construction. The V3 layout was run
+  on `unsloth/DeepSeek-V3.2-UD-TQ1_0.gguf` (161 GB, `general.architecture = deepseek2`, no indexer tensors, 61 layers,
+  256 experts, needs IQ1_S, S01-R031): a sensible answer and top-1 identical at five positions, worst relative error
+  4.6e-2 = 0.18x a very high sensitivity (2.5e-1; a very loose bound). Not run: V2, DeepSeek-V3 proper, long contexts.
+- **U5 Not implemented:** `deepseek2-ocr`, GLM-4.7 Lite (llama.cpp picks a sigmoid default by layer count and
+  vocabulary; not applied here, so such a file runs with softmax unless it writes `expert_gating_func`), Kimi and
+  Mistral-large attention temperature scaling (`attention.temperature_scale`).
+- **U6 Tokenizer.** The `deepseek-llm`, `deepseek-coder`, `deepseek-v3` pre-tokenizers are built (S02-R048): splits equal
+  llama.cpp's, ids equal on its llm and coder vocabularies; `deepseek-v3` has no vocabulary to check ids against. The
+  DeepSeek chat templates render byte-identically to the Python reference (S03-R012); special tokens are unchecked
+  against a real vocabulary.
+- **U7 Vulkan** (`Deepseek2Vk`): matrix projections and FFN on the device; indexer selection on the host with the CPU engine's own
+  code; the MLA attention core runs on the device within size limits (not bit-identical on quantised weights) and on the
+  host otherwise; f32 KV only, slots of the CPU kind, synthetic parity tests and a
+  hand-run real-file check on V2-Lite (`strata-vulkan/tests/moe_real.rs`, approximate parity, near ties can flip top-1).
+  No V3.2 indexer file or the 161 GB file has run there. See [vulkan-engines.md](../research/vulkan-engines.md).
