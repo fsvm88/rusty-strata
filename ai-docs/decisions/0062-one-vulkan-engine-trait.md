@@ -70,12 +70,13 @@ model or a new measurement means editing all of them, and there is no place to w
    so the synthetic file is the likely cause.
 5. The metrics struct (decision 6). Built: `strata_engine::metrics::EngineMetrics`, returned by `VkEngine::take_metrics`.
    `DeviceSeq` takes it in one `take_metrics` call in place of `take_expert_stats`, `layers_on_device` and `kv_usage`
-   (an exception to "`DeviceSeq` stays as it is"). The host cache and CPU pool figures are logged, not on `/metrics`.
-   Server-level counters (governor resizes, expert swaps, device top-K steps, draft acceptance) stay in the server, and
-   no engine reports phase times, so the struct has no field for them.
+   (an exception to "`DeviceSeq` stays as it is"). Everything in it is on `/metrics` (S23-R018), as are the governor
+   resizes, expert swaps and device top-K steps, which the server reads at the scrape through
+   `Engine::device_counters`. No engine reports phase times, so the struct has no field for them.
 6. The recurrent-state split (decision 8). Built: the new series is `strata:recurrent_state_bytes{place}` (S23-R018). The
-   CPU engine already left recurrent state out of `kv_bytes`, so the two backends now agree. The recurrent state of
-   `qwen35`, `qwen35moe`, Bonsai and `qwen4exp` was not counted before and still is not.
+   CPU engine already left recurrent state out of `kv_bytes`, so the two backends now agree. Both report the new series
+   for every model with recurrent state, `qwen35`, `qwen35moe`, Bonsai and `qwen4exp` (with its PLE history) included.
+   Seen on real files: `qwen4exp` 63.1 MiB, Bonsai 149.6, `qwen35` 9B 50.2, `granite` 55.4.
 
 ## Alternatives
 

@@ -32,6 +32,7 @@ pub(crate) async fn metrics_endpoint(
             .as_ref()
             .map_or(Value::Null, hardware::Sampler::latest);
         s.metrics.set_load_info(s.engine.load_info());
+        s.metrics.set_device_counters(s.engine.device_counters());
         s.metrics
             .set_offload(s.engine.offload_stats(), s.engine.store_state());
         return Ok((

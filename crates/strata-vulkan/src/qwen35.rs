@@ -2562,6 +2562,18 @@ impl<'a> Qwen35Vk<'a> {
             .sum()
     }
 
+    /// Bytes of the delta-net windows and states.
+    #[must_use]
+    pub fn recurrent_bytes(&self) -> usize {
+        let hp = &self.model.hp;
+        let layers = self
+            .layers
+            .iter()
+            .filter(|l| matches!(&l.mixer, Mixer::Delta(..)))
+            .count();
+        layers * (hp.linear.window_len() + hp.linear.state_len()) * 4
+    }
+
     /// A lower bound of the slot-file size at the current position (without ids or logits).
     #[must_use]
     pub fn slot_bytes_estimate(&self) -> usize {

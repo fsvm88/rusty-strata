@@ -3073,6 +3073,25 @@ impl<'a> Qwen4Vk<'a> {
         Ok(loaded)
     }
 
+    /// Bytes of the delta-net windows and states and of the PLE history (not their rollback copies).
+    #[must_use]
+    pub fn recurrent_bytes(&self) -> usize {
+        let hp = &self.cpu.hp;
+        let delta = self
+            .w
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, MixerW::Delta { .. }))
+            .count()
+            * (hp.linear.window_len() + hp.linear.state_len())
+            * 4;
+        let ple = hp
+            .ple
+            .as_ref()
+            .map_or(0, |p| 4 * p.history_len(hp.hc, hp.n_embd));
+        delta + ple
+    }
+
     /// KV bytes the sequence holds at its current position: attention KV cells and the QSA indexer keys, f32.
     #[must_use]
     pub fn kv_bytes(&self) -> usize {

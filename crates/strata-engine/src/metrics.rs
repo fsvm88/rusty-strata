@@ -1,6 +1,6 @@
 //! What a device engine can report about itself (ADR 0062). Every engine fills [`EngineMetrics`]; a figure an engine
-//! does not measure stays `None` and is not rendered (spec S23-R010: never a fake zero). `/metrics` renders a part of
-//! it (spec S23); the rest is logged.
+//! does not measure stays `None` and is not rendered (spec S23-R010: never a fake zero). `/metrics` renders it (spec
+//! S23-R018).
 
 use crate::attention::KvUsage;
 use crate::expert_plan::ExpertStats;
@@ -21,6 +21,18 @@ pub struct EngineMetrics {
     pub host_cache: Option<HostCacheStats>,
     /// The CPU expert pool.
     pub cpu_pool: Option<CpuPoolCounts>,
+}
+
+/// Counters an engine keeps between requests, read at a scrape. `None`: the engine does not have the mechanism, or it
+/// is switched off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeviceCounters {
+    /// VRAM governor resizes that moved experts.
+    pub governor_resizes: Option<u64>,
+    /// Experts swapped by the adaptive passes between requests.
+    pub expert_swaps: Option<u64>,
+    /// Decode steps that read back candidates instead of the logit row.
+    pub device_top_k_steps: Option<u64>,
 }
 
 /// The host RAM cache of routed experts.

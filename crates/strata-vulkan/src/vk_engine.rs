@@ -341,8 +341,9 @@ macro_rules! chunked_engine {
             $(
                 /// The recurrent state sits with the KV cells.
                 fn $recurrent(&self) -> KvUsage {
+                    let bytes = self.recurrent_bytes() as u64;
                     let mut usage = KvUsage::default();
-                    usage.$place = Some(self.recurrent_bytes() as u64);
+                    usage.$place = (bytes > 0).then_some(bytes);
                     usage
                 }
             )?
@@ -350,7 +351,7 @@ macro_rules! chunked_engine {
     };
 }
 
-chunked_engine!(Qwen35Vk, encode_qwen35, device);
+chunked_engine!(Qwen35Vk, encode_qwen35, device, recurrent_usage);
 chunked_engine!(Qwen3Vk, encode_qwen3, device);
 chunked_engine!(Qwen2Vk, encode_qwen2, device);
 chunked_engine!(MixtralVk, encode_mixtral, device);
@@ -414,10 +415,17 @@ impl VkEngine for Qwen4Vk<'_> {
         EngineMetrics {
             layers_on_device: Some(self.n_layer() as u64),
             kv: self.kv_usage(),
-            recurrent: KvUsage::default(),
+            recurrent: self.recurrent_usage(),
             expert: Some(Qwen4Vk::take_expert_stats(self)),
             host_cache,
-            cpu_pool: Some(Qwen4Vk::cpu_pool_counts(self)),
+            cpu_pool: Some(Qwen4Vk::cpu_pool_counts(self)).filter(|c| c.layers > 0),
+        }
+    }
+    fn recurrent_usage(&self) -> KvUsage {
+        let bytes = self.recurrent_bytes() as u64;
+        KvUsage {
+            device: (bytes > 0).then_some(bytes),
+            host: None,
         }
     }
     fn kv_usage(&self) -> KvUsage {
@@ -469,6 +477,13 @@ impl VkEngine for VkBonsai<'_> {
     }
     fn slot_estimate(&self) -> usize {
         0
+    }
+    fn recurrent_usage(&self) -> KvUsage {
+        let bytes = self.recurrent_bytes();
+        KvUsage {
+            device: (bytes > 0).then_some(bytes),
+            host: None,
+        }
     }
     /// Encoded at once: the slot writer reads the device itself.
     fn slot_snapshot(&self, ids: &[u32], logits: &[f32]) -> Result<SlotEncoder, VkError> {

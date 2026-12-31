@@ -1042,6 +1042,18 @@ impl<'a> VkBonsai<'a> {
         self.max_ctx
     }
 
+    /// Bytes of the delta-net windows and states (not their rollback copies).
+    #[must_use]
+    pub fn recurrent_bytes(&self) -> u64 {
+        let hp = &self.model.hp;
+        let layers = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, Mixer::Delta { .. }))
+            .count();
+        (layers * (hp.linear.window_len() + hp.linear.state_len()) * 4) as u64
+    }
+
     /// Bytes of KV cache written so far (f32 keys and values of every attention layer).
     #[must_use]
     pub fn kv_bytes(&self) -> u64 {

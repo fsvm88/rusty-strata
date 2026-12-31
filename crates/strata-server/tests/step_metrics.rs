@@ -11,6 +11,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::json;
+use strata_engine::metrics::{CpuPoolCounts, DeviceCounters, HostCacheStats};
 use strata_server::cpu::CpuEngine;
 use strata_server::engine::{Engine, MockEngine, Phase, StepStats};
 use strata_server::metrics::Metrics;
@@ -388,6 +389,96 @@ fn recurrent_state_bytes_have_their_own_series_by_place() {
     });
     a.merge(&StepStats::default());
     assert_eq!(a.recurrent_host_bytes, Some(3));
+}
+
+/// The host expert cache and the CPU expert pool: since-load figures take the latest value, the staged figures add up,
+/// and nothing is emitted for an engine without them.
+// covers S23-R018
+#[test]
+fn the_host_cache_and_cpu_pool_series_keep_since_load_figures_and_sum_the_staged_ones() {
+    let one = |t: &str, name: &str| value(t, &format!(r#"strata:{name}{{model_name="m"}}"#));
+    let cache = |hits, staged_bytes, staging_ns| HostCacheStats {
+        hits,
+        misses: 2,
+        resident_bytes: 30,
+        soft_bytes: 40,
+        staged_bytes,
+        staging_ns,
+    };
+    let pool = |layers| CpuPoolCounts {
+        layers,
+        routed: 20,
+        taken: 5,
+        job_ns: 2_000_000_000,
+    };
+    let m = Metrics::new("m", 128);
+    m.steps(&StepStats {
+        host_cache: Some(cache(10, 100, 500_000_000)),
+        cpu_pool: Some(pool(3)),
+        ..StepStats::default()
+    });
+    m.steps(&StepStats {
+        host_cache: Some(cache(15, 50, 500_000_000)),
+        cpu_pool: Some(pool(4)),
+        ..StepStats::default()
+    });
+    let t = m.prometheus();
+    assert_valid_exposition(&t);
+    assert_eq!(one(&t, "host_expert_cache_hits_total"), Some(15.0), "{t}");
+    assert_eq!(one(&t, "host_expert_cache_misses_total"), Some(2.0), "{t}");
+    assert_eq!(
+        one(&t, "host_expert_cache_resident_bytes"),
+        Some(30.0),
+        "{t}"
+    );
+    assert_eq!(
+        one(&t, "host_expert_cache_soft_limit_bytes"),
+        Some(40.0),
+        "{t}"
+    );
+    assert_eq!(
+        one(&t, "host_expert_cache_staged_bytes_total"),
+        Some(150.0),
+        "{t}"
+    );
+    assert_eq!(
+        one(&t, "host_expert_cache_staging_seconds_total"),
+        Some(1.0),
+        "{t}"
+    );
+    assert_eq!(one(&t, "cpu_pool_layer_steps_total"), Some(4.0), "{t}");
+    assert_eq!(one(&t, "cpu_pool_routed_experts_total"), Some(20.0), "{t}");
+    assert_eq!(one(&t, "cpu_pool_cpu_experts_total"), Some(5.0), "{t}");
+    assert_eq!(one(&t, "cpu_pool_seconds_total"), Some(2.0), "{t}");
+
+    let none = Metrics::new("m", 128);
+    none.steps(&StepStats::default());
+    let t = none.prometheus();
+    assert!(
+        !t.contains("strata:host_expert_cache") && !t.contains("strata:cpu_pool"),
+        "{t}"
+    );
+}
+
+/// The counters the engine keeps between requests are read at the scrape; absent ones are not emitted.
+// covers S23-R018
+#[test]
+fn the_engine_counters_are_emitted_only_when_the_engine_has_them() {
+    let one = |t: &str, name: &str| value(t, &format!(r#"strata:{name}{{model_name="m"}}"#));
+    let m = Metrics::new("m", 128);
+    m.set_device_counters(Some(DeviceCounters {
+        governor_resizes: Some(0),
+        expert_swaps: Some(7),
+        device_top_k_steps: None,
+    }));
+    let t = m.prometheus();
+    assert_valid_exposition(&t);
+    assert_eq!(one(&t, "vram_governor_resizes_total"), Some(0.0), "{t}");
+    assert_eq!(one(&t, "expert_swaps_total"), Some(7.0), "{t}");
+    assert!(!t.contains("strata:device_top_k_steps_total"), "{t}");
+    m.set_device_counters(None);
+    let t = m.prometheus();
+    assert!(!t.contains("strata:expert_swaps_total"), "{t}");
 }
 
 /// `kv_bytes` splits by place: host and device are separate series, a device value alone emits no host series, and a

@@ -1866,4 +1866,10 @@ impl SeqState4 {
     pub fn kv_bytes(&self) -> usize {
         crate::model::kv_bytes(&self.layers)
     }
+
+    /// Heap bytes of the recurrent state: the delta-net layers and the PLE history (S23-R018).
+    #[must_use]
+    pub fn recurrent_bytes(&self) -> usize {
+        crate::model::recurrent_bytes(&self.layers) + self.ple_hist.len() * 4
+    }
 }

@@ -220,6 +220,15 @@ impl AnyState {
             Self::Qwen4(s) => Some(s.kv_bytes()),
         }
     }
+
+    /// The recurrent state of the sequence (S23-R018), `None` for a model without any.
+    fn recurrent_bytes(&self) -> Option<usize> {
+        let bytes = match self {
+            Self::Seq(s) => s.recurrent_bytes(),
+            Self::Qwen4(s) => s.recurrent_bytes(),
+        };
+        (bytes > 0).then_some(bytes)
+    }
 }
 
 impl AnyModel {
@@ -1391,6 +1400,7 @@ impl Engine for CpuEngine {
                 draft_ms = (drafts.draft_ns as f64 / 1e6 * 10.0).round() / 10.0, "mtp draft time");
         }
         steps.kv_host_bytes = st.kv_bytes().map(|b| b as u64);
+        steps.recurrent_host_bytes = st.recurrent_bytes().map(|b| b as u64);
         Ok(GenStats {
             completion_tokens: produced,
             cached_tokens: start,

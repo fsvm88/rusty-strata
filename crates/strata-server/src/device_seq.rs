@@ -752,6 +752,8 @@ fn run_checked<S: DeviceSeq>(
     steps.kv_host_bytes = metrics.kv.host;
     steps.recurrent_device_bytes = metrics.recurrent.device;
     steps.recurrent_host_bytes = metrics.recurrent.host;
+    steps.host_cache = metrics.host_cache;
+    steps.cpu_pool = metrics.cpu_pool;
     // a sequence with its own draft head (the Vulkan engine) proposes through `self_draft`, not through the lookup drafter
     steps.drafter = (max_draft > 0).then_some(if mtp_drafter.is_some() || own_draft > 0 {
         "mtp"

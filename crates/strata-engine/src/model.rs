@@ -1153,6 +1153,23 @@ impl SeqState {
     pub fn kv_bytes(&self) -> usize {
         kv_bytes(&self.layers)
     }
+
+    /// Heap bytes of the recurrent state (S23-R018 `recurrent_state_bytes`).
+    #[must_use]
+    pub fn recurrent_bytes(&self) -> usize {
+        recurrent_bytes(&self.layers)
+    }
+}
+
+/// Heap bytes of the recurrent layers' states (the part of a layer list [`kv_bytes`] leaves out).
+pub(crate) fn recurrent_bytes(layers: &[LayerState]) -> usize {
+    layers
+        .iter()
+        .map(|l| match l {
+            LayerState::Linear(s) => (s.conv.len() + s.s.len()) * 4,
+            _ => 0,
+        })
+        .sum()
 }
 
 /// [`SeqState::kv_bytes`] over a layer list: `SeqState` and `SeqState4` hold the same `LayerState`, so the rule is one

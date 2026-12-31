@@ -14,6 +14,7 @@ use strata_engine::granitehybrid::GraniteHybrid;
 use strata_engine::lfm2::Lfm2Moe;
 use strata_engine::mixtral::Mixtral;
 use strata_engine::model::Qwen35Moe;
+use strata_engine::model4::Qwen4Exp;
 use strata_engine::nemotron_h::NemotronH;
 use strata_engine::qwen2moe::Qwen2Moe;
 use strata_engine::qwen3moe::Qwen3Moe;
@@ -143,12 +144,14 @@ fn shape(case: &Case, set: &GgufSet) {
     assert_eq!(state.is_some_and(|b| b > 0), case.recurrent, "{state:?}");
     // the state is where the KV cells are
     if case.recurrent {
-        assert_eq!(m.recurrent.host.is_some(), kv.host.is_some());
+        let on_device = kv.device.is_some_and(|b| b > 0);
+        assert_eq!(m.recurrent.device.is_some(), on_device);
+        assert_eq!(m.recurrent.host.is_some(), !on_device);
     }
     assert_eq!(m.kv, kv);
     assert_eq!(m.layers_on_device, Some(e.layer_count() as u64));
     assert_eq!(m.expert.is_some(), case.caps.expert_tier);
-    assert_eq!(m.cpu_pool.is_some(), case.caps.expert_tier);
+    assert!(m.cpu_pool.is_none(), "the CPU pool is off unless asked for");
     let c = case.caps;
     assert_eq!(e.expert_tier().is_some(), c.expert_tier);
     assert_eq!(e.expert_tier_mut().is_some(), c.expert_tier);
@@ -190,6 +193,29 @@ fn feeding(case: &Case, set: &GgufSet) {
     close(&e.step(NEXT).unwrap(), &next, "step after prefill");
 }
 
+/// `qwen4exp` has no `SeqLm`, so its recurrent count is checked against the CPU slot decode here: delta-net state and
+/// PLE history.
+#[test]
+fn qwen4exp_recurrent_state_is_what_the_cpu_holds() {
+    let set = GgufSet::from_bytes(testkit::tiny_qwen4_ple_bytes(SEED)).unwrap();
+    let model = Qwen4Exp::load(&set).unwrap();
+    let mut e: Box<dyn VkEngine + '_> = Box::new(Qwen4Vk::open(&set, 16).unwrap());
+    let mut logits = Vec::new();
+    for &t in &PROMPT {
+        logits = e.step(t).unwrap();
+    }
+    let bytes = e.slot_bytes(&PROMPT, &logits).unwrap();
+    let st = Slot::decode(&bytes, &set.model_id().to_string())
+        .unwrap()
+        .into_qwen4(&model)
+        .unwrap();
+    assert!(!st.ple_hist.is_empty(), "the fixture has a PLE history");
+    assert_eq!(
+        e.take_metrics().recurrent.device,
+        Some(st.recurrent_bytes() as u64)
+    );
+}
+
 /// A slot restores on a second engine and, where the CPU model has the sequence trait, moves both ways.
 fn slots(case: &Case, set: &GgufSet) {
     let id = set.model_id().to_string();
@@ -213,6 +239,12 @@ fn slots(case: &Case, set: &GgufSet) {
     };
     let cpu = cpu(set);
     let mut st = cpu.slot_decode(Slot::decode(&bytes, &id).unwrap()).unwrap();
+    // the device and the CPU count the same recurrent state
+    let device = other.take_metrics().recurrent;
+    assert_eq!(
+        st.recurrent_bytes() as u64,
+        device.device.or(device.host).unwrap_or(0)
+    );
     close(
         &cpu.forward_batch(&mut st, &[NEXT]).unwrap(),
         &next,
@@ -320,6 +352,7 @@ contract_tests! {
     bonsai => Case {
         caps: Caps { rollback: true, draft_head: true, ..Caps::default() },
         logits: false,
+        recurrent: true,
         ..layered(
             folded_bytes(),
             open!(VkBonsai::load),
@@ -328,6 +361,7 @@ contract_tests! {
         )
     };
     qwen4exp => Case {
+        recurrent: true,
         caps: Caps {
             expert_tier: true,
             rollback: true,
@@ -337,12 +371,12 @@ contract_tests! {
         },
         ..layered(testkit::tiny_qwen4_bytes(SEED), open!(Qwen4Vk::open), None, Kv::Device)
     };
-    qwen35moe => layered(
+    qwen35moe => Case { recurrent: true, ..layered(
         write(&qwen35_config()),
         open!(Qwen35Vk::open),
         cpu!(Qwen35Moe),
         Kv::Device,
-    );
+    ) };
     qwen3moe => layered(
         testkit::tiny_qwen3moe_opts(SEED, &testkit::Qwen3Opts { quantised: false, ..Default::default() }),
         open!(Qwen3Vk::open),

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use strata_engine::metrics::{CpuPoolCounts, DeviceCounters, HostCacheStats};
 
 use serde_json::{Value, json};
 use strata_engine::offload::{OffloadStats, StoreState};
@@ -194,6 +195,9 @@ struct Strata {
     /// Recurrent state of the last request's sequence at its end (S23-R018 `recurrent_state_bytes`).
     recurrent_host_bytes: Option<u64>,
     recurrent_device_bytes: Option<u64>,
+    host_cache: Option<HostCacheStats>,
+    cpu_pool: Option<CpuPoolCounts>,
+    device: Option<DeviceCounters>,
     oom_retries: Option<u64>,
     expert_hits: Option<u64>,
     expert_misses: Option<u64>,
@@ -233,6 +237,9 @@ impl Default for Strata {
             kv_device_bytes: None,
             recurrent_host_bytes: None,
             recurrent_device_bytes: None,
+            host_cache: None,
+            cpu_pool: None,
+            device: None,
             oom_retries: None,
             oom_loads: None,
             expert_hits: None,
@@ -661,6 +668,98 @@ fn optional_sample(v: Option<f64>) -> Vec<(String, f64)> {
     v.map(|v| (String::new(), v)).into_iter().collect()
 }
 
+/// The host expert cache, the CPU expert pool and the engine's own counters (S23-R018); only what is reported.
+fn device_families(out: &mut String, lab: &str, m: &Strata) {
+    let c = m.host_cache;
+    let p = m.cpu_pool;
+    let d = m.device.unwrap_or_default();
+    let n = |v: u64| v as f64;
+    let secs = |ns: u64| ns as f64 / 1e9;
+    let rows = [
+        (
+            "host_expert_cache_hits_total",
+            "Expert lookups served from the host RAM cache, since the load.",
+            "counter",
+            c.map(|c| n(c.hits)),
+        ),
+        (
+            "host_expert_cache_misses_total",
+            "Expert lookups that went to the model file, since the load.",
+            "counter",
+            c.map(|c| n(c.misses)),
+        ),
+        (
+            "host_expert_cache_resident_bytes",
+            "Bytes of experts held in the host RAM cache.",
+            "gauge",
+            c.map(|c| n(c.resident_bytes)),
+        ),
+        (
+            "host_expert_cache_soft_limit_bytes",
+            "The host RAM cache's soft limit.",
+            "gauge",
+            c.map(|c| n(c.soft_bytes)),
+        ),
+        (
+            "host_expert_cache_staged_bytes_total",
+            "Bytes read from the model file into the host RAM cache.",
+            "counter",
+            c.map(|c| n(c.staged_bytes)),
+        ),
+        (
+            "host_expert_cache_staging_seconds_total",
+            "Time spent reading the model file into the host RAM cache.",
+            "counter",
+            c.map(|c| secs(c.staging_ns)),
+        ),
+        (
+            "cpu_pool_layer_steps_total",
+            "Decode layer steps with the CPU expert pool active, since the load.",
+            "counter",
+            p.map(|p| n(p.layers)),
+        ),
+        (
+            "cpu_pool_routed_experts_total",
+            "Routed experts in those steps.",
+            "counter",
+            p.map(|p| n(p.routed)),
+        ),
+        (
+            "cpu_pool_cpu_experts_total",
+            "Of those, the experts the CPU computed.",
+            "counter",
+            p.map(|p| n(p.taken)),
+        ),
+        (
+            "cpu_pool_seconds_total",
+            "Summed wall time of the CPU experts.",
+            "counter",
+            p.map(|p| secs(p.job_ns)),
+        ),
+        (
+            "vram_governor_resizes_total",
+            "VRAM governor resizes that moved experts.",
+            "counter",
+            d.governor_resizes.map(n),
+        ),
+        (
+            "expert_swaps_total",
+            "Experts swapped by the adaptive passes between requests.",
+            "counter",
+            d.expert_swaps.map(n),
+        ),
+        (
+            "device_top_k_steps_total",
+            "Decode steps that read back candidates instead of the logit row.",
+            "counter",
+            d.device_top_k_steps.map(n),
+        ),
+    ];
+    for (name, help, kind, v) in rows {
+        family(out, lab, name, help, kind, &optional_sample(v));
+    }
+}
+
 /// The hardware gauges from the `hardware` section of the JSON (spec S15-R005); `Null` = no section.
 fn hardware_families(out: &mut String, lab: &str, hw: &Value) {
     type Samples = Vec<(String, f64)>;
@@ -886,6 +985,7 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
             )
             .collect::<Vec<_>>(),
     );
+    device_families(out, lab, m);
     for (name, help, v) in [
         (
             "oom_retries_total",
@@ -1717,6 +1817,17 @@ impl Metrics {
         if let Some(b) = s.recurrent_device_bytes {
             m.recurrent_device_bytes = Some(b);
         }
+        if let Some(c) = s.host_cache {
+            let before = m.host_cache.unwrap_or_default();
+            m.host_cache = Some(HostCacheStats {
+                staged_bytes: before.staged_bytes + c.staged_bytes,
+                staging_ns: before.staging_ns + c.staging_ns,
+                ..c
+            });
+        }
+        if let Some(c) = s.cpu_pool {
+            m.cpu_pool = Some(c);
+        }
     }
 
     /// Speculation of one generation (S23-R012): the drafter's verify windows and its draft counts; nothing is
@@ -1781,6 +1892,11 @@ impl Metrics {
             i.strata.oom_loads = Some(i.strata.oom_loads.map_or(r, |o| o.max(r)));
         }
         i.strata.load = info;
+    }
+
+    /// The counters the engine keeps between requests, as `Engine::device_counters` reports them.
+    pub fn set_device_counters(&self, counters: Option<DeviceCounters>) {
+        self.lock().strata.device = counters;
     }
 
     /// The counters of the loaded model's offload and the state of its expert store, as `Engine::offload_stats` (S27-R010)

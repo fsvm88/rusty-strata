@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use strata_engine::metrics::{CpuPoolCounts, DeviceCounters, HostCacheStats};
 
 use strata_engine::model::ModelError;
 use strata_engine::sampler::SamplerParams;
@@ -121,6 +122,10 @@ pub struct StepStats {
     pub recurrent_host_bytes: Option<u64>,
     /// As [`Self::recurrent_host_bytes`], on the device.
     pub recurrent_device_bytes: Option<u64>,
+    /// The host RAM expert cache (spec S23-R018): since-load figures, and what was staged since the last read.
+    pub host_cache: Option<HostCacheStats>,
+    /// The CPU expert pool, since the load.
+    pub cpu_pool: Option<CpuPoolCounts>,
 }
 
 impl StepStats {
@@ -158,6 +163,15 @@ impl StepStats {
         self.kv_device_bytes = other.kv_device_bytes.or(self.kv_device_bytes);
         self.recurrent_host_bytes = other.recurrent_host_bytes.or(self.recurrent_host_bytes);
         self.recurrent_device_bytes = other.recurrent_device_bytes.or(self.recurrent_device_bytes);
+        self.host_cache = match (self.host_cache, other.host_cache) {
+            (Some(a), Some(b)) => Some(HostCacheStats {
+                staged_bytes: a.staged_bytes + b.staged_bytes,
+                staging_ns: a.staging_ns + b.staging_ns,
+                ..b
+            }),
+            (a, b) => b.or(a),
+        };
+        self.cpu_pool = other.cpu_pool.or(self.cpu_pool);
         self.drafter = other.drafter.or(self.drafter);
         self.layers_on_device = other.layers_on_device.or(self.layers_on_device);
     }
@@ -420,6 +434,11 @@ pub trait Engine: Send + Sync + 'static {
     }
     /// What became of that offload's expert store (S27-R025); `None` without an offload. Never waits either.
     fn store_state(&self) -> Option<strata_engine::offload::StoreState> {
+        None
+    }
+    /// The counters the engine keeps between requests (spec S23-R018); `None` for an engine without any. Never waits
+    /// for a load or a generation.
+    fn device_counters(&self) -> Option<DeviceCounters> {
         None
     }
     /// What that store holds of the card now; `None` while it holds nothing. Never waits either.

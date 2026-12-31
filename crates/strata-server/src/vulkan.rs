@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use strata_engine::arch::Arch;
-use strata_engine::metrics::{EngineMetrics, HostCacheStats};
+use strata_engine::metrics::{DeviceCounters, EngineMetrics, HostCacheStats};
 use strata_engine::model4::Qwen4Exp;
 use strata_engine::mtp::MtpTuning;
 use strata_gguf::GgufSet;
@@ -1172,6 +1172,25 @@ impl Engine for VulkanBackedEngine {
     }
     fn load_info(&self) -> Option<LoadInfo> {
         lock(&self.load_info).clone()
+    }
+    /// Read from atomics only: a generation holds the engine lock for the whole request.
+    fn device_counters(&self) -> Option<DeviceCounters> {
+        if self.arch != Arch::Qwen4Exp {
+            return None;
+        }
+        Some(DeviceCounters {
+            governor_resizes: self
+                .governs_vram()
+                .then(|| self.governor_resizes.load(Ordering::Relaxed)),
+            expert_swaps: self
+                .options
+                .expert_adapt_every
+                .map(|_| self.expert_swaps.load(Ordering::Relaxed)),
+            device_top_k_steps: self
+                .device_top_k
+                .load(Ordering::Relaxed)
+                .then(|| self.device_top_steps.load(Ordering::Relaxed)),
+        })
     }
     fn governs_vram(&self) -> bool {
         self.arch == Arch::Qwen4Exp && self.options.vram_governor

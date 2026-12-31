@@ -7,7 +7,8 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 - `retire-hip-wgpu` is merged into `main`. Current work: branch `refactor/shared-vk-engine`, **not pushed**. Push only
   when asked.
 - Shared-structure refactor done: `seq.rs` helpers and ADR 0062 (`VkEngine` trait, capabilities, `EngineMetrics`, one
-  contract test). One visible change: recurrent state left `kv_bytes` for `recurrent_state_bytes`. CI passes; real-file
+  contract test, every engine figure on `/metrics`). One visible change: recurrent state left `kv_bytes` for
+  `recurrent_state_bytes`. CI passes; real-file
   comparison with `main` in ADR 0062. Next, on the user's word: the memory governor. Open: Bonsai returns zero logits
   on a synthetic 2-bit file (ADR 0062).
 - `strata.service` runs release `74b4b9c0` (Vulkan), installed 2026-12-31. The last HIP binary and config are kept as
