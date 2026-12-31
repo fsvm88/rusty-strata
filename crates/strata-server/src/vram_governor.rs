@@ -5,6 +5,9 @@
 
 #[cfg(feature = "vulkan")]
 use strata_engine::attention::KvFormat;
+pub use strata_engine::budget::{
+    Verdict, grow_above_reserve, held_by_others, settle, to_reserve, up_to_reserve,
+};
 use strata_engine::offload::StoreState;
 #[cfg(feature = "vulkan")]
 use strata_gguf::GgufSet;
@@ -153,79 +156,6 @@ pub(crate) fn governed_kv_estimate(set: &GgufSet, context: usize, kv_format: KvF
     governed_kv_estimate_millis(set, context, k, v)
 }
 
-/// What the settle after a load does (S19-R150).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Settle {
-    /// Free this many bytes of the coldest resident experts: the card is below the reserve by that much.
-    Shrink(u64),
-    /// Add up to this many bytes of the hottest missing experts.
-    Grow(u64),
-    /// Leave the cache as it is.
-    Hold,
-}
-
-/// The settle decision from the card's measured `free` memory, the `reserve`, the bytes the resident experts hold, the
-/// ceiling and the routed experts' total bytes: a shrink by the shortfall below the reserve; else a grow by the room above
-/// it, capped so the resident bytes stay within the ceiling and the experts' total, when that is at least `min_grow`
-/// ([`MIN_GROW_BYTES`] for the automatic settles; an operator's `POST /v1/vram` takes any room, S19-R156); else hold.
-#[must_use]
-pub fn settle(
-    free: u64,
-    reserve: u64,
-    resident: u64,
-    ceiling: Option<u64>,
-    experts_total: u64,
-    min_grow: u64,
-) -> Settle {
-    if free < reserve {
-        return Settle::Shrink(reserve - free);
-    }
-    let cap = ceiling
-        .unwrap_or(u64::MAX)
-        .min(experts_total)
-        .saturating_sub(resident);
-    let grow = (free - reserve).min(cap);
-    if grow > 0 && grow >= min_grow {
-        Settle::Grow(grow)
-    } else {
-        Settle::Hold
-    }
-}
-
-/// Brings the card to the `reserve` exactly, whichever side of it `free` is on (a resize an operator asks for, S08-R016).
-#[must_use]
-pub fn to_reserve(free: u64, reserve: u64) -> Settle {
-    match free.checked_sub(reserve) {
-        Some(room) => Settle::Grow(room),
-        None => Settle::Shrink(reserve - free),
-    }
-}
-
-/// Only frees what is missing from the `reserve`: after a grow that overshot, and for the governor's shrink, whose measurement is a
-/// moment old.
-#[must_use]
-pub fn up_to_reserve(free: u64, reserve: u64) -> Settle {
-    match reserve.checked_sub(free) {
-        Some(short) if short > 0 => Settle::Shrink(short),
-        _ => Settle::Hold,
-    }
-}
-
-/// Adds the `wanted` bytes that the governor decided on, as far as the card still has them above the `reserve`.
-#[must_use]
-pub fn grow_above_reserve(wanted: u64, free: u64, reserve: u64) -> Settle {
-    match wanted.min(free.saturating_sub(reserve)) {
-        0 => Settle::Hold,
-        bytes => Settle::Grow(bytes),
-    }
-}
-
-/// What the other programs hold of the card's `total` bytes when this process holds `ours`.
-#[must_use]
-pub fn held_by_others(total: u64, free: u64, ours: u64) -> u64 {
-    total.saturating_sub(free).saturating_sub(ours)
-}
-
 /// The between-requests governor's constants (ADR 0056 G3, S19-R157).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Policy {
@@ -257,17 +187,6 @@ impl Default for Policy {
             k_sigma: 2.0,
         }
     }
-}
-
-/// What one governor tick does (S19-R157).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    /// Free this many bytes of the coldest resident experts.
-    Shrink(u64),
-    /// Add up to this many bytes of the hottest missing experts.
-    Grow(u64),
-    /// Nothing this tick.
-    Hold,
 }
 
 /// The between-requests governor's state (ADR 0056 G3, S19-R157): the other programs' usage as an EWMA and variance, the
@@ -308,17 +227,17 @@ impl Governor {
         others: u64,
         reserve: u64,
         room_to_ceiling: u64,
-    ) -> Action {
+    ) -> Verdict {
         let p = self.policy;
         // a shortfall is acted on at once, frozen or not: the resize returns only once most of what it freed shows in the
         // free figure, so a shortfall seen now is real (G5: a 5 s freeze left the card ~400 MiB under the reserve while
         // another program kept growing)
         if free < reserve {
             self.above_since = None;
-            return Action::Shrink(reserve - free);
+            return Verdict::Shrink(reserve - free);
         }
         if now < self.frozen_until {
-            return Action::Hold;
+            return Verdict::Hold;
         }
         let x = others as f64;
         if self.seeded {
@@ -332,17 +251,17 @@ impl Governor {
         let room = free - reserve;
         if room <= margin || room_to_ceiling < p.min_grow.max(1) {
             self.above_since = None;
-            return Action::Hold;
+            return Verdict::Hold;
         }
         let since = *self.above_since.get_or_insert(now);
         if now - since < p.dwell_secs {
-            return Action::Hold;
+            return Verdict::Hold;
         }
         let grow = (room - margin).min(p.step).min(room_to_ceiling);
         if grow >= p.min_grow.max(1) {
-            Action::Grow(grow)
+            Verdict::Grow(grow)
         } else {
-            Action::Hold
+            Verdict::Hold
         }
     }
 
@@ -766,18 +685,18 @@ mod tests {
     // covers S08-R016
     #[test]
     fn a_resize_moves_the_card_to_its_reserve_from_either_side() {
-        assert_eq!(to_reserve(700, 1_000), Settle::Shrink(300));
-        assert_eq!(to_reserve(1_300, 1_000), Settle::Grow(300));
-        assert_eq!(to_reserve(1_000, 1_000), Settle::Grow(0));
+        assert_eq!(to_reserve(700, 1_000), Verdict::Shrink(300));
+        assert_eq!(to_reserve(1_300, 1_000), Verdict::Grow(300));
+        assert_eq!(to_reserve(1_000, 1_000), Verdict::Grow(0));
         // only the shortfall
-        assert_eq!(up_to_reserve(700, 1_000), Settle::Shrink(300));
-        assert_eq!(up_to_reserve(1_000, 1_000), Settle::Hold);
-        assert_eq!(up_to_reserve(1_300, 1_000), Settle::Hold);
+        assert_eq!(up_to_reserve(700, 1_000), Verdict::Shrink(300));
+        assert_eq!(up_to_reserve(1_000, 1_000), Verdict::Hold);
+        assert_eq!(up_to_reserve(1_300, 1_000), Verdict::Hold);
         // only what is still there
-        assert_eq!(grow_above_reserve(200, 1_300, 1_000), Settle::Grow(200));
-        assert_eq!(grow_above_reserve(500, 1_300, 1_000), Settle::Grow(300));
-        assert_eq!(grow_above_reserve(500, 1_000, 1_000), Settle::Hold);
-        assert_eq!(grow_above_reserve(500, 700, 1_000), Settle::Hold);
+        assert_eq!(grow_above_reserve(200, 1_300, 1_000), Verdict::Grow(200));
+        assert_eq!(grow_above_reserve(500, 1_300, 1_000), Verdict::Grow(300));
+        assert_eq!(grow_above_reserve(500, 1_000, 1_000), Verdict::Hold);
+        assert_eq!(grow_above_reserve(500, 700, 1_000), Verdict::Hold);
     }
 
     #[test]
@@ -794,7 +713,7 @@ mod tests {
         let mut g = quick();
         assert_eq!(
             g.observe(0.0, 700 * MIB, 3_000 * MIB, 1_024 * MIB, 0),
-            Action::Shrink(324 * MIB)
+            Verdict::Shrink(324 * MIB)
         );
     }
 
@@ -807,19 +726,19 @@ mod tests {
         for t in 0..10 {
             assert_eq!(
                 g.observe(f64::from(t), free, 2_000 * MIB, 1_024 * MIB, u64::MAX),
-                Action::Hold,
+                Verdict::Hold,
                 "t {t}: inside the dwell"
             );
         }
         assert_eq!(
             g.observe(10.0, free, 2_000 * MIB, 1_024 * MIB, u64::MAX),
-            Action::Grow(512 * MIB),
+            Verdict::Grow(512 * MIB),
             "one step"
         );
         // the ceiling and the room above the margin cap it
         assert_eq!(
             g.observe(11.0, free, 2_000 * MIB, 1_024 * MIB, 100 * MIB),
-            Action::Grow(100 * MIB)
+            Verdict::Grow(100 * MIB)
         );
         assert_eq!(
             g.observe(
@@ -829,11 +748,11 @@ mod tests {
                 1_024 * MIB,
                 u64::MAX
             ),
-            Action::Grow(88 * MIB)
+            Verdict::Grow(88 * MIB)
         );
         assert_eq!(
             g.observe(13.0, free, 2_000 * MIB, 1_024 * MIB, 0),
-            Action::Hold,
+            Verdict::Hold,
             "at the ceiling"
         );
     }
@@ -848,18 +767,18 @@ mod tests {
         }
         assert_eq!(
             g.observe(8.0, low, 2_000 * MIB, 1_024 * MIB, u64::MAX),
-            Action::Hold
+            Verdict::Hold
         );
         for t in 9..19 {
             assert_eq!(
                 g.observe(f64::from(t), free, 2_000 * MIB, 1_024 * MIB, u64::MAX),
-                Action::Hold,
+                Verdict::Hold,
                 "t {t}: the dwell starts over at 9"
             );
         }
         assert!(matches!(
             g.observe(19.0, free, 2_000 * MIB, 1_024 * MIB, u64::MAX),
-            Action::Grow(_)
+            Verdict::Grow(_)
         ));
     }
 
@@ -880,7 +799,7 @@ mod tests {
                 g.observe(f64::from(t), 5_120 * MIB, others, 1_024 * MIB, u64::MAX);
             }
             let room_free = 1_024 * MIB + 2_000 * MIB;
-            let mut last = Action::Hold;
+            let mut last = Verdict::Hold;
             for t in 40..52 {
                 // the swing goes on: the room phase keeps the variance it learned
                 let others = if swing && t % 2 == 0 {
@@ -897,10 +816,10 @@ mod tests {
         let (sd, swinging) = run(true);
         assert!(sd > 700 * MIB, "sd {}", sd / MIB);
         // margin 512 + 2 sd > 1,900 MiB: 2,000 of room is not enough
-        assert_eq!(swinging, Action::Hold);
+        assert_eq!(swinging, Verdict::Hold);
         let (sd, quiet) = run(false);
         assert_eq!(sd, 0);
-        assert_eq!(quiet, Action::Grow(512 * MIB));
+        assert_eq!(quiet, Verdict::Grow(512 * MIB));
     }
 
     // covers S19-R157
@@ -921,7 +840,7 @@ mod tests {
         // during the freeze our counted bytes may have moved before the card shows it: a phantom change of the others
         assert_eq!(
             g.observe(12.0, 5_120 * MIB, 2_500 * MIB, 1_024 * MIB, u64::MAX),
-            Action::Hold,
+            Verdict::Hold,
             "no grow while frozen"
         );
         assert_eq!(
@@ -932,7 +851,7 @@ mod tests {
         // a shortfall is real however recent our resize: another program is growing
         assert_eq!(
             g.observe(13.0, 900 * MIB, 2_000 * MIB, 1_024 * MIB, u64::MAX),
-            Action::Shrink(124 * MIB)
+            Verdict::Shrink(124 * MIB)
         );
     }
 
@@ -943,7 +862,7 @@ mod tests {
         for t in 0..20 {
             assert_eq!(
                 g.observe(f64::from(t), 5_120 * MIB, 2_000 * MIB, 1_024 * MIB, MIB),
-                Action::Hold,
+                Verdict::Hold,
                 "less than a minimum grow left under the ceiling (G5: a futile pass every tick)"
             );
         }
@@ -1018,7 +937,7 @@ mod tests {
                 u64::MAX,
                 MIN_GROW_BYTES
             ),
-            Settle::Shrink(424 * MIB)
+            Verdict::Shrink(424 * MIB)
         );
     }
 
@@ -1035,7 +954,7 @@ mod tests {
                 total,
                 MIN_GROW_BYTES
             ),
-            Settle::Grow(2_000 * MIB)
+            Verdict::Grow(2_000 * MIB)
         );
         // the ceiling leaves 500 MiB of room
         assert_eq!(
@@ -1047,12 +966,12 @@ mod tests {
                 total,
                 MIN_GROW_BYTES
             ),
-            Settle::Grow(500 * MIB)
+            Verdict::Grow(500 * MIB)
         );
         // every expert is already resident
         assert_eq!(
             settle(3_024 * MIB, 1_024 * MIB, total, None, total, MIN_GROW_BYTES),
-            Settle::Hold
+            Verdict::Hold
         );
     }
 
@@ -1061,7 +980,7 @@ mod tests {
     fn an_operator_settle_takes_any_room_within_the_ceiling() {
         assert_eq!(
             settle(9_000 * MIB, 1_024 * MIB, 0, Some(2 * MIB), u64::MAX, 0),
-            Settle::Grow(2 * MIB)
+            Verdict::Grow(2 * MIB)
         );
         assert_eq!(
             settle(
@@ -1072,7 +991,7 @@ mod tests {
                 u64::MAX,
                 0
             ),
-            Settle::Hold
+            Verdict::Hold
         );
     }
 
@@ -1081,15 +1000,15 @@ mod tests {
     fn a_grow_below_the_minimum_holds() {
         assert_eq!(
             settle(1_087 * MIB, 1_024 * MIB, 0, None, u64::MAX, MIN_GROW_BYTES),
-            Settle::Hold
+            Verdict::Hold
         );
         assert_eq!(
             settle(1_088 * MIB, 1_024 * MIB, 0, None, u64::MAX, MIN_GROW_BYTES),
-            Settle::Grow(MIN_GROW_BYTES)
+            Verdict::Grow(MIN_GROW_BYTES)
         );
         assert_eq!(
             settle(1_024 * MIB, 1_024 * MIB, 0, None, u64::MAX, MIN_GROW_BYTES),
-            Settle::Hold
+            Verdict::Hold
         );
         // at the ceiling: no room, whatever the card has free
         assert_eq!(
@@ -1101,7 +1020,7 @@ mod tests {
                 u64::MAX,
                 MIN_GROW_BYTES
             ),
-            Settle::Hold
+            Verdict::Hold
         );
     }
 }

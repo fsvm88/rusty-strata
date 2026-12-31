@@ -31,19 +31,8 @@ pub fn parse_proc_stat(text: &str) -> Option<(u64, u64)> {
 /// `(total, available)` bytes from `/proc/meminfo`.
 #[must_use]
 pub fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
-    let kib = |key: &str| {
-        text.lines()
-            .find_map(|l| {
-                l.strip_prefix(key)?
-                    .trim()
-                    .strip_suffix("kB")?
-                    .trim()
-                    .parse::<u64>()
-                    .ok()
-            })
-            .map(|k| k * 1024)
-    };
-    Some((kib("MemTotal:")?, kib("MemAvailable:")?))
+    let get = |key| strata_engine::meminfo::bytes_of(text, key);
+    Some((get("MemTotal")?, get("MemAvailable")?))
 }
 
 /// Resident bytes of a process from `/proc/<pid>/status`.

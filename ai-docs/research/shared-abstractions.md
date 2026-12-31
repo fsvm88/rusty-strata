@@ -4,7 +4,8 @@ Status: **item 1 is mostly done** (`strata-vulkan/src/seq.rs`: token checks, mat
 of `qwen2`/`qwen3`/`mixtral`/`gptoss`, test `argmax`). Left: `load_mat` (a thin wrapper), `prefill` (belongs with the
 trait), and the identical `head` of `lfm2`/`nemotron` (open). Item 2 is decided in
 [ADR 0062](../decisions/0062-one-vulkan-engine-trait.md) and built, with the engine side of item 6
-(`EngineMetrics`); the rest is proposal. The text below describes the code before item 1. Survey of 2026-12-31 (codebase-memory index, grep, method-body
+(`EngineMetrics`), and the shared rules of item 5 are [ADR 0063](../decisions/0063-one-memory-budget-rule-for-vram-and-ram.md);
+the rest is proposal. The text below describes the code before item 1. Survey of 2026-12-31 (codebase-memory index, grep, method-body
 hashing). Line counts are approximate and signatures are sketches, not compiled. A picked item gets an ADR before code.
 
 ## What already exists

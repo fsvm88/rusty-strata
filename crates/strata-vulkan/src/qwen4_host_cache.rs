@@ -116,7 +116,10 @@ impl HostExpertPolicy {
         if !self.enabled {
             return 0;
         }
-        self.reserve().saturating_sub(available)
+        match strata_engine::budget::up_to_reserve(available, self.reserve()) {
+            strata_engine::budget::Verdict::Shrink(short) => short,
+            _ => 0,
+        }
     }
 
     /// Bytes the cache could hold right now: its soft ceiling, or the `MemAvailable - reserve` headroom when that is
@@ -215,28 +218,12 @@ pub(crate) struct HostCache {
     available_override: Option<u64>,
 }
 
-fn meminfo_bytes(field: &str) -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix(field) {
-            let digits: String = rest
-                .trim_start_matches(':')
-                .trim()
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            return digits.parse::<u64>().ok().map(|kb| kb << 10);
-        }
-    }
-    None
-}
-
 fn mem_total() -> Option<u64> {
-    meminfo_bytes("MemTotal:")
+    strata_engine::meminfo::read("MemTotal")
 }
 
 fn mem_available() -> Option<u64> {
-    meminfo_bytes("MemAvailable:")
+    strata_engine::meminfo::read("MemAvailable")
 }
 
 impl HostCache {

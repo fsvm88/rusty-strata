@@ -61,6 +61,8 @@ Extend these instead of adding inline conditions:
 - `strata-engine/src/{expert_plan,indexer,ngram,le_bytes,model_support,deltanet}.rs`: placement, indexer selection,
   n-gram table extent, byte reads, shared model arithmetic.
 - `strata-vulkan/src/{offload,qwen4,qwen4_host_cache}.rs`: per-engine helpers.
+- `strata-engine/src/{budget,meminfo}.rs`: what to give back or take to keep a memory reserve free (card or host), and
+  the one `/proc/meminfo` reader (ADR 0063).
 - `strata-vulkan/src/seq.rs`: the token checks, matrix loading, attention-KV state and dense output head that several
   engines share. An engine keeps only what differs (its allowed weight types, its recurrent state).
 - `strata-server/src/reply_route.rs` (`ReplyRoute`): reply text in, events out (reasoning, rescued calls, tool parser,

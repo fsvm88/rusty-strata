@@ -68,16 +68,7 @@ pub struct Report {
 /// Parses `/proc/meminfo`.
 #[must_use]
 pub fn parse_meminfo(text: &str) -> Option<Mem> {
-    let get = |key: &str| {
-        text.lines().find_map(|l| {
-            let rest = l.strip_prefix(key)?.strip_prefix(':')?;
-            rest.split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-                .map(|kb| kb * 1024)
-        })
-    };
+    let get = |key| strata_engine::meminfo::bytes_of(text, key);
     Some(Mem {
         total: get("MemTotal")?,
         available: get("MemAvailable")?,

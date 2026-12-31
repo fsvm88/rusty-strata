@@ -530,7 +530,7 @@ impl VulkanBackedEngine {
         if added > 0
             && correct_overshoot
             && let Some(free) = e.device_free_bytes()
-            && let crate::vram_governor::Settle::Shrink(short) =
+            && let crate::vram_governor::Verdict::Shrink(short) =
                 crate::vram_governor::up_to_reserve(free, reserve)
         {
             let after = e.expert_cache_capacity_bytes();
@@ -730,11 +730,11 @@ impl VulkanBackedEngine {
                         total,
                         0,
                     ) {
-                        crate::vram_governor::Settle::Grow(grow) => current.saturating_add(grow),
-                        crate::vram_governor::Settle::Shrink(short) => {
+                        crate::vram_governor::Verdict::Grow(grow) => current.saturating_add(grow),
+                        crate::vram_governor::Verdict::Shrink(short) => {
                             current.saturating_sub(short)
                         }
-                        crate::vram_governor::Settle::Hold => current,
+                        crate::vram_governor::Verdict::Hold => current,
                     },
                     None => current,
                 }
@@ -1225,11 +1225,11 @@ impl Engine for VulkanBackedEngine {
             .unwrap_or_else(PoisonError::into_inner)
             .observe(now, free, others, reserve, room_to_ceiling);
         let target = match action {
-            crate::vram_governor::Action::Hold => return,
-            crate::vram_governor::Action::Shrink(short) => current.saturating_sub(short),
-            crate::vram_governor::Action::Grow(bytes) => {
+            crate::vram_governor::Verdict::Hold => return,
+            crate::vram_governor::Verdict::Shrink(short) => current.saturating_sub(short),
+            crate::vram_governor::Verdict::Grow(bytes) => {
                 match crate::vram_governor::grow_above_reserve(bytes, free, reserve) {
-                    crate::vram_governor::Settle::Grow(grow) => current.saturating_add(grow),
+                    crate::vram_governor::Verdict::Grow(grow) => current.saturating_add(grow),
                     _ => return,
                 }
             }
@@ -1308,15 +1308,15 @@ impl Engine for VulkanBackedEngine {
                 total,
                 0,
             ) {
-                crate::vram_governor::Settle::Grow(room) => current.saturating_add(room),
-                crate::vram_governor::Settle::Shrink(short) => current.saturating_sub(short),
-                crate::vram_governor::Settle::Hold => current,
+                crate::vram_governor::Verdict::Grow(room) => current.saturating_add(room),
+                crate::vram_governor::Verdict::Shrink(short) => current.saturating_sub(short),
+                crate::vram_governor::Verdict::Hold => current,
             }
         } else {
             match crate::vram_governor::to_reserve(free, effective_reserve) {
-                crate::vram_governor::Settle::Grow(room) => current.saturating_add(room),
-                crate::vram_governor::Settle::Shrink(short) => current.saturating_sub(short),
-                crate::vram_governor::Settle::Hold => current,
+                crate::vram_governor::Verdict::Grow(room) => current.saturating_add(room),
+                crate::vram_governor::Verdict::Shrink(short) => current.saturating_sub(short),
+                crate::vram_governor::Verdict::Hold => current,
             }
         };
         let target = target.min(ceiling).min(total);
