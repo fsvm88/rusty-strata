@@ -2,10 +2,12 @@
 
 ## Device top-K and spec conformance, 2026-12-31 (branch `retire-hip-wgpu`, not pushed)
 - Device top-K ported to the Vulkan `qwen4exp` engine (S05-R014, `d0fe1bda`): replies identical on/off, decode
-  72.3 -> 74.4 tok/s on Q5_K_XL. Spec coverage 672/690; gaps in `ai-docs/research/spec-coverage-after-retirement.md`.
+  72.3 -> 74.4 tok/s on Q5_K_XL. Spec coverage 673/690; gaps in `ai-docs/research/spec-coverage-after-retirement.md`.
 - Before installing this binary: `/etc/strata/strata.toml` needs `kind = "vulkan"` **and** `vram_budget_mib = 3072`
-  removed or raised (on Vulkan it caps all device bytes: 3072 loads, then every request fails). Not edited.
-- Full `scripts/ci.sh` exit 0 (2,219 default / 1,011 device). Real files: Qwen4 parity (2 tokens, same numbers as
+  removed or raised (on Vulkan it counts all device bytes: 3072 is now refused at load). Not edited.
+  Verified with a scratch copy holding both changes: replies match the A/B hashes, ~15.8 GiB VRAM in use
+  (not held to the 13.5 GB cap).
+- Full `scripts/ci.sh` exit 0 (2,219 default / 1,012 device). Real files: Qwen4 parity (2 tokens, same numbers as
   `e6bdcb92`) and the top-K A/B only.
 - Open for the user: which gaps to build (router CPU order, layer split, packed KV, governor G2/G4, KV window).
 

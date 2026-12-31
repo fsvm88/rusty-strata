@@ -28,3 +28,6 @@ Reading the numbers:
 - **Reply bits depend on expert placement.** With the CPU pool on, CPU-order sums make the reply depend on which experts are host-resident. The learned profile changes between requests, so compare only same-text pairs. The first two requests of an arm usually give `94219ba94c87`; the third gives `69667ed50083` with a frozen profile.
 - **The first request is slow because of pinned allocation.** When the page cache is full, its TTFT is 6.4-7.7 s against 4.7-5.0 s settled. Settled prefill is the second and third requests.
 - **Host state drifts during the day.** Alternate the arms; never compare runs made hours apart.
+
+**HIP era (2026-12-31):** `gates.sh`, `cfgP.toml` and `cfgP7.toml` set `vram_budget_mib = 3072`, which meant the dense
+part on HIP. On Vulkan it caps all device bytes and the load is refused (S19-R053); remove or raise it to rerun them.

@@ -3330,6 +3330,14 @@ impl<'a> Qwen4Vk<'a> {
         self.cache.borrow().total_bytes()
     }
 
+    /// The slot bytes a pool needs to hold one layer's selected experts in every layer class (S19-R053).
+    #[must_use]
+    pub fn expert_floor_bytes(&self) -> u64 {
+        let c = self.cache.borrow();
+        let want = c.min_slots.min(c.n_expert) as u64;
+        c.classes.iter().map(|l| l.bytes * want).sum()
+    }
+
     /// Re-sizes the expert slot pool to `budget` bytes between requests (whole segments are added or dropped), returning
     /// `(bytes freed, bytes added)`.
     ///

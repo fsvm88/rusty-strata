@@ -8,7 +8,7 @@ counts the requirements written in bold; the other marks are written un-bolded a
 - `(superseded by ...)`: another requirement or decision replaces it.
 - `(informative)`: a measurement, scope or approval note with nothing to test.
 
-Result: 672 of 690 counted requirements have a test; 59 retired, 18 superseded and 23 informative entries are
+Result: 673 of 690 counted requirements have a test; 64 retired, 13 superseded and 23 informative entries are
 not counted. A `covers` tag does not mean every clause is asserted: where a clause is known not to be, the requirement
 says "Untested:".
 
@@ -17,19 +17,20 @@ says "Untested:".
 | Requirement | What is missing |
 |---|---|
 | S07-R005 | resident KV window (`--kv-resident`); only the HIP engine had it |
-| S19-R013 | router sums in the CPU's order; Vulkan is about 2 ulp off, so a near-tie can select another expert |
-| S19-R056, R059 | quantised parity on the family engines: Q4_K 2.2e-4 and Q8_0 1.3e-1 at one token of `qwen3moe` (cause of the second not confirmed) |
-| S19-R076, R078 | tied Q2_K/Q3_K heads are refused; tied Q6_K with Q4_K projections is 3.2e-3 at one token |
+| S19-R013 | router sums in the CPU's order; Vulkan is about 2 ulp off, so a near-tie could select another expert (not observed) |
+| S19-R056 | IQ2_S projections and F16/BF16 routers have no device form (F32, Q8_0 and Q4_K pass at 24 tokens) |
+| S19-R059 | `qwen3moe` Q8_0: 4 tokens of one prompt between 2e-2 and 2.6e-2 where 2 are allowed; cause not established (argmax and the 5e-2 cap hold) |
+| S19-R076 | tied Q2_K/Q3_K heads are refused |
 | S19-R025, S24-R001 | no IQ2_S (nor IQ3_S, IQ1_M, Q2_0) matvec; no Q4_0 matrices |
 | S19-R038 | no device-lost state check at entry points, no bounded waits |
 | S19-R065 | no CPU replay after a lost device (the engine reloads instead) |
-| S19-R053 | no whole-model memory plan refused before upload; a `vram_budget_mib` under the dense part loads and then fails every request |
+| S19-R053 | no whole-model memory plan before upload; only a budget under one layer's experts is refused, at load |
 | S19-R071, R094 | no layer split between device and CPU |
 | S19-R114 | no window logits for the attention-only device engines |
 | S19-R153, R155, R159 | VRAM governor: no warm-up before the settle, no late-allocation count, no in-request guard for `qwen4exp` |
 | S19-R162 | a swap pass re-reads demoted experts from the file, not the device |
 
-Capabilities already marked retired but equally absent on Vulkan: layer split (S19-R060..R066, S24-R027/R028), packed
+Capabilities already marked retired but equally absent on Vulkan: layer split (S19-R060..R066, S24-R027/R028), releasing the mapped file pages after a load (S19-R172), the layer-split engines and server wiring (S24-R002, R004, R005, R006, which the whole-model Vulkan engines replace), packed
 KV for gpt-oss and MLA (S24-R024/R025).
 
 ## What the tests do not show

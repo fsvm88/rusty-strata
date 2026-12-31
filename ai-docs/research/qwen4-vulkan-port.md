@@ -995,3 +995,9 @@ pool with a Vulkan fence/flag join (replace HIP system-scope atomics/side stream
   round-trip (`SeqState4` fields incl. PLE hist/prev/indexer raw+pooled/conv/state/KV) and rewind, server
   device tests (`device_select.rs`, `gpu_backed.rs`, `prefix_hints.rs`, `speculation_accept.rs`), real-file
   `qwen4_real` parity/speed, `scripts/ci.sh` green (one GPU job at a time; no GPU tests run for this inventory).
+
+## Device top-K (2026-12-31, S05-R014)
+
+The `topk::topk` kernel returns the best candidates of each logit slice and the host merges them, so decode does not
+read the full row back. `STRATA_DEVICE_TOPK` switches it. Qwen4-35B-A3B Q5_K_XL, three alternated rounds: greedy and
+sampled reply hashes identical on and off, decode 72.3 to 74.4 tok/s (+2.9%, ahead in every round).

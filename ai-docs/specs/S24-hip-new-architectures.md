@@ -12,6 +12,8 @@ HIP only (`strata-hip`, gfx1201); the wgpu engine keeps refusing these architect
 bit for bit on every synthetic variant fixture and on real-file tokens (ADR 0025). The CPU engine is the oracle (it is checked against
 llama.cpp in S17e-S17i).
 
+Requirement texts rewritten for Vulkan on 2026-12-31 replaced HIP and wgpu wording, including some real-file evidence; the old text is in this file at commit `d0fe1bda`.
+
 - **S24-R001 Q8_0-activation kernels:** the exact matvecs for `Q4_0`, `Q5_0` and `MXFP4` weights (the `k_matvec_q80act_exact` kernel, kind
   codes 42, 43, 44, next to IQ4_NL and Q2_0) return the CPU engine's bits (`strata_gguf::vecdot::vec_dot_q8_0`) for every row, on
   shapes from one block to 9216 columns; `Mat` accepts the three kinds. `IQ1_S` still has no HIP kernel (Q4_1 and Q5_1 gained one, S01-R034) and are refused by

@@ -1633,6 +1633,17 @@ impl VulkanBackedEngine {
             let current = eng.expert_cache_capacity_bytes();
             let total = eng.expert_total_bytes();
             let ceiling = self.expert_ceiling(total, current);
+            // A budget under one layer's selected experts would fail every request (S19-R053). Judged from the budget,
+            // not the free memory, which the governor can recover later.
+            if let Some(budget_mib) = self.options.vram_budget_mib {
+                let needed = eng.expert_floor_bytes();
+                if ceiling < needed {
+                    return Err(Refusal::Unsupported(format!(
+                        "device.vram_budget_mib = {budget_mib} caps all device bytes and leaves {ceiling} bytes for \
+                         expert slots; one layer's selected experts need {needed}: raise it or remove it"
+                    )));
+                }
+            }
             let reserve = self.effective_reserve();
             let target = if self.options.vram_governor {
                 match eng.device_free_bytes() {

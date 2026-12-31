@@ -241,9 +241,9 @@ web app (S21); logs and Prometheus metrics (S23); `strata doctor|bench|tune|moni
 
 **Quality**: `scripts/ci.sh` (fmt, clippy with the panic policy of ADR 0040, tests, spec coverage) is the gate. After
 the retirement of HIP and wgpu (ADR 0061), the device top-K port and the conformance pass of 2026-12-31 it exited 0 in
-222 s: **2,219 default tests passed (119 skipped), 1,011 device-feature tests passed (0 skipped)**, spec coverage **672
-of 690** requirements with tests (`cargo run -q -p xtask -- spec-coverage`). Not counted: 59 retired,
-18 superseded and 23 informative entries. The 18 live requirements the code does not meet are listed in
+the last run: **2,219 default tests passed (119 skipped), 1,012 device-feature tests passed (0 skipped)**, spec coverage **673
+of 690** requirements with tests (`cargo run -q -p xtask -- spec-coverage`). Not counted: 64 retired,
+13 superseded and 23 informative entries. The 17 live requirements the code does not meet are listed in
 `research/spec-coverage-after-retirement.md`; some tested ones carry a note of clauses no test asserts. The spec table above records what the remaining CPU/Vulkan
 tests cover. Real-file regression after item 19 (before the conformance pass): Bonsai Q2_0 parity top-1 8/8 and 8-token chunk (worst relative
 7.08e-3); Qwen4 UD-Q5_K_XL 5-token parity top-1 5/5, relative 2.317e-2 to 6.788e-2; NemoChonk Vulkan replies and slots
