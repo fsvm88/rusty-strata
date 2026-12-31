@@ -15,7 +15,14 @@ use crate::engine::Engine;
 pub(crate) fn has_expert_pool(arch: Arch) -> bool {
     matches!(
         arch,
-        Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral | Arch::Qwen35Moe
+        Arch::Qwen3Moe
+            | Arch::Qwen2Moe
+            | Arch::Mixtral
+            | Arch::Qwen35Moe
+            | Arch::NemotronHMoe
+            | Arch::Lfm2Moe
+            | Arch::Granitehybrid
+            | Arch::Gemma4
     )
 }
 

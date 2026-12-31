@@ -413,15 +413,20 @@ fn moe_experts(
 ) -> Result<Experts, VkError> {
     let (e, ff) = (hp.n_embd, hp.n_ff_exp);
     let tensors = (0..hp.n_layer)
-        .map(|il| LayerExperts {
-            names: EXPERT_TENSORS.map(|n| format!("blk.{il}.{n}.weight")),
-            shapes: [(e, ff), (e, ff), (ff, e)],
-        })
+        .map(|il| LayerExperts::gate_up_down(il, e, ff))
         .collect();
     Experts::new(
         set,
-        |set, name, cols, rows, expert| {
-            q35_prep_rows(set, name, cols, rows, 0, Some(expert), Q35Role::Matrix)
+        |set, t, expert| {
+            q35_prep_rows(
+                set,
+                &t.name,
+                t.cols,
+                t.rows,
+                t.base_row,
+                Some(expert),
+                Q35Role::Matrix,
+            )
         },
         hp.n_expert,
         tensors,
@@ -1592,14 +1597,14 @@ impl<'a> Qwen35Layer<'a> {
                 .iter()
                 .position(|&i| i == id)
                 .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
-            matvec(dev, &self.scratch, rec, &ex.gate, &self.cur2, &self.g)?;
-            matvec(dev, &self.scratch, rec, &ex.up, &self.cur2, &self.u)?;
+            matvec(dev, &self.scratch, rec, &ex.mats[0], &self.cur2, &self.g)?;
+            matvec(dev, &self.scratch, rec, &ex.mats[1], &self.cur2, &self.u)?;
             self.silu_mul(dev, rec, ff)?;
             matvec(
                 dev,
                 &self.scratch,
                 rec,
-                &ex.down,
+                &ex.mats[2],
                 &self.act,
                 &self.temp_down,
             )?;
@@ -2144,7 +2149,7 @@ impl<'a> Qwen35Layer<'a> {
                 dev,
                 &self.scratch,
                 rec,
-                &ex.gate,
+                &ex.mats[0],
                 Bind::all(&cs.expert_x),
                 Bind::all(&cs.g),
                 n_rows,
@@ -2153,7 +2158,7 @@ impl<'a> Qwen35Layer<'a> {
                 dev,
                 &self.scratch,
                 rec,
-                &ex.up,
+                &ex.mats[1],
                 Bind::all(&cs.expert_x),
                 Bind::all(&cs.u),
                 n_rows,
@@ -2163,7 +2168,7 @@ impl<'a> Qwen35Layer<'a> {
                 dev,
                 &self.scratch,
                 rec,
-                &ex.down,
+                &ex.mats[2],
                 Bind::all(&cs.act),
                 Bind::all(&cs.expert_out),
                 n_rows,

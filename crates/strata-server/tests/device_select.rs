@@ -141,7 +141,7 @@ fn vulkan_deepseek32_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
 // Queue item 12: gemma4 has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
 // covers S24-R021
 #[test]
-fn vulkan_gemma4_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
+fn vulkan_gemma4_accepts_f32_and_the_pool_limits_and_refuses_other_kv_or_qwen4_options() {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "gemma4");
     let hook: Vec<String> = Vec::new();
@@ -164,17 +164,20 @@ fn vulkan_gemma4_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     }
     let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.expert_cache_mib = Some(64);
+    spec.vram_budget_mib = Some(4096);
+    spec.vram_governor = Some(true);
     let r = reason(choose(&spec, Probe::Absent));
-    assert!(
-        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
-        "{r:?}"
-    );
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter, "{r:?}");
+    } else {
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    }
 }
 
 // Queue item 13: nemotron_h_moe has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
 // covers S24-R020
 #[test]
-fn vulkan_nemotron_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
+fn vulkan_nemotron_accepts_f32_and_the_pool_limits_and_refuses_other_kv_or_qwen4_options() {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "nemotron_h_moe");
     let hook: Vec<String> = Vec::new();
@@ -197,17 +200,20 @@ fn vulkan_nemotron_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     }
     let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.expert_cache_mib = Some(64);
+    spec.vram_budget_mib = Some(4096);
+    spec.vram_governor = Some(true);
     let r = reason(choose(&spec, Probe::Absent));
-    assert!(
-        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
-        "{r:?}"
-    );
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter, "{r:?}");
+    } else {
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    }
 }
 
 // Queue item 14: lfm2moe has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
 // covers S24-R017
 #[test]
-fn vulkan_lfm2_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
+fn vulkan_lfm2_accepts_f32_and_the_pool_limits_and_refuses_other_kv_or_qwen4_options() {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "lfm2moe");
     let hook: Vec<String> = Vec::new();
@@ -230,17 +236,20 @@ fn vulkan_lfm2_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     }
     let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.expert_cache_mib = Some(64);
+    spec.vram_budget_mib = Some(4096);
+    spec.vram_governor = Some(true);
     let r = reason(choose(&spec, Probe::Absent));
-    assert!(
-        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
-        "{r:?}"
-    );
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter, "{r:?}");
+    } else {
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    }
 }
 
 // Queue item 15: granitehybrid has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
 // covers S24-R018
 #[test]
-fn vulkan_granite_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
+fn vulkan_granite_accepts_f32_and_the_pool_limits_and_refuses_other_kv_or_qwen4_options() {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "granitehybrid");
     let hook: Vec<String> = Vec::new();
@@ -263,11 +272,14 @@ fn vulkan_granite_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     }
     let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.expert_cache_mib = Some(64);
+    spec.vram_budget_mib = Some(4096);
+    spec.vram_governor = Some(true);
     let r = reason(choose(&spec, Probe::Absent));
-    assert!(
-        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
-        "{r:?}"
-    );
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter, "{r:?}");
+    } else {
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    }
 }
 
 // Queue item 16: bailingmoe3 has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)

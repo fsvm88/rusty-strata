@@ -14,6 +14,7 @@ use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
+use crate::pooled::{Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm, silu_mul_flat,
     vec_f32, zero,
@@ -72,12 +73,6 @@ fn load_mat(
     load_mat_ex(vk, set, name, cols, rows, None)
 }
 
-struct ExpertW {
-    gate: Mat,
-    up: Mat,
-    down: Mat,
-}
-
 struct LfmConvW {
     in_proj: Mat,
     conv_w: Buffer,
@@ -111,7 +106,6 @@ struct LfmDenseW {
 struct LfmMoeW {
     router: Mat,
     bias: Buffer,
-    experts: Vec<ExpertW>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -203,6 +197,9 @@ pub struct Lfm2Vk<'a> {
     model: Lfm2Moe<'a>,
     id: String,
     rope_scaling: RopeScaling,
+    /// `None` for a model without routed experts.
+    experts: Option<Experts>,
+    set: &'a GgufSet,
     layers: Vec<LfmLayer>,
     pipes: Pipes,
     scratch: ActScratch,
@@ -227,6 +224,19 @@ impl<'a> Lfm2Vk<'a> {
     /// [`VkError`] for an unsupported weight kind, a head width above 256, a router outside the kernel's range, or a
     /// shader/device allocation failure.
     pub fn open(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
+        Self::open_pooled(set, max_ctx, u64::MAX)
+    }
+
+    /// As [`Self::open`], with at most `expert_budget` bytes of routed experts on the device (ADR 0063): the experts
+    /// that fit are loaded now, the others when a token is routed to them.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_pooled(
+        set: &'a GgufSet,
+        max_ctx: usize,
+        expert_budget: u64,
+    ) -> Result<Self, VkError> {
         if max_ctx == 0 {
             return Err(err("context must be at least one cell"));
         }
@@ -286,40 +296,9 @@ impl<'a> Lfm2Vk<'a> {
                 })
             } else {
                 let ne = hp.n_expert;
-                let nff = hp.n_ff_exp;
-                let mut experts = Vec::with_capacity(ne);
-                for ex in 0..ne {
-                    experts.push(ExpertW {
-                        gate: load_mat_ex(
-                            &vk,
-                            set,
-                            &t("ffn_gate_exps.weight"),
-                            e,
-                            nff,
-                            Some((ex, ne)),
-                        )?,
-                        up: load_mat_ex(
-                            &vk,
-                            set,
-                            &t("ffn_up_exps.weight"),
-                            e,
-                            nff,
-                            Some((ex, ne)),
-                        )?,
-                        down: load_mat_ex(
-                            &vk,
-                            set,
-                            &t("ffn_down_exps.weight"),
-                            nff,
-                            e,
-                            Some((ex, ne)),
-                        )?,
-                    });
-                }
                 LfmFfn::Moe(LfmMoeW {
                     router: load_mat(&vk, set, &t("ffn_gate_inp.weight"), e, ne)?,
                     bias: vec_f32(&vk, set, &t("exp_probs_b.bias"), ne)?,
-                    experts,
                 })
             };
             layers.push(LfmLayer {
@@ -358,9 +337,38 @@ impl<'a> Lfm2Vk<'a> {
         let head_normed = zero(&vk, (4 * e) as u64)?;
         let head_scratch = ActScratch::new(&vk, e, 1)?;
         let logits = zero(&vk, (4 * hp.n_vocab) as u64)?;
+        // the experts last: what they may take is what the rest has left
+        let (e, ff) = (hp.n_embd, hp.n_ff_exp);
+        let tensors = (0..hp.n_layer)
+            .map(|il| {
+                if set
+                    .tensor_info(&format!("blk.{il}.ffn_down_exps.weight"))
+                    .is_some()
+                {
+                    LayerExperts::gate_up_down(il, e, ff)
+                } else {
+                    LayerExperts(Vec::new())
+                }
+            })
+            .collect();
+        let experts = if hp.n_expert > 0 {
+            let experts = Experts::new(
+                set,
+                |set, t, expert| prepare_checked(set, t, expert, "lfm2moe", allowed_lfm2),
+                hp.n_expert,
+                tensors,
+                expert_budget,
+            )?;
+            experts.fill_all(&vk, set)?;
+            Some(experts)
+        } else {
+            None
+        };
         let id = set.model_id().to_string();
         let rope_scaling = model.rope_scaling();
         Ok(Self {
+            experts,
+            set,
             model,
             id,
             rope_scaling,
@@ -379,6 +387,11 @@ impl<'a> Lfm2Vk<'a> {
             pos: 0,
             vk,
         })
+    }
+
+    /// What [`crate::ExpertTier`] works on.
+    pub(crate) fn pooled_parts(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
+        self.experts.as_ref().map(|x| (&self.vk, self.set, x))
     }
 
     /// Tokens already run in the current sequence.
@@ -791,10 +804,9 @@ impl<'a> Lfm2Vk<'a> {
         if !is_moe {
             return Ok(());
         }
-        let m = match &self.layers[il].ffn {
-            LfmFfn::Moe(m) => m,
-            _ => return Ok(()),
-        };
+        if !matches!(self.layers[il].ffn, LfmFfn::Moe(_)) {
+            return Ok(());
+        }
         let k = hp.n_expert_used;
         let raw = self.vk.download(&self.work.route_ids, (4 * k) as u64)?;
         let ids: Vec<usize> = raw
@@ -804,84 +816,101 @@ impl<'a> Lfm2Vk<'a> {
             .map(|c| u32::from_le_bytes(*c) as usize)
             .collect();
         for &id in &ids {
-            if id >= m.experts.len() {
+            if id >= hp.n_expert {
                 return Err(err(format!(
                     "lfm2moe router selected expert {id} outside {} experts",
-                    m.experts.len()
+                    hp.n_expert
                 )));
             }
         }
         let nff = hp.n_ff_exp;
-        let mut rec = self.vk.record()?;
-        let res = (|| -> Result<(), VkError> {
-            let layer = &self.layers[il];
-            let LfmFfn::Moe(m) = &layer.ffn else {
-                return Ok(());
-            };
-            for (slot, &id) in ids.iter().enumerate() {
-                let ex = &m.experts[id];
-                self.mv(
+        let experts = self
+            .experts
+            .as_ref()
+            .ok_or_else(|| err("a routed layer has no experts"))?;
+        // checks the ids, and counts the route
+        let routed = Routed::new(std::slice::from_ref(&ids), k, hp.n_expert)?;
+        let mut first = true;
+        experts.run_batches(&self.vk, self.set, il, &routed, |held, last| {
+            let mut rec = self.vk.record()?;
+            let res = (|| -> Result<(), VkError> {
+                let layer = &self.layers[il];
+                if !matches!(layer.ffn, LfmFfn::Moe(_)) {
+                    return Ok(());
+                }
+                for &(id, ex) in held {
+                    let slot = ids
+                        .iter()
+                        .position(|&i| i == id)
+                        .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
+                    self.mv(
+                        &dev,
+                        &mut rec,
+                        &ex.mats[0],
+                        &self.work.norm,
+                        Bind::all(&self.work.g),
+                    )?;
+                    self.mv(
+                        &dev,
+                        &mut rec,
+                        &ex.mats[1],
+                        &self.work.norm,
+                        Bind::all(&self.work.u),
+                    )?;
+                    silu_mul_flat(
+                        &dev,
+                        &mut rec,
+                        &self.work.g,
+                        &self.work.u,
+                        &self.work.act,
+                        nff,
+                    )?;
+                    self.mv(
+                        &dev,
+                        &mut rec,
+                        &ex.mats[2],
+                        &self.work.act,
+                        Bind::range(&self.work.down_all, (slot * e * 4) as u64, (e * 4) as u64),
+                    )?;
+                }
+
+                if !last {
+                    return Ok(());
+                }
+                let combine = dev
+                    .pipes
+                    .moe_combine
+                    .as_ref()
+                    .ok_or_else(|| err("moe_combine pipeline missing"))?;
+                d(
+                    dev.vk,
+                    &mut rec,
+                    combine,
+                    &[
+                        Bind::all(&self.work.zero),
+                        Bind::all(&self.work.down_all),
+                        Bind::all(&self.work.wts),
+                        Bind::all(&self.work.zero),
+                        Bind::all(&self.work.zero),
+                        Bind::all(&self.work.ffn),
+                    ],
+                    &pc(&[e as u32, k as u32, 0, 0]),
+                    [(e as u32).div_ceil(64).max(1), 1, 1],
+                )?;
+                self.add(
                     &dev,
                     &mut rec,
-                    &ex.gate,
-                    &self.work.norm,
-                    Bind::all(&self.work.g),
+                    &self.work.residual,
+                    &self.work.ffn,
+                    &self.work.next,
                 )?;
-                self.mv(
-                    &dev,
-                    &mut rec,
-                    &ex.up,
-                    &self.work.norm,
-                    Bind::all(&self.work.u),
-                )?;
-                silu_mul_flat(
-                    &dev,
-                    &mut rec,
-                    &self.work.g,
-                    &self.work.u,
-                    &self.work.act,
-                    nff,
-                )?;
-                self.mv(
-                    &dev,
-                    &mut rec,
-                    &ex.down,
-                    &self.work.act,
-                    Bind::range(&self.work.down_all, (slot * e * 4) as u64, (e * 4) as u64),
-                )?;
-            }
-            let combine = dev
-                .pipes
-                .moe_combine
-                .as_ref()
-                .ok_or_else(|| err("moe_combine pipeline missing"))?;
-            d(
-                dev.vk,
-                &mut rec,
-                combine,
-                &[
-                    Bind::all(&self.work.zero),
-                    Bind::all(&self.work.down_all),
-                    Bind::all(&self.work.wts),
-                    Bind::all(&self.work.zero),
-                    Bind::all(&self.work.zero),
-                    Bind::all(&self.work.ffn),
-                ],
-                &pc(&[e as u32, k as u32, 0, 0]),
-                [(e as u32).div_ceil(64).max(1), 1, 1],
-            )?;
-            self.add(
-                &dev,
-                &mut rec,
-                &self.work.residual,
-                &self.work.ffn,
-                &self.work.next,
-            )?;
-            Ok(())
-        })();
-        let sub = res.and_then(|()| self.submit(&mut rec));
-        self.vk.free_recorder(rec);
-        sub
+                Ok(())
+            })();
+            let sub = res.and_then(|()| self.submit(&mut rec));
+            self.vk.free_recorder(rec);
+            first = false;
+            sub
+        })
     }
 
     fn head(&self, dev: &Dev) -> Result<Vec<f32>, VkError> {

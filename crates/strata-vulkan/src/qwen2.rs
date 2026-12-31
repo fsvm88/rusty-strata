@@ -559,10 +559,10 @@ impl<'a> Qwen2Layer<'a> {
                 &pc(&[e as u32, n_rows as u32, 0, 0]),
                 [(n_vals as u32).div_ceil(256).max(1), 1, 1],
             )?;
-            self.mv(dev, rec, &ex.gate, &cs.expert_x, &cs.g, n_rows)?;
-            self.mv(dev, rec, &ex.up, &cs.expert_x, &cs.u, n_rows)?;
+            self.mv(dev, rec, &ex.mats[0], &cs.expert_x, &cs.g, n_rows)?;
+            self.mv(dev, rec, &ex.mats[1], &cs.expert_x, &cs.u, n_rows)?;
             silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, n_rows * ff)?;
-            self.mv(dev, rec, &ex.down, &cs.act, &cs.expert_out, n_rows)?;
+            self.mv(dev, rec, &ex.mats[2], &cs.act, &cs.expert_out, n_rows)?;
             d(
                 dev.vk,
                 rec,
@@ -739,18 +739,12 @@ impl<'a> Qwen2Vk<'a> {
         // the experts last: what they may take is what the rest has left
         let ff = hp.n_ff_exp;
         let tensors = (0..hp.n_layer)
-            .map(|il| LayerExperts {
-                names: ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]
-                    .map(|n| format!("blk.{il}.{n}.weight")),
-                shapes: [(e, ff), (e, ff), (ff, e)],
-            })
+            .map(|il| LayerExperts::gate_up_down(il, e, ff))
             .collect();
         let experts = Experts::new(
             set,
-            |set, name, cols, rows, expert| {
-                prepare_checked(set, (name, cols, rows), expert, "qwen2moe", |ty| {
-                    Q2Role::Matrix.allowed(ty)
-                })
+            |set, t, expert| {
+                prepare_checked(set, t, expert, "qwen2moe", |ty| Q2Role::Matrix.allowed(ty))
             },
             hp.n_expert,
             tensors,

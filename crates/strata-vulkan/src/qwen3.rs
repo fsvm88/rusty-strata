@@ -81,6 +81,13 @@ fn load_mat(
     load_checked(vk, set, name, shape, &rule)
 }
 
+/// The feed-forward of a dense `qwen3` layer.
+struct DenseW {
+    gate: Mat,
+    up: Mat,
+    down: Mat,
+}
+
 struct Chunk3Scratch {
     x: Buffer,
     norm: Buffer,
@@ -174,7 +181,7 @@ struct Qwen3Layer<'a> {
     k_norm: Buffer,
     router: Option<Mat>,
     ff: usize,
-    dense: Option<ExpertW>,
+    dense: Option<DenseW>,
     scratch: ActScratch,
     cs: Chunk3Scratch,
     e: usize,
@@ -215,7 +222,7 @@ impl<'a> Qwen3Layer<'a> {
         let q_norm = vec_f32(vk, set, &t("attn_q_norm.weight"), hd)?;
         let k_norm = vec_f32(vk, set, &t("attn_k_norm.weight"), hd)?;
         let (router, dense_w) = if dense {
-            let d = ExpertW {
+            let d = DenseW {
                 gate: load_mat(vk, set, &t("ffn_gate.weight"), e, ff, Q3Role::Matrix)?,
                 up: load_mat(vk, set, &t("ffn_up.weight"), e, ff, Q3Role::Matrix)?,
                 down: load_mat(vk, set, &t("ffn_down.weight"), ff, e, Q3Role::Matrix)?,
@@ -532,10 +539,10 @@ impl<'a> Qwen3Layer<'a> {
                 &pc(&[e as u32, n_rows as u32, 0, 0]),
                 [(n_vals as u32).div_ceil(256).max(1), 1, 1],
             )?;
-            self.mv(dev, rec, &ex.gate, &cs.expert_x, &cs.g, n_rows)?;
-            self.mv(dev, rec, &ex.up, &cs.expert_x, &cs.u, n_rows)?;
+            self.mv(dev, rec, &ex.mats[0], &cs.expert_x, &cs.g, n_rows)?;
+            self.mv(dev, rec, &ex.mats[1], &cs.expert_x, &cs.u, n_rows)?;
             silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, n_rows * ff)?;
-            self.mv(dev, rec, &ex.down, &cs.act, &cs.expert_out, n_rows)?;
+            self.mv(dev, rec, &ex.mats[2], &cs.act, &cs.expert_out, n_rows)?;
             d(
                 dev.vk,
                 rec,
@@ -722,18 +729,12 @@ impl<'a> Qwen3Vk<'a> {
         let experts = if hp.n_expert > 0 {
             let ff = hp.n_ff_exp;
             let tensors = (0..hp.n_layer)
-                .map(|il| LayerExperts {
-                    names: ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]
-                        .map(|n| format!("blk.{il}.{n}.weight")),
-                    shapes: [(e, ff), (e, ff), (ff, e)],
-                })
+                .map(|il| LayerExperts::gate_up_down(il, e, ff))
                 .collect();
             let experts = Experts::new(
                 set,
-                |set, name, cols, rows, expert| {
-                    prepare_checked(set, (name, cols, rows), expert, "qwen3moe", |ty| {
-                        Q3Role::Matrix.allowed(ty)
-                    })
+                |set, t, expert| {
+                    prepare_checked(set, t, expert, "qwen3moe", |ty| Q3Role::Matrix.allowed(ty))
                 },
                 hp.n_expert,
                 tensors,

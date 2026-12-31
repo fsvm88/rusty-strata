@@ -439,6 +439,30 @@ impl PooledEngine for Qwen35Vk<'_> {
     }
 }
 
+impl PooledEngine for NemotronVk<'_> {
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
+        self.pooled_parts()
+    }
+}
+
+impl PooledEngine for Lfm2Vk<'_> {
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
+        self.pooled_parts()
+    }
+}
+
+impl PooledEngine for GraniteVk<'_> {
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
+        self.pooled_parts()
+    }
+}
+
+impl PooledEngine for Gemma4Vk<'_> {
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
+        self.pooled_parts()
+    }
+}
+
 /// An engine with chunked prefill and its KV cells in one place, `device` or `host`.
 macro_rules! chunked_engine {
     ($ty:ident, $encode:ident, $place:ident $(, $recurrent:ident)? $(; pooled $tier:ident)?) => {
@@ -489,10 +513,10 @@ chunked_engine!(GptOssVk, encode_gptoss, device);
 chunked_engine!(Deepseek2Vk, encode_deepseek2, host);
 chunked_engine!(Deepseek4Vk, encode_deepseek4, host);
 chunked_engine!(Deepseek41Vk, encode_deepseek41, host);
-chunked_engine!(Gemma4Vk, encode_gemma4, device);
-chunked_engine!(NemotronVk, encode_nemotron_h, device, recurrent_usage);
-chunked_engine!(Lfm2Vk, encode_lfm2, device, recurrent_usage);
-chunked_engine!(GraniteVk, encode_granitehybrid, device, recurrent_usage);
+chunked_engine!(Gemma4Vk, encode_gemma4, device; pooled expert_tier_mut);
+chunked_engine!(NemotronVk, encode_nemotron_h, device, recurrent_usage; pooled expert_tier_mut);
+chunked_engine!(Lfm2Vk, encode_lfm2, device, recurrent_usage; pooled expert_tier_mut);
+chunked_engine!(GraniteVk, encode_granitehybrid, device, recurrent_usage; pooled expert_tier_mut);
 chunked_engine!(BailingVk, encode_bailingmoe3, host, recurrent_usage);
 
 #[deny(unconditional_recursion)]

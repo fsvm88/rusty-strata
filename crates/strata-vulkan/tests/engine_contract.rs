@@ -360,8 +360,8 @@ fn pooled(bytes: Vec<u8>, open: OpenPooled) {
     let want = rows(full.as_mut());
     let tier = full.expert_tier().unwrap();
     let total = tier.expert_total_bytes();
-    let all = tier.expert_residency().0.len();
-    assert_eq!(tier.expert_resident_slots(), all, "everything fits");
+    let all = tier.expert_resident_slots();
+    assert_eq!(all, tier.expert_slots(), "everything fits");
     assert_eq!(tier.expert_cache_capacity_bytes(), total);
     tier.take_expert_stats();
 
@@ -406,6 +406,10 @@ macro_rules! pooled_tests {
 }
 
 pooled_tests! {
+    gemma4_pool => Gemma4Vk, testkit::tiny_gemma4_with(SEED, &[]);
+    granitehybrid_pool => GraniteVk, testkit::tiny_granitehybrid_with(SEED, &[]);
+    lfm2moe_pool => Lfm2Vk, testkit::tiny_lfm2moe_with(SEED, &[]);
+    nemotron_h_pool => NemotronVk, testkit::tiny_nemotron_h_with(SEED, &[]);
     qwen35moe_pool => Qwen35Vk, write(&qwen35_config());
     mixtral_pool => MixtralVk, testkit::tiny_mixtral_opts(
         SEED,
@@ -506,25 +510,25 @@ contract_tests! {
         cpu!(Deepseek41),
         Kv::Host,
     );
-    gemma4 => layered(
+    gemma4 => Case { caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
         testkit::tiny_gemma4_with(SEED, &[]),
         open!(Gemma4Vk::open),
         cpu!(Gemma4),
         Kv::Device,
-    );
-    nemotron_h => Case { recurrent: true, ..layered(
+    ) };
+    nemotron_h => Case { recurrent: true, caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
         testkit::tiny_nemotron_h_with(SEED, &[]),
         open!(NemotronVk::open),
         cpu!(NemotronH),
         Kv::Device,
     ) };
-    lfm2moe => Case { recurrent: true, ..layered(
+    lfm2moe => Case { recurrent: true, caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
         testkit::tiny_lfm2moe_with(SEED, &[]),
         open!(Lfm2Vk::open),
         cpu!(Lfm2Moe),
         Kv::Device,
     ) };
-    granitehybrid => Case { recurrent: true, ..layered(
+    granitehybrid => Case { recurrent: true, caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
         testkit::tiny_granitehybrid_with(SEED, &[]),
         open!(GraniteVk::open),
         cpu!(GraniteHybrid),

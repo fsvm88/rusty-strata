@@ -923,26 +923,22 @@ impl VulkanBackedEngine {
 
     #[inline(never)]
     fn build_gemma4(&self) -> Result<Box<dyn VkEngine>, Refusal> {
-        let eng = Gemma4Vk::open(self.set, self.context).map_err(refusal)?;
-        Ok(Box::new(eng))
+        self.build_pooled(|budget| Gemma4Vk::open_pooled(self.set, self.context, budget))
     }
 
     #[inline(never)]
     fn build_nemotron(&self) -> Result<Box<dyn VkEngine>, Refusal> {
-        let eng = NemotronVk::open(self.set, self.context).map_err(refusal)?;
-        Ok(Box::new(eng))
+        self.build_pooled(|budget| NemotronVk::open_pooled(self.set, self.context, budget))
     }
 
     #[inline(never)]
     fn build_lfm2(&self) -> Result<Box<dyn VkEngine>, Refusal> {
-        let eng = Lfm2Vk::open(self.set, self.context).map_err(refusal)?;
-        Ok(Box::new(eng))
+        self.build_pooled(|budget| Lfm2Vk::open_pooled(self.set, self.context, budget))
     }
 
     #[inline(never)]
     fn build_granite(&self) -> Result<Box<dyn VkEngine>, Refusal> {
-        let eng = GraniteVk::open(self.set, self.context).map_err(refusal)?;
-        Ok(Box::new(eng))
+        self.build_pooled(|budget| GraniteVk::open_pooled(self.set, self.context, budget))
     }
 
     #[inline(never)]

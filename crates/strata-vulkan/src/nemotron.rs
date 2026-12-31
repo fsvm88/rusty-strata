@@ -17,6 +17,7 @@ use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
+use crate::pooled::{Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm, vec_f32, zero,
 };
@@ -80,11 +81,6 @@ struct ReluW {
     width: usize,
 }
 
-struct ExpertW {
-    up: Mat,
-    down: Mat,
-}
-
 struct MambaW {
     ssm_in: Mat,
     conv_w: Buffer,
@@ -110,11 +106,9 @@ struct AttnW {
 struct MoeW {
     router: Mat,
     bias: Buffer,
-    experts: Vec<ExpertW>,
     shared: ReluW,
     latent_down: Option<Mat>,
     latent_up: Option<Mat>,
-    moe_e: usize,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -210,6 +204,9 @@ pub struct NemotronVk<'a> {
     id: String,
     shape: Mamba2Shape,
     rope_scaling: RopeScaling,
+    /// `None` for a model without routed experts.
+    experts: Option<Experts>,
+    set: &'a GgufSet,
     layers: Vec<NmLayer>,
     pipes: Pipes,
     scratch: ActScratch,
@@ -234,6 +231,19 @@ impl<'a> NemotronVk<'a> {
     /// [`VkError`] for an unsupported weight kind, a head width above 256, a router outside the kernel's range, or a
     /// shader/device allocation failure.
     pub fn open(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
+        Self::open_pooled(set, max_ctx, u64::MAX)
+    }
+
+    /// As [`Self::open`], with at most `expert_budget` bytes of routed experts on the device (ADR 0063): the experts
+    /// that fit are loaded now, the others when a token is routed to them.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_pooled(
+        set: &'a GgufSet,
+        max_ctx: usize,
+        expert_budget: u64,
+    ) -> Result<Self, VkError> {
         if max_ctx == 0 {
             return Err(err("context must be at least one cell"));
         }
@@ -321,32 +331,10 @@ impl<'a> NemotronVk<'a> {
                 BlockKind::Moe => {
                     let ne = hp.n_expert;
                     let nff = hp.n_ff_exp;
-                    let mut experts = Vec::with_capacity(ne);
-                    for ex in 0..ne {
-                        experts.push(ExpertW {
-                            up: load_mat_ex(
-                                &vk,
-                                set,
-                                &t("ffn_up_exps.weight"),
-                                moe_e,
-                                nff,
-                                Some((ex, ne)),
-                            )?,
-                            down: load_mat_ex(
-                                &vk,
-                                set,
-                                &t("ffn_down_exps.weight"),
-                                nff,
-                                moe_e,
-                                Some((ex, ne)),
-                            )?,
-                        });
-                    }
                     max_ff = max_ff.max(nff).max(hp.n_ff_shexp);
                     Block::Moe(Box::new(MoeW {
                         router: load_mat(&vk, set, &t("ffn_gate_inp.weight"), e, ne)?,
                         bias: vec_f32(&vk, set, &t("exp_probs_b.bias"), ne)?,
-                        experts,
                         shared: ReluW {
                             up: load_mat(&vk, set, &t("ffn_up_shexp.weight"), e, hp.n_ff_shexp)?,
                             down: load_mat(
@@ -368,7 +356,6 @@ impl<'a> NemotronVk<'a> {
                         } else {
                             None
                         },
-                        moe_e,
                     }))
                 }
             };
@@ -412,9 +399,51 @@ impl<'a> NemotronVk<'a> {
         let head_normed = zero(&vk, (4 * e) as u64)?;
         let head_scratch = ActScratch::new(&vk, e, 1)?;
         let logits = zero(&vk, (4 * hp.n_vocab) as u64)?;
+        // the experts last: what they may take is what the rest has left
+        let (e, ff) = (
+            if hp.moe_latent > 0 {
+                hp.moe_latent
+            } else {
+                hp.n_embd
+            },
+            hp.n_ff_exp,
+        );
+        let tensors = (0..hp.n_layer)
+            .map(|il| {
+                if set
+                    .tensor_info(&format!("blk.{il}.ffn_down_exps.weight"))
+                    .is_some()
+                {
+                    LayerExperts({
+                        let mut t = LayerExperts::gate_up_down(il, e, ff).0;
+                        t.remove(0);
+                        t
+                    })
+                } else {
+                    LayerExperts(Vec::new())
+                }
+            })
+            .collect();
+        let experts = if hp.n_expert > 0 {
+            let experts = Experts::new(
+                set,
+                |set, t, expert| {
+                    prepare_checked(set, t, expert, "nemotron_h_moe", allowed_nemotron)
+                },
+                hp.n_expert,
+                tensors,
+                expert_budget,
+            )?;
+            experts.fill_all(&vk, set)?;
+            Some(experts)
+        } else {
+            None
+        };
         let id = set.model_id().to_string();
         let rope_scaling = model.rope_scaling();
         Ok(Self {
+            experts,
+            set,
             model,
             id,
             shape,
@@ -434,6 +463,11 @@ impl<'a> NemotronVk<'a> {
             pos: 0,
             vk,
         })
+    }
+
+    /// What [`crate::ExpertTier`] works on.
+    pub(crate) fn pooled_parts(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
+        self.experts.as_ref().map(|x| (&self.vk, self.set, x))
     }
 
     /// Tokens already run in the current sequence.
@@ -896,10 +930,9 @@ impl<'a> NemotronVk<'a> {
         if !is_moe {
             return Ok(());
         }
-        let m = match &self.layers[il].block {
-            Block::Moe(m) => m,
-            _ => return Ok(()),
-        };
+        if !matches!(self.layers[il].block, Block::Moe(_)) {
+            return Ok(());
+        }
         let k = hp.n_expert_used;
         let raw = self.vk.download(&self.work.route_ids, (4 * k) as u64)?;
         let ids: Vec<usize> = raw
@@ -909,114 +942,133 @@ impl<'a> NemotronVk<'a> {
             .map(|c| u32::from_le_bytes(*c) as usize)
             .collect();
         for &id in &ids {
-            if id >= m.experts.len() {
+            if id >= hp.n_expert {
                 return Err(err(format!(
                     "nemotron router selected expert {id} outside {} experts",
-                    m.experts.len()
+                    hp.n_expert
                 )));
             }
         }
-        let moe_e = m.moe_e;
+        let moe_e = if hp.moe_latent > 0 { hp.moe_latent } else { e };
         let nff = hp.n_ff_exp;
-        let mut rec = self.vk.record()?;
-        let res = (|| -> Result<(), VkError> {
-            let layer = &self.layers[il];
-            let Block::Moe(m) = &layer.block else {
-                return Ok(());
-            };
-            let lat: &Buffer = if let Some(down) = &m.latent_down {
-                self.mv(
-                    &dev,
-                    &mut rec,
-                    down,
-                    &self.work.norm,
-                    Bind::all(&self.work.lat),
-                )?;
-                &self.work.lat
-            } else {
-                &self.work.norm
-            };
-            for (slot, &id) in ids.iter().enumerate() {
-                let ex = &m.experts[id];
-                self.mv(&dev, &mut rec, &ex.up, lat, Bind::all(&self.work.hid))?;
-                self.relu_sq(&dev, &mut rec, &self.work.hid, nff)?;
-                self.mv(
-                    &dev,
-                    &mut rec,
-                    &ex.down,
-                    &self.work.hid,
-                    Bind::range(
-                        &self.work.down_all,
-                        (slot * moe_e * 4) as u64,
-                        (moe_e * 4) as u64,
-                    ),
-                )?;
-            }
-            let combine = dev
-                .pipes
-                .moe_combine
-                .as_ref()
-                .ok_or_else(|| err("moe_combine pipeline missing"))?;
-            if let Some(up) = &m.latent_up {
-                d(
-                    dev.vk,
-                    &mut rec,
-                    combine,
-                    &[
-                        Bind::all(&self.work.zero),
-                        Bind::all(&self.work.down_all),
-                        Bind::all(&self.work.wts),
-                        Bind::all(&self.work.zero),
-                        Bind::all(&self.work.zero),
-                        Bind::all(&self.work.routed),
-                    ],
-                    &pc(&[moe_e as u32, k as u32, 0, 0]),
-                    [(moe_e as u32).div_ceil(64).max(1), 1, 1],
-                )?;
-                self.mv(
-                    &dev,
-                    &mut rec,
-                    up,
-                    &self.work.routed,
-                    Bind::all(&self.work.out),
-                )?;
-            } else {
-                d(
-                    dev.vk,
-                    &mut rec,
-                    combine,
-                    &[
-                        Bind::all(&self.work.zero),
-                        Bind::all(&self.work.down_all),
-                        Bind::all(&self.work.wts),
-                        Bind::all(&self.work.zero),
-                        Bind::all(&self.work.zero),
+        let experts = self
+            .experts
+            .as_ref()
+            .ok_or_else(|| err("a routed layer has no experts"))?;
+        // checks the ids, and counts the route
+        let routed = Routed::new(std::slice::from_ref(&ids), k, hp.n_expert)?;
+        let mut first = true;
+        experts.run_batches(&self.vk, self.set, il, &routed, |held, last| {
+            let mut rec = self.vk.record()?;
+            let res = (|| -> Result<(), VkError> {
+                let layer = &self.layers[il];
+                let Block::Moe(m) = &layer.block else {
+                    return Ok(());
+                };
+                let lat: &Buffer = if m.latent_down.is_some() {
+                    &self.work.lat
+                } else {
+                    &self.work.norm
+                };
+                if let (true, Some(down)) = (first, &m.latent_down) {
+                    self.mv(
+                        &dev,
+                        &mut rec,
+                        down,
+                        &self.work.norm,
+                        Bind::all(&self.work.lat),
+                    )?;
+                }
+                for &(id, ex) in held {
+                    let slot = ids
+                        .iter()
+                        .position(|&i| i == id)
+                        .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
+                    self.mv(&dev, &mut rec, &ex.mats[0], lat, Bind::all(&self.work.hid))?;
+                    self.relu_sq(&dev, &mut rec, &self.work.hid, nff)?;
+                    self.mv(
+                        &dev,
+                        &mut rec,
+                        &ex.mats[1],
+                        &self.work.hid,
+                        Bind::range(
+                            &self.work.down_all,
+                            (slot * moe_e * 4) as u64,
+                            (moe_e * 4) as u64,
+                        ),
+                    )?;
+                }
+
+                if !last {
+                    return Ok(());
+                }
+                let combine = dev
+                    .pipes
+                    .moe_combine
+                    .as_ref()
+                    .ok_or_else(|| err("moe_combine pipeline missing"))?;
+                if let Some(up) = &m.latent_up {
+                    d(
+                        dev.vk,
+                        &mut rec,
+                        combine,
+                        &[
+                            Bind::all(&self.work.zero),
+                            Bind::all(&self.work.down_all),
+                            Bind::all(&self.work.wts),
+                            Bind::all(&self.work.zero),
+                            Bind::all(&self.work.zero),
+                            Bind::all(&self.work.routed),
+                        ],
+                        &pc(&[moe_e as u32, k as u32, 0, 0]),
+                        [(moe_e as u32).div_ceil(64).max(1), 1, 1],
+                    )?;
+                    self.mv(
+                        &dev,
+                        &mut rec,
+                        up,
+                        &self.work.routed,
                         Bind::all(&self.work.out),
-                    ],
-                    &pc(&[e as u32, k as u32, 0, 0]),
-                    [(e as u32).div_ceil(64).max(1), 1, 1],
+                    )?;
+                } else {
+                    d(
+                        dev.vk,
+                        &mut rec,
+                        combine,
+                        &[
+                            Bind::all(&self.work.zero),
+                            Bind::all(&self.work.down_all),
+                            Bind::all(&self.work.wts),
+                            Bind::all(&self.work.zero),
+                            Bind::all(&self.work.zero),
+                            Bind::all(&self.work.out),
+                        ],
+                        &pc(&[e as u32, k as u32, 0, 0]),
+                        [(e as u32).div_ceil(64).max(1), 1, 1],
+                    )?;
+                }
+                self.relu_ffn(&dev, &mut rec, &m.shared, &self.work.norm, &self.work.tmp)?;
+                self.add(
+                    &dev,
+                    &mut rec,
+                    &self.work.out,
+                    &self.work.tmp,
+                    &self.work.combined,
                 )?;
-            }
-            self.relu_ffn(&dev, &mut rec, &m.shared, &self.work.norm, &self.work.tmp)?;
-            self.add(
-                &dev,
-                &mut rec,
-                &self.work.out,
-                &self.work.tmp,
-                &self.work.combined,
-            )?;
-            self.add(
-                &dev,
-                &mut rec,
-                &self.work.combined,
-                &self.work.x,
-                &self.work.next,
-            )?;
-            Ok(())
-        })();
-        let sub = res.and_then(|()| self.submit(&mut rec));
-        self.vk.free_recorder(rec);
-        sub
+                self.add(
+                    &dev,
+                    &mut rec,
+                    &self.work.combined,
+                    &self.work.x,
+                    &self.work.next,
+                )?;
+                Ok(())
+            })();
+            let sub = res.and_then(|()| self.submit(&mut rec));
+            self.vk.free_recorder(rec);
+            first = false;
+            sub
+        })
     }
 
     fn head(&self, dev: &Dev) -> Result<Vec<f32>, VkError> {

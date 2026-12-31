@@ -69,8 +69,9 @@ impl<W> ExpertPool<W> {
         if total == 0 {
             return 0;
         }
-        let n = (u128::from(self.capacity_bytes()) * self.held.len() as u128 / u128::from(total))
-            as usize;
+        // layers without experts have no slots
+        let experts = self.bytes.iter().filter(|&&b| b > 0).count() * self.n_expert;
+        let n = (u128::from(self.capacity_bytes()) * experts as u128 / u128::from(total)) as usize;
         n.max(self.resident())
     }
 
@@ -341,6 +342,13 @@ mod tests {
         assert!(p.is_resident(0, 3) && !p.is_resident(1, 1));
         assert_eq!(pool(1000).total_bytes(), 120);
         assert_eq!(pool(60).slots(), 4);
+    }
+
+    #[test]
+    fn a_layer_without_experts_has_no_slots() {
+        let mut p: ExpertPool<W> = ExpertPool::new(4, vec![10, 0, 10], 1000);
+        assert_eq!(p.fill(0..12, usize::MAX, load).unwrap(), 8);
+        assert_eq!((p.slots(), p.resident()), (8, 8));
     }
 
     #[test]

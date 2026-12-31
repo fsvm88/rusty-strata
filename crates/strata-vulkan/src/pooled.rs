@@ -11,31 +11,52 @@ use crate::seq::upload_prepared;
 use crate::weights::{PreparedMat, prep_rows};
 use crate::{VkError, Vulkan};
 
-/// One expert's three matrices on the device.
+/// One expert's matrices on the device, in the order of its layer's [`ExpertTensor`]s.
 pub(crate) struct ExpertW {
-    pub(crate) gate: Mat,
-    pub(crate) up: Mat,
-    pub(crate) down: Mat,
+    pub(crate) mats: Vec<Mat>,
 }
 
-/// Where one layer's experts are in the file: the three tensors and their `(cols, rows)` per expert.
-pub(crate) struct LayerExperts {
-    pub(crate) names: [String; 3],
-    pub(crate) shapes: [(usize, usize); 3],
+/// One of an expert's matrices in the file: `rows` rows from `base_row` of each expert's slice.
+pub(crate) struct ExpertTensor {
+    pub(crate) name: String,
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
+    pub(crate) base_row: usize,
 }
 
-/// An engine's preparation of one expert's matrix: `(set, tensor, cols, rows, (expert, experts))`.
+/// A layer's expert matrices; none for a layer without experts.
+pub(crate) struct LayerExperts(pub(crate) Vec<ExpertTensor>);
+
+impl LayerExperts {
+    /// The usual gate, up and down of width `ff` over `e`, in that order.
+    pub(crate) fn gate_up_down(il: usize, e: usize, ff: usize) -> Self {
+        let tensor = |n: &str, cols, rows| ExpertTensor {
+            name: format!("blk.{il}.ffn_{n}_exps.weight"),
+            cols,
+            rows,
+            base_row: 0,
+        };
+        Self(vec![
+            tensor("gate", e, ff),
+            tensor("up", e, ff),
+            tensor("down", ff, e),
+        ])
+    }
+}
+
+/// An engine's preparation of one expert's matrix: `(set, matrix, (expert, experts))`.
 pub(crate) type Prepare =
-    fn(&GgufSet, &str, usize, usize, (usize, usize)) -> Result<PreparedMat, VkError>;
+    fn(&GgufSet, &ExpertTensor, (usize, usize)) -> Result<PreparedMat, VkError>;
 
 /// The preparation of the engines that take the common weight kinds: `allowed` types only.
 pub(crate) fn prepare_checked(
     set: &GgufSet,
-    (name, cols, rows): (&str, usize, usize),
+    t: &ExpertTensor,
     expert: (usize, usize),
     arch: &str,
     allowed: impl Fn(GgmlType) -> bool,
 ) -> Result<PreparedMat, VkError> {
+    let name = &t.name;
     let info = set
         .tensor_info(name)
         .ok_or_else(|| VkError::new(format!("missing tensor {name}")))?;
@@ -45,7 +66,7 @@ pub(crate) fn prepare_checked(
             info.ty
         )));
     }
-    prep_rows(set, name, cols, rows, 0, Some(expert))
+    prep_rows(set, name, t.cols, t.rows, t.base_row, Some(expert))
 }
 
 /// The routed experts of one engine.
@@ -148,25 +169,13 @@ impl Experts {
         let mut bytes = Vec::with_capacity(this.layers.len());
         for il in 0..this.layers.len() {
             let mut size = 0u64;
-            for m in 0..3 {
-                size += this.prepare(set, il, 0, m)?.bytes.len() as u64;
+            for t in &this.layers[il].0 {
+                size += (this.prepare)(set, t, (0, this.n_expert))?.bytes.len() as u64;
             }
             bytes.push(size);
         }
         this.pool = RefCell::new(ExpertPool::new(n_expert, bytes, budget));
         Ok(this)
-    }
-
-    fn prepare(
-        &self,
-        set: &GgufSet,
-        il: usize,
-        id: usize,
-        m: usize,
-    ) -> Result<PreparedMat, VkError> {
-        let layer = &self.layers[il];
-        let (cols, rows) = layer.shapes[m];
-        (self.prepare)(set, &layer.names[m], cols, rows, (id, self.n_expert))
     }
 
     /// Fills a slot with expert `id` of layer `il`, overwriting `old`'s buffers where the shapes match.
@@ -178,31 +187,25 @@ impl Experts {
         id: usize,
         old: Option<ExpertW>,
     ) -> Result<ExpertW, VkError> {
-        let mut old = old.map(|w| [Some(w.gate), Some(w.up), Some(w.down)]);
-        let mut mat = |m: usize| -> Result<Mat, VkError> {
-            let p = self.prepare(set, il, id, m)?;
-            let (cols, rows) = self.layers[il].shapes[m];
-            let name = &self.layers[il].names[m];
-            let reuse = old
-                .as_mut()
-                .and_then(|o| o[m].take())
-                .filter(|o| o.rows == rows && o.cols == cols && o.buf.size == p.bytes.len() as u64);
-            match reuse {
+        let mut old = old.map(|w| w.mats).unwrap_or_default().into_iter();
+        let mut mats = Vec::with_capacity(self.layers[il].0.len());
+        for t in &self.layers[il].0 {
+            let p = (self.prepare)(set, t, (id, self.n_expert))?;
+            let reuse = old.next().filter(|o| {
+                o.rows == t.rows && o.cols == t.cols && o.buf.size == p.bytes.len() as u64
+            });
+            mats.push(match reuse {
                 Some(mut o) => {
-                    let fresh_kind = crate::seq::device_kind(name, rows, cols, &p)?;
+                    let kind = crate::seq::device_kind(&t.name, t.rows, t.cols, &p)?;
                     vk.upload(&o.buf, &p.bytes)?;
-                    o.kind = fresh_kind;
+                    o.kind = kind;
                     o.round = p.round;
-                    Ok(o)
+                    o
                 }
-                None => upload_prepared(vk, name, cols, rows, p),
-            }
-        };
-        Ok(ExpertW {
-            gate: mat(0)?,
-            up: mat(1)?,
-            down: mat(2)?,
-        })
+                None => upload_prepared(vk, &t.name, t.cols, t.rows, p)?,
+            });
+        }
+        Ok(ExpertW { mats })
     }
 
     /// Makes every expert resident that the budget holds, in file order.
