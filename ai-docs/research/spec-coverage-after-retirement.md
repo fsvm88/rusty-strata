@@ -33,6 +33,20 @@ says "Untested:".
 Capabilities already marked retired but equally absent on Vulkan: layer split (S19-R060..R066, S24-R027/R028), releasing the mapped file pages after a load (S19-R172), the layer-split engines and server wiring (S24-R002, R004, R005, R006, which the whole-model Vulkan engines replace), packed
 KV for gpt-oss and MLA (S24-R024/R025).
 
+## Queue of large gaps
+
+Item 1 was queued by the user on 2026-12-31. Items 2 to 4 are candidates the user has not picked or ordered. None is
+started.
+
+1. **VRAM governor adjustment between tokens** (S19-R159, restated for Vulkan when designed). Today the Vulkan
+   `qwen4exp` governor acts between requests only, so another program gets no VRAM back during a long reply. The
+   governor has to act at decode steps (and prompt pieces): read free memory, rate-limited, and shrink the expert cache
+   below the reserve. The HIP version waited for the device and freed the coldest resident experts, at most every
+   250 ms; the replies must not change.
+2. Layer split between device and CPU (S19-R071, R094).
+3. Resident KV window (S07-R005).
+4. Whole-model memory plan refused before any upload (S19-R053).
+
 ## What the tests do not show
 
 - Real-file runs after this work: Qwen4 parity (two tokens) and the device top-K A/B only. The other families' tags

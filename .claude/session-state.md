@@ -7,7 +7,8 @@
   enabled and started; one request answered. Old binary `strata.bak-2026-12-31`, old config `.hip-2026-12-31`.
 - Full `scripts/ci.sh` exit 0 (2,219 default / 1,012 device). Real files: Qwen4 parity (2 tokens, same numbers as
   `e6bdcb92`) and the top-K A/B only.
-- Open for the user: which gaps to build (router CPU order, layer split, packed KV, governor G2/G4, KV window).
+- Queue of large gaps (in `research/spec-coverage-after-retirement.md`): first, VRAM governor adjustment between
+  tokens (user, 2026-12-31; not started). The other gaps are not picked.
 
 ## Retire HIP and wgpu, 2026-12-31 (branch `retire-hip-wgpu`, queue item 19; ADR 0061)
 - Base `e6bdcb92` (`vulkan-port` merged into `main` and pushed; old Qwen4 bit-exact placement work). This branch executes
