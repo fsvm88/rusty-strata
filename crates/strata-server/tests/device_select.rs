@@ -308,11 +308,11 @@ fn vulkan_bailing_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     }
     let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.expert_cache_mib = Some(64);
+    spec.vram_governor = Some(true);
     let r = reason(choose(&spec, Probe::Absent));
-    assert!(
-        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
-        "{r:?}"
-    );
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter, "{r:?}");
+    }
 }
 
 // Queue item 9: gpt-oss has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)

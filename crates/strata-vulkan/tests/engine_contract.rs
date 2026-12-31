@@ -406,6 +406,7 @@ macro_rules! pooled_tests {
 }
 
 pooled_tests! {
+    bailingmoe3_pool => BailingVk, testkit::tiny_bailingmoe3_with(SEED, &[]);
     gemma4_pool => Gemma4Vk, testkit::tiny_gemma4_with(SEED, &[]);
     granitehybrid_pool => GraniteVk, testkit::tiny_granitehybrid_with(SEED, &[]);
     lfm2moe_pool => Lfm2Vk, testkit::tiny_lfm2moe_with(SEED, &[]);
@@ -534,7 +535,7 @@ contract_tests! {
         cpu!(GraniteHybrid),
         Kv::Device,
     ) };
-    bailingmoe3 => Case { recurrent: true, ..layered(
+    bailingmoe3 => Case { recurrent: true, caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
         testkit::tiny_bailingmoe3_with(SEED, &[]),
         open!(BailingVk::open),
         cpu!(BailingMoe3),

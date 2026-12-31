@@ -943,8 +943,7 @@ impl VulkanBackedEngine {
 
     #[inline(never)]
     fn build_bailing(&self) -> Result<Box<dyn VkEngine>, Refusal> {
-        let eng = BailingVk::open(self.set, self.context).map_err(refusal)?;
-        Ok(Box::new(eng))
+        self.build_pooled(|budget| BailingVk::open_pooled(self.set, self.context, budget))
     }
 
     #[inline(never)]

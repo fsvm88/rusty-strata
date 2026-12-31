@@ -17,6 +17,7 @@ use strata_engine::rope::{RopeScaling, rope_text_interleaved_scaling};
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
+use crate::pooled::{Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{ActScratch, Dev, Mat, Pipes, bytes_f32, err, f32s, matvec_rows};
 use crate::seq::{MatShape, WeightRule, load_checked, validate_tokens};
 use crate::weights::row_bytes;
@@ -116,12 +117,6 @@ fn host_matrix_expert<'a>(
         .map_err(|e| err(format!("{name}: {e}")))
 }
 
-struct ExpertW {
-    gate: Mat,
-    up: Mat,
-    down: Mat,
-}
-
 struct DenseW {
     gate: Mat,
     up: Mat,
@@ -161,7 +156,6 @@ struct MlaW<'a> {
 struct MoeW {
     router: Mat,
     bias: Vec<f32>,
-    experts: Vec<ExpertW>,
     shared: DenseW,
 }
 
@@ -290,6 +284,9 @@ pub struct BailingVk<'a> {
     model: BailingMoe3<'a>,
     id: String,
     rope_scaling: RopeScaling,
+    /// `None` for a dense model.
+    experts: Option<Experts>,
+    set: &'a GgufSet,
     layers: Vec<LayerW<'a>>,
     state: SeqState,
     pipes: Pipes,
@@ -309,6 +306,19 @@ impl<'a> BailingVk<'a> {
     /// # Errors
     /// [`VkError`] for an unsupported weight kind, a shape outside the supported range, or a shader/device failure.
     pub fn open(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
+        Self::open_pooled(set, max_ctx, u64::MAX)
+    }
+
+    /// As [`Self::open`], with at most `expert_budget` bytes of routed experts on the device (ADR 0063): the experts
+    /// that fit are loaded now, the others when a token is routed to them.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_pooled(
+        set: &'a GgufSet,
+        max_ctx: usize,
+        expert_budget: u64,
+    ) -> Result<Self, VkError> {
         if max_ctx == 0 {
             return Err(err("context must be at least one cell"));
         }
@@ -403,39 +413,9 @@ impl<'a> BailingVk<'a> {
                 let she = hp.n_ff_shexp;
                 max_rows = max_rows.max(nff).max(she).max(ne);
                 max_cols = max_cols.max(nff).max(she);
-                let mut experts = Vec::with_capacity(ne);
-                for ex in 0..ne {
-                    experts.push(ExpertW {
-                        gate: load_mat_ex(
-                            &vk,
-                            set,
-                            &t("ffn_gate_exps.weight"),
-                            e,
-                            nff,
-                            Some((ex, ne)),
-                        )?,
-                        up: load_mat_ex(
-                            &vk,
-                            set,
-                            &t("ffn_up_exps.weight"),
-                            e,
-                            nff,
-                            Some((ex, ne)),
-                        )?,
-                        down: load_mat_ex(
-                            &vk,
-                            set,
-                            &t("ffn_down_exps.weight"),
-                            nff,
-                            e,
-                            Some((ex, ne)),
-                        )?,
-                    });
-                }
                 FfnW::Moe(MoeW {
                     router: load_mat(&vk, set, &t("ffn_gate_inp.weight"), e, ne)?,
                     bias: host_vec(set, &t("exp_probs_b.bias"), ne)?,
-                    experts,
                     shared: DenseW {
                         gate: load_mat(&vk, set, &t("ffn_gate_shexp.weight"), e, she)?,
                         up: load_mat(&vk, set, &t("ffn_up_shexp.weight"), e, she)?,
@@ -462,10 +442,39 @@ impl<'a> BailingVk<'a> {
             "token_embd.weight"
         };
         let output = load_mat(&vk, set, out_name, e, hp.n_vocab)?;
+        // the experts last: what they may take is what the rest has left
+        let experts = if hp.n_expert > 0 {
+            let (e, ff) = (hp.n_embd, hp.n_ff_exp);
+            let tensors = (0..hp.n_layer)
+                .map(|il| {
+                    if set
+                        .tensor_info(&format!("blk.{il}.ffn_down_exps.weight"))
+                        .is_some()
+                    {
+                        LayerExperts::gate_up_down(il, e, ff)
+                    } else {
+                        LayerExperts(Vec::new())
+                    }
+                })
+                .collect();
+            let experts = Experts::new(
+                set,
+                |set, t, expert| prepare_checked(set, t, expert, "bailingmoe3", allowed_bailing),
+                hp.n_expert,
+                tensors,
+                expert_budget,
+            )?;
+            experts.fill_all(&vk, set)?;
+            Some(experts)
+        } else {
+            None
+        };
         let id = set.model_id().to_string();
         let rope_scaling = model.rope_scaling();
         let state = model.new_state_with(KvFormat::F32);
         Ok(Self {
+            experts,
+            set,
             model,
             id,
             rope_scaling,
@@ -581,6 +590,8 @@ impl<'a> BailingVk<'a> {
             let bufs = &self.bufs;
             let rope_scaling = &self.rope_scaling;
             let layers = &self.layers;
+            let experts = &self.experts;
+            let set = self.set;
             let state = &mut self.state;
             let e = hp.n_embd;
             let eps = hp.eps;
@@ -718,15 +729,30 @@ impl<'a> BailingVk<'a> {
                             hp.weights_norm,
                             hp.weights_scale,
                         );
+                        let experts = experts
+                            .as_ref()
+                            .ok_or_else(|| err("a routed layer has no experts"))?;
+                        // checks the ids, and counts the route
+                        let routed =
+                            Routed::new(std::slice::from_ref(&ids), hp.n_expert_used, hp.n_expert)?;
+                        let mut parts = vec![Vec::new(); ids.len()];
+                        experts.run_batches(vk, set, il, &routed, |held, _| {
+                            for &(id, ex) in held {
+                                let slot = ids
+                                    .iter()
+                                    .position(|&i| i == id)
+                                    .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
+                                let [gate, up, down] = [&ex.mats[0], &ex.mats[1], &ex.mats[2]];
+                                let mut g = dev_matvec(vk, pipes, scratch, bufs, gate, &normed)?;
+                                let u = dev_matvec(vk, pipes, scratch, bufs, up, &normed)?;
+                                silu_mul(&mut g, &u);
+                                parts[slot] = dev_matvec(vk, pipes, scratch, bufs, down, &g)?;
+                            }
+                            Ok(())
+                        })?;
+                        // summed in route order, whatever the batches were
                         let mut out = vec![0f32; e];
-                        for (slot, (&id, &wt)) in ids.iter().zip(&wts).enumerate() {
-                            let ex = m.experts.get(id).ok_or_else(|| {
-                                err(format!("expert {id} outside {}", m.experts.len()))
-                            })?;
-                            let mut g = dev_matvec(vk, pipes, scratch, bufs, &ex.gate, &normed)?;
-                            let u = dev_matvec(vk, pipes, scratch, bufs, &ex.up, &normed)?;
-                            silu_mul(&mut g, &u);
-                            let d = dev_matvec(vk, pipes, scratch, bufs, &ex.down, &g)?;
+                        for (slot, (d, &wt)) in parts.iter().zip(&wts).enumerate() {
                             if slot == 0 {
                                 for i in 0..e {
                                     out[i] = d[i] * wt;
@@ -769,6 +795,11 @@ impl<'a> BailingVk<'a> {
         self.pos += 1;
         self.state.pos = self.pos as u32;
         Ok(logits.unwrap_or_default())
+    }
+
+    /// What [`crate::ExpertTier`] works on.
+    pub(crate) fn pooled_parts(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
+        self.experts.as_ref().map(|x| (&self.vk, self.set, x))
     }
 
     /// Feeds one token and returns its logits (`n_vocab` values).
