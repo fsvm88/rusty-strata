@@ -70,9 +70,9 @@ Solo personal/research repo. Global defaults in `~/.claude/CLAUDE.md` apply (ai-
     latest gate and open items are in `.claude/session-state.md`.
   - Read `ai-docs/README.md` first; resume from `.claude/session-state.md`.
 - Upstream reference checkout (read-only, older source-install revision): `/var/lib/strata/strata`. Do not edit it.
-  `strata.service` on testbox runs **this repo's** installed binary (`/usr/local/bin/strata`, `0064bef6`; previous
-  `18420cd1` kept as `strata.bak`) serving Qwen4-35B-A3B UD-Q5_K_XL (config `/etc/strata/strata.toml`, copy and
-  rationale in local-setup `testbox/systemd/strata.toml` and local-setup ADR 0009; VRAM reserve 500 MiB). Do not
+  `strata.service` on testbox runs **this repo's** installed binary (`/usr/local/bin/strata`, release `74b4b9c0` on Vulkan since 2026-12-31;
+  the last HIP binary kept as `strata.bak-2026-12-31`) serving Qwen4-35B-A3B UD-Q5_K_XL (config `/etc/strata/strata.toml`, copy and
+  rationale in local-setup `arch-node1/systemd/strata.toml` and local-setup ADR 0009; VRAM reserve 500 MiB). Do not
   stop/restart it for experiments: free the card with `scripts/unload.sh` (it reloads on the next request).
   local-setup's stock `vram_watchdog.sh` kills every process named `strata`, the service included: use a copy that kills
   only the harness's port.
