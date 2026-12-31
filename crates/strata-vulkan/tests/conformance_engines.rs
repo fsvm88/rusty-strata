@@ -31,6 +31,12 @@ const EXACT: Bounds = Bounds {
     soft: 1e-3,
     max_soft: 0,
 };
+/// For a case that only repeats another path: the device matches the CPU far closer than S19-R056 asks.
+const TIGHT: Bounds = Bounds {
+    cap: 2e-5,
+    soft: 2e-5,
+    max_soft: 0,
+};
 const QUANT: Bounds = Bounds {
     cap: 5e-2,
     soft: 2e-2,
@@ -238,11 +244,14 @@ fn prompt24() -> Vec<Vec<u32>> {
     vec![vec![7, 19, 3]]
 }
 
-// Not tagged with S19-R056: its IQ2_S projections and F16/BF16 routers have no device form. F32, Q8_0 and Q4_K are asserted here.
+// Not tagged with S19-R056: IQ2_S projections are not built, F16/BF16 routers are refused, and F16/BF16 norms and
+// embeddings are not compared. F32, Q8_0 and Q4_K weights and F16/BF16 projections and experts are asserted here.
 #[test]
 fn conformance_teacher_forced_24_tokens() {
     let forms = [
         (GgmlType::F32, EXACT),
+        (GgmlType::F16, QUANT),
+        (GgmlType::Bf16, QUANT),
         (GgmlType::Q8_0, QUANT),
         (GgmlType::Q4K, QUANT),
     ];
@@ -272,7 +281,7 @@ fn conformance_synthetic_corpus_six_prompts_one_engine() {
             };
             let bounds = if weight == GgmlType::Q8_0 && family == Family::Qwen3Moe {
                 Bounds {
-                    max_soft: usize::MAX,
+                    max_soft: 4,
                     ..bounds
                 }
             } else {
@@ -297,12 +306,7 @@ fn conformance_dense_qwen3_layer_matches_cpu() {
         let set = set_of(write(&cfg));
         assert!(set.tensor_info("blk.0.ffn_gate.weight").is_some());
         assert!(set.tensor_info("blk.0.ffn_gate_exps.weight").is_none());
-        let bounds = if weight == GgmlType::F32 {
-            EXACT
-        } else {
-            QUANT
-        };
-        let c = run(&cfg, &prompt24(), 21, bounds);
+        let c = run(&cfg, &prompt24(), 21, TIGHT);
         assert_eq!(c.tokens, 24);
         eprintln!("S19-R009 dense {weight:?} counts {c:?}");
     }
@@ -441,7 +445,7 @@ fn conformance_tied_head_k_quant_kinds_4_to_6() {
             set.tensor_info("output.weight").is_none(),
             "the head is tied"
         );
-        let c = run(&cfg, &prompt24(), 3, QUANT);
+        let c = run(&cfg, &prompt24(), 3, TIGHT);
         assert_eq!(c.tokens, 6);
         eprintln!("S19-R076 tied {kind:?} counts {c:?}");
     }
@@ -488,7 +492,7 @@ fn conformance_mixed_kind_shared_expert() {
     assert_eq!(ty("blk.0.ffn_gate_shexp.weight"), GgmlType::Q8_0);
     assert_eq!(ty("blk.0.ffn_up_shexp.weight"), GgmlType::Q4K);
     assert_eq!(ty("blk.0.ffn_down_shexp.weight"), GgmlType::Q5K);
-    let c = run(&cfg, &prompt24(), 21, QUANT);
+    let c = run(&cfg, &prompt24(), 21, TIGHT);
     assert_eq!(c.tokens, 24);
     eprintln!("S19-R102 counts {c:?}");
 }

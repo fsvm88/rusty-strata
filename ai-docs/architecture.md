@@ -47,7 +47,7 @@ LRU (`qwen4_host_cache.rs`) and the expert slot pool has in-place `/v1/vram` res
 are placement-invariant and bit-identical across placements; the CPU pool is off by default on Vulkan because the
 synchronous host matvecs are slower than device decode. Device top-K (S05-R014, `shaders/rust/src/topk.rs`,
 `strata-vulkan/src/topk.rs`, `STRATA_DEVICE_TOPK`) hands the sampler the top candidates instead of the full logit row:
-+2.9% decode (72.3 to 74.4 tok/s, three alternated rounds, Qwen4-35B-A3B Q5_K_XL, replies identical). Measured: 64K direct f32 prefill 411.7 tok/s; paired real-prompt
++2.9% decode (72.3 to 74.4 tok/s, three alternated rounds, Qwen4-35B-A3B Q5_K_XL at `vram_budget_mib=13824`, replies identical). Measured: 64K direct f32 prefill 411.7 tok/s; paired real-prompt
 harness decode 63.2-90.4 tok/s, TTFT 4.74-4.92 s; a 5-token real-prompt parity run top-1 5/5 with relative error
 2.3e-2 to 6.8e-2. Details and the open list are in `research/qwen4-vulkan-port.md`.
 

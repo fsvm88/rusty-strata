@@ -17,8 +17,8 @@ says "Untested:".
 | Requirement | What is missing |
 |---|---|
 | S07-R005 | resident KV window (`--kv-resident`); only the HIP engine had it |
-| S19-R013 | router sums in the CPU's order; Vulkan is about 2 ulp off, so a near-tie could select another expert (not observed) |
-| S19-R056 | IQ2_S projections and F16/BF16 routers have no device form (F32, Q8_0 and Q4_K pass at 24 tokens) |
+| S19-R013 | router sums in the CPU's order; Vulkan is about 2 ulp off, so a near-tie could select another expert (route ids not compared) |
+| S19-R056 | IQ2_S projections are not built; F16/BF16 routers are refused; F16/BF16 norms and embeddings not compared (the other forms pass at 24 tokens) |
 | S19-R059 | `qwen3moe` Q8_0: 4 tokens of one prompt between 2e-2 and 2.6e-2 where 2 are allowed; cause not established (argmax and the 5e-2 cap hold) |
 | S19-R076 | tied Q2_K/Q3_K heads are refused |
 | S19-R025, S24-R001 | no IQ2_S (nor IQ3_S, IQ1_M, Q2_0) matvec; no Q4_0 matrices |
