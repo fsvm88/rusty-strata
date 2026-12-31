@@ -56,8 +56,8 @@ Solo personal/research repo. Global defaults in `~/.claude/CLAUDE.md` apply (ai-
     `gguf_parse`, `tokenizer_vocab`, `quant_blocks`.
   - VRAM governor (ADR 0056): the Vulkan `qwen4exp` expert cache is sized and settled to `device.vram_reserve_mib`
     (default 1,024) kept free for other programs; on by default with a per-expert placement (`expert_cache_mib` is then
-    a ceiling, `device.vram_governor = false` opts out). `POST /v1/vram` sets the reserve, a 2 s between-requests
-    sampler and an in-request guard run it; G5 measured in part (ADR status). `nemochonk`'s expert store (Vulkan,
+    a ceiling, `device.vram_governor = false` opts out). `POST /v1/vram` sets the reserve and a 2 s between-requests
+    sampler runs it (the HIP in-request guard of `qwen4exp` was not ported, S19-R159); G5 measured in part (ADR status). `nemochonk`'s expert store (Vulkan,
     S27-R018/R025) has its own guard: on by default, sized to the free memory less the reserve and 512 MiB,
     `expert_cache_mib = 0` turns it off, and its memory goes back inside a request too.
   - Qwen4-35B-A3B on Vulkan (ADR 0051, `ai-docs/research/qwen4-vulkan-port.md`): exact CPU-order production decode and

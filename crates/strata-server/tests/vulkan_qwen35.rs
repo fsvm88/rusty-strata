@@ -46,6 +46,7 @@ fn synthetic_qwen35(dir: &Path, dense: bool) -> PathBuf {
     path
 }
 
+// covers S19-R099
 #[test]
 fn qwen35moe_vulkan_engine_matches_the_cpu_engine_tokens() {
     let dir = tempfile::tempdir().unwrap();

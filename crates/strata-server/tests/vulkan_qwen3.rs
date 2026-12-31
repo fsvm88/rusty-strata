@@ -148,6 +148,7 @@ fn lazy_vulkan_qwen3_opens_unloaded_and_loads_on_demand() {
     );
 }
 
+// covers S19-R103
 #[test]
 fn qwen3moe_vulkan_slots_save_restore_and_resave_identically() {
     let dir = tempfile::tempdir().unwrap();

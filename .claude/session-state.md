@@ -1,5 +1,14 @@
 # Session state (resume log)
 
+## Device top-K and spec conformance, 2026-12-31 (branch `retire-hip-wgpu`, not pushed)
+- Device top-K ported to the Vulkan `qwen4exp` engine (S05-R014, `d0fe1bda`): replies identical on/off, decode
+  72.3 -> 74.4 tok/s on Q5_K_XL. Spec coverage 672/690; gaps in `ai-docs/research/spec-coverage-after-retirement.md`.
+- Before installing this binary: `/etc/strata/strata.toml` needs `kind = "vulkan"` **and** `vram_budget_mib = 3072`
+  removed or raised (on Vulkan it caps all device bytes: 3072 loads, then every request fails). Not edited.
+- Full `scripts/ci.sh` exit 0 (2,219 default / 1,011 device). Real files: Qwen4 parity (2 tokens, same numbers as
+  `e6bdcb92`) and the top-K A/B only.
+- Open for the user: which gaps to build (router CPU order, layer split, packed KV, governor G2/G4, KV window).
+
 ## Retire HIP and wgpu, 2026-12-31 (branch `retire-hip-wgpu`, queue item 19; ADR 0061)
 - Base `e6bdcb92` (`vulkan-port` merged into `main` and pushed; old Qwen4 bit-exact placement work). This branch executes
   queue item 19: deleted `crates/strata-hip` and `crates/strata-gpu`, removed the `hip`/`gpu` features and

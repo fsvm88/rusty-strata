@@ -36,7 +36,7 @@ fn open(name: &str) -> Option<(Vulkan, &'static [u8])> {
     Some((vk, spv))
 }
 
-// covers S19-R021 (the matrix-core GEMM of the 2-bit weights)
+// covers (the matrix-core GEMM of the 2-bit weights)
 #[test]
 fn the_pq2x_gemm_matches_a_cpu_reference() {
     for (name, bm) in KERNELS {

@@ -916,7 +916,6 @@ fn rope_scaling_is_refused_on_the_device_and_auto_falls_back() {
     assert_eq!(reason(choose(&req, Probe::Absent)), Refusal::RopeScaling);
 }
 
-// covers S07-R005
 #[test]
 fn a_kv_window_on_a_recurrent_engine_is_refused() {
     // the recurrent engines keep their own KV/recurrent state and have no windowed cache path

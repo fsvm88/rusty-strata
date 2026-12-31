@@ -35,6 +35,7 @@ fn synthetic_qwen4(dir: &Path) -> PathBuf {
     path
 }
 
+// covers S19-R095
 #[test]
 fn qwen4exp_vulkan_engine_matches_the_cpu_engine_tokens() {
     let dir = tempfile::tempdir().unwrap();
@@ -121,6 +122,7 @@ fn lazy_vulkan_qwen4_opens_unloaded_and_loads_on_demand() {
     assert!(text.contains("layers on the device"), "{text}");
 }
 
+// covers S08-R016, S19-R156
 #[test]
 fn qwen4exp_vulkan_expert_cache_resizes_and_keeps_the_text() {
     let dir = tempfile::tempdir().unwrap();

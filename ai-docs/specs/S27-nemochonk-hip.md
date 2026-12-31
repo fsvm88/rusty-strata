@@ -72,6 +72,7 @@ Bonsai-only scope, on the same request.
   log names the device, "matvec offload", the matrices and the bound of the expert store, or "no expert store" when one was asked for and there is none.
   `/health` has `device` (`cpu`, `hip`, ...; null while unloaded) and `offload` (`"matvec"`; null while unloaded and without one), and
   `strata:model_info` ends with `mode="matvec"` when there is an offload.
+  **Coverage (2026-12-31; HIP wording above is historical):** `--device vulkan` on a `nemochonk` file runs the CPU engine with the offload; health and metrics report it; a device that cannot load refuses the request; a file with no `Q8_0` matrix is refused. Untested: a file with only some `Q8_0` matrices.
 - **S27-R010 Visibility and failures.** The same policy on both backends:
   - A device call that fails (upload, recording, launch, read-back; dense or expert) is computed by the CPU with the same bits and
     counted once, whatever it carried. The first one since the load is logged, the later ones are only counted.
@@ -281,6 +282,7 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
   The store takes `F32`, `Q8_0`, `Q4_0` and `MXFP4` stacks (`EXPERT_KINDS`), with the same kinds in every block, because its slots have
   one shape. For any other file no store is made: one line at the load (a warning when a size was given) names the file's kinds and the
   supported ones, or says that the file has no routed experts, the load line says "no expert store", and the expert counters stay 0.
+  **Coverage (2026-12-31; HIP wording above is historical):** The store is bounded by the setting, free memory less the reserve, the budget less the matrices and the file's experts; 0 means none. Untested: the 512 MiB margin and the 1,536 MiB default reserve.
 - **S27-R019 Expert cache (Vulkan).** The same option and policy on `--device vulkan`, for MXFP4 experts, on a second logical Vulkan
   device; it needs `shaderFloat64`. Both logical devices ask for queue 0 of the same family, so nothing says that the card runs their
   work side by side; the one measurement is that the store on the family's second queue made no difference (ADR 0058). Other kinds are handled as in S27-R018. When the store cannot be made at the load (no

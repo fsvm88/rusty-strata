@@ -117,6 +117,7 @@ upstream's `rope-docs.md` (a local copy, not in this repository); we have not re
   (`strata_server::device::Refusal::RopeScaling`, checked before any adapter is probed): `--device gpu` fails
   with that reason, `--device auto` falls back to the CPU engine and prints it. The CPU engine is the only
   implementation of S20.
+  **Coverage (2026-12-31; HIP wording above is historical):** A RoPE-scaled request is refused on Vulkan and `auto` falls back with that reason. Untested: the explicit rope flags and config keys.
 
 ## Unverified items (honest list)
 - **U1** No real file carrying `rope.scaling.*` keys has been loaded; all evidence is synthetic.

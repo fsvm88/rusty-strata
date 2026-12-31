@@ -112,7 +112,7 @@ fn lazy_vulkan_gptoss_opens_unloaded_and_loads_on_demand() {
     );
 }
 
-// covers S24-R007
+// covers S24-R007, S19-R103
 #[test]
 fn gptoss_vulkan_slots_save_restore_and_resave_identically() {
     let dir = tempfile::tempdir().unwrap();

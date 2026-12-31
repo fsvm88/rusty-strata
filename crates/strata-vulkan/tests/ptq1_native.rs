@@ -27,7 +27,7 @@ fn weights(rng: &mut Rng, rows: usize, cols: usize) -> (Vec<u8>, Vec<f32>) {
     (dev, f)
 }
 
-// covers S19-R021 (the native ternary kernels)
+// covers (the native ternary kernels)
 #[test]
 fn the_native_ptq1_matvec_matches_a_cpu_reference_for_every_row_count() {
     let Ok(vk) = Vulkan::new() else {

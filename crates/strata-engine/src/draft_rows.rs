@@ -240,7 +240,6 @@ mod tests {
         }
     }
 
-    // covers S24-R031
     #[test]
     fn every_position_gets_its_cell_whatever_the_windows_keep() {
         for prompt in [1, 2, CAP - 1, CAP, CAP + 1, 40] {
