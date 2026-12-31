@@ -2,7 +2,7 @@
 # Paired in-server A/B (ADR 0043 method note): one running server, a change switched on and off by a file between short
 # benches, conditions rotated per cycle, so server-start and warm-up noise cancels and 1% steps resolve (standard error
 # 0.3-0.8% over 16-20 cycles; a fresh-server A/B resolves about +-1%). The binary must read the switch, e.g. through a
-# temporary `exp_flag("name")` that tests for `/tmp/strata-exp/name` (see ADR 0043); the helper is in `strata-hip/src/lib.rs`.
+# temporary flag switch that reads `/tmp/strata-exp/name` (see ADR 0043).
 #
 #   scripts/paired-ab.sh out.tsv <strata binary> <cycles> <cond> ...      cond = name or name:flag,flag ("off" = no flags)
 #   python3 scripts/paired-sum.py out.tsv [baseline-cond]                  paired differences vs the baseline condition
@@ -14,7 +14,7 @@ GGUF=${STRATA_GGUF:-$M/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf}
 PROFILE=${STRATA_PROFILE:-$M/q5xl-profile.bin}
 [ -f "$GGUF" ] || { echo "no model file $GGUF (set STRATA_GGUF)"; exit 1; }
 rm -rf /tmp/strata-exp; mkdir -p /tmp/strata-exp; : > $OUT
-$BIN serve --device hip --model $GGUF --context 8192 --kv int8 --threads 16 --cpu-set none --port 8099 --set device.vram_budget_mib=3072 --set device.vram_governor=false --set device.expert_cache_mib=6144 --set device.expert_profile=$PROFILE --set device.expert_adapt_every=128 > $LOG/serve.log 2>&1 &
+$BIN serve --device vulkan --model $GGUF --context 8192 --kv int8 --threads 16 --cpu-set none --port 8099 --set device.vram_budget_mib=3072 --set device.vram_governor=false --set device.expert_cache_mib=6144 --set device.expert_profile=$PROFILE --set device.expert_adapt_every=128 > $LOG/serve.log 2>&1 &
 PID=$!
 until curl -s localhost:8099/health | grep -q '"status":"ok"'; do sleep 2; done
 curl -s -X POST -H 'Content-Type: application/json' -d '{}' localhost:8099/load >/dev/null

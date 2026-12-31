@@ -1,7 +1,7 @@
 //! The activation dump of the `strata actstat` analysis (developer tool, `ai-docs/research/ram-bandwidth.md`).
 //!
-//! A directory with four files, written by the HIP `qwen4exp` engine when `STRATA_DUMP_ACT=DIR` is set and read back by
-//! `strata actstat`:
+//! A directory with four files, in the format of the retired HIP `qwen4exp` engine's `STRATA_DUMP_ACT=DIR` dump and read
+//! back by `strata actstat` (the Vulkan engine does not write this dump yet):
 //!
 //! * `meta.txt`: `key value` lines (the shapes and the sampling stride; [`Meta`]).
 //! * `route.bin`: one record per (layer, token), **every** token: `u8 layer, u32 pos, used x u16 expert id,

@@ -22,15 +22,15 @@ name="strata-$version-$arch-linux"
 out="dist/$name"
 rm -rf "$out"
 mkdir -p "$out/data"
-echo "building the release binary (feature gpu) ..."
-cargo build --release -p strata-cli --features gpu
+echo "building the release binary (feature vulkan) ..."
+cargo build --release -p strata-cli --features vulkan
 cp target/release/strata "$out/strata"
 cp data/*.bin data/README.md "$out/data/"
 cp LICENSE THIRD_PARTY_NOTICES.md "$out/"
 cat > "$out/RELEASE.md" <<EOF
 # strata $version ($arch, linux)
 
-Built with \`scripts/package.sh\` (\`cargo build --release -p strata-cli --features gpu\`).
+Built with \`scripts/package.sh\` (\`cargo build --release -p strata-cli --features vulkan\`).
 
 - \`strata\`: the CLI and server (\`strata serve\`, \`launch\`, \`monitor\`, \`assets\`, ...).
 - \`data/draft_vocab.bin\`: the MTP draft vocabulary (S16-R007; a little-endian i32 id list) generated from the

@@ -621,12 +621,12 @@ mod tests {
 
     #[test]
     fn the_device_flag_goes_over_the_config() {
-        let cfg = config("[device]\nkind = \"hip\"\n");
+        let cfg = config("[device]\nkind = \"vulkan\"\n");
         assert_eq!(
             device_kind(None, &Config::default()).unwrap(),
             DeviceKind::Cpu
         );
-        assert_eq!(device_kind(None, &cfg).unwrap(), DeviceKind::Hip);
+        assert_eq!(device_kind(None, &cfg).unwrap(), DeviceKind::Vulkan);
         assert_eq!(device_kind(Some("cpu"), &cfg).unwrap(), DeviceKind::Cpu);
         let e = device_kind(Some("tpu"), &cfg).unwrap_err().to_string();
         assert!(e.contains("--device: "), "{e}");

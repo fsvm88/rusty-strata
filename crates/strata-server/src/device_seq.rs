@@ -1,10 +1,9 @@
-//! The request path both device engines share (ADR 0026 stage 3).
+//! The device request path (ADR 0026 stage 3, ADR 0061).
 //!
-//! `gpu.rs` (wgpu) and `hip.rs` (HIP) used to carry the same request algorithm twice: prefix reuse by rollback or by a
-//! saved session, chunked prefill around a `strata_prefix` pin, the MTP and prompt-lookup drafters, the decode loop with
-//! its window checkpoint, and the end-of-request session save. It lives here once, over [`DeviceSeq`], which describes one
-//! live sequence on a device model. Each backend implements the trait for its own sequence type and keeps everything that
-//! differs (loading, locking, the expert tier, device loss) around the call to [`run_request`].
+//! The Vulkan backend implements [`DeviceSeq`] for its own sequence type and keeps everything that differs (loading,
+//! locking, the expert tier, device loss) around the call to [`run_request`]. The request algorithm itself lives here
+//! once: prefix reuse by rollback or by a saved session, chunked prefill around a `strata_prefix` pin, the MTP and
+//! prompt-lookup drafters, the decode loop with its window checkpoint, and the end-of-request session save.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -51,10 +50,7 @@ pub fn snapshot_budget_from(env_mib: Option<&str>, meminfo: Option<&str>) -> usi
 
 /// [`snapshot_budget_from`] for this process: `STRATA_SNAPSHOT_MIB` and `/proc/meminfo`.
 #[must_use]
-#[cfg_attr(
-    not(any(feature = "gpu", feature = "hip", feature = "vulkan")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 pub fn snapshot_budget() -> usize {
     snapshot_budget_from(
         std::env::var("STRATA_SNAPSHOT_MIB").ok().as_deref(),
@@ -62,8 +58,8 @@ pub fn snapshot_budget() -> usize {
     )
 }
 
-/// One live sequence on a device model, as the request path uses it. The backends implement it for their own sequence
-/// type (`GpuSeq` in `gpu.rs`, `Seq` in `hip.rs`).
+/// One live sequence on a device model, as the request path uses it. The Vulkan backend implements it for its own
+/// sequence type (`Seq` in `vulkan.rs`).
 /// A session read from the sequence and still to be encoded into slot bytes ([`DeviceSeq::slot_encoder`], S19-R125).
 pub type SlotEncoder = Box<dyn FnOnce() -> Vec<u8> + Send>;
 

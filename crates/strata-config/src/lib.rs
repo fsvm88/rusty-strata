@@ -331,26 +331,26 @@ pub struct ReasoningCfg {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceCfg {
-    /// `cpu` (default, never probes the GPU), `gpu`, `hip` or `vulkan` (that backend or a refusal) or `auto` (a device
-    /// when one can run the model, else the CPU engine with a reason; spec S19-R069, R117).
+    /// `cpu` (default, never probes the GPU), `vulkan` (the native Vulkan engine or a refusal) or `auto` (Vulkan when it
+    /// can run the model, else the CPU engine with a reason; spec S19-R069, R117).
     pub kind: Option<String>,
     /// Free device memory kept free by the device engine, in MiB (default 1,024 since ADR 0056, 700 before; spec S19-R071).
     pub vram_reserve_mib: Option<u64>,
     /// Hard cap on the bytes the device engine may place on the device, in MiB (unset: only the free memory minus the
     /// reserve limits it; spec S19-R071). On Vulkan it is honoured for the `qwen4exp` expert cache only.
     pub vram_budget_mib: Option<u64>,
-    /// The VRAM governor (ADR 0056, S19-R149/R150; HIP and Vulkan `qwen4exp`): the device expert cache is sized from `vram_reserve_mib`
+    /// The VRAM governor (ADR 0056, S19-R149/R150; Vulkan `qwen4exp`): the device expert cache is sized from `vram_reserve_mib`
     /// (the card's free memory minus the reserve and the non-expert bytes) and settled to the reserve after each load,
     /// with `expert_cache_mib` as a ceiling when set. Unset (the default) is on whenever `expert_profile`
     /// or `expert_adapt_every` gives a per-expert placement, off otherwise; `true` requires one; `false` opts out.
-    /// For `nemochonk` (HIP and Vulkan, S27-R025): between requests and inside one, give the expert store's memory back while
+    /// For `nemochonk` (Vulkan, S27-R025): between requests and inside one, give the expert store's memory back while
     /// less than `vram_reserve_mib` is free. On by default; `true` is refused with `expert_cache_mib = 0`. `false` opts out,
     /// and is then no expert store unless `expert_cache_mib` gives its size.
     pub vram_governor: Option<bool>,
     /// Bytes of hot experts the **last device layer** keeps on the card, in MiB (ADR 0018 slice 4, S08-R011). Unset
     /// holds every expert of every device layer (the default); set, that layer keeps the planner's prefix and the rest are
     /// completed on the CPU, which costs readbacks per token.
-    /// For `nemochonk` (HIP and Vulkan, S27-R018): the most its expert store may take. Unset (the default) it takes what is
+    /// For `nemochonk` (Vulkan, S27-R018): the most its expert store may take. Unset (the default) it takes what is
     /// free beside `vram_reserve_mib` and a margin of 512 MiB; 0 is no store. The other models refuse 0 on a device.
     pub expert_cache_mib: Option<u64>,
     /// The KV residency window in cells (S07-R005): the device keeps only the newest N cells of each layer and the older
@@ -360,24 +360,22 @@ pub struct DeviceCfg {
     /// experts for cold resident ones. Unset (the default) is off. On Vulkan `qwen4exp` the pass loads the hottest
     /// non-resident experts into the slot pool from the decayed route counts. Checked between requests.
     pub expert_adapt_every: Option<u64>,
-    /// Swaps per device layer and pass (S08-R013). Unset is 32 on HIP. Used only with `expert_adapt_every`.
+    /// Swaps per device layer and pass (S08-R013). Unset is the engine default. Used only with `expert_adapt_every`.
     pub expert_adapt_max_swaps: Option<u64>,
     /// File the learned routing profile is saved to (`expert_profile_save`, S08-R013) when the model unloads or the
     /// engine is dropped; read back as an `expert_plan::Profile`. On Vulkan `qwen4exp` it also writes `.counts` lifetime
     /// totals that a later load seeds from. Unset: nothing is saved.
-    /// On HIP it also writes `<path>.counts`, the never-decayed route totals, which the next start seeds its placement
-    /// from (blended over `expert_profile`). Keep `expert_profile` on the pack's file and save to another path: the
+    /// Keep `expert_profile` on the pack's file and save to another path: the
     /// saved profile ranks the adaptive pass's decayed counts, which placed worse than the pack in replay.
     pub expert_profile_save: Option<String>,
     /// Minutes between periodic saves of the learned profile to `expert_profile_save` (S08-R013), as upstream's
     /// `expert_profile_save_every` (which defaults to 10 there). Unset and `0` are off: the profile is then saved only on
     /// unload and drop. Needs `expert_profile_save`; checked at load.
     pub expert_profile_save_every: Option<f64>,
-    /// A learned routing profile file (`expert_profile`, ADR 0021 stage 2) that places the experts of a HIP model one by
-    /// one: the planner keeps the ranking's prefix that fits `expert_cache_mib`, and the rest stay in pinned host memory.
-    /// On Vulkan `qwen4exp` it preloads that ranking's prefix into the device slot pool (the rest come from the host LRU
-    /// or the file). Unset (the default) keeps the per-tensor placement on HIP and no preload on Vulkan.
-    /// For `nemochonk` (HIP and Vulkan, S27-R027) it warms the expert store, and needs one: not `expert_cache_mib = 0`.
+    /// A learned routing profile file (`expert_profile`, ADR 0021 stage 2):
+    /// on Vulkan `qwen4exp` it preloads that ranking's prefix into the device slot pool (the rest come from the host LRU
+    /// or the file). Unset (the default) keeps no preload on Vulkan.
+    /// For `nemochonk` (Vulkan, S27-R027) it warms the expert store, and needs one: not `expert_cache_mib = 0`.
     pub expert_profile: Option<String>,
     /// The device segment size of the per-expert placement, in MiB (`expert_segment_mib`, S08-R016, ADR 0021 D5): each
     /// segment holds the whole experts that fit in it. Unset is 512. At least 64 (the spec's minimum). Needs

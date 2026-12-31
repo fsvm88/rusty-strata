@@ -1,8 +1,7 @@
-//! Synthetic GGUF writers for the device-backend tests (`strata-gpu`, `strata-hip`, `strata-server`), ADR 0026 stage 1.
+//! Synthetic GGUF writers for the device-backend tests (`strata-vulkan`, `strata-server`), ADR 0026 stage 1.
 //!
-//! They live beside the engine's own fixture writers because they follow the same tensor layouts. Nothing here names a
-//! device type: a weight type is a [`strata_gguf::GgmlType`], so a HIP test does not need `strata-gpu` as a
-//! dev-dependency.
+//! They live beside the engine's own fixture writers because they follow the same tensor layouts. A weight type is a
+//! [`strata_gguf::GgmlType`], so a device test does not need a dependency on the backend crate itself.
 #![allow(dead_code, missing_docs)]
 
 pub mod fixture;

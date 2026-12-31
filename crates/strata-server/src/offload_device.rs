@@ -1,7 +1,6 @@
 //! `--device vulkan` for an architecture whose device path is a matvec offload under the CPU engine (spec S27-R009, ADR 0058
 //! "Interim stage I1"): today `nemochonk` only. The server runs the CPU engine's request path; the device holds the dense matrices.
-//! The per-architecture HIP offload was retired once Vulkan reached parity (queue item 2); the HIP crate remains for other paths
-//! until the final HIP/wgpu retirement.
+//! This is the sole device backend after the HIP/wgpu retirement (ADR 0061).
 
 use std::sync::Arc;
 
@@ -42,13 +41,8 @@ fn takes(path: &std::path::Path) -> bool {
 /// # Errors
 /// An option the offload path does not have, a bad profile, or a build without that device.
 pub fn for_request(req: &DeviceRequest<'_>) -> Result<Option<Offload>, Refusal> {
-    if req.kind == DeviceKind::Hip && takes(req.path) {
-        return Err(Refusal::Offload(
-            "nemochonk on HIP is retired; use --device vulkan or --device auto".into(),
-        ));
-    }
     if req.kind != DeviceKind::Vulkan {
-        // Preserve the old no-probe path for CPU/GPU/auto unless a profile key needs a named refusal.
+        // Preserve the old no-probe path for CPU/auto unless a profile key needs a named refusal.
         if req.kind != DeviceKind::Auto && profile_requested(req) && takes(req.path) {
             return Err(Refusal::Option(
                 "device.expert_profile, device.expert_profile_save and device.expert_profile_save_every need --device vulkan for nemochonk"
@@ -169,22 +163,6 @@ fn prepare_request<'a>(
     }
 }
 
-#[cfg(feature = "vulkan")]
-fn prepare_vulkan<'a>(
-    set: &'a GgufSet,
-    options: &ProfileOptions,
-) -> Result<PreparedProfile<'a>, String> {
-    crate::offload_profile::prepare_for_backend(set, options, &strata_vulkan::EXPERT_KINDS)
-}
-
-#[cfg(not(feature = "vulkan"))]
-fn prepare_vulkan<'a>(
-    set: &'a GgufSet,
-    options: &ProfileOptions,
-) -> Result<PreparedProfile<'a>, String> {
-    prepare(set, options)
-}
-
 /// Checks the profile against the file before any device is opened or allocated. A store that nobody asked for and that does not
 /// take the file's experts is no error: what is left of the options is then without the warm start.
 fn validate_profile(
@@ -213,6 +191,22 @@ fn validate_profile(
         });
     }
     Err(Refusal::Option(e))
+}
+
+#[cfg(feature = "vulkan")]
+fn prepare_vulkan<'a>(
+    set: &'a GgufSet,
+    options: &ProfileOptions,
+) -> Result<PreparedProfile<'a>, String> {
+    crate::offload_profile::prepare_for_backend(set, options, &strata_vulkan::EXPERT_KINDS)
+}
+
+#[cfg(not(feature = "vulkan"))]
+fn prepare_vulkan<'a>(
+    set: &'a GgufSet,
+    options: &ProfileOptions,
+) -> Result<PreparedProfile<'a>, String> {
+    prepare(set, options)
 }
 
 /// The option was set, so it is worth a warning; `why` names it.

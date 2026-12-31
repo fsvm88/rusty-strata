@@ -1,10 +1,11 @@
 # 0061: Native Vulkan is the single GPU backend; kernels move to rust-gpu where supported
 
-Status: **accepted (user, 2026-12-28)**. Implementation is queued in
+Status: **accepted (user, 2026-12-28); implemented (2026-12-31)**: queue item 19 deleted `strata-hip` and `strata-gpu`,
+their features and device paths; the GPU paths are CPU + Vulkan only. Implementation is queued in
 [`research/vulkan-port-queue.md`](../research/vulkan-port-queue.md). **W0 (the rust-gpu capability/build spike)
 is done; results in the addendum below** (most features work; integer dot product is not expressible in rust-gpu
 0.11 and stays a named GLSL exception). ADR 0019 (HIP backend), ADR 0026 (two device backends)
-and the HIP-specific ADRs are superseded only when item 19 deletes the old backends.
+and the HIP-specific ADRs are marked superseded (2026-12-31).
 
 ## Context
 

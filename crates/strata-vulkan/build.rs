@@ -3,8 +3,8 @@
 //! - `shaders/rust` (Rust kernels) through rust-gpu's `spirv-builder` 0.11 (`cargo-gpu-install` installs its pinned
 //!   nightly and codegen backend in `~/.cache/rust-gpu` on first use; ADR 0061 W0).
 //!
-//! Without `glslc` the GLSL table is empty (the crate still builds; `shader` answers `None`, like the HIP crate's
-//! stub without `hipcc`). The Rust table is always required.
+//! Without `glslc` the GLSL table is empty (the crate still builds; `shader` answers `None`). The Rust table is always
+//! required.
 #![allow(
     clippy::expect_used,
     clippy::panic,

@@ -8,7 +8,7 @@ GGUF=${STRATA_GGUF:-$M/UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf}
 PROFILE=${STRATA_PROFILE:-$M/q5xl-profile.bin}
 [ -f "$GGUF" ] || { echo "no model file $GGUF (set STRATA_GGUF)"; exit 1; }
 for KV in int8 q4_0; do
-  env "$@" $BIN serve --device hip \
+  env "$@" $BIN serve --device vulkan \
     --model $GGUF --context 8192 --kv $KV \
     --threads 16 --cpu-set none --port 8099 \
     --set device.vram_budget_mib=3072 --set device.vram_governor=false --set device.expert_cache_mib=6144 \

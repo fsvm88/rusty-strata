@@ -5,8 +5,6 @@
 // the tiny random qwen3moe fixture from the shared test crate (`strata-testkit`)
 use strata_testkit as engine_common;
 mod common;
-#[cfg(feature = "hip")]
-use common::logs;
 
 use std::path::{Path, PathBuf};
 
@@ -14,28 +12,6 @@ use strata_engine::attention::KvFormat;
 use strata_gguf::Value;
 use strata_gguf::writer::write_gguf;
 use strata_server::device::{Choice, DeviceKind, DeviceRequest, Probe, Refusal, Skipped, choose};
-
-#[cfg(feature = "hip")]
-fn hip_backend_built() -> bool {
-    strata_hip::Hip::is_built()
-}
-
-#[cfg(not(feature = "hip"))]
-fn hip_backend_built() -> bool {
-    false
-}
-
-fn assert_not_built_hip(r: &Refusal) {
-    assert!(matches!(r, Refusal::NotBuiltHip), "{r:?}");
-}
-
-#[cfg(feature = "hip")]
-fn assert_missing_hipcc(r: &Refusal) {
-    assert_not_built_hip(r);
-    let text = r.to_string();
-    assert!(text.contains("hipcc"), "{text}");
-    assert!(!text.contains("--features hip"), "{text}");
-}
 
 /// A GGUF with only the architecture key: enough for the architecture check, which is the first one (S19-R070).
 fn header_only(dir: &Path, arch: &str) -> PathBuf {
@@ -59,7 +35,7 @@ fn request<'a>(kind: DeviceKind, path: &'a Path, hook: &'a [String]) -> DeviceRe
     common::device_request(kind, path, hook)
 }
 
-/// The reason of an `auto` fallback, or the refusal of `gpu`; panics on a device engine.
+/// The reason of an `auto` fallback, or the refusal of `vulkan`; panics on a device engine.
 fn reason(c: Result<Choice, Refusal>) -> Refusal {
     match c {
         Ok(Choice::Cpu {
@@ -73,15 +49,15 @@ fn reason(c: Result<Choice, Refusal>) -> Refusal {
 
 // covers S19-R068
 #[test]
-fn device_kind_has_four_spellings_cpu_is_the_default() {
+fn device_kind_has_three_spellings_cpu_is_the_default() {
     assert_eq!(DeviceKind::default(), DeviceKind::Cpu);
     assert_eq!(DeviceKind::parse("cpu"), Ok(DeviceKind::Cpu));
-    assert_eq!(DeviceKind::parse(" gpu "), Ok(DeviceKind::Gpu));
     assert_eq!(DeviceKind::parse("auto"), Ok(DeviceKind::Auto));
-    assert_eq!(DeviceKind::parse("hip"), Ok(DeviceKind::Hip));
-    assert_eq!(DeviceKind::parse("vulkan"), Ok(DeviceKind::Vulkan));
-    let e = DeviceKind::parse("rocm").unwrap_err();
-    assert!(e.contains("cpu, gpu, auto, hip or vulkan"), "{e}");
+    assert_eq!(DeviceKind::parse(" vulkan "), Ok(DeviceKind::Vulkan));
+    for retired in ["gpu", "hip", "rocm"] {
+        let e = DeviceKind::parse(retired).unwrap_err();
+        assert!(e.contains("cpu, auto or vulkan"), "{e}");
+    }
 }
 
 // ADR 0047: the Vulkan engine refuses architectures without a Vulkan path by name before it opens a device
@@ -682,31 +658,20 @@ fn vulkan_honours_the_absent_probe_before_opening_a_device() {
     assert_eq!(vulkan.reason, Refusal::NoAdapter);
 }
 
-// covers S27-R018: 0 is a nemochonk store switched off. The other engines have no such setting: they refuse it by name, before any
-// other check of the model, instead of running with a cache of nothing
+// covers S27-R018: 0 is a nemochonk store switched off. The other Vulkan engines have no such setting: they refuse it
+// by name, before any other check of the model, instead of running with a cache of nothing
 #[test]
 fn an_expert_cache_of_zero_is_refused_by_the_other_engines() {
     let d = tempfile::tempdir().unwrap();
     let hook: Vec<String> = Vec::new();
-    for (kind, built, path) in [
-        (DeviceKind::Gpu, cfg!(feature = "gpu"), qwen3moe(d.path())),
-        (DeviceKind::Hip, hip_backend_built(), qwen3moe(d.path())),
-        (
-            DeviceKind::Vulkan,
-            cfg!(feature = "vulkan"),
-            header_only(d.path(), "qwen35"),
-        ),
-    ] {
-        if !built {
-            continue;
-        }
-        let mut req = request(kind, &path, &hook);
+    for path in [qwen3moe(d.path()), header_only(d.path(), "qwen35")] {
+        let mut req = request(DeviceKind::Vulkan, &path, &hook);
         req.expert_cache_mib = Some(0);
         let r = reason(choose(&req, Probe::Absent));
-        assert!(matches!(r, Refusal::Option(_)), "{kind:?}: {r:?}");
+        assert!(matches!(r, Refusal::Option(_)), "{r:?}");
         let text = r.to_string();
-        assert!(text.contains("device.expert_cache_mib"), "{kind:?}: {text}");
-        assert!(text.contains('0'), "{kind:?}: which value: {text}");
+        assert!(text.contains("device.expert_cache_mib"), "{text}");
+        assert!(text.contains('0'), "which value: {text}");
     }
 }
 
@@ -720,35 +685,6 @@ fn vulkan_without_the_feature_refuses_by_name() {
     let r = reason(choose(&request(DeviceKind::Vulkan, &p, &hook), Probe::Real));
     assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
     assert!(r.to_string().contains("--features vulkan"), "{r}");
-}
-
-// covers S11-R013
-#[cfg(not(feature = "hip"))]
-#[test]
-fn hip_without_the_feature_refuses_by_name() {
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen3moe");
-    let hook: Vec<String> = Vec::new();
-    let r = reason(choose(&request(DeviceKind::Hip, &p, &hook), Probe::Real));
-    assert!(matches!(r, Refusal::NotBuiltHip), "{r:?}");
-    let text = r.to_string();
-    assert!(text.contains("--features hip"), "{text}");
-    assert!(!text.contains("hipcc"), "{text}");
-}
-
-// covers S11-R013: the Cargo feature and the hipcc backend are different missing pieces
-#[cfg(feature = "hip")]
-#[test]
-fn hip_without_hipcc_names_the_backend_instead_of_asking_for_the_feature() {
-    if hip_backend_built() {
-        eprintln!("SKIP: the real HIP backend is built");
-        return;
-    }
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen3moe");
-    let hook: Vec<String> = Vec::new();
-    let r = reason(choose(&request(DeviceKind::Hip, &p, &hook), Probe::Real));
-    assert_missing_hipcc(&r);
 }
 
 // covers S19-R068
@@ -766,130 +702,17 @@ fn cpu_never_asks_for_the_device() {
 // covers S19-R070, S19-R099
 #[test]
 fn auto_on_dense_llama_falls_back_and_names_the_device_architectures() {
-    // the dense llama graph has no device path: the refusal names the architectures the device runs (S19-R099)
+    // the dense llama graph has no Vulkan path: the refusal names the architecture (ADR 0061)
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "llama");
     let hook: Vec<String> = Vec::new();
-    let r = reason(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
+    let (r, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
     assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
     let text = r.to_string();
-    assert!(text.contains("dense llama"), "{text}");
-    assert!(
-        text.contains("qwen3moe, qwen2moe, mixtral, qwen4exp and qwen35moe"),
-        "{text}"
-    );
-}
-
-// covers S17e-R011
-#[test]
-fn gpt_oss_has_no_device_path_and_auto_names_why() {
-    // gpt-oss still has no wgpu path; the refusal names the architecture for `gpu`
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "gpt-oss");
-    let hook: Vec<String> = Vec::new();
-    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Real));
-    assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
-    assert!(r.to_string().contains("gpt-oss has no device path"), "{r}");
-    // `auto` reaches Vulkan (absent adapter) and then wgpu (architecture refusal), which is the final reason
-    let choice = choose(&request(DeviceKind::Auto, &p, &hook), Probe::Absent).unwrap();
-    let Choice::Cpu {
-        reason: Some(last),
-        skipped,
-        ..
-    } = choice
-    else {
-        panic!("expected a CPU fallback");
-    };
-    if cfg!(feature = "vulkan") {
-        let v = skipped
-            .iter()
-            .find(|s| s.backend == "vulkan")
-            .expect("vulkan skipped");
-        assert_eq!(v.reason, Refusal::NoAdapter);
-    } else {
-        assert!(skipped.iter().all(|s| s.backend != "vulkan"));
-    }
-    assert!(matches!(last, Refusal::Architecture(_)), "{last:?}");
-    assert!(
-        last.to_string().contains("gpt-oss has no device path"),
-        "{last}"
-    );
-    // `hip` is refused too (by the HIP engine's own architecture check once the file is opened, or earlier); never chosen
-    let hip = choose(&request(DeviceKind::Hip, &p, &hook), Probe::Real);
-    assert!(hip.is_err(), "hip must not take gpt-oss");
-}
-
-// covers S17f-R011
-#[test]
-fn deepseek2_has_no_device_path() {
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "deepseek2");
-    let hook: Vec<String> = Vec::new();
-    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Real));
-    assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
-    assert!(
-        r.to_string().contains("deepseek2 has no device path"),
-        "{r}"
-    );
-    let choice = choose(&request(DeviceKind::Auto, &p, &hook), Probe::Absent).unwrap();
-    let Choice::Cpu {
-        reason: Some(last),
-        skipped,
-        ..
-    } = choice
-    else {
-        panic!("expected a CPU fallback");
-    };
-    if cfg!(feature = "vulkan") {
-        let v = skipped
-            .iter()
-            .find(|s| s.backend == "vulkan")
-            .expect("vulkan skipped");
-        assert_eq!(v.reason, Refusal::NoAdapter);
-    } else {
-        assert!(skipped.iter().all(|s| s.backend != "vulkan"));
-    }
-    assert!(matches!(last, Refusal::Architecture(_)), "{last:?}");
-    assert!(
-        last.to_string().contains("deepseek2 has no device path"),
-        "{last}"
-    );
-}
-
-// covers S17g-R011
-#[test]
-fn deepseek32_has_no_device_path() {
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "deepseek32");
-    let hook: Vec<String> = Vec::new();
-    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Real));
-    assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
-    assert!(
-        r.to_string().contains("deepseek32 has no device path"),
-        "{r}"
-    );
-    let choice = choose(&request(DeviceKind::Auto, &p, &hook), Probe::Absent).unwrap();
-    let Choice::Cpu {
-        reason: Some(last),
-        skipped,
-        ..
-    } = choice
-    else {
-        panic!("expected a CPU fallback");
-    };
-    if cfg!(feature = "vulkan") {
-        let v = skipped
-            .iter()
-            .find(|s| s.backend == "vulkan")
-            .expect("vulkan skipped");
-        assert_eq!(v.reason, Refusal::NoAdapter);
-    } else {
-        assert!(skipped.iter().all(|s| s.backend != "vulkan"));
-    }
-    assert!(matches!(last, Refusal::Architecture(_)), "{last:?}");
-    assert!(
-        last.to_string().contains("deepseek32 has no device path"),
-        "{last}"
+    assert!(text.contains("llama"), "{text}");
+    assert_eq!(
+        skipped.iter().map(|s| s.backend).collect::<Vec<_>>(),
+        ["vulkan"]
     );
 }
 
@@ -929,14 +752,20 @@ fn vulkan_deepseek4_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
 
 // covers S19-R070, S19-R099
 #[test]
-fn gpu_on_qwen35moe_passes_the_architecture_check() {
-    // qwen35moe has a device path now (S19-R099): with no adapter the reason is the adapter (or the missing feature)
+fn vulkan_on_qwen35moe_passes_the_architecture_check() {
+    // qwen35moe has a Vulkan path: with no adapter the reason is the adapter (or the missing feature)
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "qwen35moe");
     let hook: Vec<String> = Vec::new();
-    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Absent));
+    let r = reason(choose(
+        &request(DeviceKind::Vulkan, &p, &hook),
+        Probe::Absent,
+    ));
     assert!(!matches!(r, Refusal::Architecture(_)), "{r:?}");
-    assert!(matches!(r, Refusal::NoAdapter | Refusal::NotBuilt), "{r:?}");
+    assert!(
+        matches!(r, Refusal::NoAdapter | Refusal::NotBuiltVulkan),
+        "{r:?}"
+    );
 }
 
 // covers S19-R070, S19-R095
@@ -944,13 +773,19 @@ fn gpu_on_qwen35moe_passes_the_architecture_check() {
 fn qwen4exp_passes_the_architecture_check_and_dense_llama_does_not() {
     let d = tempfile::tempdir().unwrap();
     let hook: Vec<String> = Vec::new();
-    // qwen4exp has a device path now (S19-R095): with no adapter the reason is the adapter, not the architecture
+    // qwen4exp has a Vulkan path: with no adapter the reason is the adapter, not the architecture
     let p = header_only(d.path(), "qwen4exp");
-    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Absent));
+    let r = reason(choose(
+        &request(DeviceKind::Vulkan, &p, &hook),
+        Probe::Absent,
+    ));
     assert!(!matches!(r, Refusal::Architecture(_)), "{r:?}");
-    assert!(matches!(r, Refusal::NoAdapter | Refusal::NotBuilt), "{r:?}");
+    assert!(
+        matches!(r, Refusal::NoAdapter | Refusal::NotBuiltVulkan),
+        "{r:?}"
+    );
     let p = header_only(d.path(), "llama");
-    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Real));
+    let r = reason(choose(&request(DeviceKind::Vulkan, &p, &hook), Probe::Real));
     assert!(matches!(r, Refusal::Architecture(_)), "{r:?}");
 }
 
@@ -962,23 +797,29 @@ fn auto_on_qwen3moe_without_an_adapter_falls_back_with_a_reason() {
     let hook: Vec<String> = Vec::new();
     let r = reason(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Absent));
     // without the feature the build says so first; with it, the missing adapter (S19-R069)
-    if cfg!(feature = "gpu") {
+    if cfg!(feature = "vulkan") {
         assert_eq!(r, Refusal::NoAdapter);
-        assert!(r.to_string().contains("no GPU adapter"), "{r}");
+        assert!(r.to_string().contains("no Vulkan adapter"), "{r}");
     } else {
-        assert_eq!(r, Refusal::NotBuilt);
-        assert!(r.to_string().contains("--features gpu"), "{r}");
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+        assert!(r.to_string().contains("--features vulkan"), "{r}");
     }
 }
 
 // covers S19-R069
 #[test]
-fn gpu_without_an_adapter_is_a_typed_refusal_not_a_fallback() {
+fn vulkan_without_an_adapter_is_a_typed_refusal_not_a_fallback() {
     let d = tempfile::tempdir().unwrap();
     let p = qwen3moe(d.path());
     let hook: Vec<String> = Vec::new();
-    let r = reason(choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Absent));
-    assert!(matches!(r, Refusal::NoAdapter | Refusal::NotBuilt), "{r:?}");
+    let r = reason(choose(
+        &request(DeviceKind::Vulkan, &p, &hook),
+        Probe::Absent,
+    ));
+    assert!(
+        matches!(r, Refusal::NoAdapter | Refusal::NotBuiltVulkan),
+        "{r:?}"
+    );
 }
 
 // covers S19-R073
@@ -987,17 +828,18 @@ fn mtp_and_quantised_kv_are_refused_before_the_architecture() {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "qwen35moe");
     let hook: Vec<String> = Vec::new();
-    let mut spec = request(DeviceKind::Gpu, &p, &hook);
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.mtp_path = Some(&p);
-    let r = reason(choose(&spec, Probe::Real));
+    let r = reason(choose(&spec, Probe::Absent));
     assert!(matches!(r, Refusal::Option(_)), "{r:?}");
-    assert!(r.to_string().contains("MTP drafting"), "{r}");
+    assert!(r.to_string().contains("--mtp"), "{r}");
 
     let mut kv = request(DeviceKind::Auto, &p, &hook);
     kv.kv = KvFormat::F16;
-    let r = reason(choose(&kv, Probe::Real));
+    let r = reason(choose(&kv, Probe::Absent));
     assert!(matches!(r, Refusal::Option(_)), "{r:?}");
-    assert!(r.to_string().contains("KV format other than f32"), "{r}");
+    assert!(r.to_string().contains("--kv"), "{r}");
+    assert!(r.to_string().contains("f32"), "{r}");
 }
 
 // covers S19-R073, S19-R095, S19-R116
@@ -1009,13 +851,17 @@ fn a_recurrent_lookup_draft_reaches_the_device() {
     for name in ["qwen4exp", "qwen35moe"] {
         let p = header_only(d.path(), name);
         let hook: Vec<String> = Vec::new();
-        let mut spec = request(DeviceKind::Gpu, &p, &hook);
+        let mut spec = request(DeviceKind::Vulkan, &p, &hook);
         spec.lookup_draft = 3;
-        let r = reason(choose(&spec, Probe::Real));
+        let r = reason(choose(&spec, Probe::Absent));
         assert!(!matches!(r, Refusal::Option(_)), "{name}: {r:?}");
         assert!(
             !r.to_string().contains("speculative decoding"),
             "{name}: {r}"
+        );
+        assert!(
+            matches!(r, Refusal::NoAdapter | Refusal::NotBuiltVulkan),
+            "{name}: {r:?}"
         );
     }
 }
@@ -1031,10 +877,8 @@ fn a_dense_lookup_draft_no_longer_refuses_the_device() {
     let mut spec = request(DeviceKind::Auto, &p, &hook);
     spec.lookup_draft = 3;
     let r = reason(choose(&spec, Probe::Absent));
-    // with the gpu feature the adapter check is reached; without it the build-support check is (both come after the
-    // draft check, S19-R069/R115)
     assert!(
-        matches!(r, Refusal::NoAdapter | Refusal::NotBuilt),
+        matches!(r, Refusal::NoAdapter | Refusal::NotBuiltVulkan),
         "the draft must reach the build or adapter checks, got {r:?}"
     );
 }
@@ -1057,9 +901,9 @@ fn rope_scaling_is_refused_on_the_device_and_auto_falls_back() {
     let d = tempfile::tempdir().unwrap();
     let p = qwen3moe(d.path());
     let hook: Vec<String> = Vec::new();
-    let mut req = request(DeviceKind::Gpu, &p, &hook);
+    let mut req = request(DeviceKind::Vulkan, &p, &hook);
     req.rope_scaling = true;
-    let r = reason(choose(&req, Probe::Absent));
+    let r = reason(choose(&req, Probe::Real));
     assert_eq!(r, Refusal::RopeScaling);
     assert!(r.to_string().contains("rope scaling"), "{r}");
     // `auto` falls back to the CPU engine with the same reason
@@ -1074,179 +918,11 @@ fn a_kv_window_on_a_recurrent_engine_is_refused() {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "qwen4exp");
     let hook: Vec<String> = Vec::new();
-    let mut spec = request(DeviceKind::Gpu, &p, &hook);
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.kv_resident = Some(4);
-    let r = reason(choose(&spec, Probe::Real));
+    let r = reason(choose(&spec, Probe::Absent));
     assert!(matches!(r, Refusal::Option(_)), "{r:?}");
-    assert!(r.to_string().contains("KV residency window"), "{r}");
-}
-
-// covers S07-R005
-#[cfg(feature = "hip")]
-#[test]
-fn a_kv_window_reaches_the_hip_engine() {
-    // the HIP engine takes the window itself (dense models; the recurrent ones refuse it at load), so the server's
-    // device choice no longer turns it away as an option: with a header-only file the reason is the load
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen3moe");
-    let hook: Vec<String> = Vec::new();
-    let mut spec = request(DeviceKind::Hip, &p, &hook);
-    spec.kv_resident = Some(64);
-    let r = reason(choose(&spec, Probe::Real));
-    if !hip_backend_built() {
-        assert_not_built_hip(&r);
-    } else {
-        assert!(
-            !r.to_string().contains("KV residency window"),
-            "the window is not refused up front: {r}"
-        );
-    }
-}
-
-// covers S08-R013
-#[cfg(feature = "hip")]
-#[test]
-fn the_hip_engine_refuses_the_adaptive_pass_without_a_budget_and_a_profile_without_a_budget_by_name()
- {
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen3moe");
-    let hook: Vec<String> = Vec::new();
-    // the adaptive pass swaps the experts of the expert budget: without `device.expert_cache_mib` it is refused by name
-    // (ADR 0021 stage 4; the HIP engine no longer refuses the key itself). The VRAM governor, on by default with a
-    // per-expert placement, stands in for the budget (S19-R149), so these refusals are for a configuration that opts out.
-    let mut spec = request(DeviceKind::Hip, &p, &hook);
-    spec.vram_governor = Some(false);
-    spec.expert_adapt_every = Some(8);
-    let r = reason(choose(&spec, Probe::Real));
-    assert!(
-        r.to_string()
-            .contains("device.expert_adapt_every needs device.expert_cache_mib"),
-        "{r}"
-    );
-    assert!(!r.to_string().contains("no adaptive swap"), "{r}");
-    // with a budget the key is no longer a refusal of its own (the load may still refuse the header-only file)
-    let mut spec = request(DeviceKind::Hip, &p, &hook);
-    spec.expert_adapt_every = Some(8);
-    spec.expert_cache_mib = Some(64);
-    let r = reason(choose(&spec, Probe::Real));
-    if !hip_backend_built() {
-        assert_not_built_hip(&r);
-    } else {
-        assert!(!r.to_string().contains("device.expert_adapt_every"), "{r}");
-    }
-    // the profile needs the expert budget: without it every expert is already on the card
-    let mut spec = request(DeviceKind::Hip, &p, &hook);
-    spec.expert_profile_save = Some(d.path());
-    let r = reason(choose(&spec, Probe::Real));
-    assert!(r.to_string().contains("device.expert_cache_mib"), "{r}");
-}
-
-// covers S08-R013
-#[cfg(feature = "hip")]
-#[test]
-fn the_hip_engine_takes_the_profile_keys_with_a_budget_and_needs_a_path_for_the_periodic_save() {
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen3moe");
-    let hook: Vec<String> = Vec::new();
-    let mut spec = request(DeviceKind::Hip, &p, &hook);
-    spec.expert_cache_mib = Some(64);
-    spec.expert_profile_save_every = Some(5.0);
-    let r = reason(choose(&spec, Probe::Real));
-    assert!(
-        r.to_string()
-            .contains("device.expert_profile_save_every needs device.expert_profile_save"),
-        "{r}"
-    );
-    // with a path the keys pass the choice; the header-only file then fails at the load, not as an option
-    let prof = d.path().join("p.strp");
-    spec.expert_profile_save = Some(prof.as_path());
-    let r = reason(choose(&spec, Probe::Real));
-    if !hip_backend_built() {
-        assert_not_built_hip(&r);
-    } else {
-        assert!(
-            !r.to_string().contains("device.expert_"),
-            "the keys are accepted: {r}"
-        );
-    }
-}
-
-// covers ADR 0021 (device.expert_profile): the wgpu engine refuses the key rather than ignoring it, on every build
-#[test]
-fn the_wgpu_engine_refuses_the_expert_profile_key_by_name() {
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen3moe");
-    let hook: Vec<String> = Vec::new();
-    let prof = d.path().join("p.strp");
-    let mut spec = request(DeviceKind::Gpu, &p, &hook);
-    spec.expert_profile = Some(prof.as_path());
-    spec.expert_cache_mib = Some(64);
-    let r = reason(choose(&spec, Probe::Real));
-    assert!(
-        r.to_string().contains("device.expert_profile")
-            && r.to_string().contains("HIP engine only"),
-        "{r}"
-    );
-}
-
-// covers ADR 0021 (device.expert_profile): the HIP engine needs the budget, and reads the profile file at the choice
-#[cfg(feature = "hip")]
-#[test]
-fn the_hip_engine_refuses_an_expert_profile_without_a_budget_or_a_bad_file() {
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen3moe");
-    let hook: Vec<String> = Vec::new();
-    let prof = d.path().join("p.strp");
-    std::fs::write(&prof, b"not a profile at all, just bytes").unwrap();
-    let missing = d.path().join("missing.strp");
-    // no budget and the governor opted out: refused by name
-    let mut spec = request(DeviceKind::Hip, &p, &hook);
-    spec.vram_governor = Some(false);
-    spec.expert_profile = Some(prof.as_path());
-    let r = reason(choose(&spec, Probe::Real));
-    assert!(
-        r.to_string()
-            .contains("device.expert_profile needs device.expert_cache_mib"),
-        "{r}"
-    );
-    // a budget, but the file is not a profile: refused at the choice, with the reader's message
-    spec.expert_cache_mib = Some(64);
-    let r = reason(choose(&spec, Probe::Real));
-    assert!(
-        r.to_string().contains("device.expert_profile") && r.to_string().contains("bad magic"),
-        "{r}"
-    );
-    // a file that does not exist: refused at the choice, naming the path
-    spec.expert_profile = Some(missing.as_path());
-    let r = reason(choose(&spec, Probe::Real));
-    assert!(r.to_string().contains("missing.strp"), "{r}");
-}
-
-// covers S08-R016 (device.expert_segment_mib): the segment size needs the profile, and at least 64 MiB, by name
-#[cfg(feature = "hip")]
-#[test]
-fn the_segment_size_key_needs_the_profile_and_the_minimum() {
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen3moe");
-    let hook: Vec<String> = Vec::new();
-    let prof = d.path().join("p.strp");
-    let mut spec = request(DeviceKind::Hip, &p, &hook);
-    spec.expert_cache_mib = Some(64);
-    spec.expert_segment_mib = Some(512);
-    let r = reason(choose(&spec, Probe::Real));
-    assert!(
-        r.to_string()
-            .contains("device.expert_segment_mib needs device.expert_profile"),
-        "without a profile: {r}"
-    );
-    spec.expert_profile = Some(prof.as_path());
-    spec.expert_segment_mib = Some(63);
-    let r = reason(choose(&spec, Probe::Real));
-    assert!(
-        r.to_string()
-            .contains("device.expert_segment_mib 63 is below the minimum of 64 MiB"),
-        "below the minimum: {r}"
-    );
+    assert!(r.to_string().contains("device.kv_resident"), "{r}");
 }
 
 /// The backends `auto` skipped on a CPU fallback, with the CPU choice's own reason.
@@ -1260,79 +936,52 @@ fn fallback(c: Result<Choice, Refusal>) -> (Refusal, Vec<Skipped>) {
     }
 }
 
-// covers S19-R117
+// covers S19-R117, ADR 0061: auto tries Vulkan and then falls back to the CPU engine with the same reason
 #[test]
 fn auto_names_every_backend_it_skipped_in_order() {
     let d = tempfile::tempdir().unwrap();
     let p = qwen3moe(d.path());
     let hook: Vec<String> = Vec::new();
     let (reason, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Absent));
-    // the HIP engine first, then the wgpu engine; the CPU choice's reason is the last one's (S19-R069)
     let names: Vec<_> = skipped.iter().map(|s| s.backend).collect();
-    // the Vulkan step sits between them in builds with that feature (ADR 0047)
-    let want: &[&str] = if cfg!(feature = "vulkan") {
-        &["hip", "vulkan", "gpu"]
-    } else {
-        &["hip", "gpu"]
-    };
-    assert_eq!(names, want);
-    assert_eq!(skipped[skipped.len() - 1].reason, reason);
-    let hip = if hip_backend_built() {
-        Refusal::NoHipDevice
-    } else {
-        Refusal::NotBuiltHip
-    };
-    assert_eq!(skipped[0].reason, hip);
+    assert_eq!(names, ["vulkan"]);
+    assert_eq!(skipped[0].reason, reason);
     assert!(
-        skipped[0].to_string().starts_with("hip: "),
+        skipped[0].to_string().starts_with("vulkan: "),
         "{}",
         skipped[0]
     );
+    if cfg!(feature = "vulkan") {
+        assert_eq!(reason, Refusal::NoAdapter);
+    } else {
+        assert!(matches!(reason, Refusal::NotBuiltVulkan), "{reason:?}");
+    }
 }
 
 // covers S19-R117
 #[test]
-fn auto_on_a_file_neither_backend_runs_keeps_the_architecture_reason() {
+fn auto_on_a_file_the_backend_does_not_run_keeps_the_architecture_reason() {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "llama");
     let hook: Vec<String> = Vec::new();
     let (reason, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
     assert!(matches!(reason, Refusal::Architecture(_)), "{reason:?}");
     let names: Vec<_> = skipped.iter().map(|s| s.backend).collect();
-    let want: &[&str] = if cfg!(feature = "vulkan") {
-        &["hip", "vulkan", "gpu"]
-    } else {
-        &["hip", "gpu"]
-    };
-    assert_eq!(names, want);
+    assert_eq!(names, ["vulkan"]);
 }
 
 // covers S19-R117
 #[test]
-fn gpu_and_hip_name_one_backend_and_never_fall_through() {
+fn vulkan_names_one_backend_and_never_falls_through() {
     let d = tempfile::tempdir().unwrap();
     let p = qwen3moe(d.path());
     let hook: Vec<String> = Vec::new();
-    // a refusal, not a CPU choice, and never the other backend's reason
-    let gpu = choose(&request(DeviceKind::Gpu, &p, &hook), Probe::Absent);
-    assert!(matches!(gpu, Err(Refusal::NoAdapter | Refusal::NotBuilt)));
-    let hip = choose(&request(DeviceKind::Hip, &p, &hook), Probe::Absent);
-    if hip_backend_built() {
-        assert!(
-            matches!(&hip, Err(Refusal::NoHipDevice)),
-            "unexpected HIP choice"
-        );
-    } else if cfg!(feature = "hip") {
-        match &hip {
-            Err(r) => assert_not_built_hip(r),
-            Ok(_) => panic!("HIP must refuse"),
-        }
-    } else {
-        assert!(
-            matches!(&hip, Err(Refusal::NotBuiltHip)),
-            "unexpected HIP choice"
-        );
-    }
+    // a refusal, not a CPU choice
+    let vk = choose(&request(DeviceKind::Vulkan, &p, &hook), Probe::Absent);
+    assert!(matches!(
+        vk,
+        Err(Refusal::NoAdapter | Refusal::NotBuiltVulkan)
+    ));
     // `cpu` carries no list
     assert!(matches!(
         choose(&request(DeviceKind::Cpu, &p, &hook), Probe::Real),
@@ -1341,167 +990,4 @@ fn gpu_and_hip_name_one_backend_and_never_fall_through() {
             skipped,
         }) if skipped.is_empty()
     ));
-}
-
-// covers S19-R117
-#[test]
-fn the_hip_step_refuses_the_deepseek4_family_before_the_configured_program_runs() {
-    let d = tempfile::tempdir().unwrap();
-    let mark = d.path().join("hook-ran");
-    let hook = vec!["touch".to_owned(), mark.display().to_string()];
-    for name in ["deepseek4", "deepseek41"] {
-        let _ = std::fs::remove_file(&mark);
-        let p = header_only(d.path(), name);
-        let named = |r: &Refusal| {
-            if hip_backend_built() {
-                matches!(r, Refusal::Architecture(m) if m.contains(&format!("not {name}")))
-            } else {
-                matches!(r, Refusal::NotBuiltHip)
-            }
-        };
-        let hip = choose(&request(DeviceKind::Hip, &p, &hook), Probe::Real);
-        assert!(hip.as_ref().is_err_and(&named), "{name}: {:?}", hip.err());
-        assert!(
-            !mark.exists(),
-            "{name}: before_load ran for a refused HIP file"
-        );
-        // `auto` still lists the HIP refusal first; Vulkan now has a deepseek4 family path and may run the hook
-        let (_, skipped) = fallback(choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real));
-        assert_eq!(skipped[0].backend, "hip");
-        assert!(named(&skipped[0].reason), "{name}: {:?}", skipped[0]);
-    }
-}
-
-// covers S19-R117
-#[cfg(all(feature = "hip", feature = "gpu"))]
-#[test]
-fn auto_runs_the_before_load_program_once_when_the_hip_step_fails_after_it() {
-    // a header-only `qwen35moe` file passes every option check of both device steps and fails to load in each, after the hook: the hook must not run again
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen35moe");
-    let marker = d.path().join("hook-ran");
-    let hook = vec![
-        "sh".to_owned(),
-        "-c".to_owned(),
-        format!("echo x >> {}", marker.display()),
-    ];
-    let _ = choose(&request(DeviceKind::Auto, &p, &hook), Probe::Real);
-    let runs = std::fs::read_to_string(&marker)
-        .unwrap_or_default()
-        .lines()
-        .count();
-    assert_eq!(runs, 1, "the hook ran {runs} times");
-}
-
-// covers S13-R006
-#[cfg(feature = "hip")]
-#[test]
-fn the_before_load_program_of_a_hip_start_is_logged_and_its_error_named_once() {
-    if !hip_backend_built() {
-        eprintln!("SKIP: the HIP backend is not built");
-        return;
-    }
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen35moe");
-    let run = |script: &str| {
-        let hook = ["sh", "-c", script].map(str::to_owned);
-        let sink = logs::Sink::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(sink.clone())
-            .with_ansi(false)
-            .finish();
-        let r = tracing::subscriber::with_default(subscriber, || {
-            reason(choose(&request(DeviceKind::Hip, &p, &hook), Probe::Real)).to_string()
-        });
-        let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-        (r, log)
-    };
-    let (_, log) = run("echo freed 3 GiB");
-    assert!(
-        log.contains("before_load hook output: freed 3 GiB"),
-        "{log}"
-    );
-    let (error, _) = run("echo no room >&2; exit 3");
-    assert!(error.contains("no room"), "{error}");
-    assert_eq!(error.matches("before_load").count(), 1, "{error}");
-}
-
-// covers S19-R149
-#[cfg(feature = "hip")]
-#[test]
-fn the_vram_governor_needs_a_per_expert_placement_and_stands_in_for_the_budget() {
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen3moe");
-    let hook: Vec<String> = Vec::new();
-    // alone: refused by name, it has nothing to resize
-    let mut spec = request(DeviceKind::Hip, &p, &hook);
-    spec.vram_governor = Some(true);
-    let r = reason(choose(&spec, Probe::Real));
-    assert!(
-        r.to_string().contains(
-            "device.vram_governor needs device.expert_profile or device.expert_adapt_every"
-        ),
-        "{r}"
-    );
-    // with the adaptive pass and no `device.expert_cache_mib`: the budget refusal no longer applies
-    spec.expert_adapt_every = Some(8);
-    let r = reason(choose(&spec, Probe::Real));
-    if !hip_backend_built() {
-        assert_not_built_hip(&r);
-    } else {
-        assert!(
-            !r.to_string().contains("needs device.expert_cache_mib"),
-            "{r}"
-        );
-        assert!(!r.to_string().contains("device.vram_governor needs"), "{r}");
-    }
-}
-
-// covers S19-R149
-#[test]
-fn the_wgpu_engine_refuses_the_vram_governor_by_name() {
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen3moe");
-    let hook: Vec<String> = Vec::new();
-    let mut spec = request(DeviceKind::Gpu, &p, &hook);
-    spec.vram_governor = Some(true);
-    let r = reason(choose(&spec, Probe::Real));
-    assert!(
-        r.to_string()
-            .contains("device.vram_governor applies to the HIP engine only"),
-        "{r}"
-    );
-}
-
-// covers S19-R149
-#[cfg(feature = "hip")]
-#[test]
-fn the_vram_governor_is_on_by_default_with_a_per_expert_placement() {
-    let d = tempfile::tempdir().unwrap();
-    let p = header_only(d.path(), "qwen3moe");
-    let hook: Vec<String> = Vec::new();
-    // unset: a placement turns it on, so no budget is needed
-    let mut spec = request(DeviceKind::Hip, &p, &hook);
-    spec.expert_adapt_every = Some(8);
-    let r = reason(choose(&spec, Probe::Real));
-    if !hip_backend_built() {
-        assert_not_built_hip(&r);
-    } else {
-        assert!(
-            !r.to_string().contains("needs device.expert_cache_mib"),
-            "{r}"
-        );
-    }
-    // unset without a placement: off, and nothing is refused for it
-    let spec = request(DeviceKind::Hip, &p, &hook);
-    let r = reason(choose(&spec, Probe::Real));
-    if !hip_backend_built() {
-        assert_not_built_hip(&r);
-    } else {
-        assert!(!r.to_string().contains("device.vram_governor"), "{r}");
-    }
-    // the wgpu engine refuses only an explicit `true`
-    let spec = request(DeviceKind::Gpu, &p, &hook);
-    let r = reason(choose(&spec, Probe::Real));
-    assert!(!r.to_string().contains("device.vram_governor"), "{r}");
 }

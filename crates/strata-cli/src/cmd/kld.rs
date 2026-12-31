@@ -1,4 +1,4 @@
-//! `strata kld`: teacher-forced logits of a fixed text on the HIP engine, saved or compared (a developer measurement
+//! `strata kld`: teacher-forced logits of a fixed text on the Vulkan engine, saved or compared (a developer measurement
 //! tool; no spec requirement).
 //!
 //! `--save FILE` runs the model over the documents (`--text`, repeatable) and writes the token ids and the full f32
@@ -20,7 +20,7 @@ const MAGIC: &[u8; 8] = b"STKLD001";
 /// `strata kld` arguments.
 #[derive(Args)]
 pub(crate) struct KldArgs {
-    /// GGUF model (first shard of a split model); runs on the HIP engine.
+    /// GGUF model (first shard of a split model); runs on the Vulkan engine.
     #[arg(long, value_name = "PATH")]
     model: PathBuf,
     /// A text document to read (repeatable). Needed with `--save`; `--reference` reads its tokens from the file.
@@ -32,7 +32,8 @@ pub(crate) struct KldArgs {
     /// Parse special tokens in the text (chat-template markers such as `<|im_start|>`).
     #[arg(long)]
     special: bool,
-    /// Run the documents and keep neither logits nor a comparison (for `STRATA_DUMP_ACT`, which records activations).
+    /// Run the documents and keep neither logits nor a comparison (developer analysis; useful with engines that write an
+    /// activation dump).
     #[arg(long)]
     dump_only: bool,
     /// Write the token ids and the logits of every position to FILE.
@@ -266,7 +267,7 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
     }
     .saturating_add(16);
     let req = DeviceRequest {
-        kind: DeviceKind::Hip,
+        kind: DeviceKind::Vulkan,
         path: &a.model,
         name: "kld",
         context,
@@ -294,12 +295,13 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
         lazy: false,
     };
     let engine = match strata_server::device::choose(&req, Probe::Real)
-        .map_err(|r| CliError::Engine(format!("--device hip: {r}")))?
+        .map_err(|r| CliError::Engine(format!("--device vulkan: {r}")))?
     {
         Choice::Device { engine, .. } => engine,
         Choice::Cpu { .. } => {
             return Err(CliError::Engine(
-                "the HIP engine was not chosen (this build has no `hip` feature, or the model does not fit)".into(),
+                "the Vulkan engine was not chosen (this build has no `vulkan` feature, or the model does not fit)"
+                    .into(),
             ));
         }
     };
@@ -407,7 +409,7 @@ pub(crate) fn kld_cmd(a: &KldArgs) -> Result<(), CliError> {
     let seconds = started.elapsed().as_secs_f64();
     if a.dump_only {
         println!(
-            "ran {} documents, {total_tokens} tokens, {seconds:.1} s (nothing kept; STRATA_DUMP_ACT records the activations)",
+            "ran {} documents, {total_tokens} tokens, {seconds:.1} s (nothing kept)",
             docs.len()
         );
         return Ok(());

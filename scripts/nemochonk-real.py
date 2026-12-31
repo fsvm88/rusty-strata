@@ -1,6 +1,6 @@
 """Two checks of the server on the real NemoChonk file; scripts/real-files.sh nemochonk runs both.
 
-usage: nemochonk-real.py replies|slots STRATA_BINARY MODEL cpu|hip|vulkan WORKDIR
+usage: nemochonk-real.py replies|slots STRATA_BINARY MODEL cpu|vulkan WORKDIR
 (port 8099, 13.5 GB of the card or less, at least 6 GiB free, 7 for `replies`; WORKDIR gets the logs, and 520 MB for the time of `slots`)
 
 replies: the greedy replies to a short prompt and to prompts of 2,624 and 7,024 tokens are the known ones, on every device; on a card
@@ -22,7 +22,7 @@ with open(CONFIG, "w") as f:
     f.write(f'{cache}[server]\nslot_save_path = "{SLOTS}"\n')
 AUTOMATIC = os.path.join(OUT, "automatic.toml")
 with open(AUTOMATIC, "w") as f:
-    # the matrices and the store: with HIP's own memory (0.3 GiB) still under 13.5 GB
+    # the matrices and the store: with the driver's own memory (0.3 GiB) still under 13.5 GB
     f.write("[device]\nvram_budget_mib = 12288\n")
 
 
@@ -82,7 +82,7 @@ def card_free():
 
 
 def check_card(need):
-    """The matrices (4.5 GiB), the reserve (1 GiB) and HIP's own memory must fit; a store of automatic size leaves 0.5 GiB more free.
+    """The matrices (4.5 GiB), the reserve (1 GiB) and the driver's own memory must fit; a store of automatic size leaves 0.5 GiB more free.
     An ended server gives its memory back a little later."""
     for _ in range(10):
         free = card_free()

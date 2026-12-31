@@ -9,10 +9,6 @@ use strata_server::device::{DeviceKind, DeviceRequest};
 
 pub mod arch;
 pub mod generation;
-#[cfg(feature = "gpu")]
-pub mod gpu;
-#[cfg(feature = "hip")]
-pub mod hip;
 pub mod http;
 pub mod logs;
 pub mod mcp;

@@ -1,5 +1,4 @@
-//! A small persistent pool of spinning threads for CPU expert work (ADR 0051 step 3; used by the HIP CPU pool and the
-//! Vulkan Qwen4 CPU-miss path).
+//! A small persistent pool of spinning threads for CPU expert work (ADR 0051 step 3; used by the Vulkan Qwen4 CPU-miss path).
 //!
 //! The rayon path pays a thread wake-up for every job and two fork-joins inside it; one decode layer's CPU job is a few
 //! hundred microseconds, so that latency sits on the critical path (the device waits for the result in `k_cpu_join`).

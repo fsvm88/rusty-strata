@@ -1,10 +1,10 @@
 #!/bin/sh
-# The ignored real-file suite (spec S11/S17/S19/S24): CPU-vs-llama.cpp oracles, CPU-vs-device bit-identity and the
+# The ignored real-file suite (spec S11/S17/S19): CPU-vs-llama.cpp oracles, CPU-vs-device bit-identity and the
 # slot/session round trips on real GGUFs. These need model files (some are 100+ GB) and, for the device tests, the card;
 # they are deliberately outside scripts/ci.sh. Set the model paths (and the oracle/device switches) from the environment
 # or the `list` output, then run this script. It fails if no model path is set, and REAL_FILES_STRICT=1 turns any
 # "SKIP:" line into a failure (a supplied model whose oracle/device switch is missing).
-# `real-files.sh nemochonk [hip|vulkan|cpu]...` runs the NemoChonk group instead, and nothing else.
+# `real-files.sh nemochonk [vulkan|cpu]...` runs the NemoChonk group instead, and nothing else.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -19,7 +19,7 @@ nemochonk() {
     out=target/nemochonk-real
     mkdir -p "$out"
     STRATA_TEST_NEMOCHONK_GGUF=$model cargo test -q -p strata-tok --test nemochonk_real || return 1
-    cargo build --release -p strata-cli --features hip,vulkan || return 1
+    cargo build --release -p strata-cli --features vulkan || return 1
     bad=0
     for device in "$@"; do
         for check in replies slots; do
@@ -34,12 +34,12 @@ nemochonk() {
 
 if [ "${1:-}" = "nemochonk" ]; then
     shift
-    [ $# -gt 0 ] || set -- hip vulkan
+    [ $# -gt 0 ] || set -- vulkan
     for device in "$@"; do
         case $device in
-        hip | vulkan | cpu) ;;
+        vulkan | cpu) ;;
         *)
-            echo "real-files: nemochonk runs on hip, vulkan or cpu, not on $device" >&2
+            echo "real-files: nemochonk runs on vulkan or cpu, not on $device" >&2
             exit 2
             ;;
         esac
@@ -65,14 +65,14 @@ The real-file groups and their variables (the model paths are the required ones;
     STRATA_REAL_MTP, STRATA_REAL_QWEN4EXP
     (slot round trip), STRATA_REAL_QWEN3MOE (slot round trip)
 
-  HIP / wgpu (add STRATA_TEST_HIP=1 or STRATA_TEST_GPU=1 and the budget):
+  Vulkan device runs (add STRATA_REAL_SPEED=1 and the budget):
     STRATA_REAL_QWEN3MOE, STRATA_REAL_QWEN35, STRATA_REAL_QWEN4, STRATA_REAL_DEEPSEEK2,
-    STRATA_REAL_GPTOSS, STRATA_REAL_MOE, STRATA_REAL_RESIZE_FILE, [STRATA_HIP_BUDGET_MIB], [STRATA_REAL_CAP_MIB]
+    STRATA_REAL_GPTOSS, STRATA_REAL_MOE, STRATA_REAL_RESIZE_FILE, [STRATA_REAL_CAP_MIB]
 
-  NemoChonk, a command of its own: `scripts/real-files.sh nemochonk [hip|vulkan|cpu]...` (default hip vulkan):
+  NemoChonk, a command of its own: `scripts/real-files.sh nemochonk [vulkan|cpu]...` (default vulkan):
     the known replies to prompts of 2,624 and 7,024 tokens and a short one, a slot saved, restored and rewound (not on
     the CPU), and the tokenizer; [STRATA_REAL_NEMOCHONK], default the file under /var/lib/strata/Strata-data/models.
-    hip and vulkan need 6 GiB of the card free: scripts/unload.sh first, if strata.service has a model loaded.
+    vulkan needs 6 GiB of the card free: scripts/unload.sh first, if strata.service has a model loaded.
 
   Every group: the test binary is `cargo nextest list --workspace --run-ignored only -E 'test(~real)'`;
   `STRATA_TEST_MODELS` points at a directory for the models-list tests.

@@ -24,20 +24,6 @@ pub fn sysfs_free() -> Option<u64> {
         .map(|(_, free)| free)
 }
 
-/// What this process holds of the card through HIP, which goes through the compute driver (KFD).
-pub fn own_hip() -> Option<u64> {
-    hip_of(std::process::id())
-}
-
-fn hip_of(pid: u32) -> Option<u64> {
-    std::fs::read_dir(format!("/sys/class/kfd/kfd/proc/{pid}"))
-        .ok()?
-        .flatten()
-        .filter(|f| f.file_name().to_string_lossy().starts_with("vram_"))
-        .map(|f| number(&f.path()))
-        .sum()
-}
-
 /// What this process holds of the card through the graphics driver (Vulkan), by its DRM clients.
 pub fn own_drm() -> Option<u64> {
     drm_of(std::process::id())
@@ -68,13 +54,12 @@ pub fn holders() -> String {
     let mut out = format!("sysfs: {} MiB free; held in MiB:", mib(sysfs_free()));
     let processes = std::fs::read_dir("/proc").into_iter().flatten().flatten();
     for pid in processes.filter_map(|p| p.file_name().to_str()?.parse::<u32>().ok()) {
-        let (hip, drm) = (hip_of(pid), drm_of(pid));
-        if hip.is_none() && drm.is_none() {
+        let drm = drm_of(pid);
+        if drm.is_none() {
             continue;
         }
         let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-        let (hip, drm) = (mib(hip), mib(drm));
-        out += &format!(" {} [{pid}] HIP {hip} graphics {drm};", name.trim());
+        out += &format!(" {} [{pid}] graphics {};", name.trim(), mib(drm));
     }
     out
 }

@@ -1,6 +1,7 @@
 # 0035: HIP engines for the architectures added in the model-expansion queue (lfm2moe first)
 
-Status: accepted (user: "work autonomously through the list of open items"; open item 3). Updated as each engine lands.
+Status: **superseded by ADR 0061** (HIP backend retired 2026-12-31; these architectures now have Vulkan engines in
+`research/vulkan-port-queue.md` items 12-16). Historical status: accepted (user: "work autonomously through the list of open items"; open item 3). Updated as each engine lands.
 
 ## Context
 Q2..Q5 added `bailingmoe3`, `granitehybrid`, `nemotron_h`, `lfm2moe` and `gemma4` on the CPU engine only. The ones that fit this card whole run at

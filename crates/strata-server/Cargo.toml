@@ -19,11 +19,7 @@ test = false
 doc = false
 
 [features]
-# The device engine (spec S19-R072): wgpu through strata-gpu. Off by default, so a default build does not link wgpu.
-gpu = ["dep:strata-gpu"]
-# The HIP (ROCm) engine (spec S11-R013): a whole qwen3moe model on an AMD GPU via strata-hip.
-hip = ["dep:strata-hip"]
-# The native Vulkan engine (ADR 0047): the dense Ternary Bonsai family through strata-vulkan (ash, cooperative matrices).
+# The native Vulkan engine (ADR 0047, ADR 0061): the sole GPU backend, through strata-vulkan (ash). Off by default.
 vulkan = ["dep:strata-vulkan"]
 
 [dependencies]
@@ -37,8 +33,6 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 strata-config = { path = "../strata-config" }
 strata-engine = { path = "../strata-engine" }
 strata-gguf = { path = "../strata-gguf" }
-strata-gpu = { path = "../strata-gpu", optional = true }
-strata-hip = { path = "../strata-hip", optional = true }
 strata-vulkan = { path = "../strata-vulkan", optional = true }
 strata-template = { path = "../strata-template" }
 strata-tok = { path = "../strata-tok" }
@@ -52,8 +46,6 @@ ureq = "3"
 
 [dev-dependencies]
 strata-reference = { path = "../strata-reference" }
-# the wgpu engine tests (gpu_*) include strata-gpu test helpers and open a device
-strata-gpu = { path = "../strata-gpu" }
 strata-testkit = { path = "../strata-testkit" }
 http-body-util = "0.1.5"
 tempfile = "3.27.0"

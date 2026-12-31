@@ -11,11 +11,6 @@ https://github.com/Niko1221/Strata, MIT, Copyright (c) 2026 Niko1221 and the Str
 rusty-strata is a compatible reimplementation: the behaviour specs in `ai-docs/` are derived from Strata's source and
 documentation. Material taken from it:
 
-- **HIP kernels** (`crates/strata-hip/hip/`, built only with the `hip` feature; see that directory's `README.md` and
-  ADR 0019). Copied unchanged and still unchanged: `s26_tsum.cuh`, `include/strata/kernels/dp4a.hpp`,
-  `include/strata/kernels/q8_1_finite.hpp`, `include/strata/hip_compat/*`. Copied, then **modified in this repository**:
-  `native_mmvq.cu`, `iq_kernels.cu`, `include/strata/kernels/native_mmvq.hpp`, `include/strata/kernels/iq_kernels.hpp`,
-  `include/strata/kernels/pdl.hpp`. Strata derives these quantised matvec kernels from ggml/llama.cpp (below).
 - **Ported reference code,** attributed in the source headers: `gumbel_exp` in `crates/strata-engine/src/sampler.rs`
   (from `src/kernels/sampler_parity.cpp`); the `spec_verify_row`/`spec_pick` decision and its test vectors in
   `crates/strata-engine/src/speculate.rs` and `crates/strata-engine/tests/coupled_draft.rs` (from
@@ -36,9 +31,8 @@ documentation. Material taken from it:
 
 https://github.com/ggml-org/llama.cpp, MIT, Copyright (c) 2023-2026 The ggml authors.
 
-- `crates/strata-hip/hip/ggml/ggml-common.h`, copied unchanged (with the HIP kernels above, which are adapted from
-  llama.cpp's CUDA kernels; `native_mmvq.cu` carries the license in its header).
-- The lookup tables in `crates/strata-gguf/src/tables.rs`, generated from `ggml-common.h`.
+- The lookup tables in `crates/strata-gguf/src/tables.rs`, generated from `ggml-common.h` (the generator is
+  `tools/gen_tables.py`).
 - The quantisation formats and dequantisation algorithms (`strata-gguf`), re-implemented from `ggml-quants.c`.
 - The model graphs of the CPU engine (`crates/strata-engine/src/`), re-derived from llama.cpp's model sources and named
   in each module's header; the code is written fresh, not copied.
@@ -70,7 +64,7 @@ under the terms of the model releases they come from.
 
 ## Rust dependencies
 
-The program links about 375 crates from crates.io. All are under permissive licenses (most `MIT OR Apache-2.0`; a few
+The program links about 360 crates from crates.io. All are under permissive licenses (most `MIT OR Apache-2.0`; a few
 under ISC, Zlib, BSD, Unicode-3.0, CDLA-Permissive-2.0, BSL-1.0 or WTFPL; the crates that offer LGPL or MPL offer MIT or
 Apache-2.0 as well). `cargo metadata --format-version 1` lists each crate's license; a release does not yet bundle their
 license texts.

@@ -101,8 +101,8 @@ pub(crate) struct LaunchArgs {
     /// Draw sampled tokens by Gumbel-max (spec S05-R010). Greedy is unchanged.
     #[arg(long)]
     gumbel: bool,
-    /// Where the model runs: cpu (default), gpu or auto (spec S19-R068; passed to `serve`).
-    #[arg(long, value_name = "cpu|gpu|hip|vulkan|auto")]
+    /// Where the model runs: cpu (default), vulkan or auto (spec S19-R068; passed to `serve`).
+    #[arg(long, value_name = "cpu|vulkan|auto")]
     device: Option<String>,
     /// Override a config setting for this server, e.g. `--set server.slot_save_path=/tmp/slots` (repeatable).
     #[arg(long = "set", value_name = "KEY=VALUE")]

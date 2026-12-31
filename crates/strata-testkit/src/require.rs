@@ -1,10 +1,10 @@
-//! The strict switch of the device tests: `STRATA_REQUIRE_DEVICE=hip,vulkan,gpu` makes a test that finds no such device fail
+//! The strict switch of the device tests: `STRATA_REQUIRE_DEVICE=vulkan` makes a test that finds no such device fail
 //! instead of printing SKIP and passing (S27-R026).
 
 use std::process::{Command, Stdio};
 
 pub const SWITCH: &str = "STRATA_REQUIRE_DEVICE";
-const BACKENDS: [&str; 3] = ["hip", "vulkan", "gpu"];
+const BACKENDS: [&str; 1] = ["vulkan"];
 
 /// What a test without its `backend` does under the value of [`SWITCH`]: the line to print, or the message to fail with.
 pub fn verdict(switch: Option<&str>, backend: &str, why: &str) -> Result<String, String> {
@@ -56,7 +56,6 @@ pub fn check_hidden_card(filter: &str, backends: &[&str]) {
     let run = |switch: Option<&str>| {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args([filter, "--skip", "hidden_card", "--show-output"])
-            .env("HIP_VISIBLE_DEVICES", "-1")
             .env("VK_DRIVER_FILES", "/nonexistent.json")
             .env_remove(SWITCH)
             .envs(switch.map(|s| (SWITCH, s)))
@@ -74,7 +73,7 @@ pub fn check_hidden_card(filter: &str, backends: &[&str]) {
     assert!(passed, "without the switch: {text}");
     if backends.is_empty() {
         // a build without any backend: nothing of it is missing
-        let (passed, text) = run(Some("hip,vulkan,gpu"));
+        let (passed, text) = run(Some("vulkan"));
         assert!(passed, "a backend that is not built: {text}");
         return;
     }

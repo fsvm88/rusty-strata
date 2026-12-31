@@ -112,13 +112,13 @@ enum Cmd {
         /// Also STRATA_SPEC_GUMBEL=1 and config sampling.gumbel.
         #[arg(long)]
         gumbel: bool,
-        /// Where the model runs: cpu (default), gpu (the device engine, or a refusal to start with the reason) or auto
-        /// (the device engine when it can run the model, else the CPU engine, with the reason on stderr). Also config
-        /// device.kind (spec S19-R068). Needs a build with the gpu feature for gpu and auto, the hip feature for hip and the vulkan feature for vulkan
-        /// (the dense Ternary Bonsai family and `qwen4exp` on the native Vulkan engine, ADR 0047/0061; `qwen4exp` takes
-        /// `--kv f32|f16|int8|q4_0|k8v4`, `device.expert_profile`/`expert_cache_mib`, the VRAM governor and `--mtp` there). `nemochonk` runs on
-        /// vulkan (the HIP offload was retired in the Vulkan port); auto tries vulkan, then the CPU engine, at every load of the model (spec S27-R011).
-        #[arg(long, value_name = "cpu|gpu|hip|vulkan|auto")]
+        /// Where the model runs: cpu (default), vulkan (the native Vulkan engine, or a refusal to start with the reason) or
+        /// auto (Vulkan when it can run the model, else the CPU engine, with the reason on stderr). Also config
+        /// device.kind (spec S19-R068). Needs a build with the vulkan feature for vulkan and auto (ADR 0047, ADR 0061;
+        /// dense Ternary Bonsai, qwen4exp, nemochonk and the other Vulkan architectures; `qwen4exp` takes
+        /// `--kv f32|f16|int8|q4_0|k8v4`, `device.expert_profile`/`expert_cache_mib`, the VRAM governor and `--mtp` there).
+        /// `nemochonk` runs on vulkan; auto tries vulkan, then the CPU engine, at every load of the model (spec S27-R011).
+        #[arg(long, value_name = "cpu|vulkan|auto")]
         device: Option<String>,
         /// Override a config setting for this run, e.g. `--set server.port=9000` (repeatable; not saved, and the
         /// settings page becomes read-only).
@@ -210,10 +210,10 @@ enum Cmd {
     /// Time the engine: in-process (`--model`, the CPU engine or a device with `--device`), or a running server over
     /// HTTP (`--url`). Prefill and decode tok/s, draft acceptance (spec S14-R019..R023, R026).
     Bench(Box<BenchArgs>),
-    /// Developer measurement: teacher-forced logits of a fixed text on the HIP engine, saved (`--save`) or compared
+    /// Developer measurement: teacher-forced logits of a fixed text on the Vulkan engine, saved (`--save`) or compared
     /// with a saved run (`--reference`): mean/p99 KL divergence, top-1 agreement and the largest logit difference.
     Kld(Box<KldArgs>),
-    /// Developer analysis: per-layer statistics of an activation dump (`STRATA_DUMP_ACT`): bandwidth findings (per token)
+    /// Developer analysis: per-layer statistics of an activation dump (the historical HIP `STRATA_DUMP_ACT` format): bandwidth findings (per token)
     /// and capacity findings (static, held out), with Wanda-style importance when `--gguf` names the model.
     Actstat(Box<ActstatArgs>),
     /// Measure thread, prefill and device settings on this machine and recommend one (spec S14-R024). Writes nothing

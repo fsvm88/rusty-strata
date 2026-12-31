@@ -12,11 +12,7 @@ name = "strata"
 path = "src/main.rs"
 
 [features]
-# The device engine behind `--device gpu|auto` (spec S19-R068, S19-R072). Off by default: no wgpu in the default binary.
-gpu = ["strata-server/gpu"]
-# The HIP (ROCm) engine behind `--device hip` (spec S11-R013). Off by default: no ROCm link in the default binary.
-hip = ["strata-server/hip"]
-# The native Vulkan engine behind `--device vulkan` (ADR 0047). Off by default.
+# The native Vulkan engine behind `--device vulkan|auto` (ADR 0047, ADR 0061). Off by default.
 vulkan = ["strata-server/vulkan"]
 
 [dependencies]

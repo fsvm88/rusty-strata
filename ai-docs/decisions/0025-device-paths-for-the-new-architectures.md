@@ -1,6 +1,7 @@
 # 0025 - Device paths for gpt-oss and the DeepSeek architectures (HIP only)
 
-Status: accepted (user: "Lets do the device paths for gpt-oss and deepseek"). Supersedes the "no device path until a later
+Status: **superseded by ADR 0061** (HIP backend retired 2026-12-31; these architectures now have Vulkan engines in
+`research/vulkan-port-queue.md` items 9-11 and 17-18). Historical status: accepted (user: "Lets do the device paths for gpt-oss and deepseek"). Supersedes the "no device path until a later
 decision says otherwise" clause of ADR 0024.
 
 **Decision.**

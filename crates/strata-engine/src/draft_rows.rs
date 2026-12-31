@@ -2,7 +2,7 @@
 //!
 //! The head's row at position `q` is made from the token at `q` and the main model's hidden state at `q - 1`, and fills one cell of
 //! the head's cache. Rows the model has fed wait here, with their hidden states in a buffer of the engine, until the next proposal turns
-//! them into cells. This is the bookkeeping only: the HIP and the Vulkan engine own the buffers and run the head.
+//! them into cells. This is the bookkeeping only: the Vulkan engine owns the buffers and runs the head.
 
 /// Where the hidden state of a [`DraftRow`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

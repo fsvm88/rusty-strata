@@ -52,7 +52,7 @@ fn the_free_memory_follows_what_another_process_holds() {
         let held = free();
         let sysfs = sysfs_free();
         // what a failed check of the card's memory prints names the other process and what it holds
-        let who = format!("[{}] HIP - graphics ", other.pid());
+        let who = format!("[{}] graphics ", other.pid());
         let text = holders();
         let named = text.split_once(&who).and_then(|(_, t)| {
             let mib = t.split(';').next()?;

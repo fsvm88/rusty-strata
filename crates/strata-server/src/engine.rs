@@ -118,8 +118,8 @@ pub struct StepStats {
     /// `kv_bytes{place=device}`): the cells written so far in the device caches, in their stored format. `None` = the
     /// backend does not report it (the CPU engine, a lost device, the recurrent device engines). A level, as the host one.
     pub kv_device_bytes: Option<u64>,
-    /// The expert counts are derived from the placement and the top-k, not measured per routed id (HIP, S23-R018): no
-    /// hit rate (`last_hit_rate`, a request's `hit_rate`) is published from them. `false` for the measured wgpu counts
+    /// The expert counts are derived from the placement and the top-k, not measured per routed id (S23-R018): no
+    /// hit rate (`last_hit_rate`, a request's `hit_rate`) is published from them. `false` for measured counts
     /// and for no counts. Set when any merged part is derived.
     pub expert_counts_derived: bool,
 }
@@ -469,8 +469,8 @@ pub trait Engine: Send + Sync + 'static {
     /// The chat template.
     fn chat_template(&self) -> &ChatTemplate;
     /// Teacher-forced logits (the `strata kld` developer command): feeds `tokens` from an empty sequence and calls
-    /// `sink(i, logits)` with the logits after token `i` (the prediction of token `i + 1`), for every `i`. Only the
-    /// HIP engine implements it; the default refuses.
+    /// `sink(i, logits)` with the logits after token `i` (the prediction of token `i + 1`), for every `i`. The Vulkan
+    /// engine implements it; the default refuses.
     ///
     /// # Errors
     /// [`EngineError`]: unsupported by this engine, a context overflow, or a device error.
@@ -480,7 +480,7 @@ pub trait Engine: Send + Sync + 'static {
         _sink: &mut dyn FnMut(usize, &[f32]),
     ) -> Result<(), EngineError> {
         Err(EngineError::Failed(
-            "this engine cannot return teacher-forced logits (only the HIP engine can)".into(),
+            "this engine cannot return teacher-forced logits (only the Vulkan engine can)".into(),
         ))
     }
     /// Generates tokens, calling `on_token` for each (not for the end-of-turn token). Must poll `cancel` between tokens.

@@ -302,9 +302,9 @@ fn the_device_flags_are_checked_before_any_engine_is_built() {
         (&["--vram-budget-mib", "4096"], "uses no VRAM"),
         (&["--expert-cache-mib", "0"], "experts on the card"),
         (&["--device", "cpu", "--kv-resident", "4"], "device-only"),
-        (&["--kv-resident", "4"], "--device gpu, hip, vulkan or auto"),
+        (&["--kv-resident", "4"], "--device vulkan or auto"),
         (
-            &["--device", "gpu", "--kv-resident", "0"],
+            &["--device", "vulkan", "--kv-resident", "0"],
             "at least 1 cell",
         ),
     ];

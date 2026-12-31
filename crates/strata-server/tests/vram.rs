@@ -1,6 +1,5 @@
 //! S08-R016 (`POST /v1/vram`, ADR 0018 slice 5a) over the scripted `MockEngine`: the route's request validation and its
-//! refusals. The device side (a real resize) is `crates/strata-gpu/tests/expert_cache.rs::resizing_the_expert_cache_keeps_the_output`,
-//! which needs an adapter and a fixture.
+//! refusals. The device side (a real resize) is `crates/strata-server/tests/vulkan_qwen4.rs`.
 #![allow(missing_docs)]
 
 mod common;
@@ -84,7 +83,7 @@ async fn the_route_reports_its_documented_shape() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     let _ = v;
     // the field set of a successful reply, as the route builds it (no engine here produces one: the shape is pinned by
-    // `gpu.rs`'s json! and by the device test)
+    // `vulkan.rs`'s json! and by the device test)
     let ok = json!({
         "status": "ok",
         "reserve_mib": 0,

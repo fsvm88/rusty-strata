@@ -251,19 +251,9 @@ pub fn render_human(r: &Report) -> String {
         o.push_str(&format!("Graphics: {} (driver {})\n", g.vendor, g.driver));
     }
     // the stale line said "a GPU backend is not implemented yet", which stopped being true at ADR 0009; the CPU
-    // engine is what `doctor` measures, and the device backends are a build feature (`--device`)
+    // engine is what `doctor` measures, and the Vulkan device backend is a build feature (`--device`)
     o.push_str(&format!(
-        "Engine: the CPU engine (doctor measures the CPU only). Device backends: wgpu {}, HIP {}, Vulkan {}.\n",
-        if cfg!(feature = "gpu") {
-            "built"
-        } else {
-            "not built"
-        },
-        if cfg!(feature = "hip") {
-            "built"
-        } else {
-            "not built"
-        },
+        "Engine: the CPU engine (doctor measures the CPU only). Device backends: Vulkan {}.\n",
         if cfg!(feature = "vulkan") {
             "built"
         } else {
@@ -295,11 +285,9 @@ pub fn to_json(r: &Report) -> Value {
         "cpu": {"model": r.cpu.model, "threads": r.cpu.threads, "avx2": r.cpu.avx2, "avx512": r.cpu.avx512, "neon": r.cpu.neon},
         "memory": r.mem.as_ref().map(|m| json!({"total": m.total, "available": m.available, "swap_total": m.swap_total})),
         "gpus": r.gpus.iter().map(|g| json!({"vendor": g.vendor, "driver": g.driver})).collect::<Vec<_>>(),
-        // the backend `doctor` measured; the device backends are a build feature
+        // the backend `doctor` measured; the Vulkan device backend is a build feature
         "backend": "cpu",
         "device_backends": {
-            "gpu": cfg!(feature = "gpu"),
-            "hip": cfg!(feature = "hip"),
             "vulkan": cfg!(feature = "vulkan"),
         },
         "models": r.models.iter().map(|(p, s, f)| json!({"path": p, "size_bytes": s, "fit": format!("{f:?}"), "note": fit_text(*f)})).collect::<Vec<_>>(),

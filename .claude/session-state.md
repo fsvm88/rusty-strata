@@ -1,5 +1,26 @@
 # Session state (resume log)
 
+## Retire HIP and wgpu, 2026-12-31 (branch `retire-hip-wgpu`, queue item 19; ADR 0061)
+- Base `e6bdcb92` (`vulkan-port` merged into `main` and pushed; old Qwen4 bit-exact placement work). This branch executes
+  queue item 19: deleted `crates/strata-hip` and `crates/strata-gpu`, removed the `hip`/`gpu` features and
+  `--device hip|gpu`, made `--device auto` try Vulkan then the CPU (and `nemochonk` Vulkan at every load), removed
+  `xtask hip-layout`, `xtask/tests/hip_abi.rs`, the HIP/WGSL layout checks and their test support.
+- Code: `DeviceKind` is `Cpu|Auto|Vulkan`; removed the wgpu/HIP server modules, tests and helpers; `offload_device`,
+  `vram_governor`, `offload_profile`, `device_seq` and `slots` are Vulkan-only; CLI `tune`/`doctor`/`bench`/`launch`/
+  `serve` and config enums/docs expose only `cpu|auto|vulkan`; `scripts/ci.sh`, `package.sh`, `real-files.sh`,
+  `paired-ab.sh`, `qwen4-bench.sh`, `.config/nextest.toml`, `ai-docs/unsafe-allowlist.txt` updated; `env` registry
+  pruned to the 34 variables actually read; `strata kld` now drives `VulkanBackedEngine::teacher_logits` (added, reset+
+  window path); `strata actstat` stays.
+- Docs amended: ADRs 0002/0009/0019/0021/0026/0047/0058/0061, specs S11/S13/S14/S19/S24, README/AGENTS/architecture and
+  this queue/session log. Full list in queue item 19.
+- Gates: default + Vulkan-feature compile/clippy and scoped tests passed; full `scripts/ci.sh` passed on the final tree
+  in 231 s: 2,201 default passed (119 skipped), 1,010 device-feature passed (0 skipped), spec coverage 597/780 (the
+  count fell from 760/780 when the static HIP/wgpu test suites were deleted). Real files on Vulkan all passed: Bonsai Q2_0 parity top-1 8/8 + 8-token chunk,
+  worst relative 7.08e-3; Qwen4 UD-Q5_K_XL 5-token parity top-1 5/5, rel 2.317e-2..6.788e-2; NemoChonk replies and
+  slots all equal with zero failed device calls (hashes `651008b22b23`/`bdfbeb6fc90b`/`e92f6bccf1aa`; slots
+  `df997ff2bded04a2`/`80a1ccb4701bac3a`/`9eacd4fdaa2f7909`; automatic store 1,937 experts / 7,275 MiB). Do not push
+  this branch unless the user asks.
+
 ## HIP kernel and lockless sweep, 2026-12-28: correctness audits and CI gates passed; real-file/A/B and lockless gates in progress
 - Full report: `ai-docs/research/hip-kernel-sweep-2026-12-28.md`; design and package contracts: `ai-docs/decisions/0060-hip-kernel-hardening-and-ownership.md` (both indexed in `ai-docs/README.md`). User authorized DeepSeek sub-agents in fresh worktrees; parent reviews every diff and integrates serially. Docs base commit `78e9c82b`.
 - Launched six packages (details/gates: `/tmp/opencode/hip60-integration.md`): coordinator `ses_d45d75f41ffeFx9KnCwyQ6yfpb`, main kernels `ses_d45d75f40ffeyHisJ4YiDfE44C`, recovery `ses_d45d75f3fffepliljjxnlar3di`, boundaries `ses_d45d75f3affeYdXbOz6g15HI5q`, vendored/BLAS `ses_d45d75f39ffeqpQ2Vpnvjwq4B1`, registry `ses_d45d75f37ffe3QljMLVrpuznHW`. Agents did not run device tests or contact the service. Actual integration order: registry, coordinator, interdependent main+vendored C kernels, direct-C follow-ups, public boundaries, recovery, then parent hardware gates.

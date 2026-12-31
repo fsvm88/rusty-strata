@@ -3,20 +3,14 @@
 
 use strata_testkit::require::{SWITCH, verdict};
 
-const WHY: &str = "no HIP device";
+const WHY: &str = "no Vulkan device";
 
 // covers S27-R026
 #[test]
 fn a_test_without_a_device_that_nobody_requires_skips() {
-    for switch in [
-        None,
-        Some(""),
-        Some(" "),
-        Some("vulkan"),
-        Some("gpu,vulkan"),
-    ] {
+    for switch in [None, Some(""), Some(" ")] {
         assert_eq!(
-            verdict(switch, "hip", WHY),
+            verdict(switch, "vulkan", WHY),
             Ok(format!("SKIP: {WHY}")),
             "{switch:?}"
         );
@@ -26,37 +20,30 @@ fn a_test_without_a_device_that_nobody_requires_skips() {
 // covers S27-R026
 #[test]
 fn a_test_without_a_required_device_fails_and_says_why() {
-    for (switch, backend) in [
-        ("hip", "hip"),
-        ("hip,vulkan,gpu", "hip"),
-        ("hip,vulkan,gpu", "vulkan"),
-        ("hip,vulkan,gpu", "gpu"),
-        (" vulkan , hip ", "hip"),
-        ("vulkan,", "vulkan"),
-    ] {
-        let e = verdict(Some(switch), backend, WHY).expect_err(switch);
-        for part in [SWITCH, backend, WHY] {
+    for switch in ["vulkan", " vulkan ", "vulkan,"] {
+        let e = verdict(Some(switch), "vulkan", WHY).expect_err(switch);
+        for part in [SWITCH, "vulkan", WHY] {
             assert!(e.contains(part), "{switch:?}: {part}: {e}");
         }
         assert!(!e.contains("SKIP"), "{e}");
     }
 }
 
-// covers S27-R026: a misspelt name must not switch the check off
+// covers S27-R026: a misspelt or retired name must not switch the check off
 #[test]
 fn a_name_that_is_no_backend_fails_whatever_is_missing() {
     for switch in [
         "vulcan",
+        "hip",
+        "gpu",
         "hip,vulcan",
         "vulcan,hip",
         "HIP",
         "1",
-        "hip vulkan",
+        "vulkan cpu",
     ] {
-        for backend in ["hip", "gpu"] {
-            let e = verdict(Some(switch), backend, WHY).expect_err(switch);
-            assert!(e.contains(SWITCH), "{switch:?}: {e}");
-            assert!(e.contains("hip, vulkan, gpu"), "no list of names: {e}");
-        }
+        let e = verdict(Some(switch), "vulkan", WHY).expect_err(switch);
+        assert!(e.contains(SWITCH), "{switch:?}: {e}");
+        assert!(e.contains("vulkan"), "no list of names: {e}");
     }
 }

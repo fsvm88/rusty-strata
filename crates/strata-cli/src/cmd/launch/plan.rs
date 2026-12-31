@@ -403,7 +403,7 @@ mod tests {
             "0.5",
             "--gumbel",
             "--device",
-            "hip",
+            "vulkan",
             "--set",
             "a.b=1",
             "--set",
@@ -432,7 +432,7 @@ mod tests {
             "--spec-min-p",
             "0.5",
             "--device",
-            "hip",
+            "vulkan",
             "--set",
             "a.b=1",
             "--set",
@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn the_plan_names_the_draft_source_and_the_action() {
-        let a = args(&["--device", "hip", "--mtp", "/m/d.gguf"]);
+        let a = args(&["--device", "vulkan", "--mtp", "/m/d.gguf"]);
         let (human, js) = start(&a, None).report(&Decision::Conflict("busy".into()));
         assert!(
             human.contains(&format!("draft mtp up to {DEFAULT_MTP_DRAFT} tokens\n")),

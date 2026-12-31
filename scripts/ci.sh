@@ -18,16 +18,13 @@ step() {
     echo "ci: ${name}: $(($(date +%s) - s))s"
 }
 
-# The nemochonk device tests fail, instead of skipping, for the backends listed here (S27-R026): those whose compiler (found
-# as the build scripts find it) and driver are on this machine. A value from the caller stays, also an empty one.
+# The Vulkan device tests fail, instead of skipping, when the compiler and driver needed for them are on this machine
+# (S27-R026). A value from the caller stays, also an empty one.
 if [ -z "${STRATA_REQUIRE_DEVICE+set}" ]; then
     STRATA_REQUIRE_DEVICE=
-    if [ -x "${ROCM_PATH:-${HIP_PATH:-/opt/rocm}}/bin/hipcc" ] && [ -e /dev/kfd ]; then
-        STRATA_REQUIRE_DEVICE=hip
-    fi
     if { [ -n "${GLSLC:-}" ] || command -v glslc >/dev/null; } && ls /dev/dri/renderD* >/dev/null 2>&1 &&
         [ -n "$(ls /usr/share/vulkan/icd.d/*.json /usr/local/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2>/dev/null)" ]; then
-        STRATA_REQUIRE_DEVICE="${STRATA_REQUIRE_DEVICE:+$STRATA_REQUIRE_DEVICE,}vulkan"
+        STRATA_REQUIRE_DEVICE=vulkan
     fi
 fi
 export STRATA_REQUIRE_DEVICE
@@ -41,24 +38,18 @@ TEST_ALLOW="-A clippy::unwrap_used -A clippy::expect_used -A clippy::panic -A cl
 # shellcheck disable=SC2086
 step clippy-default cargo clippy --workspace --all-targets -- -D warnings $TEST_ALLOW
 # shellcheck disable=SC2086
-step clippy-panic-policy cargo clippy --workspace --lib --bins --features "gpu,strata-server/hip,strata-cli/hip,strata-server/vulkan,strata-cli/vulkan" -- -D warnings $PANIC_LINTS
+step clippy-panic-policy cargo clippy --workspace --lib --bins --features "strata-server/vulkan,strata-cli/vulkan" -- -D warnings $PANIC_LINTS
 # cargo-nextest runs the test binaries in parallel (.config/nextest.toml caps the device tests); it does not run doctests
 step test-default cargo nextest run --workspace --no-tests=pass
 step test-doc cargo test --workspace --doc
 
-# The optional device paths. Both features are exercised in ONE build and ONE test pass (they unify), instead of one
-# pass per feature: the optional wgpu path (S19-R068..R074; skips cleanly without an adapter or with STRATA_TEST_GPU=0)
-# and the native AMD path (S11-R013, ADR 0019; builds a stub without ROCm's hipcc and skips without a device).
-DEV="gpu,strata-server/hip,strata-cli/hip,strata-server/vulkan,strata-cli/vulkan"
+# The optional Vulkan device path (ADR 0047, ADR 0061): one build and one test pass; skips cleanly without an adapter.
+DEV="strata-server/vulkan,strata-cli/vulkan"
 # shellcheck disable=SC2086
-step clippy-device cargo clippy -p strata-hip -p strata-server -p strata-cli --all-targets --features "$DEV" -- -D warnings $TEST_ALLOW
-# each feature must still build alone (features unify above, so a missing `cfg` or dependency would hide there)
-step check-gpu-alone cargo check -q -p strata-server -p strata-cli --features gpu
-step check-hip-alone cargo check -q -p strata-server -p strata-cli --features strata-server/hip,strata-cli/hip
+step clippy-device cargo clippy -p strata-server -p strata-cli --all-targets --features "$DEV" -- -D warnings $TEST_ALLOW
+# the feature must still build alone
 step check-vulkan-alone cargo check -q -p strata-server -p strata-cli --features strata-server/vulkan,strata-cli/vulkan
-# strata-hip has no features, so its tests already ran in test-default: not repeated here
 step test-device cargo nextest run -p strata-server -p strata-cli --features "$DEV" --no-tests=pass
 
-step hip-layout cargo run -q -p xtask -- hip-layout
 step spec-coverage cargo run -q -p xtask -- spec-coverage
 echo "ci: total: $(($(date +%s) - T0))s"

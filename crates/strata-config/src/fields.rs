@@ -184,10 +184,7 @@ pub(crate) static FIELDS: &[Field] = &[
     f("server.cors_origins", Kind::TextList),
     f("server.trusted_origins", Kind::TextList),
     f("server.allowed_hosts", Kind::TextList),
-    f(
-        "device.kind",
-        Kind::Enum(&["cpu", "gpu", "auto", "hip", "vulkan"]),
-    ),
+    f("device.kind", Kind::Enum(&["cpu", "auto", "vulkan"])),
     f("device.vram_reserve_mib", Kind::Int(0, Some(1 << 20))),
     f("device.vram_budget_mib", Kind::Int(1, Some(1 << 20))),
     f("device.vram_governor", Kind::Bool),

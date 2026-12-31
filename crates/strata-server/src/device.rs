@@ -1,7 +1,6 @@
-//! Choosing the engine at start: `--device cpu|gpu|auto` and config `device.kind` (spec S19-R068..R071, S19-R095 for
-//! qwen4exp, S19-R099 for qwen35moe). This module
-//! holds the policy and the typed refusals without any GPU code, so they are tested on every build. The device engine
-//! itself is `gpu.rs`, behind the `gpu` feature (S19-R072).
+//! Choosing the engine at start: `--device cpu|vulkan|auto` and config `device.kind` (spec S19-R068..R071;
+//! ADR 0047, ADR 0061). This module holds the policy and the typed refusals without any GPU code, so they are tested
+//! on every build. The device engine itself is `vulkan.rs`, behind the `vulkan` feature (ADR 0047, ADR 0061).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -18,30 +17,24 @@ pub enum DeviceKind {
     /// The CPU engine; the GPU is never probed (the default).
     #[default]
     Cpu,
-    /// The device engine, or a refusal to start with one reason (S19-R069).
-    Gpu,
-    /// The device engine when it can run the model, else the CPU engine and the reason (S19-R069).
+    /// The Vulkan engine when it can run the model, else the CPU engine and the reason (S19-R069).
     Auto,
-    /// The HIP (ROCm) engine (spec S11-R013): a whole `qwen3moe` model on an AMD GPU.
-    Hip,
-    /// The native Vulkan engine (ADR 0047): the dense Ternary Bonsai family on cooperative matrices.
+    /// The native Vulkan engine (ADR 0047, ADR 0061), the sole GPU backend.
     Vulkan,
 }
 
 impl DeviceKind {
-    /// Parses `cpu`, `gpu`, `auto`, `hip` or `vulkan`.
+    /// Parses `cpu`, `auto` or `vulkan`.
     ///
     /// # Errors
     /// A message naming the valid spellings.
     pub fn parse(text: &str) -> Result<Self, String> {
         match text.trim() {
             "cpu" => Ok(Self::Cpu),
-            "gpu" => Ok(Self::Gpu),
             "auto" => Ok(Self::Auto),
-            "hip" => Ok(Self::Hip),
             "vulkan" => Ok(Self::Vulkan),
             other => Err(format!(
-                "unknown device {other:?}: choose cpu, gpu, auto, hip or vulkan"
+                "unknown device {other:?}: choose cpu, auto or vulkan"
             )),
         }
     }
@@ -51,23 +44,9 @@ impl DeviceKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Cpu => "cpu",
-            Self::Gpu => "gpu",
             Self::Auto => "auto",
-            Self::Hip => "hip",
             Self::Vulkan => "vulkan",
         }
-    }
-}
-
-/// The two HIP build failures share a typed refusal, but need different advice.
-fn not_built_hip_message() -> &'static str {
-    #[cfg(feature = "hip")]
-    {
-        "this build has no HIP backend (hipcc was not found; install ROCm and rebuild)"
-    }
-    #[cfg(not(feature = "hip"))]
-    {
-        "this build has no HIP support (rebuild strata-cli with --features hip)"
     }
 }
 
@@ -78,30 +57,19 @@ pub enum Refusal {
     /// Speculative decoding or a KV format the device engine does not run (S19-R073).
     #[error("{0} is not on the device engine (S19-R073)")]
     Option(String),
-    /// Rope scaling is configured (spec S20): the device runs the unscaled rotation only.
+    /// Rope scaling is configured (spec S20): the Vulkan engine runs the unscaled rotation only.
     #[error(
-        "rope scaling is not on the device engine (S20); run --device cpu or drop the --rope-*/--yarn-* flags"
+        "rope scaling is not on the Vulkan device engine (S20); run --device cpu or drop the --rope-*/--yarn-* flags"
     )]
     RopeScaling,
-    /// The architecture has no device path (S19-R070). The message names it.
-    #[error(
-        "{0}; the device runs qwen3moe, qwen2moe, mixtral, qwen4exp and qwen35moe (S19-R070, S19-R095, S19-R099)"
-    )]
+    /// The architecture has no Vulkan path. The message names it.
+    #[error("{0}")]
     Architecture(String),
-    /// This binary was built without the `gpu` feature (S19-R069).
-    #[error("this build has no GPU support (rebuild strata-cli with --features gpu)")]
-    NotBuilt,
-    /// This binary was built without the `hip` feature or without the `hipcc` backend.
-    #[error("{}", not_built_hip_message())]
-    NotBuiltHip,
     /// This binary was built without the `vulkan` feature.
     #[error("this build has no Vulkan support (rebuild strata-cli with --features vulkan)")]
     NotBuiltVulkan,
-    /// No AMD GPU visible to the ROCm runtime.
-    #[error("no AMD GPU visible to the ROCm runtime")]
-    NoHipDevice,
-    /// No wgpu adapter on this machine (S19-R069).
-    #[error("no GPU adapter on this machine")]
+    /// No Vulkan device visible to the driver.
+    #[error("no Vulkan adapter on this machine")]
     NoAdapter,
     /// Free device memory could not be read, so the fit cannot be checked (S19-R071).
     #[error("free VRAM could not be read, so the fit cannot be checked")]
@@ -138,7 +106,7 @@ pub enum Refusal {
 /// A backend `--device auto` tried and skipped, with its reason (S19-R117).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
-    /// The backend: `"hip"`, `"vulkan"` or `"gpu"` (the wgpu engine).
+    /// The backend: `"vulkan"`.
     pub backend: &'static str,
     /// Why it was not used.
     pub reason: Refusal,
@@ -155,13 +123,13 @@ impl std::fmt::Display for Skipped {
     }
 }
 
-/// Whether the GPU is probed (S19-R069). `Absent` stands for a machine with no adapter, so the no-adapter path can be
+/// Whether the GPU is probed (S19-R069). `Absent` stands for a machine with no device, so the no-adapter path can be
 /// tested on any machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Probe {
-    /// Ask the system for an adapter (only with the `gpu` feature).
+    /// Ask the system for a Vulkan device.
     Real,
-    /// Behave as if there is no adapter.
+    /// Behave as if there is no Vulkan device.
     Absent,
 }
 
@@ -195,7 +163,8 @@ pub struct DeviceRequest<'a> {
     /// Rope scaling is configured (`--rope-*`/`--yarn-*` or config `model.rope_*`; spec S20): the device engine
     /// has no scaled-rope kernels and refuses.
     pub rope_scaling: bool,
-    /// The scaling flags themselves, for the engines that implement scaling (the HIP engine; the wgpu engine refuses).
+    /// The scaling flags themselves, for the CPU engine's own handling (`strata serve --device cpu`); the Vulkan
+    /// engine refuses scaled rope.
     pub rope_args: strata_engine::rope::RopeScalingArgs,
     /// Sampled tokens by Gumbel-max (the CPU engine's `gumbel`, passed to the device engine too).
     pub gumbel: bool,
@@ -206,7 +175,7 @@ pub struct DeviceRequest<'a> {
     /// `device.kv_resident`: the KV residency window in cells (S07-R005), else `None` for the full cache.
     pub kv_resident: Option<usize>,
     /// `device.expert_adapt_every`: device tokens between two adaptive expert-tier passes (S08-R013), else `None`.
-    /// Implemented for HIP and, as a slot-pool pass, for `qwen4exp` on Vulkan.
+    /// Implemented for `qwen4exp` on Vulkan.
     pub expert_adapt_every: Option<u64>,
     /// `device.expert_adapt_max_swaps`: swaps per layer and pass (S08-R013), else the engine's default.
     pub expert_adapt_max_swaps: Option<u64>,
@@ -215,17 +184,18 @@ pub struct DeviceRequest<'a> {
     /// `device.expert_profile_save_every`: minutes between periodic saves of the profile (S08-R013), else `None`.
     /// `0` is off, as upstream's (quit only).
     pub expert_profile_save_every: Option<f64>,
-    /// `device.expert_profile` (ADR 0021 stage 2): a learned profile that places the HIP model's experts one by one,
-    /// else `None` (the per-tensor placement). HIP only; the wgpu engine refuses it.
+    /// `device.expert_profile` (ADR 0021 stage 2, ADR 0061): a learned profile that ranks the Vulkan `qwen4exp`
+    /// expert cache, else `None`; only `qwen4exp` on Vulkan accepts it.
     pub expert_profile: Option<&'a Path>,
     /// `device.expert_segment_mib` (S08-R016, ADR 0021 D5): the device segment size of the per-expert placement, in MiB,
     /// else `None` (512). Needs `expert_profile`; at least [`MIN_EXPERT_SEGMENT_MIB`].
     pub expert_segment_mib: Option<u64>,
-    /// `device.vram_governor` (ADR 0056, S19-R149): size the HIP expert cache from the reserve and settle it after each
-    /// load, `expert_cache_mib` as the ceiling. `None` (the default) is on whenever the HIP engine places the experts one
-    /// by one (`expert_profile` or `expert_adapt_every`) and off otherwise; `Some(true)` asks for it (refused without a
-    /// per-expert placement, and on the wgpu and Vulkan engines); `Some(false)` opts out. For `nemochonk` it is the guard of
-    /// S27-R025 instead, on by default; `Some(false)` without an `expert_cache_mib` is then also no expert store.
+    /// `device.vram_governor` (ADR 0056, S19-R149): size the `qwen4exp` Vulkan expert cache from the reserve and settle
+    /// it after each load, `expert_cache_mib` as the ceiling. `None` (the default) is on whenever the Vulkan engine
+    /// places the experts one by one (`expert_profile` or `expert_adapt_every`) and off otherwise; `Some(true)` asks
+    /// for it (refused without a per-expert placement, and on engines without the cache); `Some(false)` opts out. For
+    /// `nemochonk` it is the guard of S27-R025 instead, on by default; `Some(false)` without an `expert_cache_mib` is
+    /// then also no expert store.
     pub vram_governor: Option<bool>,
     /// The MTP draft head's token subset (`--mtp-draft-vocab` / config `mtp.draft_vocab`, S16-R007), else `None`.
     pub mtp_draft_vocab: Option<&'a Path>,
@@ -238,7 +208,7 @@ pub struct DeviceRequest<'a> {
     pub before_load: &'a [String],
     /// `lifecycle.lazy_load` (S13-R005): build the engine unloaded, so the first request (or `POST /load`) puts the
     /// model on the device. What the load would refuse for is still checked here where the backend can do so without
-    /// loading (HIP: architecture and device; wgpu: adapter and header).
+    /// loading (Vulkan: architecture and options).
     pub lazy: bool,
 }
 
@@ -263,13 +233,12 @@ pub enum Choice {
     },
 }
 
-/// Chooses the engine (spec S19-R069, S19-R117). `cpu` never probes. `gpu` returns the wgpu engine or the refusal, and
-/// `hip` the HIP engine or the refusal. `auto` tries the HIP engine, then the wgpu engine, and returns the first that
-/// builds, or the CPU choice with the refusals as its reasons. For a model that the matvec offload serves, `auto` tries that
-/// on Vulkan, then the CPU engine (S27-R011; the nemochonk HIP offload was retired in the Vulkan port).
+/// Chooses the engine (spec S19-R069, S19-R117, ADR 0061). `cpu` never probes. `vulkan` returns the native Vulkan
+/// engine or the refusal. `auto` tries Vulkan, then falls back to the CPU engine with the refusal as its reason. For a
+/// model that the matvec offload serves, `auto` tries that on Vulkan, then the CPU engine (S27-R011).
 ///
 /// # Errors
-/// Only for `gpu` and `hip`: the [`Refusal`] that keeps the device engine from starting.
+/// Only for `vulkan`: the [`Refusal`] that keeps the device engine from starting.
 pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> {
     // an architecture served by the matvec offload (S27-R009, S27-R011); callers with their own CPU engine settings ask
     // `offload_device::for_request` and `for_auto` first
@@ -330,14 +299,6 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
             reason: None,
             skipped: Vec::new(),
         }),
-        DeviceKind::Hip => {
-            let (engine, summary) = hip_attempt(req, probe, &std::cell::Cell::new(false))?;
-            Ok(Choice::Device {
-                engine,
-                summary,
-                skipped: Vec::new(),
-            })
-        }
         DeviceKind::Vulkan => {
             let (engine, summary) = vulkan_attempt(req, probe)?;
             Ok(Choice::Device {
@@ -346,75 +307,20 @@ pub fn choose(req: &DeviceRequest<'_>, probe: Probe) -> Result<Choice, Refusal> 
                 skipped: Vec::new(),
             })
         }
-        DeviceKind::Gpu => {
-            let (engine, summary) = attempt(req, probe)?;
-            Ok(Choice::Device {
+        DeviceKind::Auto => match vulkan_attempt(req, probe) {
+            Ok((engine, summary)) => Ok(Choice::Device {
                 engine,
                 summary,
                 skipped: Vec::new(),
-            })
-        }
-        DeviceKind::Auto => {
-            let mut skipped = Vec::new();
-            // the `lifecycle.before_load` program runs once per start: when the HIP step ran it and then failed, the wgpu step does not
-            // run it again
-            let hook_ran = std::cell::Cell::new(false);
-            match hip_attempt(req, probe, &hook_ran) {
-                Ok((engine, summary)) => {
-                    return Ok(Choice::Device {
-                        engine,
-                        summary,
-                        skipped,
-                    });
-                }
-                Err(reason) => skipped.push(Skipped {
-                    backend: "hip",
+            }),
+            Err(reason) => Ok(Choice::Cpu {
+                reason: Some(reason.clone()),
+                skipped: vec![Skipped {
+                    backend: "vulkan",
                     reason,
-                }),
-            }
-            #[cfg(feature = "vulkan")]
-            {
-                // the native Vulkan engine runs the dense Ternary Bonsai family faster than the wgpu one (ADR 0047)
-                let vulkan_req = DeviceRequest {
-                    before_load: if hook_ran.get() { &[] } else { req.before_load },
-                    ..*req
-                };
-                match vulkan_attempt(&vulkan_req, probe) {
-                    Ok((engine, summary)) => {
-                        return Ok(Choice::Device {
-                            engine,
-                            summary,
-                            skipped,
-                        });
-                    }
-                    Err(reason) => skipped.push(Skipped {
-                        backend: "vulkan",
-                        reason,
-                    }),
-                }
-            }
-            let wgpu_req = DeviceRequest {
-                before_load: if hook_ran.get() { &[] } else { req.before_load },
-                ..*req
-            };
-            match attempt(&wgpu_req, probe) {
-                Ok((engine, summary)) => Ok(Choice::Device {
-                    engine,
-                    summary,
-                    skipped,
-                }),
-                Err(reason) => {
-                    skipped.push(Skipped {
-                        backend: "gpu",
-                        reason: reason.clone(),
-                    });
-                    Ok(Choice::Cpu {
-                        reason: Some(reason),
-                        skipped,
-                    })
-                }
-            }
-        }
+                }],
+            }),
+        },
     }
 }
 
@@ -435,122 +341,6 @@ fn refuse_no_cache(req: &DeviceRequest<'_>) -> Result<(), Refusal> {
         ));
     }
     Ok(())
-}
-
-/// The checks of S19-R069 in order. Refusals come before any device buffer exists.
-fn attempt(req: &DeviceRequest<'_>, probe: Probe) -> Result<(Arc<dyn Engine>, String), Refusal> {
-    refuse_no_cache(req)?;
-    if req.kv != KvFormat::F32 {
-        return Err(Refusal::Option(format!(
-            "a KV format other than f32 ({:?})",
-            req.kv
-        )));
-    }
-    if req.rope_scaling {
-        return Err(Refusal::RopeScaling);
-    }
-    if req.vram_governor == Some(true) {
-        // ADR 0056: the governor resizes the HIP per-expert placement in place; refused here rather than ignored
-        return Err(Refusal::Option(
-            "device.vram_governor applies to the HIP engine only (device.kind = \"hip\"): the wgpu engine has no \
-             in-place expert resize (ADR 0056, S19-R149)"
-                .into(),
-        ));
-    }
-    if req.expert_profile.is_some() {
-        // ADR 0021: the per-expert placement is the HIP engine's; refused here rather than ignored
-        return Err(Refusal::Option(
-            "device.expert_profile applies to the HIP engine only (device.kind = \"hip\"): the wgpu engine places its \
-             experts with its own planner (S08-R011)"
-                .into(),
-        ));
-    }
-    let arch = architecture(req.path)?;
-    // S07-R005: the KV residency window is the dense attention-only engines' cache; the recurrent engines keep their
-    // own KV state and have no window path.
-    if req.kv_resident.is_some() && !has_kv_window(arch) {
-        return Err(Refusal::Option(format!(
-            "a KV residency window on {} (no windowed KV path on the recurrent engines, S07-R005)",
-            arch.name()
-        )));
-    }
-    // S19-R116: MTP drafting needs a draft head, which only qwen4exp has (S17-R006); the head runs on the CPU against
-    // the device engine's own weights. Refused after the architecture is read and before the KV check, as before.
-    if req.mtp_path.is_some() && arch != Arch::Qwen4Exp {
-        return Err(Refusal::Option(
-            "MTP drafting on the device needs a qwen4exp model (the only architecture with a draft head, S19-R116)"
-                .into(),
-        ));
-    }
-    // S19-R116: every device architecture that serves generation verifies lookup drafts. The attention-only engines roll
-    // a rejected window back by truncating their KV; the recurrent ones (qwen4exp, qwen35moe) restore a state snapshot
-    // taken at the window's start, because their state has nothing to truncate.
-    if !matches!(
-        arch,
-        Arch::Qwen3Moe
-            | Arch::Qwen3
-            | Arch::Qwen2Moe
-            | Arch::Mixtral
-            | Arch::Qwen4Exp
-            | Arch::Qwen35Moe
-            | Arch::Qwen35
-    ) {
-        return Err(Refusal::Architecture(format!(
-            "{} has no device path yet",
-            arch.name()
-        )));
-    }
-    #[cfg(not(feature = "gpu"))]
-    {
-        let _ = probe;
-        Err(Refusal::NotBuilt)
-    }
-    #[cfg(feature = "gpu")]
-    {
-        if probe == Probe::Absent {
-            return Err(Refusal::NoAdapter);
-        }
-        let split = match req.kind {
-            DeviceKind::Auto => strata_gpu::Split::Auto,
-            _ => strata_gpu::Split::Refuse,
-        };
-        let profile_every = profile_save_interval(
-            req.expert_profile_save_every,
-            req.expert_profile_save.is_some(),
-        )?;
-        let open = if req.lazy {
-            crate::gpu::GpuBackedEngine::open_lazy
-        } else {
-            crate::gpu::GpuBackedEngine::open
-        };
-        let engine = open(
-            req.path,
-            req.name,
-            req.context,
-            crate::gpu::GpuOptions {
-                split,
-                reserve_bytes: req.vram_reserve_mib.saturating_mul(1 << 20),
-                cap_bytes: req.vram_budget_mib.map(|m| m.saturating_mul(1 << 20)),
-                gumbel: req.gumbel,
-                spec_draft: req.lookup_draft,
-                expert_cache_bytes: req.expert_cache_mib.map(|m| m.saturating_mul(1 << 20)),
-                mtp_path: req.mtp_path.map(Path::to_path_buf),
-                kv_resident: req.kv_resident,
-                mtp_draft_vocab: req.mtp_draft_vocab.map(Path::to_path_buf),
-                spec_adaptive: req.spec_adaptive,
-                mtp_tuning: req.mtp_tuning,
-                expert_adapt_every: req.expert_adapt_every,
-                expert_adapt_max_swaps: req
-                    .expert_adapt_max_swaps
-                    .map_or(crate::gpu::DEFAULT_EXPERT_ADAPT_MAX_SWAPS, |n| n as usize),
-                expert_profile_save: req.expert_profile_save.map(Path::to_path_buf),
-                expert_profile_save_every: profile_every,
-            },
-            req.before_load,
-        )?;
-        let summary = engine.describe();
-        Ok((Arc::new(engine), summary))
-    }
 }
 
 /// Why `device.expert_profile_save_every` alone is refused (S08-R013).
@@ -871,191 +661,6 @@ fn vulkan_attempt(
         let summary = engine.describe();
         Ok((Arc::new(engine), summary))
     }
-}
-
-/// The HIP choice: its own checks, because the wgpu options (split, expert cache, speculation) do not apply.
-#[cfg(not(feature = "hip"))]
-fn hip_attempt(
-    _req: &DeviceRequest<'_>,
-    _probe: Probe,
-    _hook_ran: &std::cell::Cell<bool>,
-) -> Result<(Arc<dyn Engine>, String), Refusal> {
-    Err(Refusal::NotBuiltHip)
-}
-
-/// The HIP choice: its own checks, because the wgpu options (split, expert cache, speculation) do not apply.
-#[cfg(feature = "hip")]
-fn hip_attempt(
-    req: &DeviceRequest<'_>,
-    probe: Probe,
-    hook_ran: &std::cell::Cell<bool>,
-) -> Result<(Arc<dyn Engine>, String), Refusal> {
-    refuse_no_cache(req)?;
-    // S08-R013 / ADR 0021 stage 4: the adaptive pass swaps the experts of the expert budget, so it needs the budget. Its
-    // own refusal, named by key, before any device buffer exists (the engine checks it again at open).
-    // ADR 0056: the governor sizes the expert budget from the reserve, so it stands in for `device.expert_cache_mib`
-    // on by default wherever there is a per-expert placement to resize (S19-R149)
-    let placed = req.expert_profile.is_some() || req.expert_adapt_every.is_some();
-    let governor = req.vram_governor.unwrap_or(placed);
-    let budgeted = req.expert_cache_mib.is_some() || governor;
-    if governor && !placed {
-        return Err(Refusal::Option(
-            "device.vram_governor needs device.expert_profile or device.expert_adapt_every: the governor resizes the \
-             per-expert placement in place, and without either the experts stay one tensor each (ADR 0056, S19-R149)"
-                .into(),
-        ));
-    }
-    if req.expert_adapt_every.is_some() && !budgeted {
-        return Err(Refusal::Option(
-            "device.expert_adapt_every needs device.expert_cache_mib (or device.vram_governor): the adaptive pass swaps the experts of an expert \
-             budget, and without one every expert of the device layers is already on the card (S08-R013)"
-                .into(),
-        ));
-    }
-    let wants_profile =
-        req.expert_profile_save.is_some() || req.expert_profile_save_every.is_some();
-    if wants_profile && !budgeted {
-        // without a budget every expert of the device layers is on the card: the profile would rank a placement that
-        // does not exist, and the counters would cost a launch per routed layer for nothing (S08-R013)
-        return Err(Refusal::Option(
-            "device.expert_profile_save and device.expert_profile_save_every need device.expert_cache_mib (or \
-             device.vram_governor): the profile \
-             ranks the experts of an expert cache, and without a budget every expert of the device layers is already on \
-             the card (S08-R013)"
-                .into(),
-        ));
-    }
-    let profile_every = profile_save_interval(
-        req.expert_profile_save_every,
-        req.expert_profile_save.is_some(),
-    )?;
-    // S08-R016: the segment size is the per-expert placement's, so it needs the profile, and the minimum is enforced here
-    // as well as in the engine (`Hip::set_expert_segment_mib`) and the config table
-    if let Some(mib) = req.expert_segment_mib {
-        if mib < MIN_EXPERT_SEGMENT_MIB {
-            return Err(Refusal::Option(format!(
-                "device.expert_segment_mib {mib} is below the minimum of {MIN_EXPERT_SEGMENT_MIB} MiB (S08-R016)"
-            )));
-        }
-        if req.expert_profile.is_none() && req.expert_adapt_every.is_none() {
-            return Err(Refusal::Option(
-                "device.expert_segment_mib needs device.expert_profile or device.expert_adapt_every: the segments hold the \
-                 experts of the per-expert placement, and without either the experts stay one tensor each (ADR 0021)"
-                    .into(),
-            ));
-        }
-    }
-    // ADR 0021 stage 2: the per-expert placement needs the expert budget, and the profile is read here, so a missing or
-    // malformed file is refused before any device buffer exists (the dimensions are checked at load, against the model)
-    if req.expert_profile.is_some() && !budgeted {
-        return Err(Refusal::Option(
-            "device.expert_profile needs device.expert_cache_mib (or device.vram_governor): the per-expert placement fills the expert budget, and \
-             without one every expert of the device layers is already on the card (ADR 0021)"
-                .into(),
-        ));
-    }
-    let profile = match req.expert_profile {
-        None => None,
-        Some(path) => {
-            let bytes = std::fs::read(path).map_err(|e| {
-                Refusal::Failed(format!("device.expert_profile {}: {e}", path.display()))
-            })?;
-            let profile = strata_engine::expert_plan::Profile::from_bytes(&bytes).map_err(|e| {
-                Refusal::Option(format!("device.expert_profile {}: {e}", path.display()))
-            })?;
-            Some(Arc::new(profile))
-        }
-    };
-    let tier = crate::hip::HipTier {
-        profile_save: req.expert_profile_save.map(Path::to_path_buf),
-        profile_save_every: profile_every,
-        profile,
-        segment_mib: req.expert_segment_mib,
-        adapt_every: req.expert_adapt_every,
-        // without `device.expert_adapt_every` the swaps are never read: ignored, as the wgpu engine ignores it
-        adapt_max_swaps: req.expert_adapt_max_swaps.map(|n| n as usize),
-        // ADR 0029: the fast native kernels unless the exact ones are asked for
-        fast: !strata_gguf::switch::given("STRATA_HIP_EXACT"),
-        // `open` marks the cold-start ranking it makes for the adaptive tier
-        cold_start: false,
-        vram_governor: governor,
-    };
-    // Option and profile validation keeps its established priority over a missing backend.
-    if !strata_hip::Hip::is_built() {
-        return Err(Refusal::NotBuiltHip);
-    }
-    // `Absent` stands for a machine with no device, as it does for the wgpu engine (S19-R117)
-    if probe == Probe::Absent {
-        return Err(Refusal::NoHipDevice);
-    }
-    // a family with no HIP engine is refused from the header, before the configured program runs; a header that cannot be
-    // read is reported by the load below
-    if let Ok(arch) = architecture(req.path) {
-        crate::hip::check_arch(arch).map_err(Refusal::Architecture)?;
-    }
-    // S13-R006: the configured program runs before the device is probed (as on the wgpu path)
-    if !req.before_load.is_empty() && !req.lazy {
-        crate::hook::before_load(req.before_load).map_err(Refusal::Failed)?;
-        hook_ran.set(true);
-    }
-    let open = if req.lazy {
-        crate::hip::HipEngine::open_tiered_lazy
-    } else {
-        crate::hip::HipEngine::open_tiered
-    };
-    let engine = open(
-        req.path,
-        req.name,
-        req.context,
-        req.vram_reserve_mib.saturating_mul(1 << 20),
-        req.vram_budget_mib.map(|m| m.saturating_mul(1 << 20)),
-        req.expert_cache_mib.map(|m| m.saturating_mul(1 << 20)),
-        req.kv_resident,
-        req.kv,
-        req.rope_scaling.then_some(req.rope_args),
-        tier,
-    )
-    .map(|e| {
-        e.with_before_load(req.before_load.to_vec())
-            .with_options(crate::hip::HipOptions {
-                gumbel: req.gumbel,
-                spec_draft: req.lookup_draft,
-                spec_adaptive: req.spec_adaptive,
-                mtp_tuning: req.mtp_tuning,
-                mtp_path: req.mtp_path.map(Path::to_path_buf),
-                mtp_draft_vocab: req.mtp_draft_vocab.map(Path::to_path_buf),
-                no_device_topk: !strata_gguf::switch::default_on("STRATA_DEVICE_TOPK"),
-            })
-    })
-    .map_err(|e| {
-        use crate::hip::HipLoadError;
-        match e {
-            HipLoadError::NotBuilt => Refusal::NotBuiltHip,
-            HipLoadError::NoDevice => Refusal::NoHipDevice,
-            HipLoadError::Architecture(m) => Refusal::Architecture(m),
-            HipLoadError::Unsupported(m) => Refusal::Unsupported(m),
-            HipLoadError::Failed(m) => Refusal::Failed(m),
-        }
-    })?;
-    let summary = engine.describe();
-    Ok((Arc::new(engine), summary))
-}
-
-/// The architectures whose engines keep only a window of the KV cache on the device (`device.kv_resident`, S07-R005): the
-/// attention-only ones with a cache of plain key and value rows.
-#[cfg_attr(not(any(feature = "gpu", feature = "hip")), allow(dead_code))]
-pub(crate) fn has_kv_window(arch: Arch) -> bool {
-    matches!(
-        arch,
-        Arch::Qwen3Moe | Arch::Qwen3 | Arch::Qwen2Moe | Arch::Mixtral
-    )
-}
-
-/// The architecture of the file, or the refusal that says why there is none (S19-R070). Reads only the header.
-fn architecture(path: &Path) -> Result<Arch, Refusal> {
-    let set =
-        GgufSet::open(path).map_err(|e| Refusal::Failed(format!("{}: {e}", path.display())))?;
-    Arch::from_gguf(&set).map_err(|e| Refusal::Architecture(e.to_string()))
 }
 
 #[cfg(test)]

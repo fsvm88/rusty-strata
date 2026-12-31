@@ -982,7 +982,7 @@ fn device_kind_defaults_to_unset_and_takes_every_name_of_the_option() {
     let d = Config::from_toml("").unwrap();
     assert_eq!(d.device.kind, None, "unset: the CLI treats it as cpu");
     assert_eq!(d.device.vram_reserve_mib, None, "unset: 1,024 MiB at use");
-    for v in ["cpu", "gpu", "auto", "hip", "vulkan"] {
+    for v in ["cpu", "auto", "vulkan"] {
         let c = Config::from_toml(&format!("[device]\nkind = \"{v}\"\n")).unwrap();
         assert_eq!(c.device.kind.as_deref(), Some(v));
     }
@@ -993,12 +993,14 @@ fn device_kind_defaults_to_unset_and_takes_every_name_of_the_option() {
 fn device_kind_rejects_other_values_naming_the_key() {
     for text in [
         "[device]\nkind = \"rocm\"\n",
+        "[device]\nkind = \"gpu\"\n",
+        "[device]\nkind = \"hip\"\n",
         "[device]\nkind = 1\n",
         "[device]\nkind = true\n",
     ] {
         let e = Config::from_toml(text).expect_err(text).to_string();
         assert!(e.contains("device.kind"), "{text:?}: {e}");
-        assert!(e.contains("cpu, gpu, auto, hip, vulkan"), "{text:?}: {e}");
+        assert!(e.contains("cpu, auto, vulkan"), "{text:?}: {e}");
     }
 }
 
@@ -1022,7 +1024,7 @@ fn device_vram_reserve_is_a_whole_number_and_names_its_key() {
 /// for the profile, each refusal naming its key; unset is off.
 #[test]
 fn expert_adaptation_keys_are_typed_and_name_their_key() {
-    let off = Config::from_toml("[device]\nkind = \"gpu\"\n").unwrap();
+    let off = Config::from_toml("[device]\nkind = \"vulkan\"\n").unwrap();
     assert_eq!(
         off.device.expert_adapt_every, None,
         "unset: the tier is off"
@@ -1351,7 +1353,7 @@ fn metrics_section_parses_defaults_to_unset_and_is_validated() {
 /// and unset both off, a negative or a non-number refused with the key named.
 #[test]
 fn expert_profile_save_every_is_typed_in_minutes() {
-    let off = Config::from_toml("[device]\nkind = \"gpu\"\n").unwrap();
+    let off = Config::from_toml("[device]\nkind = \"vulkan\"\n").unwrap();
     assert_eq!(off.device.expert_profile_save_every, None, "unset: off");
     let c = Config::from_toml(
         "[device]\nexpert_profile_save = \"learned.bin\"\nexpert_profile_save_every = 2.5\n",

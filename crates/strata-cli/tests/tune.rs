@@ -298,31 +298,25 @@ fn the_real_command_refuses_a_missing_model_as_a_usage_error() {
 #[test]
 fn devices_and_windows_are_parsed_and_only_built_kinds_are_offered() {
     assert_eq!(
-        parse_devices("cpu,hip,CPU", false, true, false).unwrap(),
-        vec!["cpu".to_owned(), "hip".to_owned()]
+        parse_devices("cpu,vulkan,CPU", true).unwrap(),
+        vec!["cpu".to_owned(), "vulkan".to_owned()]
     );
     // a device this build lacks is refused with the feature to build with, not skipped silently
-    let e = parse_devices("cpu,gpu", false, true, false).unwrap_err();
-    assert!(e.contains("--features gpu"), "{e}");
+    let e = parse_devices("cpu,vulkan", false).unwrap_err();
+    assert!(e.contains("--features vulkan"), "{e}");
     assert!(
-        device_built("auto", false, false, false)
+        device_built("auto", false)
             .unwrap_err()
-            .contains("none of")
+            .contains("--features vulkan")
     );
-    assert!(device_built("auto", true, false, false).is_ok());
-    // the Vulkan engine (ADR 0047) is a kind of its own and makes `auto` possible
-    assert!(device_built("auto", false, false, true).is_ok());
-    let e = device_built("vulkan", true, true, false).unwrap_err();
+    assert!(device_built("auto", true).is_ok());
+    let e = device_built("vulkan", false).unwrap_err();
     assert!(e.contains("--features vulkan"), "{e}");
     assert_eq!(
-        parse_devices("vulkan", false, false, true).unwrap(),
+        parse_devices("vulkan", true).unwrap(),
         vec!["vulkan".to_owned()]
     );
-    assert!(
-        parse_devices("tpu", true, true, true)
-            .unwrap_err()
-            .contains("--device")
-    );
+    assert!(parse_devices("tpu", true).unwrap_err().contains("--device"));
     assert_eq!(
         parse_kv_resident_list("off, 512,512").unwrap(),
         vec![None, Some(512)]
@@ -345,19 +339,19 @@ fn a_window_is_only_paired_with_a_device_and_the_bench_gets_the_flags() {
     let c = candidates(
         &[(1, None)],
         &["auto".into()],
-        &["cpu".into(), "gpu".into()],
+        &["cpu".into(), "vulkan".into()],
         &[None, Some(256)],
     );
     assert_eq!(
         c,
         vec![
             cand(1, "auto"),
-            dev(1, "gpu", None),
-            dev(1, "gpu", Some(256))
+            dev(1, "vulkan", None),
+            dev(1, "vulkan", Some(256))
         ]
     );
-    let args = tune::bench_args("m.gguf", &dev(2, "gpu", Some(256)), 8, 4, 1).join(" ");
-    assert!(args.contains("--device gpu"), "{args}");
+    let args = tune::bench_args("m.gguf", &dev(2, "vulkan", Some(256)), 8, 4, 1).join(" ");
+    assert!(args.contains("--device vulkan"), "{args}");
     assert!(args.contains("--kv-resident 256"), "{args}");
     let plain = tune::bench_args("m.gguf", &cand(2, "auto"), 8, 4, 1).join(" ");
     assert!(
@@ -393,7 +387,7 @@ fn write_keeps_a_timestamped_backup_and_the_comments_and_other_keys() {
     std::fs::write(&path, CONFIG).unwrap();
     check_config(&path).unwrap();
     let now = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-    let edits = config_edits(&dev(4, "gpu", None), ALL);
+    let edits = config_edits(&dev(4, "vulkan", None), ALL);
     let w = write_config(&path, &edits, now).unwrap();
     assert!(w.changed);
     let backup = w.backup.clone().unwrap();
@@ -414,7 +408,7 @@ fn write_keeps_a_timestamped_backup_and_the_comments_and_other_keys() {
     assert!(text.contains("vram_reserve_mib = 700"), "{text}");
     let cfg = strata_config::Config::from_toml(&text).unwrap();
     assert_eq!(cfg.model.threads, Some(4));
-    assert_eq!(cfg.device.kind.as_deref(), Some("gpu"));
+    assert_eq!(cfg.device.kind.as_deref(), Some("vulkan"));
     assert_eq!(
         cfg.model.prefill.as_ref().map(|p| p.spelling()),
         Some("auto".to_owned())
@@ -430,7 +424,12 @@ fn write_keeps_a_timestamped_backup_and_the_comments_and_other_keys() {
     // a window is written, and a backup name that is taken gets a numbered suffix
     std::fs::write(dir.path().join("config.toml.bak-20010909-014641"), b"taken").unwrap();
     let later = UNIX_EPOCH + Duration::from_secs(1_000_000_001);
-    let w = write_config(&path, &config_edits(&dev(4, "gpu", Some(512)), ALL), later).unwrap();
+    let w = write_config(
+        &path,
+        &config_edits(&dev(4, "vulkan", Some(512)), ALL),
+        later,
+    )
+    .unwrap();
     assert!(
         w.backup
             .unwrap()
@@ -498,10 +497,10 @@ fn the_real_command_refuses_the_device_and_write_flags_before_any_child() {
         ),
         (&["--device", "tpu"], "--device"),
     ];
-    // without the gpu feature `--device gpu` is refused up front; `scripts/ci.sh` also runs with it, where the
+    // without the vulkan feature `--device vulkan` is refused up front; `scripts/ci.sh` also runs with it, where the
     // device kind is built in and the case does not apply (the child would then fail at the GGUF open instead)
-    if !cfg!(feature = "gpu") {
-        cases.push((&["--device", "gpu"], "--features gpu"));
+    if !cfg!(feature = "vulkan") {
+        cases.push((&["--device", "vulkan"], "--features vulkan"));
     }
     for (args, want) in cases {
         let o = run(args);
@@ -570,8 +569,8 @@ fn a_threads_only_write_keeps_the_device_kind_and_the_window_of_the_config() {
     let dir = tempfile::tempdir().unwrap();
     let model = support::tiny_model(dir.path(), "tiny.gguf", 13);
     let cfg = dir.path().join("config.toml");
-    let gpu_config = "[model]\nthreads = 2\n\n[device]\nkind = \"gpu\"\nkv_resident = 512\n";
-    std::fs::write(&cfg, gpu_config).unwrap();
+    let device_config = "[model]\nthreads = 2\n\n[device]\nkind = \"vulkan\"\nkv_resident = 512\n";
+    std::fs::write(&cfg, device_config).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_strata"))
         .args([
             "tune",
@@ -608,7 +607,7 @@ fn a_threads_only_write_keeps_the_device_kind_and_the_window_of_the_config() {
         Some(1),
         "the swept setting is written"
     );
-    assert_eq!(parsed.device.kind.as_deref(), Some("gpu"), "{text}");
+    assert_eq!(parsed.device.kind.as_deref(), Some("vulkan"), "{text}");
     assert_eq!(parsed.device.kv_resident, Some(512), "{text}");
 }
 

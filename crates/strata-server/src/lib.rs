@@ -3,15 +3,11 @@
 pub mod anthropic;
 pub mod cpu;
 pub mod device;
-#[cfg(any(feature = "gpu", feature = "hip", feature = "vulkan", test))]
+#[cfg(any(feature = "vulkan", test))]
 mod device_seq;
 pub mod engine;
 pub mod error;
-#[cfg(feature = "gpu")]
-pub mod gpu;
 pub mod hardware;
-#[cfg(feature = "hip")]
-pub mod hip;
 pub mod hook;
 pub mod logging;
 pub mod mcp;

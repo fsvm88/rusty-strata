@@ -44,7 +44,7 @@ pub(crate) struct BenchArgs {
     /// KV cache precision: f32 (default), f16, int8, q4_0 or k8v4.
     #[arg(long)]
     kv: Option<String>,
-    /// KV residency window in cells (S07-R005): device engines only, so it needs --device gpu, hip, vulkan or auto. The CPU
+    /// KV residency window in cells (S07-R005): the Vulkan device engine only, so it needs --device vulkan or auto. The CPU
     /// engine has no window and refuses it.
     #[arg(long, value_name = "N")]
     kv_resident: Option<usize>,
@@ -56,9 +56,9 @@ pub(crate) struct BenchArgs {
     /// store may take: 0 is none, and without the option it takes what is free, as in `serve` (spec S27-R018).
     #[arg(long, value_name = "MIB")]
     expert_cache_mib: Option<u64>,
-    /// Engine to time: cpu (default), gpu, hip, vulkan or auto (the device engine when it can run the model, else the CPU
-    /// engine with the reason in the report), as `serve --device`. Needs a build with the matching feature.
-    #[arg(long, value_name = "cpu|gpu|hip|vulkan|auto")]
+    /// Engine to time: cpu (default), vulkan or auto (Vulkan when it can run the model, else the CPU
+    /// engine with the reason in the report), as `serve --device`. Needs a build with the vulkan feature for vulkan and auto.
+    #[arg(long, value_name = "cpu|vulkan|auto")]
     device: Option<String>,
     /// Prompt-lookup draft length (0 = off; with --mtp the MTP draft length, default 3).
     #[arg(long)]
@@ -264,19 +264,19 @@ fn check_bench(a: &BenchArgs, device: DeviceKind) -> Result<(Plan, usize), Strin
     }
     if a.vram_budget_mib.is_some() && device == DeviceKind::Cpu {
         return Err(
-            "--vram-budget-mib: a device budget; the CPU reference engine uses no VRAM. Pass --device gpu, hip, vulkan or auto"
+            "--vram-budget-mib: a device budget; the CPU reference engine uses no VRAM. Pass --device vulkan or auto"
                 .into(),
         );
     }
     if a.expert_cache_mib.is_some() && device == DeviceKind::Cpu {
         return Err(
-            "--expert-cache-mib: experts on the card; the CPU reference engine uses no VRAM. Pass --device gpu, hip, vulkan or auto"
+            "--expert-cache-mib: experts on the card; the CPU reference engine uses no VRAM. Pass --device vulkan or auto"
                 .into(),
         );
     }
     if a.kv_resident.is_some() && device == DeviceKind::Cpu {
         return Err(
-            "--kv-resident: the KV residency window is device-only (S07-R005); the CPU reference engine has none, so bench cannot time it on the CPU. Pass --device gpu, hip, vulkan or auto"
+            "--kv-resident: the KV residency window is device-only (S07-R005); the CPU reference engine has none, so bench cannot time it on the CPU. Pass --device vulkan or auto"
                 .into(),
         );
     }
@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn bench_accepts_device_flags_off_cpu_and_an_exact_context() {
         let a = Cli::try_parse_from("bench --model m.gguf --prompt-tokens 8 --gen 4 --context 12 --vram-budget-mib 1 --expert-cache-mib 0 --kv-resident 4".split_whitespace()).unwrap().bench;
-        for device in [DeviceKind::Gpu, DeviceKind::Auto] {
+        for device in [DeviceKind::Vulkan, DeviceKind::Auto] {
             assert_eq!(check_bench(&a, device).unwrap().1, 12);
         }
         let text = "bench --model m.gguf --prompt-tokens 8 --gen 4 --context 11";

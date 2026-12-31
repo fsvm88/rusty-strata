@@ -1,6 +1,6 @@
 # Roadmap (plan, with status as then)
 
-**Status header:** the plan below was written when nothing existed. Most of it is now done: Stage A is drafted (not formally accepted), Stage B and most of Stage C are in the repo, and milestones M0-M2 are substantially met. Each stage carries a `Status:` line. The original plan text is kept as written, so the record of what was intended stays intact. Current state and the open list are in [README.md](README.md#current-state).
+**Status header:** the plan below was written when nothing existed. Most of it is now done: Stage A is drafted (not formally accepted), Stage B and most of Stage C are in the repo, and milestones M0-M2 are substantially met. Each stage carries a `Status:` line. The original plan text is kept as written, so the record of what was intended stays intact. Current state and the open list are in [README.md](README.md#current-state). **Retirement of 2026-12-31 (ADR 0061):** the GPU paths are CPU + Vulkan only; the old HIP and wgpu backends named in this historical plan were deleted.
 
 Supersedes the earlier draft per ADR 0003: no desktop app, no dependency on the upstream engine at runtime, any MoE model in scope.
 Every area goes through the three gates in [process.md](process.md). Phases are about *which area is in which gate*.

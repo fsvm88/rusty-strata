@@ -1,6 +1,9 @@
 # 0047: A native Vulkan backend for the Ternary Bonsai path
 
-Date:. Status: stages 1-3 first cut built: the whole 27B Ternary Bonsai runs on the native Vulkan engine (`VkBonsai`), correct against the CPU engine; prefill 1,142 tok/s at 1k and 1,237 at 2k tokens, decode 46 tok/s (the fork's Vulkan: 1,415 and 56 on the same file and card).
+Date:. Status: **amended by ADR 0061 (2026-12-31)**: native Vulkan (`strata-vulkan`, feature `vulkan`) is now the
+sole GPU backend and covers every architecture ported in `research/vulkan-port-queue.md`; `strata-hip` and `strata-gpu`
+were retired, and `--device auto` tries Vulkan then the CPU engine. The text below is the historical Bonsai build.
+Stages 1-3 first cut built: the whole 27B Ternary Bonsai runs on the native Vulkan engine (`VkBonsai`), correct against the CPU engine; prefill 1,142 tok/s at 1k and 1,237 at 2k tokens, decode 46 tok/s (the fork's Vulkan: 1,415 and 56 on the same file and card).
 
 **Scope addendum (2026-12-24, user request):** the crate also serves `nemochonk` through a `Q8_0` matvec offload (`offload.rs`, ADR 0058 "Interim stage I1"). The full-model engine stays Bonsai-only.
 

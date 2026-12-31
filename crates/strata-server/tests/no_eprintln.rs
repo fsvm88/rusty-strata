@@ -20,7 +20,7 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn library_code_has_no_eprintln() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut bad = Vec::new();
-    for c in ["strata-server", "strata-gpu", "strata-hip"] {
+    for c in ["strata-server"] {
         let mut files = Vec::new();
         rs_files(&crates.join(c).join("src"), &mut files);
         // a file whose module is declared as `#[cfg(test)] mod name;` (a unit-test module in its own file) is test code whole
@@ -60,7 +60,7 @@ fn library_code_has_no_eprintln() {
 #[test]
 fn server_engines_open_prefill_and_decode_spans() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    // the two device engines (`gpu.rs`, `hip.rs`) run their requests through `device_seq.rs` (ADR 0026 stage 3)
+    // the Vulkan device engine (`vulkan.rs`) runs its requests through `device_seq.rs` (ADR 0026 stage 3, ADR 0061)
     for f in ["cpu.rs", "device_seq.rs"] {
         let text = std::fs::read_to_string(src.join(f)).unwrap();
         for span in ["\"prefill\"", "\"decode\""] {

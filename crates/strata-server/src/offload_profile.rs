@@ -1,4 +1,4 @@
-#![cfg_attr(not(any(feature = "hip", feature = "vulkan")), allow(dead_code))]
+#![cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 // The option parser is also compiled on CPU-only builds; the device factories use the recorder only with a backend feature.
 //! Opt-in warm-profile preparation and route-count saving for the `nemochonk` matvec offload (S27-R027).
 //! The wrapper in this module only observes routed jobs and delegates every compute call unchanged.

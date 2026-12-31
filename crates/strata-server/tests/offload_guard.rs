@@ -774,7 +774,7 @@ mod device {
     use strata_server::offload_device::for_request;
     use strata_server::vram_governor::StoreAction;
     use strata_testkit::require;
-    use strata_testkit::vram::{Holder, own_drm, own_hip, sysfs_free, wait_for_free};
+    use strata_testkit::vram::{Holder, own_drm, sysfs_free, wait_for_free};
 
     /// What the counters of this process may be off by: the driver's own allocations.
     const SMALL: u64 = 16 * MIB;
@@ -936,12 +936,8 @@ mod device {
     }
 
     /// What this process holds of the card by the kernel's counters, whatever the desktop does meanwhile.
-    fn own(kind: DeviceKind) -> u64 {
-        match kind {
-            DeviceKind::Hip => own_hip(),
-            _ => own_drm(),
-        }
-        .expect("no counters of this process")
+    fn own(_kind: DeviceKind) -> u64 {
+        own_drm().expect("no counters of this process")
     }
 
     /// Waits until this process holds `want` bytes of the card.

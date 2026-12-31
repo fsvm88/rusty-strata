@@ -2,6 +2,11 @@
 
 Status: accepted (user: "I agree, lets produce the ADR for option 3. I'll code it separately afterwards"). **Stages 1 and 2 are built, stage 3 (request path) and stage 4 (`auto` tries HIP first) are built, each with the deviations recorded under its heading.** It closes the open decision of `research/refactor-survey.md` section 5 (cluster H); the facts behind it are recorded there.
 
+**Superseded in part by ADR 0061 (2026-12-31).** The two old backend crates are retired; what survives of this
+decision is the shared host layer (`strata-server/src/device_seq.rs`, `DeviceSeq` + `run_request`, and `strata-testkit`'s
+neutral fixtures) now used by the single Vulkan device backend. Stage 4's `auto` order no longer has HIP or wgpu: it
+tries Vulkan, then the CPU engine.
+
 ## Decision
 
 1. `strata-gpu` (wgpu/WGSL) and `strata-hip` (HIP/ROCm) stay two crates with their own kernels and their own per-architecture drivers. They are not merged into one crate and they do not get a common kernel trait.

@@ -1,6 +1,9 @@
 # S24 HIP device paths for gpt-oss and the DeepSeek architectures (ADR 0025)
 
-Status: **built for deepseek2, deepseek32 and gpt-oss, with chunked prefill** (matrices on the device and the stateful core on the host); the matvec offload of deepseek4 and deepseek41 did not speed them up and was removed on 2026-12-27. Open items are listed at the end. Built: the shared kernels (R001) and the `deepseek2` / `deepseek32` engine in `strata-hip` (R002, R003) wired into the server and `--device hip` (R004). Everything under "Plan" is not built.
+Status: **retired by ADR 0061 (2026-12-31)**: the HIP backend `strata-hip` was deleted; the corresponding architectures
+are on the Vulkan engine (`research/vulkan-port-queue.md` items 9-11 and 17-18). Historical status: **built for deepseek2,
+deepseek32 and gpt-oss, with chunked prefill** (matrices on the device and the stateful core on the host); the matvec
+offload of deepseek4 and deepseek41 did not speed them up and was removed on 2026-12-27. Open items are listed at the end. Built: the shared kernels (R001) and the `deepseek2` / `deepseek32` engine in `strata-hip` (R002, R003) wired into the server and `--device hip` (R004). Everything under "Plan" is not built.
 
 HIP only (`strata-hip`, gfx1201); the wgpu engine keeps refusing these architectures by name. **Plan accounting:** every `plan_fit`/`plan_split` counts the device caches and prompt-chunk scratch before a load: the three whole-model plans (`granitehybrid`, `lfm2moe`, `bailingmoe3`) add the batched 16-row score block and the recurrent state and expose `plan_fit_bytes` (tests load a 1M-context model and compare it with `live_device_bytes`); `deepseek2` and `gptoss` take the context and count the latent/KV cache and chunk scratch (a 1M context that used to pass on weights alone is refused); `nemotron_h` counts its Mamba2 state, and `qwen35moe`/`moe` their chunk score blocks. Evidence bar: HIP logits equal the CPU engine
 bit for bit on every synthetic variant fixture and on real-file tokens (ADR 0025). The CPU engine is the oracle (it is checked against

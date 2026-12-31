@@ -1,5 +1,5 @@
-//! The tests both matvec offloads of `nemochonk` pass (HIP and Vulkan, spec S27), as macros: the two offloads have the same inherent
-//! methods and no common trait for them. A test file defines the few functions that differ and calls the macro; each macro says which.
+//! The tests the Vulkan matvec offload of `nemochonk` passes (spec S27), as macros. A test file defines the few functions that
+//! differ and calls the macro; each macro says which.
 use strata_engine::attention::KvFormat;
 use strata_engine::nemochonk::{NemoChonk, dense_tensors};
 use strata_gguf::GgufSet;

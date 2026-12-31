@@ -1,6 +1,8 @@
 # ADR 0021: HIP per-expert placement, device-side expert table, and swaps
 
-Status: **proposed (design draft); stage 1 built (the indirection with the identity placement, test
+Status: **superseded by ADR 0061** (retired 2026-12-31: the HIP crate and its per-expert engine are gone; the Vulkan
+`qwen4exp` and `nemochonk` paths own the expert slot pool, host LRU, adaptive/profile and governor logic below).
+The historical status was: **proposed (design draft); stage 1 built (the indirection with the identity placement, test
 switch only; synthetic evidence; see "Stage 1 built" below); stage 2 built (planner-driven per-expert placement from `device.expert_profile`, no swaps; synthetic evidence only; see "Stage 2 built" below). Stage 3 built (the swap pass, engine API only; synthetic evidence only; see "Stage 3 built" below). Stage 4 built (the server's adaptive keys and the pass at request starts; synthetic evidence only; see "Stage 4 built" below). Stage 5 built (in-place `/v1/vram` resize; synthetic tests and one real-file run; see "Stage 5 built" below).** Refines the seventh addendum of
 ADR 0019 (which said, when written, that there is no HIP swap; stage 3 supersedes that) and ports S08-R011/R012/R013/R016 to the HIP backend. Evidence and the site
 inventory are in `ai-docs/research/hip-expert-placement-sites.md` (line references there). Numbers below are estimates

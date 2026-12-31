@@ -1,6 +1,8 @@
 # ADR 0019: the HIP (ROCm) backend
 
-Status: **implemented** (first slice; server features, batched/offload/window paths and kernel speed: see the Addendum at the end for what is built and what is still open). The scope is all five shipped architectures — `qwen3moe`, `qwen2moe`,
+Status: **superseded by ADR 0061** (retired 2026-12-31: `strata-hip`, feature `hip`, `--device hip` and the HIP-only
+tools and options were removed). The historical text below records what was built and measured on HIP.
+The scope was all five shipped architectures — `qwen3moe`, `qwen2moe`,
 `mixtral`, `qwen35moe` and `qwen4exp` — on an AMD GPU (layer/device-layer split to fit a budget), with the CPU reference's
 arithmetic orders, strict parity tests on the synthetic fixtures and real-file runs on Qwen3-30B Q4_K_M, Qwen1.5-MoE
 Q2_K, Mixtral-8x7B Q2_K, Qwen3.6-35B IQ2_M and the Swift IQ2_XS pack under the 6 GB cap; the remaining device features of

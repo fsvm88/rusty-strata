@@ -1,4 +1,4 @@
-//! Pieces of the speculative decode loop shared by the device engines (wgpu and HIP).
+//! Pieces of the speculative decode loop shared by the Vulkan device engine.
 
 use strata_engine::speculate::{Drafter, LookupDrafter};
 

@@ -1,6 +1,7 @@
 # 0009: GPU kernels for the spike are wgpu compute shaders in WGSL (`strata-gpu`, optional)
 
-Status: **spike result, not accepted as a backend**. Approved by the maintainer as the S11-R013 spike (ADR 0002
+Status: **retired by ADR 0061 (2026-12-31)**: the wgpu/WGSL spike and optional `strata-gpu` crate were deleted; the sole
+GPU backend is native Vulkan (ADR 0047, ADR 0061). Historical status: **spike result, not accepted as a backend**. Approved by the maintainer as the S11-R013 spike (ADR 0002
 candidate (b)). Nothing outside `crates/strata-gpu` depends on it. Whether the engine gets a GPU backend is a later decision.
 
 **Decision.**

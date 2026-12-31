@@ -2272,6 +2272,48 @@ impl Engine for VulkanBackedEngine {
     fn chat_template(&self) -> &ChatTemplate {
         &self.template
     }
+    fn teacher_logits(
+        &self,
+        tokens: &[u32],
+        sink: &mut dyn FnMut(usize, &[f32]),
+    ) -> Result<(), EngineError> {
+        if tokens.len() > self.context {
+            return Err(EngineError::ContextFull {
+                pos: tokens.len(),
+                max: self.context,
+            });
+        }
+        self.load()?;
+        let mut guard = lock(&self.live);
+        let live = guard
+            .as_mut()
+            .ok_or_else(|| EngineError::Failed("the Vulkan engine is not loaded".into()))?;
+        let mut seq = VkSeq {
+            live,
+            last: Vec::new(),
+            context: self.context,
+            model: None,
+            one_shot_adapt: None,
+            decoded: 0,
+        };
+        seq.reset();
+        let mut at = 0;
+        for chunk in tokens.chunks(8) {
+            let rows = seq.window(chunk).map_err(|e| seq.engine_error(e))?;
+            let width = rows.len() / chunk.len();
+            if width == 0 || rows.len() % chunk.len() != 0 {
+                return Err(EngineError::Failed(
+                    "the window returned a ragged logit block".into(),
+                ));
+            }
+            for (i, row) in rows.chunks(width).enumerate() {
+                sink(at + i, row);
+            }
+            at += chunk.len();
+        }
+        *lock(&self.session) = Some(seq.last().to_vec());
+        Ok(())
+    }
     fn generate(
         &self,
         req: &GenRequest,

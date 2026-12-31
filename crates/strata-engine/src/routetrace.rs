@@ -1,4 +1,4 @@
-//! The always-on router trace of a serving engine (`STRATA_ROUTE_TRACE=DIR`, ADR 0044).
+//! The router trace of the `nemochonk` engine (`STRATA_ROUTE_TRACE=DIR`, ADR 0044).
 //!
 //! Unlike the activation dump ([`crate::actdump`], a developer tool that refuses the paths it does not cover), the
 //! trace is meant to stay on for weeks under a live service: it records **only routing** (which experts each layer
