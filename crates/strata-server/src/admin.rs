@@ -160,7 +160,7 @@ pub(crate) async fn vram(
             ));
         }
     };
-    // Resizing unloads and reloads the engine on a device engine; it must not run beside a generation (`busy()` alone is
+    // Resizing changes the device expert cache in place (Vulkan `qwen4exp`); it must not run beside a generation (`busy()` alone is
     // a snapshot). Waiting here orders it after the current request and holds new ones behind the resize.
     let _fifo = s.fifo.clone().lock_owned().await;
     let engine = s.engine.clone();

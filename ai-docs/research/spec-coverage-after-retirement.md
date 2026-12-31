@@ -128,3 +128,7 @@ retired verdicts were reviewed by their reasons, **its "tested by" verdicts were
 | S24-R003 | real DeepSeek-Coder-V2-Lite Q4_K_M run with Q4_K and Q5_0/Q8_0 experts; the HIP real-file test is deleted and no Vulkan real-file deepseek2 test was found |
 | S24-R022 | legacy attn_kv_b split at load with key half requantised to Q8_0; deepseek2.rs mentions attn_kv_b but no test asserts the split |
 | S27-R023 | exact Q8_0 product (packed dot, word reads) on HIP; Vulkan has an exact Q8_0 matvec shader that matvec_q8_splitk.rs compares within rounding, but no CPU-referenced exactness test |
+
+## Untested before the retirement, not reviewed
+
+S03-R015, S04-R074, S09-R007, S19-R002, S19-R046, S19-R058, S19-R067, S19-R081, S19-R084, S19-R085, S19-R086, S19-R088, S19-R134, S19-R141, S19-R145, S19-R152, S19-R161, S19-R163, S19-R170, S27-R005

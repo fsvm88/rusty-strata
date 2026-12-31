@@ -240,8 +240,8 @@ prompt-lookup and MTP speculation (opt-in; MTP is not faster on the real packs, 
 web app (S21); logs and Prometheus metrics (S23); `strata doctor|bench|tune|monitor|connect|models|launch|update`.
 
 **Quality**: `scripts/ci.sh` (fmt, clippy with the panic policy of ADR 0040, tests, spec coverage) is the gate. After
-the retirement of HIP and wgpu (ADR 0061, 2026-12-31) it exited 0 in 231 s on the final tree: **2,201 default tests passed (119
-skipped), 1,010 device-feature tests passed (0 skipped)**, spec coverage **596 of 731** requirements with tests
+the retirement of HIP and wgpu (ADR 0061, 2026-12-31) it exited 0 in 221 s after the leftover clean-up: **2,194 default tests passed (119
+skipped), 1,007 device-feature tests passed (0 skipped)**, spec coverage **596 of 731** requirements with tests
 (`cargo run -q -p xtask -- spec-coverage`; HIP/wgpu-only requirements are marked retired; the still-applicable ones without a test are in `research/spec-coverage-after-retirement.md`. The count first fell from 760/780 because the retired HIP/wgpu test suites were
 deleted with the backends, leaving their S19/S24 requirement ids without tests). The spec table above records what the remaining CPU/Vulkan
 tests cover. Real-file regression after item 19: Bonsai Q2_0 parity top-1 8/8 and 8-token chunk (worst relative
