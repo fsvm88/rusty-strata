@@ -472,16 +472,23 @@ impl<'a> GraniteVk<'a> {
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
         let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
-        let mut total = 0usize;
-        for layer in &self.layers {
-            match &layer.mixer {
-                GrMixer::Attn(_) => total += self.pos * width * 2 * 4,
-                GrMixer::Mamba(_) => {
-                    total += (self.shape.window_len() + self.shape.state_len()) * 4;
-                }
-            }
-        }
-        total
+        let attention = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, GrMixer::Attn(_)))
+            .count();
+        attention * self.pos * width * 2 * 4
+    }
+
+    /// Bytes of the Mamba-2 windows and states.
+    #[must_use]
+    pub fn recurrent_bytes(&self) -> usize {
+        let layers = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, GrMixer::Mamba(_)))
+            .count();
+        layers * (self.shape.window_len() + self.shape.state_len()) * 4
     }
 
     /// A lower bound of the slot-file size at the current position (without ids or logits).

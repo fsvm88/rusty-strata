@@ -50,7 +50,8 @@ The engines do not touch global metrics. `strata_server::engine::StepStats` (pla
 | `spec_rounds_total{drafter}` | wired on the CPU and Vulkan engines: verify windows (`feed_all` or traced all-row feeds) counted by `Timed`; `drafter` = `lookup` or `mtp`, present only for a request that drafted |
 | `spec_accept_ratio{drafter}` | wired where the drafter counts proposals (MTP everywhere, the device lookup drafter); the CPU lookup drafter proposes no countable drafts, so it has rounds but no ratio. Without any drafter label the old unlabelled all-drafters ratio is emitted |
 | `prompt_cache_reused_tokens_total{kind=checkpoint}` | wired on the CPU engine (S23-R014): a lookup that mounts a schedule checkpoint (S10-R011) reports `checkpoint`, a prompt-end snapshot `prefix`. Vulkan: only `strata_prefix` pins are `checkpoint` (S19-R105) |
-| `kv_bytes{place=host\|device}` | wired on the CPU engine (host) and by each Vulkan engine's `kv_usage` |
+| `kv_bytes{place=host\|device}` | attention KV only; wired on the CPU engine (host) and by each Vulkan engine's `kv_usage` |
+| `recurrent_state_bytes{place=host\|device}` | state-space, convolution and linear-layer state, where the engine's KV cells are; wired on the Vulkan `nemotron_h_moe`, `lfm2moe`, `granitehybrid` and `bailingmoe3` engines (before 2026-12-31 it was part of their `kv_bytes`). Not counted by the CPU engine or by the other engines with recurrent state (`qwen35`/`qwen35moe`, Bonsai, `qwen4exp`) |
 | `model_info` `quant` label, `load_seconds` | wired on the CPU and Vulkan engines (`quant` = lower-case GGML type holding most tensor bytes) |
 | `model_info` `mode` label, `offload_*` | wired on the CPU engine with a matvec offload (`nemochonk` on `--device vulkan`). Tests: `offload_reporting.rs` and `offload_guard.rs` (a mock offload), the counters themselves in the backends' `offload_fault_tests.rs` |
 

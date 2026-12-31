@@ -352,6 +352,44 @@ fn the_checkpoint_kind_splits_the_reuse_and_the_kinds_sum_to_it() {
 }
 
 // covers S23-R018
+/// Recurrent state has its own series, so `kv_bytes` stays attention KV only; absent when unreported.
+// covers S23-R018
+#[test]
+fn recurrent_state_bytes_have_their_own_series_by_place() {
+    let series = |t: &str, place: &str| {
+        value(
+            t,
+            &format!(r#"strata:recurrent_state_bytes{{model_name="m",place="{place}"}}"#),
+        )
+    };
+    let m = Metrics::new("m", 128);
+    m.steps(&StepStats {
+        recurrent_device_bytes: Some(20),
+        ..StepStats::default()
+    });
+    let t = m.prometheus();
+    assert_valid_exposition(&t);
+    assert_eq!(series(&t, "device"), Some(20.0), "{t}");
+    assert_eq!(series(&t, "host"), None, "{t}");
+    assert!(!t.contains("strata:kv_bytes{"), "{t}");
+
+    let m = Metrics::new("m", 128);
+    m.steps(&StepStats::default());
+    assert!(!m.prometheus().contains("strata:recurrent_state_bytes{"));
+
+    // a level, as `kv_bytes`: the later value wins
+    let mut a = StepStats {
+        recurrent_host_bytes: Some(5),
+        ..StepStats::default()
+    };
+    a.merge(&StepStats {
+        recurrent_host_bytes: Some(3),
+        ..StepStats::default()
+    });
+    a.merge(&StepStats::default());
+    assert_eq!(a.recurrent_host_bytes, Some(3));
+}
+
 /// `kv_bytes` splits by place: host and device are separate series, a device value alone emits no host series, and a
 /// backend that reports neither emits no `kv_bytes` at all (absent, not zero).
 #[test]

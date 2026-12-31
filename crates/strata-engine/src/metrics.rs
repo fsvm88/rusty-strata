@@ -10,8 +10,11 @@ use crate::expert_plan::ExpertStats;
 pub struct EngineMetrics {
     /// Layers on the device; a level.
     pub layers_on_device: Option<u64>,
-    /// KV bytes held now, by place; a level.
+    /// Attention KV bytes held now, by place; a level.
     pub kv: KvUsage,
+    /// Recurrent state held now (state-space, convolution and linear layers), by place; a level. `None` in both places
+    /// for a model without it and for an engine that does not count it.
+    pub recurrent: KvUsage,
     /// Routed-expert counters since the last read.
     pub expert: Option<ExpertStats>,
     /// The host RAM expert cache.

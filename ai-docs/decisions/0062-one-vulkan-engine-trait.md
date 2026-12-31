@@ -1,7 +1,7 @@
 # ADR 0062: Vulkan is the shared engine; one trait for its architectures
 
-Status: **accepted**. Steps 1 to 4 of the order of work are built (`strata-vulkan/src/vk_engine.rs`,
-`strata-vulkan/tests/engine_contract.rs`).
+Status: **accepted**. The order of work is built (`strata-vulkan/src/vk_engine.rs`,
+`strata-vulkan/tests/engine_contract.rs`); no real model file has run on it yet.
 
 ## Context
 
@@ -64,7 +64,9 @@ model or a new measurement means editing all of them, and there is no place to w
    (an exception to "`DeviceSeq` stays as it is"). The host cache and CPU pool figures are logged, not on `/metrics`.
    Server-level counters (governor resizes, expert swaps, device top-K steps, draft acceptance) stay in the server, and
    no engine reports phase times, so the struct has no field for them.
-6. The recurrent-state split (decision 8).
+6. The recurrent-state split (decision 8). Built: the new series is `strata:recurrent_state_bytes{place}` (S23-R018). The
+   CPU engine already left recurrent state out of `kv_bytes`, so the two backends now agree. The recurrent state of
+   `qwen35`, `qwen35moe`, Bonsai and `qwen4exp` was not counted before and still is not.
 
 ## Alternatives
 

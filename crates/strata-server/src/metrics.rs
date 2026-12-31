@@ -191,6 +191,9 @@ struct Strata {
     kv_host_bytes: Option<u64>,
     /// Attention KV bytes of the last request's sequence at its end, on the device (S23-R018 `kv_bytes{place=device}`).
     kv_device_bytes: Option<u64>,
+    /// Recurrent state of the last request's sequence at its end (S23-R018 `recurrent_state_bytes`).
+    recurrent_host_bytes: Option<u64>,
+    recurrent_device_bytes: Option<u64>,
     oom_retries: Option<u64>,
     expert_hits: Option<u64>,
     expert_misses: Option<u64>,
@@ -228,6 +231,8 @@ impl Default for Strata {
             layers_on_device: None,
             kv_host_bytes: None,
             kv_device_bytes: None,
+            recurrent_host_bytes: None,
+            recurrent_device_bytes: None,
             oom_retries: None,
             oom_loads: None,
             expert_hits: None,
@@ -862,6 +867,21 @@ fn strata_families(out: &mut String, lab: &str, i: &Inner, hardware: &Value) {
             .into_iter()
             .chain(
                 m.kv_device_bytes
+                    .map(|b| (",place=\"device\"".to_owned(), b as f64)),
+            )
+            .collect::<Vec<_>>(),
+    );
+    family(
+        out,
+        lab,
+        "recurrent_state_bytes",
+        "Recurrent state (state-space, convolution and linear layers) of the last request's sequence at its end, by place; not part of kv_bytes. Absent when the model has none or the backend does not count it.",
+        "gauge",
+        &m.recurrent_host_bytes
+            .map(|b| (",place=\"host\"".to_owned(), b as f64))
+            .into_iter()
+            .chain(
+                m.recurrent_device_bytes
                     .map(|b| (",place=\"device\"".to_owned(), b as f64)),
             )
             .collect::<Vec<_>>(),
@@ -1690,6 +1710,12 @@ impl Metrics {
         }
         if let Some(b) = s.kv_device_bytes {
             m.kv_device_bytes = Some(b);
+        }
+        if let Some(b) = s.recurrent_host_bytes {
+            m.recurrent_host_bytes = Some(b);
+        }
+        if let Some(b) = s.recurrent_device_bytes {
+            m.recurrent_device_bytes = Some(b);
         }
     }
 

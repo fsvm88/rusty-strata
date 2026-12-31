@@ -72,11 +72,17 @@ pub trait VkEngine: Send {
     /// Where the KV cells are and how many bytes they take.
     fn kv_usage(&self) -> KvUsage;
 
+    /// Where the recurrent state is and how many bytes it takes; nothing for an engine that does not count it.
+    fn recurrent_usage(&self) -> KvUsage {
+        KvUsage::default()
+    }
+
     /// Everything the engine measures; the counters an [`EngineMetrics`] field counts "since the last read" restart.
     fn take_metrics(&mut self) -> EngineMetrics {
         EngineMetrics {
             layers_on_device: Some(self.layer_count() as u64),
             kv: self.kv_usage(),
+            recurrent: self.recurrent_usage(),
             ..EngineMetrics::default()
         }
     }
@@ -317,7 +323,7 @@ macro_rules! forward_layered {
 
 /// An engine with chunked prefill and its KV cells in one place, `device` or `host`.
 macro_rules! chunked_engine {
-    ($ty:ident, $encode:ident, $place:ident) => {
+    ($ty:ident, $encode:ident, $place:ident $(, $recurrent:ident)?) => {
         #[deny(unconditional_recursion)]
         impl VkEngine for $ty<'_> {
             forward_layered!($ty, $encode);
@@ -332,6 +338,14 @@ macro_rules! chunked_engine {
                 usage.$place = Some(self.kv_bytes() as u64);
                 usage
             }
+            $(
+                /// The recurrent state sits with the KV cells.
+                fn $recurrent(&self) -> KvUsage {
+                    let mut usage = KvUsage::default();
+                    usage.$place = Some(self.recurrent_bytes() as u64);
+                    usage
+                }
+            )?
         }
     };
 }
@@ -345,10 +359,10 @@ chunked_engine!(Deepseek2Vk, encode_deepseek2, host);
 chunked_engine!(Deepseek4Vk, encode_deepseek4, host);
 chunked_engine!(Deepseek41Vk, encode_deepseek41, host);
 chunked_engine!(Gemma4Vk, encode_gemma4, device);
-chunked_engine!(NemotronVk, encode_nemotron_h, device);
-chunked_engine!(Lfm2Vk, encode_lfm2, device);
-chunked_engine!(GraniteVk, encode_granitehybrid, device);
-chunked_engine!(BailingVk, encode_bailingmoe3, host);
+chunked_engine!(NemotronVk, encode_nemotron_h, device, recurrent_usage);
+chunked_engine!(Lfm2Vk, encode_lfm2, device, recurrent_usage);
+chunked_engine!(GraniteVk, encode_granitehybrid, device, recurrent_usage);
+chunked_engine!(BailingVk, encode_bailingmoe3, host, recurrent_usage);
 
 #[deny(unconditional_recursion)]
 impl VkEngine for Qwen4Vk<'_> {
@@ -400,6 +414,7 @@ impl VkEngine for Qwen4Vk<'_> {
         EngineMetrics {
             layers_on_device: Some(self.n_layer() as u64),
             kv: self.kv_usage(),
+            recurrent: KvUsage::default(),
             expert: Some(Qwen4Vk::take_expert_stats(self)),
             host_cache,
             cpu_pool: Some(Qwen4Vk::cpu_pool_counts(self)),

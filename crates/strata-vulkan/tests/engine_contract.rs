@@ -73,6 +73,8 @@ struct Case {
     cpu: Option<Cpu>,
     kv: Kv,
     caps: Caps,
+    /// Whether the model has recurrent state, counted apart from the KV cells.
+    recurrent: bool,
     /// Whether the fixture gives logits worth comparing.
     logits: bool,
 }
@@ -85,6 +87,7 @@ fn layered(bytes: Vec<u8>, open: Open, cpu: Option<Cpu>, kv: Kv) -> Case {
         kv,
         caps: Caps::default(),
         logits: true,
+        recurrent: false,
     }
 }
 
@@ -136,6 +139,12 @@ fn shape(case: &Case, set: &GgufSet) {
     assert_eq!((kv.device.is_some(), kv.host.is_some()), (device, host));
     assert!(kv.device.unwrap_or(0) + kv.host.unwrap_or(0) > 0);
     let m = e.take_metrics();
+    let state = m.recurrent.device.or(m.recurrent.host);
+    assert_eq!(state.is_some_and(|b| b > 0), case.recurrent, "{state:?}");
+    // the state is where the KV cells are
+    if case.recurrent {
+        assert_eq!(m.recurrent.host.is_some(), kv.host.is_some());
+    }
     assert_eq!(m.kv, kv);
     assert_eq!(m.layers_on_device, Some(e.layer_count() as u64));
     assert_eq!(m.expert.is_some(), case.caps.expert_tier);
@@ -382,28 +391,28 @@ contract_tests! {
         cpu!(Gemma4),
         Kv::Device,
     );
-    nemotron_h => layered(
+    nemotron_h => Case { recurrent: true, ..layered(
         testkit::tiny_nemotron_h_with(SEED, &[]),
         open!(NemotronVk::open),
         cpu!(NemotronH),
         Kv::Device,
-    );
-    lfm2moe => layered(
+    ) };
+    lfm2moe => Case { recurrent: true, ..layered(
         testkit::tiny_lfm2moe_with(SEED, &[]),
         open!(Lfm2Vk::open),
         cpu!(Lfm2Moe),
         Kv::Device,
-    );
-    granitehybrid => layered(
+    ) };
+    granitehybrid => Case { recurrent: true, ..layered(
         testkit::tiny_granitehybrid_with(SEED, &[]),
         open!(GraniteVk::open),
         cpu!(GraniteHybrid),
         Kv::Device,
-    );
-    bailingmoe3 => layered(
+    ) };
+    bailingmoe3 => Case { recurrent: true, ..layered(
         testkit::tiny_bailingmoe3_with(SEED, &[]),
         open!(BailingVk::open),
         cpu!(BailingMoe3),
         Kv::Host,
-    );
+    ) };
 }

@@ -521,18 +521,26 @@ impl<'a> BailingVk<'a> {
     /// Device bytes of the sequence state (host-side state; reported as host memory by the server).
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
-        let mut total = 0usize;
-        let width = self.model.cache_row_width();
-        for ls in &self.state.layers {
-            match ls {
-                LayerState::Linear(s) => {
-                    total += (s.conv.len() + s.s.len()) * 4;
-                }
-                LayerState::Attn(_) => total += self.pos * width * 4,
-                _ => {}
-            }
-        }
-        total
+        let attention = self
+            .state
+            .layers
+            .iter()
+            .filter(|l| matches!(l, LayerState::Attn(_)))
+            .count();
+        attention * self.pos * self.model.cache_row_width() * 4
+    }
+
+    /// Bytes of the linear layers' states.
+    #[must_use]
+    pub fn recurrent_bytes(&self) -> usize {
+        self.state
+            .layers
+            .iter()
+            .map(|l| match l {
+                LayerState::Linear(s) => (s.conv.len() + s.s.len()) * 4,
+                _ => 0,
+            })
+            .sum()
     }
 
     /// A lower bound of the slot-file size at the current position (without ids or logits).

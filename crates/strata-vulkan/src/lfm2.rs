@@ -421,16 +421,23 @@ impl<'a> Lfm2Vk<'a> {
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
         let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
-        let mut total = 0usize;
-        for layer in &self.layers {
-            match &layer.mixer {
-                LfmMixer::Attn(_) => total += self.pos * width * 2 * 4,
-                LfmMixer::Conv(_) => {
-                    total += (self.model.hp.l_cache - 1) * self.model.hp.n_embd * 4;
-                }
-            }
-        }
-        total
+        let attention = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, LfmMixer::Attn(_)))
+            .count();
+        attention * self.pos * width * 2 * 4
+    }
+
+    /// Bytes of the convolution states.
+    #[must_use]
+    pub fn recurrent_bytes(&self) -> usize {
+        let layers = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, LfmMixer::Conv(_)))
+            .count();
+        layers * (self.model.hp.l_cache - 1) * self.model.hp.n_embd * 4
     }
 
     /// A lower bound of the slot-file size at the current position (without ids or logits).

@@ -477,17 +477,23 @@ impl<'a> NemotronVk<'a> {
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
         let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
-        let mut total = 0usize;
-        for layer in &self.layers {
-            match &layer.block {
-                Block::Attn(_) => total += self.pos * width * 2 * 4,
-                Block::Mamba(_) => {
-                    total += (self.shape.window_len() + self.shape.state_len()) * 4;
-                }
-                Block::Dense(_) | Block::Moe(_) => {}
-            }
-        }
-        total
+        let attention = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.block, Block::Attn(_)))
+            .count();
+        attention * self.pos * width * 2 * 4
+    }
+
+    /// Bytes of the Mamba-2 windows and states.
+    #[must_use]
+    pub fn recurrent_bytes(&self) -> usize {
+        let layers = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.block, Block::Mamba(_)))
+            .count();
+        layers * (self.shape.window_len() + self.shape.state_len()) * 4
     }
 
     /// A lower bound of the slot-file size at the current position (without ids or logits).
