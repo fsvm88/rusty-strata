@@ -31,7 +31,7 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
 - **Built to share the machine.** The engine keeps a set amount of video memory free for the desktop and shrinks or
   grows its expert cache to match. Rarely used experts can stay in the model file on the SSD, so models larger than the
   RAM run (68-84 GB files on 62 GB). Once the model is on the GPU, its file is released from memory.
-- **Specified claim by claim.** Each behaviour has a numbered requirement in `ai-docs/specs/`; 597 of the 780
+- **Specified claim by claim.** Each behaviour has a numbered requirement in `ai-docs/specs/`; 596 of the 731
   requirements have a test after the HIP/wgpu backends and their test suites were retired (ADR 0061).
 
 ## State of things

@@ -788,7 +788,7 @@ enum RunCheckpoint {
 }
 
 /// Refuses a values block a device step returned with a NaN or infinity. The CPU engine runs `ensure_finite` inside every
-/// layer; the HIP kernels have no per-layer check (a full pass per layer would cost more than the gate is worth), so the
+/// layer; the device kernels have no per-layer check (a full pass per layer would cost more than the gate is worth), so the
 /// shared host layer checks what they return, before a poisoned logit reaches the sampler (S11-R012).
 fn finite(values: &[f32], what: &'static str) -> Result<(), ModelError> {
     // Each chunk is checked without an early exit, so the check vectorises; only a chunk that holds a non-finite value is

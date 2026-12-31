@@ -80,7 +80,7 @@ pub enum ModelError {
         what: &'static str,
     },
     /// A logits row or residual a device step returned is not finite (spec S11-R012): a poisoned weight or an overflow.
-    /// The CPU engine's per-layer [`Self::NonFinite`] check cannot run inside the HIP kernels, so the host layer checks
+    /// The CPU engine's per-layer [`Self::NonFinite`] check cannot run inside the device kernels, so the host layer checks
     /// what they return, before the sampler sees it.
     #[error(
         "non-finite {what} from a device step: {value} at index {index} of {len} (a poisoned weight or an overflow); the request was stopped"

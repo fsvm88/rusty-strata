@@ -463,10 +463,8 @@ pub fn replan_after_alloc_failure(
 /// places with the coldest resident one, and only when the hot count is strictly greater. Returns `(layer, hot, cold)`
 /// in the order they are made; a later swap of the same pass sees the earlier ones.
 ///
-/// `counts` and `resident` are layer-major, `n_expert` per layer (the layout of [`Profile::from_counts`] and of the HIP
-/// placement's route counts). Ties go to the lowest expert id on both sides. This differs from the wgpu rule
-/// (`strata-gpu`'s `adapt_expert_tier`, which picks with `max_by_key`/`min_by_key` over its own resident list); the
-/// strict comparison is the same, so a tie never swaps there either. A layer with no residents or no non-residents
+/// `counts` and `resident` are layer-major, `n_expert` per layer (the layout of [`Profile::from_counts`] and of the
+/// device placement's route counts). Ties go to the lowest expert id on both sides. A layer with no residents or no non-residents
 /// gives no swap, so layers off the device are harmless.
 ///
 /// Churn is bounded by the strict rule: an expert that leaves in a pass cannot re-enter it (the coldest resident only

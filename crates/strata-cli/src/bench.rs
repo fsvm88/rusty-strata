@@ -94,7 +94,7 @@ pub struct Settings {
     pub draft_len: usize,
     /// Seconds the model load took (outside the timed repetitions).
     pub load_s: f64,
-    /// The engine that ran: `cpu`, `gpu`, `hip` or `vulkan`; with `--device auto` the one it chose (S14-R023).
+    /// The engine that ran: `cpu` or `vulkan`; with `--device auto` the one it chose (S14-R023).
     pub engine: String,
     /// The KV residency window the device engine ran with, in cells (S07-R005); `None` for the full cache or the CPU
     /// engine (which has no window).

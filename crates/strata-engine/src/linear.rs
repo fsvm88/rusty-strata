@@ -21,7 +21,7 @@ use crate::quant::{ActQuant, quantize_q8_0, quantize_q8_k};
 
 /// An activation row quantised the way the weight type's integer kernel reads it: Q8_K (256-value blocks) or Q8_0
 /// (32-value blocks), as flat scales and quants. Public for callers that reuse one quantisation across many row
-/// ranges ([`Matrix::rows_with`], the HIP engine's CPU expert pool).
+/// ranges ([`Matrix::rows_with`], the Vulkan engine's CPU expert pool).
 pub struct QAct {
     d: Vec<f32>,
     qs: Vec<i8>,

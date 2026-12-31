@@ -76,7 +76,7 @@ pub struct Record {
     pub path: String,
     /// The model name the server serves.
     pub model: String,
-    /// `cpu`, `gpu` or `hip`: the loaded engine's device, once known.
+    /// `cpu` or `vulkan`: the loaded engine's device, once known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device: Option<&'static str>,
     /// Layers on the device (the split point), when the backend reports one for this request.

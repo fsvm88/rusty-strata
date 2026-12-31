@@ -241,14 +241,14 @@ pub trait Decoder {
     }
     /// After a verify window fed on top of the checkpoint `ck`, puts the decoder at the state after the first `rows_kept` rows of
     /// that window without running them again; `row` is the logits after row `rows_kept - 1`. Returns whether it did: `false`
-    /// (the default) makes the loop restore the checkpoint and feed the kept prefix again. A decoder that can rewind (the HIP
-    /// recurrent engine keeps a state per window row) turns a rejected draft from an extra pass into a few copies.
+    /// (the default) makes the loop restore the checkpoint and feed the kept prefix again. A decoder that can rewind (a
+    /// device recurrent engine keeps a state per window row) turns a rejected draft from an extra pass into a few copies.
     fn rewind_window(&mut self, ck: &Self::Checkpoint, rows_kept: usize, row: &[f32]) -> bool {
         let _ = (ck, rows_kept, row);
         false
     }
     /// Proposes drafts to follow `next` (the token just sampled, not yet fed) from the decoder's own state, for a decoder that has
-    /// a draft head built in (the HIP recurrent engine's MTP head keeps its inputs on the device). `None` (the default): the
+    /// a draft head built in (a device MTP head keeps its inputs on the device). `None` (the default): the
     /// loop asks the drafter instead; `Some` with no tokens: no draft this step.
     fn self_draft(&mut self, next: u32, max_draft: usize) -> Option<Vec<u32>> {
         let _ = (next, max_draft);

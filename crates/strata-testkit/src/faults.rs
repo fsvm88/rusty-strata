@@ -24,20 +24,20 @@ use strata_gguf::{GgmlType, GgufSet};
 pub enum Fault {
     /// An allocation of the expert store, after its first buffer has been made.
     ExpertAlloc,
-    /// Instead of copying bytes of a newcomer into its slot. HIP: between its two halves, once per expert. Vulkan: instead of
+    /// Instead of copying bytes of a newcomer into its slot. Instead of
     /// submitting the staged copies.
     ExpertUpload,
-    /// Launching the experts. HIP: once the first kernel is queued. Vulkan: instead of the submission.
+    /// Launching the experts. Instead of the submission.
     ExpertLaunch,
     /// Reading the experts' results, after everything has been submitted and before anything has been waited for.
     ExpertReadback,
-    /// Launching a dense product, group or FFN (HIP: once the first kernel is queued).
+    /// Launching a dense product, group or FFN.
     Launch,
     /// Reading a dense result, after the submission.
     Readback,
-    /// Vulkan: ending the recording of a command buffer (`Vulkan::finish`).
+    /// Ending the recording of a command buffer (`Vulkan::finish`).
     Record,
-    /// Vulkan: waiting for the submitted copies of some newcomers, after the wait.
+    /// Waiting for the submitted copies of some newcomers, after the wait.
     ExpertCopy,
     /// While the dense matrices are loaded: before each matrix, and once after the last, before the scratch buffers.
     LoadAlloc,

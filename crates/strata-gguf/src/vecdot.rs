@@ -17,21 +17,21 @@ pub(crate) fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-/// The IQ2_XXS grid: 256 entries of 8 weight bytes each (little-endian). Exposed for the device kernels (`strata-gpu`,
-/// spec S19 G2b, ADR 0011); the integer kernels here read the same table.
+/// The IQ2_XXS grid: 256 entries of 8 weight bytes each (little-endian). Exposed for the device kernels (spec S19
+/// G2b, ADR 0011); the integer kernels here read the same table.
 #[must_use]
 pub fn iq2xxs_grid() -> &'static [u64; 256] {
     &IQ2XXS_GRID
 }
 
-/// The IQ3_XXS grid: 256 entries of 4 weight bytes each, one u32 per entry (little-endian). Exposed for `strata-gpu`.
+/// The IQ3_XXS grid: 256 entries of 4 weight bytes each, one u32 per entry (little-endian). Exposed for the device kernels.
 #[must_use]
 pub fn iq3xxs_grid() -> &'static [u32; 256] {
     &IQ3XXS_GRID
 }
 
 /// `ksigns_iq2xs`: the 128 sign masks of the IQ2_XXS, IQ3_XXS sign words (bit `j` set = negate value `j`). Exposed for
-/// `strata-gpu`.
+/// the device kernels.
 #[must_use]
 pub fn ksigns_iq2xs() -> &'static [u8; 128] {
     &KSIGNS_IQ2XS
@@ -50,7 +50,7 @@ pub fn e8m0_to_f32_half(x: u8) -> f32 {
     f32::from_bits(bits)
 }
 
-/// `kvalues_iq4nl`: the 16 IQ4_NL (and IQ4_XS) codebook values, signed. Exposed for `strata-gpu`.
+/// `kvalues_iq4nl`: the 16 IQ4_NL (and IQ4_XS) codebook values, signed. Exposed for the device kernels.
 #[must_use]
 pub fn kvalues_iq4nl() -> &'static [i8; 16] {
     &KVALUES_IQ4NL

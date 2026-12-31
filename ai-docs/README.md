@@ -135,6 +135,7 @@ Helper: [specs/README.md](specs/README.md) is the spec backlog table with the sa
 
 ## Research (`research/`)
 
+- [spec-coverage-after-retirement.md](research/spec-coverage-after-retirement.md): requirements left without a test by the retirement (candidate tests unverified).
 - [vulkan-port-queue.md](research/vulkan-port-queue.md): the queue for porting every architecture to the native Vulkan engine and retiring HIP and wgpu, one architecture per work item (Qwen4 first; 3 real file groups here, 15 synthetic-only families); ADR 0061 settles the kernel language (rust-gpu where supported, GLSL as a documented escape hatch) and that only CPU + Vulkan remain; W0 is the rust-gpu spike.
 - [qwen35moe-vulkan-port.md](research/qwen35moe-vulkan-port.md): design and slice plan for `Vulkan-Qwen35Moe` (queue item 3): reusable Bonsai mixer and Qwen4 matvec/router/MoE kernels, weight kinds, synthetic fixture gates, MTP and real-file open questions.
 - [qwen3moe-vulkan-port.md](research/qwen3moe-vulkan-port.md): `Vulkan-Qwen3Moe` (queue item 4) built on synthetic files: Qwen3Vk attention/routed MoE, slots, server wiring, evidence and open items (dense `qwen3`, real-file speed/parity).
@@ -240,8 +241,8 @@ web app (S21); logs and Prometheus metrics (S23); `strata doctor|bench|tune|moni
 
 **Quality**: `scripts/ci.sh` (fmt, clippy with the panic policy of ADR 0040, tests, spec coverage) is the gate. After
 the retirement of HIP and wgpu (ADR 0061, 2026-12-31) it exited 0 in 231 s on the final tree: **2,201 default tests passed (119
-skipped), 1,010 device-feature tests passed (0 skipped)**, spec coverage **597 of 780** requirements with tests
-(`cargo run -q -p xtask -- spec-coverage`; the count fell from 760/780 because the retired HIP/wgpu test suites were
+skipped), 1,010 device-feature tests passed (0 skipped)**, spec coverage **596 of 731** requirements with tests
+(`cargo run -q -p xtask -- spec-coverage`; HIP/wgpu-only requirements are marked retired; the still-applicable ones without a test are in `research/spec-coverage-after-retirement.md`. The count first fell from 760/780 because the retired HIP/wgpu test suites were
 deleted with the backends, leaving their S19/S24 requirement ids without tests). The spec table above records what the remaining CPU/Vulkan
 tests cover. Real-file regression after item 19: Bonsai Q2_0 parity top-1 8/8 and 8-token chunk (worst relative
 7.08e-3); Qwen4 UD-Q5_K_XL 5-token parity top-1 5/5, relative 2.317e-2 to 6.788e-2; NemoChonk Vulkan replies and slots

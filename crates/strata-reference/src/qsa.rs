@@ -3,7 +3,7 @@
 /// The cell set a query selects from `scores` (one per complete block): the incomplete tail is always visible, then
 /// the best complete blocks fill the `top_k + ratio - 1` cell budget, the last block contributing a partial slice when
 /// the budget does not end on a block boundary. Ascending. Ties keep the lower block first (ggml leaves them
-/// unspecified). The HIP host reference path calls this; the device kernels reproduce its order (S19-R111).
+/// unspecified). The device kernels reproduce its order (S19-R111).
 #[must_use]
 pub fn selection(scores: &[f32], n_cells: usize, ratio: usize, width: usize) -> Vec<usize> {
     // a shape built outside the validated load path must not panic: ratio 0 has no blocks, and a score list shorter

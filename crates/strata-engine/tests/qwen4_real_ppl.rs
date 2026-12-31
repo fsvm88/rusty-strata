@@ -1,6 +1,6 @@
 //! Developer measurement: teacher-forced perplexity of a real Qwen4-35B-A3B file on the CPU engine (no spec requirement).
 //!
-//! The HIP `strata kld --perplexity` path refuses this model's layer-split plan (`chunk_ok`), so the CPU engine scores it.
+//! The device `strata kld --perplexity` path refuses this model's layer-split plan (`chunk_ok`), so the CPU engine scores it.
 //! Gated and ignored: `STRATA_QWEN4_MODEL` (first shard), `STRATA_QWEN4_VOCAB` (a GGUF with the tokenizer keys, e.g.
 //! `qwen4_vocab.gguf`), `STRATA_PPL_TEXT` (a text file), optional `STRATA_PPL_TOKENS` (token cap, default 2048) and
 //! `STRATA_PPL_SKIP` (leading positions left out, default 0). Prints `PPL positions=N mean_nll=X ppl=Y`.
