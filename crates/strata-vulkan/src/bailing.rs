@@ -7,6 +7,7 @@
 //! Slots use the CPU engine's `bailingmoe3` kind (`Slot::encode_bailingmoe3`). Matrix kinds: F32/F16/BF16, Q8_0, Q5_0
 //! repack, Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL; per-head MLA matrices are dequantised to host f32.
 
+use std::cell::RefCell;
 use strata_engine::attention::KvFormat;
 use strata_engine::bailingmoe3::BailingMoe3;
 use strata_engine::deltanet::{conv_step, kda_step};
@@ -21,7 +22,7 @@ use crate::pooled::{Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{ActScratch, Dev, Mat, Pipes, bytes_f32, err, f32s, matvec_rows};
 use crate::seq::{MatShape, WeightRule, load_checked, validate_tokens};
 use crate::weights::row_bytes;
-use crate::{Bind, Buffer, VkError, Vulkan};
+use crate::{Bind, Buffer, HostBuffer, VkError, Vulkan};
 
 fn allowed_bailing(ty: GgmlType) -> bool {
     matches!(
@@ -178,9 +179,13 @@ struct LayerW<'a> {
     ffn: FfnW,
 }
 
+/// One matrix-vector product's buffers, with mapped host buffers on both sides: every product is one submission
+/// with no allocation. The driver's cost per allocation and submission grows with the engine's buffer count.
 struct DevBufs {
     in_buf: Buffer,
     out_buf: Buffer,
+    upload: RefCell<HostBuffer>,
+    readback: HostBuffer,
 }
 
 fn dev_matvec(
@@ -199,8 +204,16 @@ fn dev_matvec(
             m.cols
         )));
     }
-    vk.upload(&bufs.in_buf, &f32s(x))?;
+    let (in_bytes, out_bytes) = ((4 * m.cols) as u64, (4 * m.rows) as u64);
+    bufs.upload.borrow_mut().write(0, &f32s(x))?;
     let mut rec = vk.record()?;
+    vk.copy_range(
+        &mut rec,
+        Bind::all(bufs.upload.borrow().buffer()),
+        Bind::all(&bufs.in_buf),
+        in_bytes,
+    );
+    vk.barrier(&mut rec);
     let res = matvec_rows(
         &Dev { vk, pipes },
         scratch,
@@ -210,11 +223,21 @@ fn dev_matvec(
         Bind::all(&bufs.out_buf),
         1,
     )
-    .and_then(|()| vk.finish(&rec))
+    .and_then(|()| {
+        vk.barrier(&mut rec);
+        vk.copy_range(
+            &mut rec,
+            Bind::all(&bufs.out_buf),
+            Bind::all(bufs.readback.buffer()),
+            out_bytes,
+        );
+        vk.barrier(&mut rec);
+        vk.finish(&rec)
+    })
     .and_then(|()| vk.submit(&rec));
     vk.free_recorder(rec);
     res?;
-    let raw = vk.download(&bufs.out_buf, (4 * m.rows) as u64)?;
+    let raw = bufs.readback.read(0, 4 * m.rows)?;
     Ok(bytes_f32(&raw))
 }
 
@@ -434,6 +457,8 @@ impl<'a> BailingVk<'a> {
         let bufs = DevBufs {
             in_buf: vk.buffer((4 * max_cols) as u64)?,
             out_buf: vk.buffer((4 * max_rows) as u64)?,
+            upload: RefCell::new(vk.host_buffer_mapped((4 * max_cols) as u64)?),
+            readback: vk.host_readback_mapped((4 * max_rows) as u64)?,
         };
         let output_norm = host_vec(set, "output_norm.weight", e)?;
         let out_name = if set.tensor_info("output.weight").is_some() {
