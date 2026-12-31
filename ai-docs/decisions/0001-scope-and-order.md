@@ -1,15 +1,14 @@
-# 0001: Docs-first; conformance oracle before code; engine last
+# 0001: Docs first, conformance oracle before code, engine after the host layers
 
-Status: accepted.
+Status: accepted. Scope was narrowed by [0003](0003-scope-update.md).
 
-**Context:** "Rewrite Strata in Rust" spans a ~250k-LOC GPU engine, a Python server, a CLI/TUI and a Tauri app. The user
-chose to start with docs/plan only.
+**Context:** rewriting Strata in Rust covers a large GPU engine, a Python server, a CLI/TUI and a Tauri app.
 
-**Decision:** write the plan first. When implementation starts, order is: conformance harness (Phase 0) -> GGUF/tokenizer
--> server over the upstream engine -> CPU reference engine -> HIP backend -> offload/spec-decoding -> CLI/TUI -> app.
+**Decision:** write the plan first, then build a conformance harness, GGUF and tokenizer, server, CPU reference engine,
+device engine, offload and speculative decoding, CLI. The desktop app is out (0003).
 
-**Alternatives:** engine-first (hardest, no usable output for months); server+CLI only wrapping upstream (useful but not a
-reimplementation of the core, so kept as an intermediate milestone only).
+**Alternatives:** engine first (hardest, no usable output for a long time); server and CLI wrapping upstream only (useful,
+but not a reimplementation of the core).
 
-**Invalidated if:** upstream changes engine protocol drastically, or the user redefines the goal (e.g. wants only the
-server/CLI).
+**Invalidated if** upstream changes its engine protocol drastically, or the goal changes (for example only the server and
+CLI are wanted).
