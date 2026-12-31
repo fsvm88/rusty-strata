@@ -1,21 +1,20 @@
 # Glossary
 
-- **Expert / MoE**: model layer made of many small FFNs; a router picks top-k per token (upstream: 10 of 24,576 total).
-- **Expert cache**: hot experts resident in VRAM; the rest live in pinned RAM and are computed by the CPU.
-- **MTP**: multi-token prediction layer built into the model, used as a draft for speculative decoding.
+- **Expert / MoE**: a model layer made of many small FFNs; a router picks a few per token.
+- **Expert cache / expert store**: routed experts held in VRAM; the others come from host RAM or the file.
+- **Offload**: the CPU engine runs the model and sends some matrix products to the card (`nemochonk`).
+- **MTP**: a draft layer built into the model, used for speculative decoding.
 - **Prompt lookup**: drafting tokens by copying from earlier context (n-gram match).
-- **DeltaNet**: linear-attention mixer used in some Qwen layers alongside full attention.
-- **IQ2_XS / Q2_0 / IQ3_S ...**: GGUF quantisation formats (ggml "i-quants" need lookup-table dequant).
-- **GGUF**: ggml model container format.
-- **Oracle**: upstream Strata, used as the reference implementation for conformance tests.
-- **Pack**: a downloadable set of GGUF files for one model/quant (e.g. ISTA-DASLab IQ2_XS).
-- **Routing flip**: a device top-k selection that differs from the CPU engine's exact top-k (S19-R019). Allowed only when the two selected and unselected probabilities are within the tie margin.
-- **Tie margin**: the absolute probability tolerance (1e-5 at layer level, 1e-3 when the FFN input was quantised differently) inside which a selection may differ from the CPU's (S19-R019, ADR 0010).
-- **Arena (device)**: the per-token scratch buffers of a graph, shared by all its layers (S19-R039); per-layer state (KV, residual, expert ids) is kept apart.
-- **Teacher forcing**: the comparison feeds the device's chosen token to both sides, so one disagreement does not change the inputs of later tokens (ADR 0012).
-- **Device loss**: the GPU device is gone; every later call returns `GpuError::DeviceLost` (S19-R038). Forced in tests with `Gpu::destroy`.
-- **Cooperative matrix**: Vulkan `VK_KHR_cooperative_matrix`, the matrix-core (WMMA) operation; the Vulkan engine uses 16x16x16 f16 and int8 tiles for prompt GEMM and attention (ADR 0047).
-- **Rpad**: the query-row count of a prompt attention chunk (token x heads-per-KV-head) rounded up to the workgroup's row tile (128); the padded rows hold zeros.
-- **Split-KV attention**: attention over a long cache cut into cell ranges handled by separate workgroups and merged afterwards by their running (max, sum) pairs (ADR 0036; the Vulkan decode and prompt kernels, ADR 0047).
-- **int8 KV**: cache cells as int8 with one f32 scale per (cell, KV head) row, scale = max|x| / 127 (`--kv int8`).
-- **`rewind_rows`**: the Vulkan delta-net kernels keep one recurrent-state point per verify-window row, so rejecting drafts rewinds to a row without replaying the tokens (ADR 0047).
+- **DeltaNet**: the linear-attention mixer some Qwen layers use instead of attention.
+- **QSA**: the sparse attention of `qwen4exp` (S04).
+- **PLE**: the per-layer embedding table of `qwen4exp`, streamed from SSD by default.
+- **IQ2_XS / Q2_0 / IQ3_S ...**: GGUF quantisation formats.
+- **Oracle**: the implementation expected values come from: llama.cpp (`tools/oracle/`) or `strata-reference`.
+- **Routing flip / tie margin**: a device top-k selection that differs from the CPU's exact one, and the probability
+  difference inside which that is allowed (ADR 0010).
+- **Teacher forcing**: a comparison feeds both sides the same token, so one disagreement does not change later inputs.
+- **Cooperative matrix**: `VK_KHR_cooperative_matrix`, the matrix-core operation used for prompt GEMM and attention.
+- **Rpad**: the query-row count of a prompt attention chunk rounded up to the workgroup's row tile.
+- **Split-KV attention**: attention over a long cache cut into cell ranges, merged by running (max, sum) pairs.
+- **int8 KV**: cache cells as int8 with one f32 scale per (cell, KV head) row.
+- **`rewind_rows`**: recurrent-state points kept per verify-window row, so rejected drafts rewind without replay.

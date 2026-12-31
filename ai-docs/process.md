@@ -1,30 +1,19 @@
 # Process: spec -> tests -> code
 
-Three gates, in order. A later gate may not start for an area until the earlier one is accepted for that area.
+1. **Spec** (`specs/`): behaviour, edge cases, tolerances and requirement IDs (`**S04-R012**`, one testable statement
+   each). Unverified statements are marked. If code needs behaviour the spec lacks, the spec changes first.
+2. **Tests**: each requirement ID is to have a test tagged `// covers S04-R012`, seen failing before the code. Expected values
+   come from llama.cpp, the reference kernels or a hand-checkable construction, with provenance next to the vector.
+   `cargo run -q -p xtask -- spec-coverage` prints tested and defined counts per spec (it names only tags for unknown IDs). A requirement the code does not meet says
+   "**Not met:**"; retired or superseded entries are written without bold, so they are not counted.
+3. **Code**: until the tests pass; `scripts/ci.sh` is the gate.
 
-## Gate 1: Spec (`ai-docs/specs/Sxx-name.md`)
-Written from upstream source/docs/papers/GGUF files **and** observed oracle behavior. Each spec contains:
-purpose; sources studied (file:line / URL / commit); behavior (formulas, layouts, state machines, wire formats);
-edge cases and error behavior; numerical tolerance policy; **requirement IDs** (`S04-R012`, one testable statement each);
-test-vector plan (how the oracle/upstream produces expected values); open questions; status.
-Status values: `not-started | surveyed | drafted | reviewed | accepted`. Accepted = every requirement is testable and
-every open question is resolved or explicitly deferred. Unverified statements are tagged `[UNVERIFIED]`.
+## Numerics
 
-## Gate 2: Tests (`crates/*/tests`, `testdata/`)
-Every requirement ID maps to >=1 test (`// covers S04-R012`). Expected values come from the oracle or from a hand-checkable
-construction, with provenance recorded next to the vector (command, upstream commit, pack hash). Tests are written and
-seen **failing for the right reason** before implementation. A spec-coverage check (`cargo run -q -p xtask -- spec-coverage`) lists requirement IDs with no test.
-
-## Gate 3: Code
-Implement until tests pass; `cargo fmt`, `clippy -D warnings`, `cargo test` (single `scripts/ci.sh`). No behavior without a
-requirement: if code needs behavior the spec lacks, update the spec first.
-
-## Numerics policy (draft, to confirm in S11)
-Bit-exact for: tokenizer, chat template, dequant, quant-block layouts, sampler with fixed seed, protocol/wire formats.
-Tolerance-based for: GPU/CPU matmul order effects. Parity metric for the engine: top-1 token equality under greedy decoding
-over a corpus plus bounded logit error vs oracle. Tolerances to be set from measured oracle self-variance (CPU vs GPU, run vs run).
+Bit-exact: tokenizer, chat template, dequantisation, quant block layouts, seeded sampler, wire formats. Tolerance-based
+where operation order differs (device matmul): greedy top-1 equality plus a bounded logit error against the oracle (S11).
 
 ## Oracle rules
-Upstream (`/var/lib/strata/strata`, service `strata.service`) is read-only reference. Capturing outputs is fine; never
-modify it. Record upstream commit/engine version with every captured vector. Prefer small models (strata-eval baseline GGUFs)
-for fast loops where the arch allows.
+
+llama.cpp is built CPU-only by `tools/oracle/`; record the commit with every captured vector. The upstream checkout at
+`/var/lib/strata/strata` is read-only.

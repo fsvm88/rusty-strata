@@ -16,20 +16,20 @@ Generated here:
 
 - `draft_vocab.bin` — the MTP draft head's token subset: a little-endian `i32` list of token ids, no header (the format
   upstream `include/strata/core/mtp.hpp` reads, `n = size / 4`). Built from the **Qwen3.6-35B-A3B** tokenizer
-  (248,320 rows) as upstream's English subset (`draft_vocab_en.bin`) plus every Han, kana, hangul and CJK-punctuation token: 106,299 ids (425,196 bytes, byte-identical in size to upstream's default; changed, it was CJK + Cyrillic only, 84,509 ids, which left English undraftable). The ids
+  (248,320 rows) as upstream's English subset (`draft_vocab_en.bin`) plus every Han, kana, hangul and CJK-punctuation token: 106,299 ids (425,196 bytes, byte-identical to upstream Strata's `data/draft_vocab.bin`). The ids
   are model-specific; a token outside the subset can never be drafted: `strata serve --mtp ... --mtp-draft-vocab
   data/draft_vocab.bin` (or config `mtp.draft_vocab`) masks the MTP drafter's logits to these ids before the argmax or
   the sampler, and the drafter gathers the main output's rows for these ids once per engine and computes the draft
-  logits over the subset only (a subset *head*; the proposals equal the full head's). No timing claim is made.
+  logits over the subset only (a subset *head*; the proposals equal the full head's). No timing claim is made. On the
+  Vulkan engine the option applies to `qwen4exp` only.
 - `expert-profile.bin` — the expert-cache skeleton in the S08 `Profile` format (`STRP` header, the ranked
-  `(layer, expert)` pairs, the rank table): 40 layers × 256 experts, every pair ranked in index order. The adaptive
-  tier reorders it from its own routing counts (`HybridEngine::expert_profile_save`, S08-R013); the shipped file is a
-  valid starting asset, not a measured ranking.
+  `(layer, expert)` pairs, the rank table): 40 layers × 256 experts, every pair ranked in index order. A valid
+  starting asset for `device.expert_profile`, not a measured ranking; the engine writes its own counts to the file named
+  by `device.expert_profile_save` (S08-R013).
 
-Regenerate them with the CLI (the model path is the one this machine has; any GGUF with the same tokenizer and shape
-works):
+Regenerate them with the CLI (any Qwen3.6-35B-A3B GGUF: the same tokenizer and shape):
 
-```
+```sh
 strata assets --model /path/to/Qwen3.6-35B-A3B-UD-IQ2_M.gguf --out data --base data/draft_vocab_en.bin --add cjk
 ```
 
@@ -37,12 +37,12 @@ strata assets --model /path/to/Qwen3.6-35B-A3B-UD-IQ2_M.gguf --out data --base d
 (add the most frequent tokens of a text corpus until they cover the share) and `--stats`.
 
 `scripts/package.sh [VERSION]` is the release target: it builds the `strata` binary and writes
-`dist/strata-<version>-<arch>-linux.tar.gz` with the binary, both data files, `THIRD_PARTY_NOTICES.md`, a generated
-`RELEASE.md` and a `SHA256SUMS`.
+`dist/strata-<version>-<arch>-linux.tar.gz` with the binary, the data files and this README, `LICENSE`,
+`THIRD_PARTY_NOTICES.md`, a generated `RELEASE.md` and a `SHA256SUMS`.
 
-The tests pin both files: `strata-tok/tests/draft_vocab.rs` regenerates `draft_vocab.bin` byte for byte from the real
-tokenizer (and reads upstream's own `draft_vocab_en.bin` when the reference checkout is present), and
-`strata-engine/tests/expert_profile_asset.rs` reads and rewrites `expert-profile.bin`.
+The tests pin the files: `strata-tok/tests/draft_vocab.rs` checks the four shipped subsets and, with
+`STRATA_REAL_QWEN35` set (skipped otherwise), regenerates `draft_vocab.bin` and the Cyrillic subset byte for byte from
+the real tokenizer; `strata-engine/tests/expert_profile_asset.rs` reads and rewrites both profiles.
 
 Licensing: the files are derived from a model's tokenizer and metadata (a list of integer ids, no weights or text).
 The generator and format follow the MIT upstream design; the derived ids inherit the model's own licence, so check it

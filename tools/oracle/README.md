@@ -18,6 +18,8 @@ What is here:
 - The other `*.c`, `*.py` and `dump_tensors.cpp` files in this directory are older oracle or fixture generators with their
   own header comments; they are not covered here.
 
+Section numbers are cited by the harness sources, tests and fixture headers; keep them (two sections are numbered 9).
+
 Nothing built is committed. Build outputs go in a scratch directory outside the repo and outside upstream.
 
 ## 1. Build libllama (CPU only) from a copy
@@ -78,13 +80,23 @@ The same harness (`oracle_qwen3moe.c` loads any GGUF) is used. Each GGUF comes f
 | `qwen4exp_synth_sections1111_f32.txt` | `qwen4exp_synth_oracle write_oracle_gguf_sections1111` | `STRATA_ORACLE_GGUF_SECTIONS1111_OUT` | `1,1,1,1` |
 | `gemma4_synth_f32.txt` | `gemma4_synth_oracle write_oracle_gguf` | `STRATA_ORACLE_GGUF_OUT` | (none) |
 
+Other fixtures made the same way (`--test`, writer `write_oracle_gguf`):
+
+| fixture | `--test` | env var |
+|---|---|---|
+| `bailingmoe3_synth_f32.txt` | `bailingmoe3_synth_oracle` | `STRATA_ORACLE_GGUF_OUT` |
+| `granitehybrid_synth_f32.txt`, `nemotron_h_synth_f32.txt`, `lfm2moe_synth_f32.txt` | `hybrid_synth_oracle` | `STRATA_ORACLE_GGUF_GRANITE_OUT`, `..._NEMOTRON_OUT`, `..._LFM2_OUT` |
+| `nemochonk_synth_f32.txt` | `nemochonk_oracle` | `STRATA_ORACLE_GGUF_NEMOCHONK_OUT` |
+| `qwen3_dense_synth_{f32,q8_f32}.txt` | `qwen3_dense_oracle` | `STRATA_ORACLE_GGUF_OUT`, `STRATA_ORACLE_GGUF_Q8_OUT` |
+| `qwen35_dense_synth_{f32,q8_f32}.txt` | `qwen35_dense_oracle` | `STRATA_ORACLE_GGUF_OUT`, `STRATA_ORACLE_GGUF_Q8_OUT` |
+
 ```sh
 STRATA_ORACLE_GGUF_OUT="$SCRATCH/q35.gguf" cargo test -q -p strata-engine --test qwen35moe_synth_oracle -- --exact write_oracle_gguf --ignored
 "$SCRATCH/oracle_qwen3moe" "$SCRATCH/q35.gguf" 5 17 3 90 41 41 8 63 2 > "$SCRATCH/q35.body" 2> "$SCRATCH/q35.log"
 ```
 
 Each fixture is its `#` header (as in section 2, with the GGUF's `sha256sum` and byte count, the source digest and the
-date) followed by the body. The `1,1,1,1` fixtures are the reproductions of the S04-R021 finding (no longer ignored: they pass since the fix). The sections are part of the hashed GGUF bytes, so changing them requires regenerating.
+date) followed by the body. The `1,1,1,1` fixtures are the reproductions of the S04-R021 finding. The sections are part of the hashed GGUF bytes, so changing them requires regenerating.
 
 Two more things about the fixtures:
 - llama.cpp's loaders need `context_length`, `rope.dimension_sections`, a tokenizer and (qwen4exp) the indexer keys; the
@@ -146,8 +158,8 @@ instead. Regenerating with a different llama.cpp tree changes the hashes; check 
 `tools/oracle/dump_tensors.cpp` uses llama.cpp's default context: F16 K/V cache and flash attention auto. Its dumps are
 therefore not comparable with the F32, no-flash configuration above, and differ from it at the 1e-3 level on attention
 layers. To compare F32-exact, build a copy of that file with `cp.type_k = cp.type_v = GGML_TYPE_F32;` and
-`cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;` in the context setup (checked on the qwen35moe synthetic file,
-: llama.cpp's attention then matches an independent recomputation to 1.7e-7). The existing real-model layer
+`cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;` in the context setup (checked on the qwen35moe synthetic file:
+llama.cpp's attention then matches an independent recomputation to 1.7e-7). The existing real-model layer
 tests were generated with the default; do not compare them with F32 dumps.
 
 ## What the match means (and does not)
@@ -212,17 +224,11 @@ routing fixture the same way (its body is the trace lines). `cargo test -p strat
 Measured (engine vs llama.cpp on the same bytes): Mixtral Q8_0 4.8e-7 maximum logit difference, top-1 9 of 9, routing 27 of 27
 pairs equal, weights within 3e-7; qwen3moe Q8_0 4.8e-7; qwen2moe Q8_0 (seed 55) 4.8e-7.
 
-**Seed sweep (reproducible, section 8).** The generator uses `seed | 1`, so seeds 2 and 3 give the same model. Over seeds 1-12 (7 distinct models per
-architecture): Mixtral and qwen3moe agree within 1e-6 at every position. qwen2moe does not for two models: seed 3 (= seed 2) at position 4 by
-9.5e-3, and seed 13 (= seed 12) at position 1 by 2.8e-3 (S17c-U12). The seed-3 case was traced to one int8 activation value of the output head's input rounded the other
-way (forcing that value brings every position to 4.8e-7); the seed-13 case is one f16 block scale of the same input, one
-ulp off (section 8, S17c-U12). The method that found the first (temporary,
-reverted) instrumentation of `quantize_q8_0`: log, per 32-block, the element whose `x * id` lies closest to a rounding boundary, and index the
-log by token position. Forcing one value to its other neighbour then tests whether it is the cause.
+The generator uses `seed | 1`, so seeds 2 and 3 give the same model: seeds 1-12 are 7 distinct models per architecture.
+Section 8 records the sweep's result.
 
 Two llama.cpp build facts that matter for Q8_0: the CPU build here takes the AVX2 `quantize_row_q8_0` (`id = 127/amax`, round half to even),
-while `quantize_row_q8_0_ref` (the one the engine's S11-R001 fixtures test) uses `id = 1/(amax/127)` and `roundf`. Switching the engine to the
-AVX2 formula did not change the seed-3 deviation, so the choice is not the cause; it is recorded for future comparisons.
+while `quantize_row_q8_0_ref` (the one the engine's S11-R001 fixtures test) uses `id = 1/(amax/127)` and `roundf`.
 
 ## 8. Per-tensor trace against llama.cpp (S17c-U12)
 
@@ -266,21 +272,13 @@ gcc -O2 -Wall -Wextra -I"$SCRATCH/oracle/src/include" -I"$SCRATCH/oracle/src/ggm
   `python3 tools/oracle/q8_head_check.py MODEL.gguf BASE POS`, where `BASE.llama_trace`, `BASE.engine_trace` and `BASE.llama_body`
   (llama's logits, one line per token) are the outputs above. It reads only `output.weight` from the GGUF.
 
-Result (seeds 1, 2, 4, 6, 8, 10, 12; S17c-U12): five seeds agree to 1.1e-6 at every position; seed 2 differs at
-position 4 by 9.50e-3 and seed 12 at position 1 by 2.83e-3. Bitwise (`compare_trace.py`), `attn_norm-0` is identical and the first
-differing tensors are layer 0's `Qcur`, `Kcur` and `Vcur`: llama.cpp's AVX2 Q8_0 dot order (8 FMA lanes, `hsum_float_8`) and its
-fused RoPE. `q8_qproj_check.py` and `rope_fma_check.py` reproduce llama's values for those ops bit for bit. The logit deviations are
-Q8_0 rounding flips of the output head's input (`q8_head_check.py`: an int8 value for seed 2, an f16 block scale for seed 12).
-Putting both arithmetic details into the engine was tried and reverted (the sample was not closer on all seven models; S17c-U12).
+The engine uses llama.cpp's compiled arithmetic orders (Q8_0 dot, f32 dot including its two leftover forms, RoPE fma,
+attention V, `ggml_v_expf` softmax and SiLU, `silu(z)/z`), so the seeds 1-12 sweep and the committed seed 55 are
+**bit-identical** to llama.cpp (S17c-U12). Without them the deviations were Q8_0 rounding flips of the output head's
+input; `q8_qproj_check.py` and `rope_fma_check.py` reproduce llama's values for those ops.
 
-The llama.cpp side of the trace does not change llama's output: the traced and untraced harnesses print byte-identical logits (seed 12,
-and the committed f32 fixture body for the f32 model).
-
-**Status: fixed.** The full set of compiled orders was ported into the engine (Q8_0 dot, f32 dot including its two leftover
-forms, RoPE fma, attention V, `ggml_v_expf` softmax and SiLU, `silu(z)/z`), and the seven-seed sweep plus the committed seed 55 are
-**bit-identical** to llama.cpp (0 differing logits). The two deviating models' fixtures are now ordinary 1e-4 oracle fixtures. The
-engine's trace writer uses `{:.9e}` so the trace round-trips f32 (the earlier `{:e}` was lossy at ~1e-7 and made the sweep look
-non-zero).
+The llama.cpp side of the trace does not change llama's output: traced and untraced harnesses print byte-identical
+logits. The engine's trace writer uses `{:.9e}` so the trace round-trips f32.
 
 ## 9. SentencePiece (`llama`) tokenizer goldens (S02-R041, R042)
 
@@ -338,7 +336,7 @@ For the `qwen35moe` layer dumps (`qwen35moe_oracle.rs`, `STRATA_TEST_QWEN35` + `
 g++ -O1 -std=c++17 tools/oracle/dump_tensors.cpp -o "$SCRATCH/oracle/dump_tensors" \
   -I"$SCRATCH/oracle/src/include" -I"$SCRATCH/oracle/src/ggml/include" \
   -L"$SCRATCH/oracle/build/bin" -lllama -lggml -lggml-base -Wl,-rpath,"$SCRATCH/oracle/build/bin"
-"$SCRATCH/oracle/dump_tensors" ~/src/strata-eval/baseline/Qwen3.6-35B-A3B-UD-IQ2_M.gguf "$SCRATCH/dumps35" \
+"$SCRATCH/oracle/dump_tensors" /var/lib/strata/Strata-data/models/qwen35-35b/Qwen3.6-35B-A3B-UD-IQ2_M.gguf "$SCRATCH/dumps35" \
   760,6511,314,9338,369 '^(model\.input_embed|result_norm|result_output|l_out-[0-9]+)$' 8
 STRATA_TEST_QWEN35=<the same file> STRATA_ORACLE_DUMPS="$SCRATCH/dumps35" \
   cargo test --release -p strata-engine --test qwen35moe_oracle -- --nocapture
@@ -460,4 +458,3 @@ strata-engine --test moe_real_oracle -- --ignored real_deepseek41_logits_match_l
 tensors of the graph, written to a trace file) with `STRATA_LLAMA_TRACE`: `teacher_forced_deepseek41_layers` (each layer fed llama.cpp's
 input), `isolate_deepseek41_layer0_ffn` and `isolate_deepseek41_layer0_attention`; `dump_deepseek41_trace` plus `compare_trace41.py`
 compares the free-running traces.
-

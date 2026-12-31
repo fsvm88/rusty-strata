@@ -11,7 +11,7 @@ https://github.com/Niko1221/Strata, MIT, Copyright (c) 2026 Niko1221 and the Str
 rusty-strata is a compatible reimplementation: the behaviour specs in `ai-docs/` are derived from Strata's source and
 documentation. Material taken from it:
 
-- **Ported reference code,** attributed in the source headers: `gumbel_exp` in `crates/strata-engine/src/sampler.rs`
+- **Ported reference code,** attributed in the source headers: `gumbel_exp` in `crates/strata-reference/src/sampler.rs`
   (from `src/kernels/sampler_parity.cpp`); the `spec_verify_row`/`spec_pick` decision and its test vectors in
   `crates/strata-engine/src/speculate.rs` and `crates/strata-engine/tests/coupled_draft.rs` (from
   `include/strata/core/spec_prob.hpp`, `src/core/coupled_draft_test.cpp`); the cell, counter and penalty-ring arithmetic
@@ -36,6 +36,10 @@ https://github.com/ggml-org/llama.cpp, MIT, Copyright (c) 2023-2026 The ggml aut
 - The quantisation formats and dequantisation algorithms (`strata-gguf`), re-implemented from `ggml-quants.c`.
 - The model graphs of the CPU engine (`crates/strata-engine/src/`), re-derived from llama.cpp's model sources and named
   in each module's header; the code is written fresh, not copied.
+- The kernel arithmetic of `crates/strata-reference` and of the Vulkan kernels (`crates/strata-vulkan/shaders/`), which
+  re-implement ggml's dot-product orders, K-quant decoding and `ggml_v_expf`.
+- Tokenizer rules ported from `llama-vocab.cpp`: the detokenizer clean-up (`crates/strata-tok/src/clean.rs`) and the
+  SentencePiece merge loop (`crates/strata-tok/src/spm.rs`).
 - Test data produced by running ggml or llama.cpp: the quant vectors in `testdata/quant/` (outputs of ggml's reference
   functions, see `testdata/quant/PROVENANCE.md`) and the logit fixtures in `testdata/oracle/` (llama.cpp on synthetic
   models). The oracle programs in `tools/oracle/` that produce them link against llama.cpp and are not part of a release.
@@ -51,8 +55,9 @@ its reference functions.
 
 ## Unicode character data
 
-`crates/strata-tok/src/unicode_tables.rs` holds code-point ranges derived from the Unicode Character Database (through
-Python's `regex` module, by `tools/gen_unicode_tables.py`). Unicode data is under the Unicode License v3
+`crates/strata-tok/src/unicode_tables.rs` and `unicode_case_tables.rs` hold code-point ranges derived from the Unicode
+Character Database (through Python's `regex` module and `unicodedata`, by `tools/gen_unicode_tables.py` and
+`tools/gen_unicode_case_tables.py`). Unicode data is under the Unicode License v3
 (https://www.unicode.org/license.txt), Copyright (c) Unicode, Inc.
 
 ## Model files (test data only)
@@ -64,10 +69,10 @@ under the terms of the model releases they come from.
 
 ## Rust dependencies
 
-The program links about 360 crates from crates.io. All are under permissive licenses (most `MIT OR Apache-2.0`; a few
-under ISC, Zlib, BSD, Unicode-3.0, CDLA-Permissive-2.0, BSL-1.0 or WTFPL; the crates that offer LGPL or MPL offer MIT or
-Apache-2.0 as well). `cargo metadata --format-version 1` lists each crate's license; a release does not yet bundle their
-license texts.
+The program links about 210 crates from crates.io
+(`cargo tree -p strata-cli --features vulkan -e normal`). All are under permissive licenses (most `MIT OR Apache-2.0` or
+MIT; a few under Apache-2.0, ISC, BSD, Zlib, Unicode-3.0 or CDLA-Permissive-2.0). `cargo metadata --format-version 1`
+lists each crate's license; a release does not bundle their license texts.
 
 ## License texts
 

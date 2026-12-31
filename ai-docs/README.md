@@ -1,286 +1,72 @@
 # ai-docs index
 
-Status: **a working CPU reference engine, server and CLI exist** (see [Current state](#current-state)). Marks used below:
-**implemented** = in code and tested; **partial** = some requirements done, the rest open; **drafted** = spec written, little or no code;
-**deferred** / **not implemented** = not built, on purpose or not yet. Anything not marked as verified is not verified.
+A working CPU reference engine, a Vulkan backend, a server and a CLI. Anything not marked as verified is not verified.
+Open items live in one place: [../.claude/session-state.md](../.claude/session-state.md).
 
 ## Foundation
 
-- [vision.md](vision.md): what "pure-Rust Strata" means, goals, non-goals
-- [architecture.md](architecture.md): the current crate map, plus the upstream map (surveyed) and the target (aspirational parts marked)
-- [roadmap.md](roadmap.md): phased plan; the status header at the top records what has happened since it was written
-- [glossary.md](glossary.md): terms, defined once
-- [history.md](history.md): the record of what was built and measured, pass by pass (the former long "Current state")
-- [process.md](process.md): spec -> tests -> code gates, requirement IDs, status values
-- [stage-a-status.md](stage-a-status.md): the spec-depth ledger (historical snapshot)
-- [stage-b-plan.md](stage-b-plan.md): the Stage B plan (historical; the workspace it describes now exists)
-- [unsafe-allowlist.txt](unsafe-allowlist.txt): the only files that may contain `#[allow(unsafe_code)]` (S11-R011)
+- [vision.md](vision.md): goals and non-goals
+- [architecture.md](architecture.md): crates, engines, device selection, model loading
+- [process.md](process.md): spec -> tests -> code, requirement IDs, numerics
+- [glossary.md](glossary.md)
+- [unsafe-allowlist.txt](unsafe-allowlist.txt): the only files that may contain `unsafe` (S11-R011)
 
-## Specs (`specs/`)
+## Specs
 
-Status column is the spec's own status line. Coverage is what `cargo run -q -p xtask -- spec-coverage` reports at the time of writing (see [Current state](#current-state)).
-
-| Spec | Topic | Status |
-| --- | --- | --- |
-| [S01](specs/S01-gguf-and-quant-formats.md) | GGUF container, quant block formats | drafted; geometry and 14 quant types verified bit-exact vs ggml |
-| [S02](specs/S02-tokenizer.md) | Tokenizer: gpt2 BPE, pre-tokenizers `qwen35`/`qwen2`/`llama-bpe`, SentencePiece (`llama`) | implemented and tested (SPM tested on synthetic and llama.cpp vocab, no real Mixtral file) |
-| [S03](specs/S03-chat-template.md) | Chat template (minijinja) | implemented and tested |
-| [S04](specs/S04-qwen4exp-forward.md) | `qwen4exp` forward pass (HC, QSA, PLE, MTP-adjacent parts) | partial: qwen4exp runs on the real pack; QSA verified vs llama.cpp; spec not reviewed |
-| [S05](specs/S05-sampling.md) | Sampling (incl. Gumbel mode, R010) | implemented and tested |
-| [S06](specs/S06-speculative-decoding.md) | Speculative decoding: prompt lookup, MTP draft layer, verify window | partial: prompt lookup and MTP implemented (MTP off by default and slower on the real pack); opt-in sampled modes complete: R020 (coupled MTP drafts: the drafter samples with the verify row's own draw) and R021 (probabilistic acceptance with q lists, `spec_verify_row` ported) for lookup and MTP drafts, set by config `speculation.accept = "coupled" | "probabilistic"` (S13-R011) or `STRATA_SPEC_COUPLED` / `STRATA_SPEC_PROB`; synthetic evidence only (the ported `coupled_draft_test.cpp` vectors, 100% acceptance of the scripted coupled fixture, a 20000-seed q-list distribution test) |
-| [S07](specs/S07-kv-and-state.md) | KV cache and recurrent state | implemented for f32/f16/int8/q4_0/k8v4 where the Vulkan engine supports them; the resident window R005 belonged to the retired HIP/wgpu device engines and the Vulkan server engine refuses it |
-| [S08](specs/S08-expert-placement.md) | Expert placement, cache, offload | partial: the device expert cache, in-place `/v1/vram` resize, adaptive tier (`device.expert_adapt_every`), periodic profile save, host LRU and VRAM governor live in the Vulkan `qwen4exp`/`nemochonk` paths (ADRs 0021, 0056, 0058, 0061); the HIP per-expert placement was retired |
-| [S09](specs/S09-prefill.md) | Prefill (chunked, batched) | implemented (batched prefill bit-identical to token-by-token) |
-| [S10](specs/S10-conversation-cache.md) | Conversation / prompt cache, slot save-restore | partial: prefix cache implemented and tested, with the upstream retention policy (root pinned, tail first, pins; S10-R010) and checkpoint schedule (root/periodic/last-turn/opt-in message-boundary/tail; S10-R011) built; slot files implemented for all five CPU architectures (round trips on synthetic models and on real `qwen3moe` and `qwen4exp` files) and for every device engine (S19-R103 attention-only, S19-R104 recurrent); the `strata_prefix`/`strata_checkpoint` request hints built; parked conversations are the snapshot cache itself (byte budget `model.prompt_cache_mib`) |
-| [S11](specs/S11-backend-and-numerics.md) | Backend abstraction, numerics contract, kernels | partial: scalar reference kernels; AVX2 integer and f32 dot kernels (ADR 0007); no AVX-512/NEON; the native Vulkan backend (`strata-vulkan`, ADR 0047/0061) is the sole GPU backend (rust-gpu Rust kernels plus the named GLSL exceptions); the HIP and wgpu backends were retired |
-| [S12](specs/S12-server-api.md) | HTTP server master spec | partial (see S12a-S12h) |
-| [S12a](specs/S12a-openai-chat.md) | OpenAI Chat Completions | implemented for the text subset |
-| [S12b](specs/S12b-anthropic-messages.md) | Anthropic Messages (+ count_tokens) | implemented for text, thinking, tool use (forced `tool_choice` via S12d-R007); images not done |
-| [S12c](specs/S12c-responses.md) | OpenAI Responses (Codex subset) | implemented, stateless |
-| [S12d](specs/S12d-tool-calls.md) | Tool calls (parser, OpenAI wire shape) | implemented for the basic path; forced `tool_choice`; streamed arguments on OpenAI Chat (R012), Anthropic Messages and Responses (R013); value and block ends of upstream #210 (R015: a value may hold `</parameter>`, `</tool_call>`; MockEngine tests only); reasoning rescue of calls written inside `<think>`, with the recovery forms too (R014, R016; upstream rescues only the template form); custom-tool input not streamed; real-model streams measured (OpenAI Chat, Anthropic, Responses) |
-| [S12e](specs/S12e-structured-output.md) | Structured output (`response_format`) | implemented; mock-tested plus one real-model smoke run |
-| [S12f](specs/S12f-slots.md) | Slot save/restore | implemented for every CPU architecture, one slot kind each (real-file round trips on `qwen3moe`, `qwen4exp` and `nemochonk`) and, on the device, for every architecture the device runs (S19-R103 attention-only, S19-R104 recurrent) |
-| [S12g](specs/S12g-mcp-client.md) | MCP client hub (stdio and Streamable HTTP) | implemented and tested: config/import, hub, both transports, results (R002–R013) and the opt-in chat tool loop with `strata_mcp` events, `GET /mcp`, own-page/structured/forced rules (R001, R014–R021); upstream tests 1–25 ported; no real MCP server run |
-| [S12h](specs/S12h-security.md) | Host/Origin/CORS protection | implemented |
-| [S12-test-ledger](specs/S12-test-ledger.md) | Upstream test names grouped by area (input to S12) | reference |
-| [S13](specs/S13-config-and-lifecycle.md) | Config file, run-config, model lifecycle | partial: config crate implemented; lazy load and idle unload implemented; VRAM reserve implemented for the device engine (`device.vram_reserve_mib`, default 1,024, 700 before); the upstream `STRATA_*` inventory (R012: 522 names classified, set-but-unread ones reported at startup, `strata env --upstream`) implemented; `--device vulkan` selects the native Vulkan backend (`strata-vulkan`, ADR 0047/0061); `auto` tries Vulkan then the CPU |
-| [S14](specs/S14-cli.md) | CLI `strata` | partial: serve, launch, doctor, models list/catalog/pull, connect (print/write/check) for opencode, claude-code, codex, chat; omp/pi/Hermes/OpenClaw print only (R014; write/check refused, R015: settings format not in upstream); config import/env implemented; `strata monitor` (R016..R018: seven terminal views over the served endpoints, `--once`/`--output json`, ratatui; upstream's screen contents are not in the checkout, so the views follow our served fields); `strata bench` (R019..R023, R026: in-process CPU engine timing, prefill/decode medians, drafter acceptance, KV window not measured on the CPU engine; `--device vulkan|auto --kv-resident N` (the Vulkan engine refuses the window; tested with the refusal paths only); `--url URL` times a running server over HTTP from its per-request records (tested on a loopback mock only)), `strata tune` (R024: child `strata bench` per thread/prefill/device/window candidate; `--write --config PATH` puts the recommendation in the config after a timestamped backup), `strata update` (R025: local release tarball with SHA256SUMS, plan without `--yes`, refused while a launch runs; no network feed) |
-| [S15](specs/S15-observability.md) | Metrics, logs, telemetry | partial: `/metrics` (JSON and Prometheus, with the tool-call, reasoning-rescue and cache counters of R023/R024), request logs (`STRATA_LOG`), hardware telemetry (JSON and Prometheus gauges, omitted when unavailable), monitor request records (`/api/requests`, bodies captured when `server.api_monitor` is on); live gauges, and `last_hit_rate` only for measured expert counts (absent when counts are derived or the engine has none, S23-R012) |
-| [S16](specs/S16-packs-and-catalog.md) | Model files, packs, catalog, downloads | partial: split sets, digests, completeness check, resumable verified downloads |
-| [S17](specs/S17-multi-architecture.md) | Multi-architecture strategy ("any MoE") | partial: shared blocks passes 1-5 done; pass 6 built the `LayerPlan` description (`layer_plan.rs`, checked against the fixtures); pass 7 runs the per-token and chunked loops of `qwen3moe`, `qwen2moe` and `mixtral` over the plan (bit-identical on the synthetic snapshot); pass 8 runs the `qwen35moe` and `qwen4exp` loops over it too and caches each model's plan at load (bit-identical on the synthetic snapshot; the drivers still take each model's closures, so the `LayerPlan`-as-data end state is partial) and blocked R004's remaining architectures (deepseek2/3, gpt-oss: new numeric behaviour, no oracle or fixture); the attention arm (one token and chunk, gated and ungated: pass 4), the chunk delta-net arm and the per-token delta-net arm (pass 5, with a trace callback) are shared (R002); the `LayerPlan`-as-data end state is not built; R006 (draft-head detection) implemented and wired (embedded `mtp.*` heads are a draft source; `--mtp` accepts a head-carrying file) |
-| [S17b](specs/S17b-qwen3moe.md) | `qwen3moe` | implemented; llama.cpp oracle on a synthetic file and on the real Qwen3-30B-A3B Q4_K_M (top-1 5/5, worst 0.61x the noise floor) |
-| [S17c](specs/S17c-qwen2moe.md) | `qwen2moe` | implemented; llama.cpp oracle on a synthetic file and on the real Qwen1.5-MoE Q2_K file (top-1 5/5, worst 0.97x the noise floor); U12 (Q8_0 float-order deviation) fixed |
-| [S17d](specs/S17d-mixtral.md) | Mixtral (`llama` with experts) | implemented; llama.cpp oracle on a synthetic file and on the real Mixtral-8x7B Q2_K (0.32x the noise floor); Q8_0 drift finding closed (ADR 0008) |
-| [S17e](specs/S17e-gptoss.md) | `gpt-oss` | built for the CPU engine: sink attention, window on every other layer, biased router/experts, `swiglu_oai`, MXFP4 experts (S01-R028); llama.cpp oracle on three synthetic files (worst logit difference 1.2e-5); real gpt-oss-20b and -120b MXFP4 files run and agrees with llama.cpp on five positions (top-1 identical, error within the model's own noise floor; U1), tokenizer/template checked without the real vocabulary (U7), batched prefill (U2); Vulkan engine built in queue item 9 (`research/gptoss-vulkan-port.md`) |
-| [S17f](specs/S17f-deepseek2.md) | DeepSeek V2/V3 (`deepseek2`) | built for the CPU engine: MLA (absorbed), softmax/sigmoid routing with bias and groups, shared expert, YaRN attention factor; llama.cpp oracle on four synthetic files (worst logit difference 2.6e-5, seven mutants killed); real DeepSeek-Coder-V2-Lite Q4_K_M runs (legacy unsplit `attn_kv_b` accepted, Q4_0/Q4_1/Q5_0/Q5_1 added, S01-R030) and agrees with llama.cpp within the model's noise floor (U4), V3-scale: unsloth V3.2 `UD-TQ1_0` (161 GB, arch `deepseek2`, IQ1_S) runs and agrees with llama.cpp on five positions, loosely (U4); the `deepseek32` indexer ran on a real 4-layer Q8_0 file over 2100 tokens and agrees with llama.cpp (S17g); the tokenizer and template are checked without a real vocabulary (U6), session files round-trip (R012); Vulkan engine built in queue items 10-11 (`research/deepseek2-vulkan-port.md`) |
-| [S17g](specs/S17g-deepseek32.md) | DeepSeek V3.2 (`deepseek32`) | built for the CPU engine, in the S17f module: the V3 graph plus a lightning indexer (ReLU-weighted dot scores, `top_k` selection with libstdc++ tie order, LayerNorm key, NEOX rope on the first `rope` elements); llama.cpp oracle on two synthetic files (4.5e-6 and 2.9e-6 worst), six mutants die; no real indexer file; Vulkan engine built in queue item 11 (`research/deepseek2-vulkan-port.md`); session files (R006) |
-| [S17h](specs/S17h-deepseek4.md) | DeepSeek V4 (`deepseek4`) | built for the CPU engine: hyper-connections (Sinkhorn), raw window + compressed blocks (ratios 4/128), indexer top-k on the 4-ratio layers, sinks, grouped output projection, hash/biased sqrt-softplus routing, clamped SwiGLU; llama.cpp oracle on two synthetic files over 300 tokens (9.8e-6 and 9.3e-6 worst), 22 mutants die; I32 tensor type (S01-R029); real V4-Flash UD-Q4_K_XL (155 GB) runs and agrees with llama.cpp on five positions (1.00x the noise floor; nothing past five tokens checked on the real file, U1); Vulkan engine (host-stateful F32 matvec offload, synthetic only) in queue item 17; speed and memory unmeasured; session files round-trip bit-exactly (R012) |
-| [S17i](specs/S17i-deepseek41.md) | DeepSeek V4.1 (`deepseek41`) | built for the CPU engine against llama.cpp master (commit pinned in ADR 0024's addendum): V4's structure with a lagged pre-mix, no hyper-connection head, no per-head query norm, ratio 1/2 compressors without overlap, shared kv/index source layers, two-level candidate groups and an optional n-gram embedding (Engram); llama.cpp oracle on two synthetic files over 200 tokens (6.8e-6 and 6.9e-6 worst), 19 of 20 mutants die; the real UD-IQ1_S pack (233 GB) runs and answers correctly, its free-running logits agree with llama.cpp only inside the model's very large noise floor (top-1 differs at 3 of 5 positions), teacher forcing layer by layer is within 1e-2 everywhere and at float precision where nothing flips (U1); 600- and 1100-token real-file checks (top-1 identical at nine positions past the window; the indexer selection from position 512, the ratio-2 selection and, with the group sizes patched small in the metadata, the candidate restriction all ran on real weights); Vulkan engine (host-stateful F32 matvec offload, synthetic only) in queue item 18; session files (R012) |
-| S18 | Vision input | out of scope for now (ADR 0023: no projector file to check against, not requested; no spec file) |
-| [S19](specs/S19-gpu-backend.md) | GPU backend (the historical wgpu/WGSL engine, G1-G5) | **retired by ADR 0061 (2026-12-31)**: the `strata-gpu` crate, its feature `gpu` and `--device gpu` were deleted; the spec remains as the historical record of that backend |
-| [S20](specs/S20-rope-scaling.md) | Rope scaling (`none`/`linear`/`yarn`) for context extension: the ggml math, model-file keys, config, CLI flags, the `none` bit-identity gate, the device refusal | **implemented and tested on synthetic models**; the `none` regression gate is bitwise, `linear`/`yarn` match independent f64 references; no real file with `rope.scaling.*` keys has been run |
-| [S21](specs/S21-web-app.md) | Built-in web app: the upstream chat/monitor pages embedded unchanged, the static routes (`/`, `/web/*`, `/fonts/*`, `/api-monitor`) and `/settings` (shared sampling defaults) | **implemented and tested**; assets are third-party (ADR 0017); the monitor's request capture (S15-R007) is built; image input, the speed-projection control and shared-settings persistence are not covered (listed in the spec) |
-| [S22](specs/S22-mcp-server.md) | `strata mcp`: Strata as an MCP server (stdio, JSON-RPC 2.0) for the user's AI assistant: status, models, catalog pull, start/stop, logs, a speed test and connect info, mapped onto the CLI's `launch`, `doctor`, `models`, `connect` and the server's HTTP surface | **implemented and tested**; upstream's installer, setup tables and separate engine/setup logs are not offered (reasons in the spec); tests use synthetic files and fake servers; a real model was driven through `strata_start`/`strata_benchmark`/`strata_stop` by hand (8 tokens at 17.7 tok/s) |
-| [S23](specs/S23-logging.md) | Logging (`[log]`: level, text or JSON, daily file), step stats and the `strata:` metric families, per-request records (`[metrics] file`, `metrics.jsonl`) | **implemented** (steps 1-4, step 5 is ADR 0020); the not-wired series are R018's table; GPU phase timers have no real-hardware measurement on the retired HIP backend; the Vulkan phase timing is in the device request path |
-| [S24](specs/S24-hip-new-architectures.md) | HIP device paths for gpt-oss and the DeepSeek architectures (ADR 0025) | **retired by ADR 0061 (2026-12-31)**: the HIP paths were replaced by the Vulkan ports of `gpt-oss`, `deepseek2`/`deepseek32` and the host-stateful `deepseek4`/`deepseek41` (queue items 9-11, 17-18) |
-| [S25](specs/S25-dspark.md) | DSpark drafter for `deepseek4` on the CPU engine (ADR 0027) | **removed on 2026-12-27**: text identical, acceptance up to 90%, but 20-45% slower decode on this disk-bound machine; the measurement is kept |
-| [S26](specs/S26-nemochonk.md) | Mistral 5 Nano (`nemochonk`) on the CPU engine (ADR 0057) | built and checked on the real UD-Q4_K_XL file against llama.cpp: logits on short prompts, the top choice up to 7,193 tokens; no MTP |
-| [S27](specs/S27-nemochonk-hip.md) | `nemochonk` on Vulkan (HIP offload retired; ADR 0058) | N0 (routing curve) and I1 (matvec offload with an expert store) built, replies equal to the CPU's on the real file; Vulkan-only server path since 2026-12-29 (queue item 2); N1-N7 not built |
-
-Helper: [specs/README.md](specs/README.md) is the spec backlog table with the same statuses.
+[specs/README.md](specs/README.md) lists every spec with its status. A requirement the code does not meet is marked
+**Not met** in its spec; `cargo run -q -p xtask -- spec-coverage` counts the tested ones per spec. There is no S18 (vision
+input, ADR 0023).
 
 ## Decisions (`decisions/`)
 
-- [0001](decisions/0001-scope-and-order.md) docs-first; conformance oracle before code; engine last (accepted)
-- [0002](decisions/0002-purity-definition.md) "pure Rust" means no non-Rust code of our own; vendor GPU FFI allowed (accepted; final amendment: HIP/wgpu retired, rust-gpu Rust plus named GLSL exceptions in `strata-vulkan`)
-- [0003](decisions/0003-scope-update.md) scope update: no desktop app, no upstream runtime dependency, any MoE, CLI in scope (accepted)
-- [0004](decisions/0004-milestones-and-cli-scope.md) milestone order, first real model (`qwen35moe` before `qwen4exp`), CLI scope (accepted)
-- [0005](decisions/0005-test-oracles-and-fixtures.md) test oracles, fixtures, provenance (accepted)
-- [0006](decisions/0006-mcp-and-web-app-out-of-scope.md) MCP client hub and web-app chat features out of scope (accepted; **amended**: S12g built as an opt-in chat-completions feature; **amended**: the web page built, see ADR 0017)
-- [0007](decisions/0007-scoped-unsafe-simd.md) AVX2 integer kernels behind one scoped `unsafe` module (accepted, amended)
-- [0008](decisions/0008-mixtral-is-llama-with-experts.md) Mixtral is `llama` with experts; dense llama is refused (accepted)
-- [0009](decisions/0009-gpu-wgpu-wgsl-spike.md) GPU spike: wgpu/WGSL, optional `strata-gpu` crate; **retired by ADR 0061**
-- [0010](decisions/0010-moe-routing-on-device.md) MoE routing on the device: CPU tie order in the device top-k, a 1e-5 probability margin at layer level, counted routing flips (G2 harness)
-- [0011](decisions/0011-k-quant-kernels-on-device.md) Integer matvec kernels on the device: `WeightKind` with CPU activation types, device Q8_K and Q8_0 quantisers, `dot4I8Packed` with a sign split, lookup tables as storage buffers; the flip-sweep finding (G2b harness)
-- [0013](decisions/0013-model-loader-and-gpu-engine.md) Model loader and GpuEngine on the device: no new crate, the engine's loaders validate, F16/BF16 router rounding, device embedding gather, budget before upload (G3b harness)
-- [0012](decisions/0012-multi-layer-graph-and-typed-errors.md) Multi-layer device graph: error scopes and a device-loss state, a shared arena, one readback per token with the device argmax, teacher-forced comparison (G2c and G3a harness)
-- [0014](decisions/0014-residency-layer-split-with-cpu-fallback.md) Residency with a CPU fallback by layer split (K device layers, the rest and the head on the CPU), not expert streaming; accepted, G3c built as a test-only harness (steps 1 to 3: split, loss replay, free-VRAM retry; no timing)
-- [0015](decisions/0015-device-selection-and-server-engine.md) Device selection at start, and the device engine as a server engine (`--device`, S19)
-- [0016](decisions/0016-qwen4exp-on-the-device.md) `qwen4exp` and `qwen35moe` on the device (wgpu)
-- [0017](decisions/0017-embedded-web-app-assets.md) Embedded web app assets: unmodified upstream HTML/CSS/JS/SVG/fonts compiled into the binary (accepted; ADR 0002 is not broken by third-party assets; alternatives: own Rust/WASM page, serve from disk)
-- [0018](decisions/0018-expert-cache-on-the-device.md) Expert cache and host fallback on the device (S08-R010..R013, R016)
-- [0019](decisions/0019-hip-backend.md) The HIP (ROCm) backend (`strata-hip`, gfx1201, S11-R013) — **superseded by ADR 0061 (retired 2026-12-31)**
-- [0020](decisions/0020-logging-and-metrics.md) logging and metrics: one `tracing` facade and subscriber in `strata-server`, `[log]` (text or JSON, daily file, no retention), spans and level policy, `StepStats` from the engines (the CPU reference stays untimed inside), the hand-rendered `/metrics`, the `[metrics] file` per-request records (implemented, S23)
-- [0021](decisions/0021-hip-per-expert-placement.md) HIP per-expert placement — **superseded by ADR 0061 for the HIP engine**; the slot-pool, host-LRU and governor logic now lives in Vulkan `qwen4exp`/`nemochonk`
-- [0022](decisions/0022-cpu-decode-parallel-regions-and-thread-count.md) CPU decode: the routed experts of a token run one per rayon task, the Q4_K/Q5_K block sums stay in vector lanes, the F32 router row dequantises in a tight loop; CPU layers 84-88 -> 45 ms/token and total 107 -> 60 at 32 threads, bit-identical; measured on one machine and model; the thread count (8 is about 20% faster than the default 32 here) is left to `model.threads`.
-- [0023](decisions/0023-vision-s18-out-of-scope.md) Vision input (S18) is out of scope for now: no `mmproj` projector file to check against and no request for it; revisit when a matching file is supplied.
-- [0024](decisions/0024-new-architectures-cpu-first-synthetic-oracle.md) New architectures (gpt-oss, DeepSeek) arrive CPU-first and are proven on synthetic files against llama.cpp; the device backends refuse them by name until a later decision.
-- [0025](decisions/0025-device-paths-for-the-new-architectures.md) Device paths for gpt-oss and the DeepSeek architectures, HIP only (built; spec S24).
-- [0027](decisions/0027-dspark-drafter-for-deepseek4.md) DSpark drafter for `deepseek4` on the CPU engine (built, measured slower here, removed on 2026-12-27; spec S25).
-- [0026](decisions/0026-shared-host-layer-for-the-device-backends.md) `strata-gpu` and `strata-hip` stay separate crates; shared fixtures, types and `DeviceSeq` (superseded in part by ADR 0061: shared layer survives, single Vulkan backend)
-- [0028](decisions/0028-device-quant-coverage-priorities.md) which missing device quantisation kernels to build (HIP Q4_1/Q5_1 yes; IQ1_S and wgpu MXFP4/legacy deferred; accepted).
-- [0029](decisions/0029-fast-hip-matvec-mode.md) HIP fast native matvec mode (vendored llama.cpp-derived kernels, server default, `STRATA_HIP_EXACT=1` for the bit-exact ones; also IQ2/IQ3/IQ1_M/Q2_K/Q4_1/Q5_1/MXFP4 routed experts and Q2_K/MXFP4 matrices, S11-R015).
-- [0030](decisions/0030-prefill-gemm-on-hip.md) prefill GEMM on HIP for dense models (fp16 dequantise + hipBLASLt at 256-row chunks; accepted).
-- [0031](decisions/0031-gptoss-device-routing-fast-mode.md) gpt-oss router and `swiglu_oai` on the device in fast mode (accepted; S24-R012; the device attention is not built).
-- [0032](decisions/0032-gptoss-device-attention-fast-mode.md) gpt-oss attention, sinks, window and KV cache on the device in fast mode (accepted; S24-R013; decode 44 to 119 tok/s at 544 context).
-- [0033](decisions/0033-deepseek2-device-moe-and-mla-fast-mode.md) deepseek2 routing, experts and MLA attention on the device in fast mode (accepted; S24-R014; GLM-4.7-Flash decode 15 to 62 tok/s).
-- [0034](decisions/0034-grouped-expert-prompt-chunks.md) grouped expert launches for MoE prompt chunks in fast mode (accepted; S11-R017; Coder-30B IQ2 prefill 288 to ~1000 tok/s).
-- [0035](decisions/0035-hip-engines-for-the-recurrent-and-small-moe-architectures.md) HIP engines for the model-expansion architectures, fast mode only, whole model on the device (lfm2moe, granitehybrid, bailingmoe3 built and measured, nemotron_h_moe and gemma4 synthetic-only, S24-R017..R021).
-- [0036](decisions/0036-split-kv-attention-fast-mode.md) split-KV attention in fast mode: decode and tiled prompt chunks, then packed f16/int8/q4 caches in the decode split (built, packed addendum; S24-R023, S24-R031; Qwen3-4B decode 72 to 96 tok/s at 2048 f32, 49.5 to 98.3 with f16).
-- [0037](decisions/0037-device-v32-indexer.md) the V3.2 lightning indexer on the HIP device in fast mode (built; S24-R026; real 4-layer file top-1 identical past the 2048 window).
-- [0038](decisions/0038-layer-split-for-gemma4-and-nemotron.md) layer split for the gemma4 and nemotron_h_moe HIP engines (device prefix + CPU tail; built; S24-R027; real files run, 2x decode over the CPU engine).
-- [0039](decisions/0039-cpu-legacy-quant-simd-and-batched-forward-for-gemma4-and-nemotron.md) AVX2 kernels for Q4_0/Q5_0/Q4_1/Q5_1 and a batched CPU forward for gemma4 and nemotron_h (built; CPU Nemotron decode 6.2 to 12.9 tok/s, hybrid prefill 21 to 50).
-- [0040](decisions/0040-panic-policy-and-boundary-validation.md) Panic policy: panic-family lints denied in production code (CI step), invariant-only allows with reasons, poisoned locks recovered, kernels validated at load instead of checked per index.
-- [0041](decisions/0041-input-validation-at-the-non-rust-boundaries.md) Input validation at the non-Rust boundaries: every HIP C entry point rejects a bad argument with a stable code, tensor geometry is checked on every load path, a non-finite device logit fails the request, WGSL dispatches cannot silently compute nothing and device-side indices are bounded, and the scripts/tools validate the paths and versions they name.
-- [0042](decisions/0042-non-finite-values-on-the-hip-path.md) Non-finite values on the HIP path: the exact routers and the attention softmaxes cannot turn one NaN/inf logit into NaN weights or a 0*inf row, a corrupt MXFP4 E8M0 scale contributes 0, small tensors are scanned at load, and the split engine names the device layer that produced a bad residual.
-- [0043](decisions/0043-qwen4exp-decode-overlap-and-bf16-short-rows.md) qwen4exp decode and prefill speed pass: the shared expert overlaps the routed-id read-back, many small launches fused or removed (unused Q8_0 quantises skipped, hc combine/norm/sum/inject, gate+up and beta/alpha pairs, conv+gates), BF16 short-row and warp-parallel KV kernels, device delta-net gate scalars with a device port of glibc `logf` (bit-exact), host-cache miss read-ahead, the adaptive tier and in-place `/v1/vram` resize under the host cache, and long-context decode and prefill on the chunk step with on-device sparse selection. All bit-identical to the baseline text on IQ3_S and IQ2_XS; decode on IQ3_S 17.4 -> about 25-26 tok/s (+46-51%), IQ2_XS 18 -> about 30-31 (+70%), prefill past 2,051 tokens 26 -> about 80 tok/s, decode there 11 -> 13-15 (idle-machine figures, see the ADR).
-- [0044](decisions/0044-always-on-router-trace.md) An always-on router trace for the live service (`STRATA_ROUTE_TRACE`)
-- [0048](decisions/0048-dependency-refresh.md) Dependency refresh: every crate at its latest release, including sha2 0.11 (adds `hex`), jsonschema 0.63, base64 0.23, pollster 1 and minijinja 3.1; the template corpus is unchanged and `scripts/ci.sh` exit 0.
-- [0047](decisions/0047-native-vulkan-backend.md) A native Vulkan backend: `strata-vulkan` (ash + GLSL/rust-gpu), originally Bonsai-only; **amended by ADR 0061** as the sole GPU backend covering every ported architecture, `--device auto` tries Vulkan then the CPU
-- [0046](decisions/0046-bonsai-on-the-wgpu-engine.md) Ternary Bonsai on the wgpu (Vulkan) engine: the Hadamard transform as a bit-identical WGSL kernel applied inside the layers' graphs (four sites), F32 `ssm_alpha`/`ssm_beta`, the refusal narrowed to what is not built; all three real 27B packings run 64 of 64 layers on RADV (44.8 tok/s decode and about 110 prefill for all three packings after the profile-driven fixes and the aligned 2-bit device form of ADR 0046 items 8-9; the fork's Vulkan backend on the same card: 55.1 tok/s decode and 1,146 pp256 on the `Q2_0` file) and agree with the CPU engine (9e-3 of the largest logit, top-1 8/8); new `PQ2_0` and `PTQ1_0` WGSL kinds (PTQ1_0 repacked to the 2-bit layout at upload); prefill about 150 tok/s with chunked mixers and a batched dense FFN (ADR 0046 items 7, 10-12; decode holds 47-49 tok/s at any context up to 2k; the fork's Vulkan prefill is 1,146)
-- [0045](decisions/0045-bonsai-on-the-hip-engine.md) Ternary Bonsai 2.5 on the HIP engine: the Hadamard transform as a bit-identical device kernel (out-of-place, because alpha/beta are unfolded), PQ2_0/PTQ1_0 native kernels and GEMM dequantisers, a fused decode lane (norm + residual + Hadamard + Q8_1 in one launch), device gates for every dense/MoE `qwen35`, swept launch layouts, wgpu refusal by name; Q2_0 decode 3.95 (CPU) -> 52.7 tok/s, int8 matrix-core prompt chunks (815 tok/s)
-- [0049](decisions/0049-qwen4-35b-a3b-loader.md) Qwen4-35B-A3B on the `qwen4exp` loader: fused tensors accepted, the in-file MTP block kept out of the main layers (accepted, built).
-- [0050](decisions/0050-reasoning-effort-is-the-models-call.md) The API passes `reasoning_effort` as given; the model's template decides what it means (built).
-- [0051](decisions/0051-qwen4-parity-with-a-reference-engine.md) Qwen4 decode and prefill parity with a reference engine, clean-room (accepted; both targets met).
-- [0052](decisions/0052-qwen4-decode-graph-proposal.md) A whole-token HIP graph for the Qwen4 decode (proposed, not built).
-- [0053](decisions/0053-qwen4-on-device-expert-split-proposal.md) On-device split of the experts between CPU and device (proposed; only the step 1 kernel and its check, `STRATA_SPLIT_SHADOW`, exist).
-- [0054](decisions/0054-hip-software-pdl-proposal.md) Software programmatic-dependent-launch for the HIP decode chain (proposed, not built).
-- [0055](decisions/0055-kquant-expert-repack-proposal.md) Aligned repack of the Q5_K/Q6_K expert weights (proposed, not built).
-- [0056](decisions/0056-vram-reserve-governor.md) the device expert cache sized and resized around a reserve kept free for other processes (look-ahead before a pass, deferred eviction, EWMA with hysteresis) instead of a fixed `expert_cache_mib` (proposed; G1, load sizing and settle, built the same night; G2-G4, warm-up, between-requests sampler and in-request guard, built; `device.vram_governor` on by default wherever the HIP engine places experts one by one). 
-- [0057](decisions/0057-nemochonk-mistral-5-nano.md) Mistral 5 Nano (`nemochonk`): CPU-first, Nano only, GGUF Q4 first (accepted, built: the real `UD-Q4_K_XL` runs through `strata generate|serve`, top-1 61/62 against llama.cpp within the model's noise, decode 7.0 tok/s on 8 threads; since then prompts in chunks, the indexer's selection checked past 2,048 tokens against llama.cpp by top-1 only, device paths in ADR 0058; no MTP or Q2 run; [S26](specs/S26-nemochonk.md))
-- [0058](decisions/0058-nemochonk-on-hip.md) `nemochonk` on the HIP engine — **Vulkan-only since 2026-12-29 and HIP retired by ADR 0061** (accepted; N0 and the interim matvec offload I1 built, N1-N7 not): dense parts whole on the device, routed experts in a per-expert VRAM cache behind the Qwen4 machinery (pointer tables, VRAM governor, adaptive hit-rate swaps, host LRU, learned profile), kernels bit-identical to the CPU engine, misses on the CPU pool overlapped with the mixer (the routed chain does not depend on it); step N0 measured the routing curve (skewed: 44.5% held-out hit at 2,300 experts against 16% uniform, so the cache machinery stays); I1 is measured on the real file, the figures for N1-N7 are paper estimates; moving GDP state and attention to the card is proposed, not built; Q4/S27-R027 warm profiles are built opt-in and measured, with no default profile and period 64 / margin 2 retained; the expert store is on by default since 2026-12-26; both external reviews are answered point by point, and "Open work" has the queue
-- [0059](decisions/0059-one-checked-tensor-view.md) One checked tensor view (`GgufSet::view`) for every loader (the retired `strata-gpu` exception no longer exists) (accepted)
-- [0060](decisions/0060-hip-kernel-hardening-and-ownership.md) HIP kernel hardening and operation ownership: bounded MPMC coordinator, one CPU-join wait decision, typed errors, shared shape contracts, quiesced recovery, and separately measured lockless follow-ups (correctness integrated at `651b1d72`; serial HIP gate passed at `35c111d1`: 542 passed, 0 failed, 58 ignored; full CI passed at `8b65bd40`: 2,745 default + 1,037 device tests; real-file A/B and D8 gates pending)
-- [0061](decisions/0061-vulkan-only-backend-and-rust-gpu-kernels.md) native Vulkan is the single GPU backend; kernels move to rust-gpu where supported with GLSL as a documented escape hatch; HIP and wgpu retired (accepted; queue in `research/vulkan-port-queue.md`, W0 rust-gpu spike done, item 19 executed 2026-12-31)
+Retired entries are stubs: code and specs still cite their numbers.
+
+**In force**
+
+- Project: [0001](decisions/0001-scope-and-order.md) docs and oracle first, [0002](decisions/0002-purity-definition.md)
+  what "pure Rust" means, [0003](decisions/0003-scope-update.md) scope, [0004](decisions/0004-milestones-and-cli-scope.md)
+  model order and CLI, [0005](decisions/0005-test-oracles-and-fixtures.md) oracles and fixtures,
+  [0024](decisions/0024-new-architectures-cpu-first-synthetic-oracle.md) new architectures CPU-first,
+  [0048](decisions/0048-dependency-refresh.md) dependencies
+- Models and loading: [0008](decisions/0008-mixtral-is-llama-with-experts.md) Mixtral,
+  [0049](decisions/0049-qwen4-35b-a3b-loader.md) Qwen4-35B loader, [0057](decisions/0057-nemochonk-mistral-5-nano.md)
+  `nemochonk`, [0059](decisions/0059-one-checked-tensor-view.md) one tensor view
+- CPU: [0007](decisions/0007-scoped-unsafe-simd.md) AVX2,
+  [0022](decisions/0022-cpu-decode-parallel-regions-and-thread-count.md) decode parallelism,
+  [0039](decisions/0039-cpu-legacy-quant-simd-and-batched-forward-for-gemma4-and-nemotron.md) legacy quants
+- Device: [0061](decisions/0061-vulkan-only-backend-and-rust-gpu-kernels.md) Vulkan only,
+  [0047](decisions/0047-native-vulkan-backend.md) the backend, [0015](decisions/0015-device-selection-and-server-engine.md)
+  device selection, [0018](decisions/0018-expert-cache-on-the-device.md) and
+  [0021](decisions/0021-hip-per-expert-placement.md) expert cache and slot pool,
+  [0025](decisions/0025-device-paths-for-the-new-architectures.md) offload seam,
+  [0026](decisions/0026-shared-host-layer-for-the-device-backends.md) shared request path,
+  [0045](decisions/0045-bonsai-on-the-hip-engine.md) Bonsai, [0056](decisions/0056-vram-reserve-governor.md) VRAM
+  governor, [0058](decisions/0058-nemochonk-on-hip.md) `nemochonk` offload
+- Server, safety, quality: [0017](decisions/0017-embedded-web-app-assets.md) web assets,
+  [0020](decisions/0020-logging-and-metrics.md) logging and metrics, [0023](decisions/0023-vision-s18-out-of-scope.md) no
+  vision, [0040](decisions/0040-panic-policy-and-boundary-validation.md) panic policy,
+  [0041](decisions/0041-input-validation-at-the-non-rust-boundaries.md) input validation,
+  [0042](decisions/0042-non-finite-values-on-the-hip-path.md) non-finite values,
+  [0044](decisions/0044-always-on-router-trace.md) router trace,
+  [0050](decisions/0050-reasoning-effort-is-the-models-call.md) reasoning effort,
+  [0051](decisions/0051-qwen4-parity-with-a-reference-engine.md) clean-room parity rule
+
+**Retired, removed or superseded:** 0006, 0009-0014, 0016, 0019, 0027-0038, 0043, 0046, 0052-0055, 0060.
 
 ## Research (`research/`)
 
-- [spec-coverage-after-retirement.md](research/spec-coverage-after-retirement.md): the gaps left after the retirement and what the tests do not show.
-- [vulkan-port-queue.md](research/vulkan-port-queue.md): the queue for porting every architecture to the native Vulkan engine and retiring HIP and wgpu, one architecture per work item (Qwen4 first; 3 real file groups here, 15 synthetic-only families); ADR 0061 settles the kernel language (rust-gpu where supported, GLSL as a documented escape hatch) and that only CPU + Vulkan remain; W0 is the rust-gpu spike.
-- [qwen35moe-vulkan-port.md](research/qwen35moe-vulkan-port.md): design and slice plan for `Vulkan-Qwen35Moe` (queue item 3): reusable Bonsai mixer and Qwen4 matvec/router/MoE kernels, weight kinds, synthetic fixture gates, MTP and real-file open questions.
-- [qwen3moe-vulkan-port.md](research/qwen3moe-vulkan-port.md): `Vulkan-Qwen3Moe` (queue item 4) built on synthetic files: Qwen3Vk attention/routed MoE, slots, server wiring, evidence and open items (dense `qwen3`, real-file speed/parity).
-- [qwen2moe-vulkan-port.md](research/qwen2moe-vulkan-port.md): `Vulkan-Qwen2Moe` (queue item 5) built on synthetic files: Qwen2Vk biased attention, unnormalised routed MoE + gated shared expert, slots, server wiring, evidence and open items (real-file speed/parity).
-- [mixtral-vulkan-port.md](research/mixtral-vulkan-port.md): `Vulkan-Mixtral` (queue item 6) built on synthetic files: MixtralVk NORM RoPE, biased attention, renormalised routed MoE, slots, server wiring, evidence and open items (real-file speed/parity).
-- [qwen3-dense-vulkan-port.md](research/qwen3-dense-vulkan-port.md): `Vulkan-Qwen3Dense` (queue item 7) built on synthetic files: Qwen3Vk dense SwiGLU path, slots, server wiring, evidence and open items (real-file speed/parity, file being fetched).
-- [bailingmoe3-vulkan-port.md](research/bailingmoe3-vulkan-port.md): `Vulkan-Bailing` (queue item 16) built on synthetic files and a real Ling-3.0-tiny Q4_K_M run: BailingVk host-stateful KDA/MLA split, grouped MoE routing, slots, server wiring, evidence and open items (slow per-matrix sync split, 5-token greedy divergence).
-- [granite-vulkan-port.md](research/granite-vulkan-port.md): `Vulkan-Granite` (queue item 15) built on synthetic files and a real Granite 4.0-H-tiny Q4_K_M run: GraniteVk Mamba2/attention/dense/MoE with scales, slots, server wiring, evidence and open items.
-- [lfm2moe-vulkan-port.md](research/lfm2moe-vulkan-port.md): `Vulkan-Lfm2` (queue item 14) built on synthetic files: Lfm2Vk short-conv/attention mixers, new rust-gpu conv/router kernels, dense/MoE FFNs, slots, server wiring, synthetic + real-file LFM2.5-8B-A1B evidence and open items.
-- [nemotron-vulkan-port.md](research/nemotron-vulkan-port.md): `Vulkan-NemotronH` (queue item 13) built on synthetic files: NemotronVk Mamba2/attention/dense ReLU²/sigmoid MoE with latent and shared experts, new rust-gpu kernels, slots, server wiring, evidence and open items (Q5_1 + store, real file blocked).
-- [gemma4-vulkan-port.md](research/gemma4-vulkan-port.md): `Vulkan-Gemma4` (queue item 12) built on synthetic files: Gemma4Vk sliding/full attention, per-head norms, rope factors, gemma4::gelu_mul/scale, parallel routed branch, slots, server wiring, evidence and open items (Q5_1 + expert store, real file blocked).
-- [deepseek2-vulkan-port.md](research/deepseek2-vulkan-port.md): `Vulkan-Deepseek2` and `Vulkan-Deepseek32` (queue items 10 and 11) built on synthetic files and a real DeepSeek-Coder-V2-Lite Q4_K_M run: Deepseek2Vk host-stateful MLA/routing split, shared/dense/routed FFN, device lightning-indexer projections, slots, server wiring, evidence and open items (batched prefill, V3.2 kinds/store, no real indexer file).
-- [gptoss-vulkan-port.md](research/gptoss-vulkan-port.md): `Vulkan-GptOss` (queue item 9) built on synthetic files: GptOssVk sink/window attention, swiglu_oai, biased router/experts, native MXFP4 experts, slots, server wiring, evidence and open items (real-file engine parity ~2.8e-2 / 30 tok/s decode; real-file speed gap open).
-- [qwen4-vulkan-port.md](research/qwen4-vulkan-port.md): inventory for `Vulkan-Qwen4`: per-token/layer forward graph, ~27-kernel table with bindings/push-constant shapes and rust-gpu/GLSL classification, real-file dimensions and quant kinds, expert placement/storage milestones, risks and test gates.
-- [Duplication survey and implementation](research/dry-after-helper-survey.md): shared validation, device operations, tests and oracles. At `8ff03774`, 713 fewer lines in `crates/` and `tools/` and 1,325 fewer exact duplicate lines in the scan. A second pass at `8614bbc7` ranks cross-backend, fixture, numerical and server candidates and records their scoped implementation gates. The third survey at `d7b4d184` reindexes the current tree and ranks mechanical reuse, small pure helpers and fixture drivers, with per-patch gates and stop conditions.
+- [vulkan-engines.md](research/vulkan-engines.md): what each Vulkan engine covers, its evidence and limits
+- [lessons.md](research/lessons.md): rules and negative results worth not repeating
+- [qwen4-35b-a3b.md](research/qwen4-35b-a3b.md), [qwen4exp-ssd-queue.md](research/qwen4exp-ssd-queue.md),
+  [qwen4-parity-harness/](research/qwen4-parity-harness/README.md): Qwen4 facts, storage tiers, old harness
+- [nemochonk-freshbench-2026-12-24.md](research/nemochonk-freshbench-2026-12-24.md)
+- [cpu-kernels.md](research/cpu-kernels.md), [ram-bandwidth.md](research/ram-bandwidth.md),
+  [vram-reduction.md](research/vram-reduction.md), [moe-pruning.md](research/moe-pruning.md)
+- [betelgeuse.md](research/betelgeuse.md), [rx-9070-engine-comparison.md](research/rx-9070-engine-comparison.md),
+  [upstream-survey.md](research/upstream-survey.md), [downloaded-models.md](research/downloaded-models.md)
 
-- [nemochonk-freshbench-2026-12-24.md](research/nemochonk-freshbench-2026-12-24.md): `nemochonk` HIP/Vulkan speed before and after tuning; freshbench 7/7 and freshbench2 23/25 on both backends with one build, same answers, 28-29 tok/s
-- [qwen4exp-findings.md](research/qwen4exp-findings.md): first-target model architecture facts
-- [qwen4-profile.md](research/qwen4-profile.md): the Qwen4 HIP profile pass (static register/scratch audit, kernel and host traces), fixes S19-R161..R167 with numbers, and the open list, worked through (S19-R168..R171, S05-R013/R014; launch gaps re-traced, QSA multi-workgroup rejected)
-- [hip-expert-placement-sites.md](research/hip-expert-placement-sites.md): where the HIP engine places per-expert weights (inputs to ADR 0021)
-- [qwen4exp-fast-hip.md](research/qwen4exp-fast-hip.md): the fast-mode pass on the Swift IQ2_XS pack (BF16/F16 fast matvecs, host expert reads, the 7.9 -> 23.9 tok/s measurements, the profile, and the remaining levers)
-- [qwen4exp-ssd-queue.md](research/qwen4exp-ssd-queue.md): the SSD/quant queue, **complete (Q1-Q9)**, with the results and a "Supported configurations" section: the PLE SSD streamer, the 84 GB IQ3_S fit, the host LRU cold-expert tier (plus its prefetch/shrink follow-up), the table-aware grouped expert verify, the UD-Q4_K_XL 111.3 GB stress test (test only, not a supported configuration), the UD-IQ1_M A/B and the small agentic quality gate**:** cold-start decomposition (pinned chunk allocation 20-31 s of a 74-83 s first TTFT) and the pre-pin experiments that did not pay (section at the end).
-- [upstream-survey.md](research/upstream-survey.md): what upstream contains, sizes, risks (measured by `wc`, not by reading every file)
-- [betelgeuse.md](research/betelgeuse.md): read-through (not run) of Betelgeuse, a llama.cpp fork for Qwen4/Inkling on a 12 GB RTX 3060. Covers what it adds over llama.cpp, Strata PR #6520 and BasinKV (expert banks, governor, phase-aware prefill, host-backed NVFP4 KV, routing oracle, DSpark variants), its negative results, and ranked candidates for us. All its numbers are self-reported. "Outcomes" records what we built or measured from each candidate (S19-R172..R174, S14-R027).
-- [rx-9070-engine-comparison.md](research/rx-9070-engine-comparison.md): what Strata and RustingStrata reach on an RX 9070 XT with Qwen4, NemoChonk and Bonsai (published figures of 2026-12-26, mostly not reproduced here) beside ours, and why the pass length bounds NemoChonk's prompts
-- [qwen4exp-speed-pass-2.md](research/qwen4exp-speed-pass-2.md): the second qwen4exp speed pass: the 8k baseline, the profile (rocprofv3 works again), every candidate with its measured result (kept and reverted), the paired in-server A/B method that resolves 1% steps, the HIP graph microbenchmark, the coding-profile proxy for item 2, and the open list. Kept changes are in ADR 0043.
-- [local-setup-benchmarks.md](research/local-setup-benchmarks.md): the local-setup benchmark pipeline on the rusty-strata server, first run (partial, a GPU hang open) and second run against HEAD with an interleaved A/B against `760b84f` (hardening speed-neutral; one gpt-oss placement regression from `a361efa`, whose `plan_split` over-count was fixed and retested: gpt-oss 24/24 at 128k/256k and 36-37 tok/s, Qwen3-4B 36/36 at 64k and 20/36 at 128k; the old fault is now a clean 503, a gpt-oss NaN remains; the "server path slower" gap was the sweep's f16 KV cache, fixed in S24-R031: the harness 8k/32k/64k rows 62.1/62.2/19.0 to 86.2/86.4/86.5 tok/s; method caveats; open problems)
-- [moe-pruning.md](research/moe-pruning.md): literature on expert pruning (REAP, REAM, STUN, ...) and weight pruning (SparseGPT, Wanda, joint sparse+quant, sparse formats) from search abstracts only (unverified, none reproduced here), the measured file breakdown of the four qwen4exp packs (PLE table 28.8 GB, routed experts 35-77 GB), the break-even arithmetic for sparse masks, and the UD-Q4_K_XL viability study (35% expert pruning reaches IQ3_S's size; plausible but unmeasured; a go/no-go routing-skew measurement plan, nothing built)
-- [vram-reduction.md](research/vram-reduction.md): VRAM compression/deduplication analysis: where the IQ3_S footprint goes, offline measurements on the real pack (lossless coding of the quantised blocks saves only 3.5-5%, no exact duplicate block anywhere, the BF16 hc matrices compress to ~69%), the literature (DFloat11, D2-MoE, ... Abstracts only) and a ranked candidate list; then measured: the scratch arena is dead, `strata kld` (new teacher-forced KLD command, validated with a zero noise floor and an IQ2_XS control), hc down/up to Q8_0 (**default on in fast mode**, `STRATA_HC_Q8_0=0` off: -768 MiB, +0.0245 KLD), and the 2b/3 re-estimates
-- [ram-bandwidth.md](research/ram-bandwidth.md): study of the host (PCIe) bytes of decode: the derived budget (~330-380 MB per token over PCIe, ~9-10 GB/s), the literature (TEAL, FloE, HOBBIT, expert skipping; abstracts only), a measured rate-distortion comparison on the real packs showing static magnitude dropping is dead (median |w| is 0.6 rms, dropping 30% costs a 3-4 bit quantiser's error and saves nothing once a mask is stored), and a plan to emulate expert skipping and intra-expert activation sparsity numerically and score them with `strata kld` (nothing built yet)
-- [act-sparsity-findings.md](research/act-sparsity-findings.md) (+ [actstat-report.md](research/actstat-report.md), the per-layer tables): activation statistics of the IQ3_S pack from the new `STRATA_DUMP_ACT` hook and `strata actstat` (33k-token corpus, all 48 layers, dense and expert inputs, bandwidth findings kept apart from capacity findings): gate-weight skipping and static channel pruning are weak, static pruning of the dense inputs frees under 0.5% of VRAM, expert pruning of the least-used 35% costs ~6% of the gate mass, and input-dependent dropping of expert channels by |up| at ~30% sparsity looks about 3x cheaper per saved byte than a lower-bit pack (not yet scored with KLD)** follow-up:** the emulated channel dropping scored with held-out KLD (20/30/40/50% -> 0.018/0.029/0.043/0.079; `ram-bandwidth.md` section 6); a long-prompt cost of the live dump (not profiled).
-- [memory-utilisation-audit.md](research/memory-utilization-audit.md): desk audit of every path (HIP dense Bonsai, qwen4exp, other MoE, CPU, wgpu, Vulkan) for kernels that do not use the memory system fully, with ceilings, the doc inconsistencies, and the queues (Bonsai on HIP first); figures taken from existing docs by read-through agents, not re-measured
-- [hip-kernel-sweep-2026-12-28.md](research/hip-kernel-sweep-2026-12-28.md): HIP device-kernel and host-synchronization audit: reproduced multi-producer job loss, plus join-timeout, IQ process-exit, boundary and recovery findings, and an ownership-first assessment of what can safely become lockless. Correctness packages are integrated at `651b1d72`; the post-fix serial HIP suite passed at `35c111d1` (542 passed, 0 failed, 58 ignored), and full CI passed at `8b65bd40` (2,745 default + 1,037 device tests). Real-file/timing A/B and D8 lockless measurements remain unrun
-- [hip-lockless-evaluation-2026-12-28.md](research/hip-lockless-evaluation-2026-12-28.md): separate D8 design reviews and measurement gates for residency snapshots/slot leases, RoPE/GEMM ownership, and NemoChonk `try_lock`; design review is complete, candidate measurements and final accept/reject decisions are pending
-- [bonsai-2-5-hip.md](research/bonsai-2-5-hip.md): Ternary Bonsai 2.5 27B on HIP: the PrismML fork's speed on this GPU (Q2_0 50.8, PQ2_0 53.2, PTQ1_0 58.8 tok/s decode; pp512 1319 / 1308 / 192; the 192 is the fork's no-AMD-MMQ fallback for PTQ1_0, not a baseline: its PQ2_0/Q2_0 give ~1340), the step-by-step speed table of this engine, correctness evidence and its limits, known gaps (prefill, PTQ1_0 decode, MTP).** follow-ups (same file, last sections):** the few-token window kernel is instruction-bound not memory-bound, a cheaper 2-bit decode, `rocprofv3` of the decode launch gaps, gate+up / qkv+z / k+v / alpha+beta pair launches (plain decode 55.1 -> 57.3 tok/s), the decode attention at 32k (coalesced f16 K phase, V phase at 8 dims per thread, query from global memory) and two negative results (epilogue, two-step staging) plus the closed native-PTQ1_0 item: Q2_0 at 128k with int8 KV runs 64/64 layers at 43.2 tok/s (13.78 GB peak), and the footprint is the planner estimate plus about 1.3 GiB, fixed at load (last section).
-- [cpu-kernels.md](research/cpu-kernels.md): the CPU quantised dot kernels against ggml, for a CPU expert pool beside the GPU
-- [upstream-speed-gap.md](research/upstream-speed-gap.md): why our decode speed differed from upstream's 0.1.40.2 on this card
-- [refactor-survey.md](research/refactor-survey.md): duplication/modularity survey, coverage baseline, validation gate, order of work, progress log; section 11 is the clean-up of 2026-12-27; section 12 the survey after it and its result: the HIP kernel code without a caller is gone (3.5k lines); section 13 the refactoring to pure functions and one tensor reader (ADR 0059); section 14 the survey of small pure helpers, function by function (17 bugs found on the way), and the table of what was fixed and built from it, one commit a row; the architectures without a model file here stay (the user's decision)
+## Outside `ai-docs/`
 
-## Tools and oracles
-
-Outside `ai-docs/` but part of the evidence chain:
-
-- [../tools/oracle/README.md](../tools/oracle/README.md): the llama.cpp oracle harness (CPU-only libllama build, fixture generators, trace tools)
-- [../tools/analysis/](../tools/analysis/): GGUF inspection helpers (`gguf_dump.py`, `gguf_get.py`, `census.py`, `verify_geom.py`)
-- [../tools/](../tools/): table and corpus generators (`gen_tables.py`, `gen_unicode_tables.py`)
-- [../scripts/ci.sh](../scripts/ci.sh): the single CI entry point (fmt, clippy `-D warnings`, tests, spec coverage)
-- [../scripts/membw.c](../scripts/membw.c): a read-only AVX2 DRAM bandwidth probe with thread pinning (`gcc -O3 -mavx2 -pthread scripts/membw.c`, then `./a.out <cpu list>`); measured: 42 GB/s for one thread, about 50 GB/s ceiling reached by two
-- [../scripts/real-files.sh](../scripts/real-files.sh): the ignored real-file suite (llama.cpp oracles, CPU-vs-device bit identity, slot round trips) with the model variables; `list` prints the groups, `REAL_FILES_STRICT=1` fails on a skip; `real-files.sh nemochonk [vulkan|cpu]...` runs the known replies and the slot round trip on the real NemoChonk file (`scripts/nemochonk-real.py`)
-
-## Testdata (`../testdata/`)
-
-- `oracle/`: llama.cpp reference logits for synthetic models (`*_synth_f32.txt`, `*_synth_q8_f32.txt`, plus the `sections1111` reproductions) and the Mixtral routing file. Provenance headers are in the files.
-- `quant/`: one fixture per quant type (`q2_0`, `q2_K`, `q3_K`, `q4_K` ... `iq4_xs`), generated by `tools/oracle/gen_quant_fixtures.c`; `PROVENANCE.md`.
-- `tokenizer/`: pre-tokenizer and SPM goldens (`pre_golden.json`, `pretok*.json`, `spm_synth*.gguf/json`, `spm_real.json`), `corpus.json`.
-- `template/`: chat template corpus and two real templates (`qwen36.jinja`, `swift.jinja`).
-- `sampler/`: Philox and sampler cases; `PROVENANCE.md`.
-- `actquant/`: activation quantiser fixtures.
-
-## Current state
-
-A condensed summary; the full record of what was built and measured, pass by pass, is in [history.md](history.md), and
-every number below comes from the ADR or research note it cites. Numbers are single-machine measurements (RX 9070 XT
-16 GB, 62 GB RAM, 32 threads), not benchmarks.
-
-**Engines and device paths**
-
-- **CPU reference engine** (the oracle): `qwen3moe`, `qwen2moe`, `mixtral`, `qwen35moe`, `qwen4exp`, `deepseek2`
-  (V2/V3, GLM-4.7-Flash), `deepseek32`, `deepseek4`, `deepseek41`, `gpt-oss`, `bailingmoe3`, `granitehybrid`,
-  `nemotron_h_moe`, `lfm2moe`, `gemma4`, and dense `qwen3`/`qwen35` (including Ternary Bonsai). Every shipped
-  architecture has real-file evidence against llama.cpp where files were available; the `qwen2moe` Q8_0 reference is
-  bit-identical to it (S17c-U12). Dense `llama` is refused on purpose (ADR 0008); vision is out of scope (S18, ADR 0023).
-- **Vulkan** (`strata-vulkan`, ADR 0047/0061, feature `vulkan`, `--device vulkan`): the sole GPU backend. It covers
-  every architecture ported in `research/vulkan-port-queue.md`: `qwen4exp` (rust-gpu and exact GLSL kernels, expert
-  slot pool, host LRU, VRAM governor, adaptive/profile pass, MTP, placement-invariant production decode), the dense
-  Ternary Bonsai engine, `nemochonk`'s matvec offload with an expert store and warm profiles, and the whole-model or
-  host-stateful engines for `qwen35moe`/dense `qwen35`, `qwen3moe`/dense `qwen3`, `qwen2moe`, `mixtral`, `gpt-oss`,
-  `deepseek2`/`deepseek32`, `deepseek4`/`deepseek41`, `gemma4`, `nemotron_h_moe`, `lfm2moe`, `granitehybrid` and
-  `bailingmoe3`. Most families after Qwen4 are synthetic-only in their first port; real-file gates exist for Bonsai,
-  Qwen4, NemoChonk and a short handful of fetched models (LFM2.5, Granite, Ling, some DeepSeek/gpt-oss), the limits
-  are listed per item. **`nemochonk` on `--device vulkan|auto`** (ADR 0058 I1, S27-R006..R017): the CPU engine with
-  its dense `Q8_0` matrices on the card, text identical to the CPU's; the expert store on the card holds routed
-  experts by default, sized by the free memory less `device.vram_reserve_mib` and 512 MiB (or `device.expert_cache_mib`),
-  with `expert_cache_mib = 0` turning it off, and its memory is given back under pressure, also inside a request
-  (S27-R018/R019/R025).
-- **Device selection** (ADR 0026 stage 3, ADR 0061): `--device auto` tries Vulkan, then the CPU engine, and logs each
-  skip; for `nemochonk` it retries Vulkan at every load (S27-R011). The HIP and wgpu backends were deleted on
-  2026-12-31; their historical measurements remain in `history.md` and the old ADRs/research notes.
-- **Qwen4-35B-A3B on Vulkan, the daily driver** (ADR 0061, `research/qwen4-vulkan-port.md`): UD-Q5_K_XL at 64k
-  context with the governed expert cache and learned profile. Paired real-prompt harness: Vulkan TTFT 4.74-4.92 s,
-  decode 63.2/78.2/90.4 tok/s; a 64k direct f32 prefill ran in 159.175 s (411.7 tok/s). Production decode and the
-  full-cache device-id fallback are placement-invariant and bit-identical across placements; the real 5-token parity
-  run has top-1 5/5 with relative error 2.3e-2 to 6.8e-2. `strata.service` runs the installed binary on the high
-  context cache.
-
-**Storage tiers for packs larger than RAM** (`research/qwen4exp-ssd-queue.md`): PLE streaming and the host LRU keep
-cold experts in the GGUF on the SSD. Swift IQ2_XS at 64k: 11-14 cold / 17-20 warm decode tok/s with about 20 GB of
-system RAM in use.
-
-**Server and CLI**: OpenAI Chat, Anthropic Messages and Responses; tool calls, structured output, prefix cache, slots,
-prompt-lookup and MTP speculation (opt-in; MTP is not faster on the real packs, S06); MCP client and server (S12g, S22);
-web app (S21); logs and Prometheus metrics (S23); `strata doctor|bench|tune|monitor|connect|models|launch|update`.
-
-**Quality**: `scripts/ci.sh` (fmt, clippy with the panic policy of ADR 0040, tests, spec coverage) is the gate. After
-the retirement of HIP and wgpu (ADR 0061), the device top-K port and the conformance pass of 2026-12-31 it exited 0 in
-the last run: **2,219 default tests passed (119 skipped), 1,012 device-feature tests passed (0 skipped)**, spec coverage **673
-of 690** requirements with tests (`cargo run -q -p xtask -- spec-coverage`). Not counted: 64 retired,
-13 superseded and 23 informative entries. The 17 live requirements the code does not meet are listed in
-`research/spec-coverage-after-retirement.md`; some tested ones carry a note of clauses no test asserts. The spec table above records what the remaining CPU/Vulkan
-tests cover. Real-file regression after item 19 (before the conformance pass): Bonsai Q2_0 parity top-1 8/8 and 8-token chunk (worst relative
-7.08e-3); Qwen4 UD-Q5_K_XL 5-token parity top-1 5/5, relative 2.317e-2 to 6.788e-2; NemoChonk Vulkan replies and slots
-are all equal with zero failed device calls (replies `651008b22b23` / `bdfbeb6fc90b` / `e92f6bccf1aa`; slots
-`df997ff2bded04a2` / `80a1ccb4701bac3a` / `9eacd4fdaa2f7909`; automatic store 1,937 experts / 7,275 MiB). `ci.sh` fails
-instead of skipping when a card it finds does not run the device tests (S27-R026); the other device tests skip. Earlier gates and the hardening passes are in
-[history.md](history.md); the cargo-fuzz targets (`fuzz/`: `gguf_parse`, `tokenizer_vocab`, `quant_blocks`) run
-locally, not in CI.
-
-**Open**
-
-- The Vulkan ports after Qwen4 are mostly first gates: many families are synthetic-only here (no model file),
-  and their open items (speed, store/quant kinds, batched prefill, slots or device marks as listed per item) are in
-  `research/vulkan-port-queue.md` and the per-port notes. `nemochonk` on Vulkan still has the open items of ADR 0058
-  (prompts on the card, shared prompt snapshots; not run beyond 65,024 tokens).
-- The retired HIP/wgpu paths had open follow-ups (ADR 0060 D8 lockless evaluation, the old real-file/timing A/Bs);
-  they are recorded as history and are no longer part of the tree.
-- `device.kv_resident` (S07-R005) was implemented only on the retired HIP/wgpu engines and is refused by the Vulkan
-  engine; it remains a typed refusal rather than a Vulkan feature.
-- A cache shrink during long prompts only, to fund 8,192-row prompt chunks (`research/betelgeuse.md`, candidate 1):
-  estimated ~4% TTFT at 8K, not built.
-- Every architecture and engine stays, also those whose model files are no longer here, and so do the activation-analysis
-  tools (the user, 2026-12-27; `research/refactor-survey.md`, section 12). Besides Bonsai, NemoChonk and Qwen4, the
-  port fetched a set of other GGUF files under `/var/lib/strata/Strata-data/models/`; some are larger than the card or
-  still lack a real-file gate. The per-item evidence and limits are in `research/vulkan-port-queue.md`.
-- The upstream `STRATA_*` switches beyond the ones honoured (`strata env --upstream` lists every name and its class).
-- The per-spec open items: the spec table above and each spec's status line.
-
-## Not feasible on this machine (recorded)
-
-Gaps that are open by design, not by neglect. The machine is 62 GB of RAM, one RX 9070 XT (16 GB; test cap 13.5 GB for model and KV), 32 threads, no CUDA, no llama.cpp checkout or build. Each item says what would be needed; none is a defect to fix here.
-
-- **More gpt-oss device fusion (historical S24 work).** The remaining host pieces (attention core, routing, `swiglu_oai`) cannot move to the device and stay bit-identical to the CPU engine: the host `expf` is not the device's, so a device activation would give up the bit-identity this path is checked by. On Vulkan the gpt-oss engine has its own synthetic parity result and open speed gap (`research/gptoss-vulkan-port.md`).
-- **Real-file checks of the Vulkan DeepSeek V3-family and V4/V4.1 engines beyond the recorded runs:** large packs
-  (about 150-220 GB each here) are present but their real-file gates remain open or synthetic-only as listed in
-  `research/vulkan-port-queue.md`; `deepseek4`/`deepseek41` on Vulkan are host-stateful matvec offloads.
-- **Real-file checks of Gemma 4 and Nemotron-H on Vulkan:** fetched files are 16-24 GB (`gemma4-26b`, `nemotron-3-nano`),
-  over the resident 16 GB card, and their Q5_1 + store support is still open (`research/gemma4-vulkan-port.md`,
-  `research/nemotron-vulkan-port.md`).
-
+[tools/](../tools/README.md) (table generators, GGUF inspection), [tools/oracle/](../tools/oracle/README.md) (llama.cpp
+oracle), [testdata/](../testdata/) (fixtures, provenance next to them), [fuzz/](../fuzz/README.md) (local, not in CI),
+`scripts/ci.sh` (the gate), `scripts/real-files.sh` (ignored real-file suite).
