@@ -5,7 +5,7 @@
 # to be run by whatever reports user activity (swayidle, hypridle, a KDE/GNOME idle hook, `xprintidle` in a loop):
 #
 #   scripts/vram-opportunistic.sh idle      # nobody at the desktop: leave only IDLE_RESERVE_MIB free (default 512)
-#   scripts/vram-opportunistic.sh active    # user is back: leave ACTIVE_RESERVE_MIB free (default 4096, the 12 GB cap)
+#   scripts/vram-opportunistic.sh active    # user is back: leave ACTIVE_RESERVE_MIB free (default 4096)
 #
 # STRATA_URL is the server (default http://127.0.0.1:8080); add the API key as STRATA_API_KEY if the server has one.
 set -eu

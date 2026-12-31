@@ -46,20 +46,19 @@ const MAX_PLE_HISTORY: usize = 1 << 26;
 
 /// How the PLE/ngram table is kept in memory (Q1 in `ai-docs/research/qwen4exp-ssd-queue.md`).
 ///
-/// The table is a 28.8 GB lookup table read 16 rows per token. With `enabled`, the model marks its tensor
-/// `MADV_RANDOM`, drops each read row's pages from the page cache, and keeps a small dequantised row cache; the table
-/// can then live on SSD without the OS caching all of it. The default is off: the existing page-cache behaviour is
-/// unchanged, and the A/B (Q2) compares the two.
+/// The table is a 28.8 GB lookup table read 16 rows per token. With `enabled` (the default, `STRATA_PLE_STREAM`), rows are
+/// positioned reads off this process's resident set, with an optional dequantised row cache; the table can then live on
+/// SSD. Without it the table is read through the mapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PleStream {
-    /// Drop the table's pages after each row and keep them out of readahead.
+    /// Stream the table with positioned reads instead of reading it through the mapping.
     pub enabled: bool,
-    /// Dequantised row cache size in MiB; `0` disables the cache and leaves only the page-drop path.
+    /// Dequantised row cache size in MiB; `0` disables the cache and leaves only the positioned reads.
     pub cache_mib: usize,
 }
 
 impl PleStream {
-    /// The existing page-cache behaviour.
+    /// No streaming: read through the mapping.
     #[must_use]
     pub fn off() -> Self {
         Self {

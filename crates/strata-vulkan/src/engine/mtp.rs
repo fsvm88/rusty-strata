@@ -1,4 +1,4 @@
-//! The Ternary Bonsai MTP draft head on the Vulkan engine (the `blk.{n_layer}.nextn.*` block; the port of `strata-hip`'s `model35/mtp.rs`,
+//! The Ternary Bonsai MTP draft head on the Vulkan engine (the `blk.{n_layer}.nextn.*` block;
 //! ADR 0045/0047).
 //!
 //! One extra decoder block predicts the token after the one just sampled: its input row at position `q` is

@@ -1,7 +1,7 @@
 //! S17d-R010 at the server boundary: the CPU engine loads a Mixtral file (`general.architecture = llama` with experts),
 //! generates the same greedy tokens as the engine's own loop, saves and restores its sessions, and refuses MTP with a
 //! plain message. The tokenizer is the gpt2 test vocabulary of the other fixtures: real Mixtral files use
-//! the SPM tokenizer, which this engine cannot load yet (spec S17d-U7).
+//! the SPM tokenizer.
 #![allow(missing_docs)]
 
 // the tiny random Mixtral fixture from the shared test crate (`strata-testkit`), with tokenizer keys added

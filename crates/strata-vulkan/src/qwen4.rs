@@ -7,7 +7,7 @@
 //! pool in segment buffers (`device.expert_segment_mib` sized) with an LRU, an optional decode-only CPU expert pool,
 //! a host-memory expert LRU behind it, and optional profile preload. State round
 //! trips through the CPU `qwen4` slot kind; mark/rollback and per-token residual streams serve verify windows and the
-//! MTP draft head. Open limits are listed in `ai-docs/research/qwen4-vulkan-port.md` (f32/f16 KV, speed against HIP).
+//! MTP draft head. Evidence and limits: `ai-docs/research/vulkan-engines.md`.
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;

@@ -111,7 +111,7 @@ fn default_sampling(s: &crate::state::AppState) -> Value {
         "presence_penalty": short(p.penalty_present), "frequency_penalty": short(p.penalty_freq), "repeat_last_n": p.penalty_last_n})
 }
 
-/// Which features the chat template renders, probed like llama.cpp's capability check (spec S12-R010).
+/// Which features the chat template renders, probed like llama.cpp's capability check.
 pub(crate) fn template_caps(t: &strata_template::ChatTemplate) -> Value {
     let render = |messages: Value, tools: Value| {
         t.render(&json!({"messages": messages, "tools": tools, "add_generation_prompt": true}))

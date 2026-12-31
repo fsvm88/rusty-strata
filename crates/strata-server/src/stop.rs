@@ -1,4 +1,4 @@
-//! Stop-string handling (spec S12 cluster 19): cut the answer at the earliest stop string, holding back only a tail
+//! Stop-string handling (S12a-R004, S12h-R009): cut the answer at the earliest stop string, holding back only a tail
 //! that could still become one.
 
 /// OpenAI allows at most this many stop strings.

@@ -347,9 +347,8 @@ pub struct DeviceCfg {
     /// less than `vram_reserve_mib` is free. On by default; `true` is refused with `expert_cache_mib = 0`. `false` opts out,
     /// and is then no expert store unless `expert_cache_mib` gives its size.
     pub vram_governor: Option<bool>,
-    /// Bytes of hot experts the **last device layer** keeps on the card, in MiB (ADR 0018 slice 4, S08-R011). Unset
-    /// holds every expert of every device layer (the default); set, that layer keeps the planner's prefix and the rest are
-    /// completed on the CPU, which costs readbacks per token.
+    /// Vulkan `qwen4exp`: the most the expert slot pool may take, in MiB (ADR 0018, S08-R011). Unset, the pool is sized
+    /// by the VRAM budget and the governor.
     /// For `nemochonk` (Vulkan, S27-R018): the most its expert store may take. Unset (the default) it takes what is
     /// free beside `vram_reserve_mib` and a margin of 512 MiB; 0 is no store. The other models refuse 0 on a device.
     pub expert_cache_mib: Option<u64>,
@@ -360,7 +359,7 @@ pub struct DeviceCfg {
     /// experts for cold resident ones. Unset (the default) is off. On Vulkan `qwen4exp` the pass loads the hottest
     /// non-resident experts into the slot pool from the decayed route counts. Checked between requests.
     pub expert_adapt_every: Option<u64>,
-    /// Swaps per device layer and pass (S08-R013). Unset is the engine default. Used only with `expert_adapt_every`.
+    /// Swaps per layer and pass (S08-R013). Unset is the engine default. Used only with `expert_adapt_every`.
     pub expert_adapt_max_swaps: Option<u64>,
     /// File the learned routing profile is saved to (`expert_profile_save`, S08-R013) when the model unloads or the
     /// engine is dropped; read back as an `expert_plan::Profile`. On Vulkan `qwen4exp` it also writes `.counts` lifetime

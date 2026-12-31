@@ -168,7 +168,7 @@ pub struct DeviceRequest<'a> {
     pub rope_args: strata_engine::rope::RopeScalingArgs,
     /// Sampled tokens by Gumbel-max (the CPU engine's `gumbel`, passed to the device engine too).
     pub gumbel: bool,
-    /// `device.expert_cache_mib`: expert bytes the last device layer keeps resident (ADR 0018 slice 4), else `None`. For
+    /// `device.expert_cache_mib`: the most the `qwen4exp` expert pool may take (ADR 0018), else `None`. For
     /// `nemochonk` the most its expert store may take (S27-R018): `None` is what the free memory allows, 0 no store. The
     /// other engines refuse 0.
     pub expert_cache_mib: Option<u64>,
@@ -188,7 +188,7 @@ pub struct DeviceRequest<'a> {
     /// expert cache, else `None`; only `qwen4exp` on Vulkan accepts it.
     pub expert_profile: Option<&'a Path>,
     /// `device.expert_segment_mib` (S08-R016, ADR 0021 D5): the device segment size of the per-expert placement, in MiB,
-    /// else `None` (512). Needs `expert_profile`; at least [`MIN_EXPERT_SEGMENT_MIB`].
+    /// else `None` (512 MiB, at most 64 experts a segment). Needs `expert_profile`; at least [`MIN_EXPERT_SEGMENT_MIB`].
     pub expert_segment_mib: Option<u64>,
     /// `device.vram_governor` (ADR 0056, S19-R149): size the `qwen4exp` Vulkan expert cache from the reserve and settle
     /// it after each load, `expert_cache_mib` as the ceiling. `None` (the default) is on whenever the Vulkan engine

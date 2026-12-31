@@ -42,7 +42,7 @@ Built with \`scripts/package.sh\` (\`cargo build --release -p strata-cli --featu
 - \`THIRD_PARTY_NOTICES.md\`: the attribution notices and license texts of the third-party material (upstream Strata,
   ggml/llama.cpp and others).
 
-The generated assets come from \`strata assets --model <gguf> --out data --add cjk,cyrillic\`; see \`data/README.md\`.
+The generated assets come from \`strata assets --model <gguf> --out data --base data/draft_vocab_en.bin --add cjk\`; see \`data/README.md\`.
 EOF
 (cd "$out" && sha256sum strata data/*.bin data/README.md LICENSE THIRD_PARTY_NOTICES.md RELEASE.md > SHA256SUMS)
 tar -C dist -czf "dist/$name.tar.gz" "$name"

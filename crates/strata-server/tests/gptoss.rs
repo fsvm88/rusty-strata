@@ -1,6 +1,6 @@
 //! S17e-R011 at the server boundary: the CPU engine loads a `gpt-oss` file, generates the same greedy tokens as the engine's
 //! own loop, saves and restores its sessions, and refuses MTP with a plain message. The tokenizer is the gpt2 test
-//! vocabulary of the other fixtures: a real gpt-oss file needs the `gpt-4o` pre-tokenizer, which is not built (S17e-R012).
+//! vocabulary of the other fixtures: a real gpt-oss file uses the `gpt-4o` pre-tokenizer.
 #![allow(missing_docs)]
 
 // the tiny random GptOss fixture from the shared test crate (`strata-testkit`), with tokenizer keys added

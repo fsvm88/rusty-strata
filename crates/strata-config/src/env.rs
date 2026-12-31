@@ -36,7 +36,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_VK_QUEUE",
         default: "unset: the device's dedicated compute-only queue family when it has one (AMD's async compute queues), else the first family with compute",
-        doc: "Set to `graphics` to run the Vulkan engine on the first queue family with compute (on AMD the graphics + compute ring) instead of the dedicated compute family. The default keeps our long dispatches off the graphics ring that the desktop compositor uses. Measured the same speed on both on an RX 9070 XT (prefill 1,408 against 1,416 tok/s); desktop responsiveness under load was not measured (ADR 0047).",
+        doc: "Set to `graphics` to run the Vulkan engine on the first queue family with compute (on AMD the graphics + compute ring) instead of the dedicated compute family. The default keeps our long dispatches off the graphics ring that the desktop compositor uses. Measured the same speed on both on an RX 9070 XT (prefill 1,408 against 1,416 tok/s); the desktop measurements under load are in ADR 0047.",
     },
     EnvVar {
         name: "STRATA_VK_JOIN",
@@ -101,7 +101,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_PLE_STREAM",
         default: "on: the qwen4exp PLE/ngram table is streamed from SSD",
-        doc: "0 keeps the qwen4exp PLE/ngram table on the OS page cache; any other value (or unset) streams it: disables readahead, drops each read row's pages from the page cache and keeps an optional bounded dequantised row cache (Q1/Q2 in ai-docs/research/qwen4exp-ssd-queue.md). Read by `strata-engine` at model load; process-wide.",
+        doc: "0 keeps the qwen4exp PLE/ngram table on the OS page cache; any other value (or unset) streams it: reads rows with `pread`, off the process's resident set, and keeps an optional bounded dequantised row cache (Q1/Q2 in ai-docs/research/qwen4exp-ssd-queue.md). Read by `strata-engine` at model load; process-wide.",
     },
     EnvVar {
         name: "STRATA_PLE_CACHE_MIB",
@@ -116,7 +116,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_HOST_EXPERT_CACHE_SOFT_PCT",
         default: "65",
-        doc: "Soft ceiling of the host LRU expert cache, in percent of `MemTotal` (1-100). The cache starts empty and grows in chunks on demand up to this; the hard ceiling is used only while the host hit rate is below `STRATA_HOST_EXPERT_CACHE_HIT_PCT`. 65% is the default because a 39.8 GiB cold set (Swift IQ3_S) must fit on this 62 GiB machine: at the old 40% ceiling it thrashed (Q7/Q8 sweep, ~8 s TTFT per distinct prompt).",
+        doc: "Soft ceiling of the host LRU expert cache, in percent of `MemTotal` (1-100). On Vulkan the cache is filled at load by the profile preload, up to this; the hard ceiling is used only while the host hit rate is below `STRATA_HOST_EXPERT_CACHE_HIT_PCT`. 65% is the default because a 39.8 GiB cold set (Swift IQ3_S) must fit on this 62 GiB machine: at the old 40% ceiling it thrashed (Q7/Q8 sweep, ~8 s TTFT per distinct prompt).",
     },
     EnvVar {
         name: "STRATA_HOST_EXPERT_CACHE_HARD_PCT",
@@ -145,7 +145,7 @@ pub static REGISTRY: &[EnvVar] = &[
     },
     EnvVar {
         name: "STRATA_CPU_EXPERTS",
-        default: "auto: 3 for a served `qwen4exp` model on a host with 8 or more hardware threads and no draft source, else 0 (off)",
+        default: "0 (off): the Vulkan server sets 0 when the variable is unset",
         doc: "CPU expert pool (S08-R014, upstream's CPU pool): on a one-token `qwen4exp` step with the host expert cache on, the CPU computes up to this many of each layer's host-resident routed experts (the highest slots) while the device computes the rest; on the Vulkan engine the synchronous host path is slower and the server's automatic default is 0. A set value (0 included) overrides the server's automatic choice. The CPU sums in another order, so text can differ from the pool-off path. Measured +5-10% decode at 3 on Qwen4 Q5_K_XL and Q6_K (s10/s12 in `research/qwen4-35b-a3b.md`) and +4% on IQ2_XS; 2 was slower on IQ2_XS.",
     },
     EnvVar {
@@ -176,7 +176,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_SPEC_TIMING",
         default: "unset (no timing)",
-        doc: "Any value but 0: the speculative decode loop prints one `spec-timing:` block per request on stderr (time in the draft proposal, the verify window, single-token feeds, the checkpoint restore and replay, and the loop total). A diagnostic for MTP and prompt-lookup speed (`ai-docs/research/upstream-speed-gap.md`).",
+        doc: "Any value but 0: the speculative decode loop prints one `spec-timing:` block per request on stderr (time in the draft proposal, the verify window, single-token feeds, the checkpoint restore and replay, and the loop total). A diagnostic for MTP and prompt-lookup speed.",
     },
     EnvVar {
         name: "STRATA_ROUTE_TRACE_MAX_GIB",

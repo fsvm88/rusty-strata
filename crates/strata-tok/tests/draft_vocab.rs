@@ -144,7 +144,7 @@ fn the_cyrillic_variant_is_the_en_base_plus_the_cyrillic_script() {
 #[test]
 fn upstream_default_subset_is_the_en_base_plus_cjk() {
     // upstream's own default `draft_vocab.bin` (en + cjk), when the reference checkout is present; the repository's
-    // shipped `draft_vocab.bin` is a different selection (cjk + cyrillic, no English) and is pinned separately above
+    // shipped `draft_vocab.bin` is the same selection
     let Ok(upstream) = std::fs::read("/var/lib/strata/strata/data/draft_vocab.bin") else {
         return;
     };

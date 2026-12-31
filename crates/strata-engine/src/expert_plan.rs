@@ -212,7 +212,7 @@ impl Profile {
     /// are on one scale and `weight` 1 trusts the base as much as the counts). Every expert of `self` or `counts` is
     /// ranked; ties keep the base order, then go to the lower layer and expert. Without any count it is `self`'s ranking.
     ///
-    /// Measured offline on four days of real routing (`research/upstream-speed-gap.md`): `weight` 0.5
+    /// Measured offline on four days of real routing: `weight` 0.5
     /// ranked the experts of a later session better than the pack profile on 3 of 4 sessions and no worse than 5
     /// points on the fourth.
     ///
