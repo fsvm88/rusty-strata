@@ -25,6 +25,7 @@ mod gptoss;
 mod granite;
 mod lfm2;
 mod mixtral;
+mod mx_pool;
 mod nemotron;
 mod plan;
 mod pooled;

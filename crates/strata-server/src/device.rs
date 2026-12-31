@@ -26,6 +26,7 @@ pub(crate) fn has_expert_pool(arch: Arch) -> bool {
             | Arch::Bailingmoe3
             | Arch::Deepseek2
             | Arch::Deepseek32
+            | Arch::GptOss
     )
 }
 

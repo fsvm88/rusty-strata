@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 
+use strata_engine::expert_plan::ExpertStats;
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::expert_pool::ExpertPool;
@@ -120,7 +121,7 @@ impl Routed {
         self.uses
     }
 
-    fn ids(&self) -> Vec<usize> {
+    pub(crate) fn ids(&self) -> Vec<usize> {
         self.groups.iter().map(|(id, _)| *id).collect()
     }
 
@@ -285,5 +286,90 @@ impl Experts {
             run(&held, n + 1 == batches.len())?;
         }
         Ok(())
+    }
+}
+
+/// What [`crate::ExpertTier`] needs from an engine's pool, whatever its layout on the card.
+pub(crate) trait TierPool {
+    fn n_expert(&self) -> usize;
+    fn slots(&self) -> usize;
+    fn resident(&self) -> usize;
+    /// Flat, `layer * n_expert + expert`.
+    fn residency(&self) -> Vec<bool>;
+    fn capacity_bytes(&self) -> u64;
+    fn total_bytes(&self) -> u64;
+    /// `(freed, added)`: bytes given back, and room a grow opened that is not loaded yet.
+    fn resize(&self, vk: &Vulkan, budget: u64) -> Result<(u64, u64), VkError>;
+    /// Loads non-resident experts of `order` while they fit, at most `max`.
+    fn fill(
+        &self,
+        vk: &Vulkan,
+        set: &GgufSet,
+        order: &[usize],
+        max: usize,
+    ) -> Result<usize, VkError>;
+    fn adapt(
+        &self,
+        vk: &Vulkan,
+        set: &GgufSet,
+        counts: &[u64],
+        max_swaps: usize,
+    ) -> Result<usize, VkError>;
+    fn take_stats(&self) -> ExpertStats;
+    fn take_route_counts(&self) -> Vec<u64>;
+    fn route_counts(&self) -> Vec<u64>;
+}
+
+impl TierPool for Experts {
+    fn n_expert(&self) -> usize {
+        self.pool().n_expert()
+    }
+    fn slots(&self) -> usize {
+        self.pool().slots()
+    }
+    fn resident(&self) -> usize {
+        self.pool().resident()
+    }
+    fn residency(&self) -> Vec<bool> {
+        self.pool().residency()
+    }
+    fn capacity_bytes(&self) -> u64 {
+        self.pool().capacity_bytes()
+    }
+    fn total_bytes(&self) -> u64 {
+        self.pool().total_bytes()
+    }
+    fn resize(&self, _: &Vulkan, budget: u64) -> Result<(u64, u64), VkError> {
+        let mut pool = self.pool_mut();
+        let before = pool.capacity_bytes();
+        let freed = pool.set_budget(budget);
+        Ok((freed, pool.capacity_bytes().saturating_sub(before)))
+    }
+    fn fill(
+        &self,
+        vk: &Vulkan,
+        set: &GgufSet,
+        order: &[usize],
+        max: usize,
+    ) -> Result<usize, VkError> {
+        Experts::fill(self, vk, set, order.iter().copied(), max)
+    }
+    fn adapt(
+        &self,
+        vk: &Vulkan,
+        set: &GgufSet,
+        counts: &[u64],
+        max_swaps: usize,
+    ) -> Result<usize, VkError> {
+        Experts::adapt(self, vk, set, counts, max_swaps)
+    }
+    fn take_stats(&self) -> ExpertStats {
+        self.pool_mut().take_stats()
+    }
+    fn take_route_counts(&self) -> Vec<u64> {
+        self.pool_mut().take_route_counts()
+    }
+    fn route_counts(&self) -> Vec<u64> {
+        self.pool().route_counts()
     }
 }

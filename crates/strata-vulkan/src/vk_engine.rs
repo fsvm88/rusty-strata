@@ -7,7 +7,7 @@ use strata_engine::metrics::{EngineMetrics, HostCacheStats};
 use strata_engine::slotfile::{Slot, SlotEncoder};
 use strata_gguf::GgufSet;
 
-use crate::pooled::Experts;
+use crate::pooled::TierPool;
 use crate::qwen4::HostPreloadReport;
 use crate::topk::Top;
 use crate::{
@@ -338,27 +338,27 @@ macro_rules! forward_layered {
     };
 }
 
-/// An engine whose routed experts sit in an [`Experts`] pool; [`ExpertTier`] follows from it.
+/// An engine whose routed experts sit in a resizable pool; [`ExpertTier`] follows from it.
 trait PooledEngine {
     /// The device, the file and the pool; `None` for a model without experts.
-    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)>;
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)>;
 }
 
 impl<T: PooledEngine> ExpertTier for T {
     fn n_expert(&self) -> usize {
-        self.pooled().map_or(0, |(_, _, x)| x.pool().n_expert())
+        self.pooled().map_or(0, |(_, _, x)| x.n_expert())
     }
     fn expert_slots(&self) -> usize {
-        self.pooled().map_or(0, |(_, _, x)| x.pool().slots())
+        self.pooled().map_or(0, |(_, _, x)| x.slots())
     }
     fn expert_resident_slots(&self) -> usize {
-        self.pooled().map_or(0, |(_, _, x)| x.pool().resident())
+        self.pooled().map_or(0, |(_, _, x)| x.resident())
     }
     /// No host tier: nothing is resident there.
     fn expert_residency(&self) -> (Vec<bool>, Vec<bool>) {
         let device = self
             .pooled()
-            .map_or_else(Vec::new, |(_, _, x)| x.pool().residency());
+            .map_or_else(Vec::new, |(_, _, x)| x.residency());
         let host = vec![false; device.len()];
         (device, host)
     }
@@ -367,27 +367,22 @@ impl<T: PooledEngine> ExpertTier for T {
         let Some((vk, set, x)) = self.pooled() else {
             return Ok(0);
         };
-        let total = x.pool().residency().len();
-        let mut order: Vec<usize> = (0..total).collect();
+        let mut order: Vec<usize> = (0..x.residency().len()).collect();
         order.sort_by_key(|&f| u64::MAX - scores.get(f).copied().unwrap_or(0));
-        x.fill(vk, set, order, max_experts)
+        x.fill(vk, set, &order, max_experts)
     }
     fn expert_cache_capacity_bytes(&self) -> u64 {
-        self.pooled()
-            .map_or(0, |(_, _, x)| x.pool().capacity_bytes())
+        self.pooled().map_or(0, |(_, _, x)| x.capacity_bytes())
     }
     fn expert_total_bytes(&self) -> u64 {
-        self.pooled().map_or(0, |(_, _, x)| x.pool().total_bytes())
+        self.pooled().map_or(0, |(_, _, x)| x.total_bytes())
     }
     /// `(freed, added)`: the bytes of the experts dropped, and the room a grow opened (not yet loaded).
     fn resize_expert_cache_bytes(&mut self, budget: u64) -> Result<(u64, u64), VkError> {
-        let Some((_, _, x)) = self.pooled() else {
+        let Some((vk, _, x)) = self.pooled() else {
             return Ok((0, 0));
         };
-        let mut pool = x.pool_mut();
-        let before = pool.capacity_bytes();
-        let freed = pool.set_budget(budget);
-        Ok((freed, pool.capacity_bytes().saturating_sub(before)))
+        x.resize(vk, budget)
     }
     fn device_memory_bytes(&self) -> Option<(u64, u64)> {
         self.pooled().and_then(|(vk, _, _)| vk.memory_budget_now())
@@ -397,15 +392,15 @@ impl<T: PooledEngine> ExpertTier for T {
     }
     fn take_expert_stats(&self) -> ExpertStats {
         self.pooled()
-            .map_or_else(ExpertStats::default, |(_, _, x)| x.pool_mut().take_stats())
+            .map_or_else(ExpertStats::default, |(_, _, x)| x.take_stats())
     }
     fn take_route_counts(&self) -> Vec<u64> {
         self.pooled()
-            .map_or_else(Vec::new, |(_, _, x)| x.pool_mut().take_route_counts())
+            .map_or_else(Vec::new, |(_, _, x)| x.take_route_counts())
     }
     fn route_counts_snapshot(&self) -> Vec<u64> {
         self.pooled()
-            .map_or_else(Vec::new, |(_, _, x)| x.pool().route_counts())
+            .map_or_else(Vec::new, |(_, _, x)| x.route_counts())
     }
     fn adapt_from_counts(&mut self, counts: &[u64], max_swaps: usize) -> Result<usize, VkError> {
         let Some((vk, set, x)) = self.pooled() else {
@@ -416,61 +411,77 @@ impl<T: PooledEngine> ExpertTier for T {
 }
 
 impl PooledEngine for Qwen3Vk<'_> {
-    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
-        self.pooled_parts()
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
+        let (vk, set, x) = self.pooled_parts()?;
+        Some((vk, set, x))
     }
 }
 
 impl PooledEngine for Qwen2Vk<'_> {
-    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
-        self.pooled_parts()
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
+        let (vk, set, x) = self.pooled_parts()?;
+        Some((vk, set, x))
     }
 }
 
 impl PooledEngine for MixtralVk<'_> {
-    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
-        self.pooled_parts()
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
+        let (vk, set, x) = self.pooled_parts()?;
+        Some((vk, set, x))
     }
 }
 
 impl PooledEngine for Qwen35Vk<'_> {
-    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
-        self.pooled_parts()
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
+        let (vk, set, x) = self.pooled_parts()?;
+        Some((vk, set, x))
     }
 }
 
 impl PooledEngine for NemotronVk<'_> {
-    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
-        self.pooled_parts()
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
+        let (vk, set, x) = self.pooled_parts()?;
+        Some((vk, set, x))
     }
 }
 
 impl PooledEngine for Lfm2Vk<'_> {
-    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
-        self.pooled_parts()
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
+        let (vk, set, x) = self.pooled_parts()?;
+        Some((vk, set, x))
     }
 }
 
 impl PooledEngine for GraniteVk<'_> {
-    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
-        self.pooled_parts()
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
+        let (vk, set, x) = self.pooled_parts()?;
+        Some((vk, set, x))
     }
 }
 
 impl PooledEngine for Gemma4Vk<'_> {
-    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
-        self.pooled_parts()
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
+        let (vk, set, x) = self.pooled_parts()?;
+        Some((vk, set, x))
     }
 }
 
 impl PooledEngine for BailingVk<'_> {
-    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
-        self.pooled_parts()
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
+        let (vk, set, x) = self.pooled_parts()?;
+        Some((vk, set, x))
     }
 }
 
 impl PooledEngine for Deepseek2Vk<'_> {
-    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
+        let (vk, set, x) = self.pooled_parts()?;
+        Some((vk, set, x))
+    }
+}
+
+impl PooledEngine for GptOssVk<'_> {
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
         self.pooled_parts()
     }
 }
@@ -521,7 +532,7 @@ chunked_engine!(Qwen35Vk, encode_qwen35, device, recurrent_usage; pooled expert_
 chunked_engine!(Qwen3Vk, encode_qwen3, device; pooled expert_tier_mut);
 chunked_engine!(Qwen2Vk, encode_qwen2, device; pooled expert_tier_mut);
 chunked_engine!(MixtralVk, encode_mixtral, device; pooled expert_tier_mut);
-chunked_engine!(GptOssVk, encode_gptoss, device);
+chunked_engine!(GptOssVk, encode_gptoss, device; pooled expert_tier_mut);
 chunked_engine!(Deepseek2Vk, encode_deepseek2, host; pooled expert_tier_mut);
 chunked_engine!(Deepseek4Vk, encode_deepseek4, host);
 chunked_engine!(Deepseek41Vk, encode_deepseek41, host);

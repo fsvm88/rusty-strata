@@ -380,11 +380,13 @@ fn pooled(bytes: Vec<u8>, open: OpenPooled, two_paths: bool) {
     tier.take_expert_stats();
 
     let mut one = open(&set, 32, 0).unwrap();
-    assert_eq!(one.expert_tier().unwrap().expert_resident_slots(), 0);
+    // at most the one slot per layer a stacked layout cannot go below
+    let layers = one.layer_count();
+    assert!(one.expert_tier().unwrap().expert_resident_slots() <= layers);
     let single = rows(one.as_mut());
     same(&single, &want, "one expert at a time");
     let tier = one.expert_tier().unwrap();
-    assert_eq!(tier.expert_resident_slots(), 1);
+    assert!((1..=layers).contains(&tier.expert_resident_slots()));
     assert!(tier.take_expert_stats().misses > 1);
     assert!(tier.take_route_counts().iter().any(|&c| c > 0));
     // the host path at another size: the same kernels, so the same bits
@@ -450,6 +452,12 @@ macro_rules! pooled_tests {
 }
 
 pooled_tests! {
+    gptoss_pool => GptOssVk, testkit::tiny_gptoss_opts(SEED, &testkit::GptOssOpts::default());
+    // MXFP4 stacks: with every expert resident the shader routes, with fewer the host does
+    gptoss_mxfp4_pool => GptOssVk, testkit::tiny_gptoss_opts(SEED, &testkit::GptOssOpts {
+        mxfp4: true,
+        ..testkit::GptOssOpts::default()
+    }), two_paths;
     // quantised experts: with everything resident the shader routes, with less the host does
     deepseek2_shader_pool => Deepseek2Vk, testkit::tiny_deepseek2_opts(SEED, &testkit::Deepseek2Opts {
         wide_mla: true,
@@ -550,12 +558,12 @@ contract_tests! {
         cpu!(Mixtral),
         Kv::Device,
     ) };
-    gptoss => layered(
+    gptoss => Case { caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
         testkit::tiny_gptoss_opts(SEED, &testkit::GptOssOpts::default()),
         open!(GptOssVk::open),
         cpu!(GptOss),
         Kv::Device,
-    );
+    ) };
     deepseek2 => Case { caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
         testkit::tiny_deepseek2_opts(SEED, &testkit::Deepseek2Opts::default()),
         open!(Deepseek2Vk::open),

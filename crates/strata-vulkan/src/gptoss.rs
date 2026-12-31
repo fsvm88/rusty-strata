@@ -11,6 +11,8 @@ use strata_engine::rope::rope_pair_cos_sin;
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
+use crate::mx_pool::{MxMat, MxPool, MxStack};
+use crate::pooled::{ExpertW, Experts, LayerExperts, Routed, TierPool, prepare_checked};
 use crate::qwen35::{
     ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_rows, pc, rmsnorm, vec_f32, zero,
 };
@@ -87,86 +89,6 @@ fn load_mat(
     role: GptRole,
 ) -> Result<Mat, VkError> {
     load_mat_ex(vk, set, name, cols, rows, None, role)
-}
-
-struct ExpertW {
-    gate: Mat,
-    up: Mat,
-    down: Mat,
-}
-
-/// One MXFP4 expert stack (all experts of one projection), repacked from 17-byte GGUF blocks to the 20-byte
-/// packed form the `expert_mxfp4` kernel reads (E8M0 scale as f32 bits, then 16 nibble bytes).
-struct MxMat {
-    buf: Buffer,
-    rows: usize,
-    nb: usize,
-    slot_words: usize,
-}
-
-struct MxStack {
-    gate: MxMat,
-    up: MxMat,
-    down: MxMat,
-}
-
-fn load_mx(
-    vk: &Vulkan,
-    set: &GgufSet,
-    name: &str,
-    cols: usize,
-    rows: usize,
-    ne: usize,
-) -> Result<MxMat, VkError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| err(format!("missing tensor {name}")))?;
-    if info.ty != GgmlType::Mxfp4 {
-        return Err(err(format!(
-            "{name}: {:?} is not MXFP4 on the MXFP4 expert path",
-            info.ty
-        )));
-    }
-    if info.dims != [cols as u64, rows as u64, ne as u64] {
-        return Err(err(format!(
-            "{name}: dims {:?}, want [{cols}, {rows}, {ne}]",
-            info.dims
-        )));
-    }
-    if !cols.is_multiple_of(32) {
-        return Err(err(format!(
-            "{name}: {cols} columns is not whole 32-value blocks"
-        )));
-    }
-    let data = set
-        .tensor_data(name)
-        .map_err(|e| err(format!("{name}: {e}")))?;
-    let nb = cols / 32;
-    let per_expert = rows * nb * 17;
-    if data.len() < per_expert * ne {
-        return Err(err(format!(
-            "{name}: {} bytes, want at least {}",
-            data.len(),
-            per_expert * ne
-        )));
-    }
-    let mut packed = Vec::with_capacity(ne * rows * nb * 20);
-    for e in 0..ne {
-        let slice = &data[e * per_expert..(e + 1) * per_expert];
-        for block in slice.as_chunks::<17>().0 {
-            let scale = strata_gguf::vecdot::e8m0_to_f32_half(block[0]);
-            packed.extend_from_slice(&scale.to_bits().to_le_bytes());
-            packed.extend_from_slice(&block[1..]);
-        }
-    }
-    let buf = vk.buffer(packed.len() as u64)?;
-    vk.upload(&buf, &packed)?;
-    Ok(MxMat {
-        buf,
-        rows,
-        nb,
-        slot_words: rows * nb * 5,
-    })
 }
 
 #[allow(
@@ -474,8 +396,8 @@ struct GptOssLayer<'a> {
     sinks: Buffer,
     router: Mat,
     router_b: Buffer,
-    experts: Vec<ExpertW>,
-    mx: Option<MxStack>,
+    /// The experts are MXFP4 stacks, else separate matrices; the engine's pool holds them either way.
+    is_mx: bool,
     n_ff_exp: usize,
     gate_b: Buffer,
     up_b: Buffer,
@@ -548,6 +470,29 @@ fn add_bias_slice(
     )
 }
 
+/// The routed experts of one engine, in either layout.
+enum GpExperts {
+    Mats(Experts),
+    Stacks(MxPool),
+}
+
+/// One batch of a routed chunk's experts, resident.
+enum Batch<'a> {
+    Mats(&'a [(usize, &'a ExpertW)]),
+    Stacks(&'a MxStack, &'a [(usize, usize)]),
+}
+
+impl Batch<'_> {
+    /// The matrices of the batch's `n`th expert.
+    fn mats(&self, n: usize) -> Result<&ExpertW, VkError> {
+        match self {
+            Self::Mats(held) => held.get(n).map(|&(_, w)| w),
+            Self::Stacks(..) => None,
+        }
+        .ok_or_else(|| err("the batch has no such matrices"))
+    }
+}
+
 impl<'a> GptOssLayer<'a> {
     fn load(
         vk: &Vulkan,
@@ -583,48 +528,7 @@ impl<'a> GptOssLayer<'a> {
             .tensor_info(&t("ffn_gate_exps.weight"))
             .ok_or_else(|| err(format!("missing tensor {}", t("ffn_gate_exps.weight"))))?
             .ty;
-        let (experts, mx) = if gate_ty == GgmlType::Mxfp4 {
-            let stack = MxStack {
-                gate: load_mx(vk, set, &t("ffn_gate_exps.weight"), e, ff, ne)?,
-                up: load_mx(vk, set, &t("ffn_up_exps.weight"), e, ff, ne)?,
-                down: load_mx(vk, set, &t("ffn_down_exps.weight"), ff, e, ne)?,
-            };
-            (Vec::new(), Some(stack))
-        } else {
-            let mut experts = Vec::with_capacity(ne);
-            for ex in 0..ne {
-                experts.push(ExpertW {
-                    gate: load_mat_ex(
-                        vk,
-                        set,
-                        &t("ffn_gate_exps.weight"),
-                        e,
-                        ff,
-                        Some((ex, ne)),
-                        GptRole::Matrix,
-                    )?,
-                    up: load_mat_ex(
-                        vk,
-                        set,
-                        &t("ffn_up_exps.weight"),
-                        e,
-                        ff,
-                        Some((ex, ne)),
-                        GptRole::Matrix,
-                    )?,
-                    down: load_mat_ex(
-                        vk,
-                        set,
-                        &t("ffn_down_exps.weight"),
-                        ff,
-                        e,
-                        Some((ex, ne)),
-                        GptRole::Matrix,
-                    )?,
-                });
-            }
-            (experts, None)
-        };
+        let is_mx = gate_ty == GgmlType::Mxfp4;
         let max_cols = e.max(qdim).max(kvdim).max(ff);
         let scratch = ActScratch::new(vk, max_cols, PAD_ROWS.max(CHUNKG * hp.n_expert_used))?;
         let cs = ChunkGptScratch::new(vk, max_ctx, e, qdim, kvdim, ff, ne, hp.n_expert_used)?;
@@ -643,8 +547,7 @@ impl<'a> GptOssLayer<'a> {
             sinks,
             router,
             router_b,
-            experts,
-            mx,
+            is_mx,
             n_ff_exp: ff,
             gate_b,
             up_b,
@@ -901,61 +804,36 @@ impl<'a> GptOssLayer<'a> {
         Ok(())
     }
 
+    /// The experts of one batch of a routed chunk, and the combine step with the last one.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, the chunk's grouping, the batch and its place are all in scope"
+    )]
     fn record_moe_routed(
         &self,
         dev: &Dev,
         rec: &mut Recorder,
-        ids_rows: &[Vec<usize>],
+        routed: &Routed,
+        batch: &Batch<'_>,
+        t: usize,
+        last: bool,
         io: &mut ChunkIo,
     ) -> Result<(), VkError> {
         let cs = &self.cs;
-        let t = ids_rows.len();
         let (e, k, ff) = (self.e, self.n_expert_used, self.n_ff_exp);
-        let mut groups: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
-        for (ti, ids) in ids_rows.iter().enumerate() {
-            if ids.len() != k {
-                return Err(err(format!(
-                    "route returned {} experts for token {ti}, expected {k}",
-                    ids.len()
-                )));
-            }
-            for (slot, &id) in ids.iter().enumerate() {
-                let n_experts = if self.mx.is_some() {
-                    self.n_expert
-                } else {
-                    self.experts.len()
-                };
-                if id >= n_experts {
-                    return Err(err(format!("expert {id} outside {n_experts} experts")));
-                }
-                if let Some(g) = groups.iter_mut().find(|(gid, _)| *gid == id) {
-                    g.1.push((ti, slot));
-                } else {
-                    groups.push((id, vec![(ti, slot)]));
-                }
-            }
-        }
-        groups.sort_by_key(|(id, _)| *id);
-        let total_uses: usize = groups.iter().map(|(_, uses)| uses.len()).sum();
-        let mut idx = Vec::with_capacity(2 * total_uses * 4);
-        for (_, uses) in &groups {
-            for &(ti, _) in uses {
-                idx.extend_from_slice(&(ti as u32).to_le_bytes());
-            }
-        }
-        for (_, uses) in &groups {
-            for &(ti, slot) in uses {
-                idx.extend_from_slice(&((ti * k + slot) as u32).to_le_bytes());
-            }
-        }
+        let total_uses = routed.uses();
+        let idx = routed.index_bytes(k);
         io.idx.write(0, &idx)?;
         let mut items_len = 0usize;
-        if self.mx.is_some() {
-            let mut items = Vec::with_capacity(total_uses * 8);
-            for (id, uses) in &groups {
-                for ti in 0..uses.len() {
-                    items.extend_from_slice(&(*id as u32).to_le_bytes());
-                    items.extend_from_slice(&(ti as u32).to_le_bytes());
+        if let Batch::Stacks(_, held) = batch {
+            // one item per routed row: the slot of its expert, where this batch holds it, and its row in the group
+            let mut items = vec![0u8; total_uses * 8];
+            for &(id, slot) in *held {
+                let (cursor, n_rows) = routed.span(id);
+                for ti in 0..n_rows {
+                    let at = (cursor + ti) * 8;
+                    items[at..at + 4].copy_from_slice(&(slot as u32).to_le_bytes());
+                    items[at + 4..at + 8].copy_from_slice(&(ti as u32).to_le_bytes());
                 }
             }
             io.items.write(0, &items)?;
@@ -983,9 +861,12 @@ impl<'a> GptOssLayer<'a> {
             .rows
             .as_ref()
             .ok_or_else(|| err("rows gather_scatter pipeline missing"))?;
-        let mut cursor = 0usize;
-        for (id, uses) in &groups {
-            let n_rows = uses.len();
+        let ids: Vec<usize> = match batch {
+            Batch::Stacks(_, held) => held.iter().map(|&(id, _)| id).collect(),
+            Batch::Mats(held) => held.iter().map(|&(id, _)| id).collect(),
+        };
+        for (n, &id) in ids.iter().enumerate() {
+            let (cursor, n_rows) = routed.span(id);
             let n_vals = n_rows * e;
             d(
                 dev.vk,
@@ -999,7 +880,7 @@ impl<'a> GptOssLayer<'a> {
                 &pc(&[e as u32, n_rows as u32, 0, 0]),
                 [(n_vals as u32).div_ceil(256).max(1), 1, 1],
             )?;
-            if let Some(mx) = &self.mx {
+            if let Batch::Stacks(mx, _) = batch {
                 mx_mv(
                     dev,
                     rec,
@@ -1012,11 +893,11 @@ impl<'a> GptOssLayer<'a> {
                     &cs.g,
                 )?;
             } else {
-                let ex = &self.experts[*id];
-                self.mv(dev, rec, &ex.gate, &cs.expert_x, &cs.g, n_rows)?;
+                let ex = batch.mats(n)?;
+                self.mv(dev, rec, &ex.mats[0], &cs.expert_x, &cs.g, n_rows)?;
             }
-            add_bias_slice(dev, rec, &cs.g, &self.gate_b, *id * ff, n_rows, ff)?;
-            if let Some(mx) = &self.mx {
+            add_bias_slice(dev, rec, &cs.g, &self.gate_b, id * ff, n_rows, ff)?;
+            if let Batch::Stacks(mx, _) = batch {
                 mx_mv(
                     dev,
                     rec,
@@ -1029,10 +910,10 @@ impl<'a> GptOssLayer<'a> {
                     &cs.u,
                 )?;
             } else {
-                let ex = &self.experts[*id];
-                self.mv(dev, rec, &ex.up, &cs.expert_x, &cs.u, n_rows)?;
+                let ex = batch.mats(n)?;
+                self.mv(dev, rec, &ex.mats[1], &cs.expert_x, &cs.u, n_rows)?;
             }
-            add_bias_slice(dev, rec, &cs.u, &self.up_b, *id * ff, n_rows, ff)?;
+            add_bias_slice(dev, rec, &cs.u, &self.up_b, id * ff, n_rows, ff)?;
             let swi = dev
                 .pipes
                 .swiglu_oai
@@ -1047,7 +928,7 @@ impl<'a> GptOssLayer<'a> {
                 &pc(&[n_act as u32, 0, 0, 0]),
                 [(n_act as u32).div_ceil(64).max(1), 1, 1],
             )?;
-            if let Some(mx) = &self.mx {
+            if let Batch::Stacks(mx, _) = batch {
                 mx_mv(
                     dev,
                     rec,
@@ -1060,10 +941,10 @@ impl<'a> GptOssLayer<'a> {
                     &cs.expert_out,
                 )?;
             } else {
-                let ex = &self.experts[*id];
-                self.mv(dev, rec, &ex.down, &cs.act, &cs.expert_out, n_rows)?;
+                let ex = batch.mats(n)?;
+                self.mv(dev, rec, &ex.mats[2], &cs.act, &cs.expert_out, n_rows)?;
             }
-            add_bias_slice(dev, rec, &cs.expert_out, &self.down_b, *id * e, n_rows, e)?;
+            add_bias_slice(dev, rec, &cs.expert_out, &self.down_b, id * e, n_rows, e)?;
             d(
                 dev.vk,
                 rec,
@@ -1080,7 +961,9 @@ impl<'a> GptOssLayer<'a> {
                 &pc(&[e as u32, n_rows as u32, 1, 0]),
                 [(n_vals as u32).div_ceil(256).max(1), 1, 1],
             )?;
-            cursor += n_rows;
+        }
+        if !last {
+            return Ok(());
         }
         let combine = dev
             .pipes
@@ -1113,13 +996,10 @@ impl<'a> GptOssLayer<'a> {
         dev: &Dev,
         rec: &mut Recorder,
         t: usize,
+        mx: &MxStack,
     ) -> Result<(), VkError> {
         let cs = &self.cs;
         let (e, k, ff) = (self.e, self.n_expert_used, self.n_ff_exp);
-        let mx = self
-            .mx
-            .as_ref()
-            .ok_or_else(|| err("MXFP4 chunk path without MXFP4 experts"))?;
         let nb_e = e / 32;
         let blocks = (t * nb_e) as u32;
         d(
@@ -1317,13 +1197,14 @@ impl<'a> GptOssLayer<'a> {
         )
     }
 
-    fn record_moe_routed_mx_dev(&self, dev: &Dev, rec: &mut Recorder) -> Result<(), VkError> {
+    fn record_moe_routed_mx_dev(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        mx: &MxStack,
+    ) -> Result<(), VkError> {
         let cs = &self.cs;
         let (e, k, ff) = (self.e, self.n_expert_used, self.n_ff_exp);
-        let mx = self
-            .mx
-            .as_ref()
-            .ok_or_else(|| err("fast MXFP4 decode path without MXFP4 experts"))?;
         let nb_e = e / 32;
         d(
             dev.vk,
@@ -1429,10 +1310,11 @@ impl<'a> GptOssLayer<'a> {
         dev: &Dev,
         rec: &mut Recorder,
         cs_buf: &Buffer,
+        mx: &MxStack,
     ) -> Result<(), VkError> {
         self.record_attn(dev, rec, 1, cs_buf)?;
         self.record_moe_prep(dev, rec, 1)?;
-        self.record_moe_routed_mx_dev(dev, rec)
+        self.record_moe_routed_mx_dev(dev, rec, mx)
     }
 
     #[allow(
@@ -1448,6 +1330,7 @@ impl<'a> GptOssLayer<'a> {
         hidden: &Buffer,
         cs_dev: &Buffer,
         read_hidden: bool,
+        (experts, set, il): (&GpExperts, &GgufSet, usize),
     ) -> Result<(), VkError> {
         if t == 0 || t > CHUNKG {
             return Err(err(format!("a chunk holds 1..={CHUNKG} tokens, not {t}")));
@@ -1510,32 +1393,48 @@ impl<'a> GptOssLayer<'a> {
             .map(|c| u32::from_le_bytes(*c) as usize)
             .collect();
         let ids_rows: Vec<Vec<usize>> = vals.chunks(k).map(<[usize]>::to_vec).collect();
-        let mut rec = dev.vk.record()?;
-        let res = (|| -> Result<(), VkError> {
-            self.record_moe_routed(dev, &mut rec, &ids_rows, io)?;
-            dev.vk.barrier(&mut rec);
-            dev.vk.copy_range(
-                &mut rec,
-                Bind::all(&self.cs.final_out),
-                Bind::all(hidden),
-                (4 * t * e) as u64,
-            );
-            if read_hidden {
-                let n = (4 * e) as u64;
-                dev.vk.copy_range(
-                    &mut rec,
-                    Bind::range(&self.cs.final_out, ((t - 1) * e * 4) as u64, n),
-                    Bind::range(io.out.buffer(), 0, n),
-                    n,
-                );
-            }
-            Ok(())
-        })();
-        let submit = res
-            .and_then(|()| dev.vk.finish(&rec))
-            .and_then(|()| dev.vk.submit(&rec));
-        dev.vk.free_recorder(rec);
-        submit?;
+        if ids_rows.iter().any(|row| row.len() != k) {
+            return Err(err("route returned a short row"));
+        }
+        let routed = Routed::new(&ids_rows, k, self.n_expert)?;
+        let mut run = |batch: Batch<'_>, last: bool| -> Result<(), VkError> {
+            let mut rec = dev.vk.record()?;
+            let res = (|| -> Result<(), VkError> {
+                self.record_moe_routed(dev, &mut rec, &routed, &batch, t, last, io)?;
+                if last {
+                    dev.vk.barrier(&mut rec);
+                    dev.vk.copy_range(
+                        &mut rec,
+                        Bind::all(&self.cs.final_out),
+                        Bind::all(hidden),
+                        (4 * t * e) as u64,
+                    );
+                    if read_hidden {
+                        let n = (4 * e) as u64;
+                        dev.vk.copy_range(
+                            &mut rec,
+                            Bind::range(&self.cs.final_out, ((t - 1) * e * 4) as u64, n),
+                            Bind::range(io.out.buffer(), 0, n),
+                            n,
+                        );
+                    }
+                }
+                Ok(())
+            })();
+            let submit = res
+                .and_then(|()| dev.vk.finish(&rec))
+                .and_then(|()| dev.vk.submit(&rec));
+            dev.vk.free_recorder(rec);
+            submit
+        };
+        match experts {
+            GpExperts::Mats(x) => x.run_batches(dev.vk, set, il, &routed, |held, last| {
+                run(Batch::Mats(held), last)
+            })?,
+            GpExperts::Stacks(x) => x.run_batches(dev.vk, set, il, &routed, |mx, held, last| {
+                run(Batch::Stacks(mx, held), last)
+            })?,
+        }
         self.pos += t;
         Ok(())
     }
@@ -1571,6 +1470,8 @@ impl ChunkIo {
 pub struct GptOssVk<'a> {
     model: GptOss<'a>,
     id: String,
+    experts: Option<GpExperts>,
+    set: &'a GgufSet,
     layers: Vec<GptOssLayer<'a>>,
     pipes: Pipes,
     head: Head,
@@ -1594,6 +1495,19 @@ impl<'a> GptOssVk<'a> {
     /// # Errors
     /// [`VkError`] for an unsupported model/kind/rope scaling, a shader or device allocation failure.
     pub fn open(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
+        Self::open_pooled(set, max_ctx, u64::MAX)
+    }
+
+    /// As [`Self::open`], with at most `expert_budget` bytes of routed experts on the device (ADR 0063). The paths
+    /// that route in the shader need every MXFP4 expert, so a smaller pool runs the host-routed path.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_pooled(
+        set: &'a GgufSet,
+        max_ctx: usize,
+        expert_budget: u64,
+    ) -> Result<Self, VkError> {
         if max_ctx == 0 {
             return Err(err("context must be at least one cell"));
         }
@@ -1627,8 +1541,35 @@ impl<'a> GptOssVk<'a> {
         let chunk_io = ChunkIo::new(&vk, e, hp.head_dim, hp.n_expert_used)?;
         let chunk_hidden = zero(&vk, (4 * CHUNKG * e) as u64)?;
         let chunk_cs_dev = zero(&vk, (4 * CHUNKG * hp.head_dim) as u64)?;
+        // the experts last: what they may take is what the rest has left
+        let (e, ff, ne) = (hp.n_embd, hp.n_ff_exp, hp.n_expert);
+        let experts = if ne == 0 {
+            None
+        } else if layers.iter().all(|l| l.is_mx) {
+            let pool = MxPool::new(&vk, set, (hp.n_layer, e, ff, ne), expert_budget)?;
+            let all: Vec<usize> = (0..hp.n_layer * ne).collect();
+            pool.fill(&vk, set, &all, usize::MAX)?;
+            Some(GpExperts::Stacks(pool))
+        } else {
+            let tensors = (0..hp.n_layer)
+                .map(|il| LayerExperts::gate_up_down(il, e, ff))
+                .collect();
+            let pool = Experts::new(
+                set,
+                |set, t, expert| {
+                    prepare_checked(set, t, expert, "gpt-oss", |ty| GptRole::Matrix.allowed(ty))
+                },
+                ne,
+                tensors,
+                expert_budget,
+            )?;
+            pool.fill_all(&vk, set)?;
+            Some(GpExperts::Mats(pool))
+        };
         let id = set.model_id().to_string();
         Ok(Self {
+            experts,
+            set,
             model,
             id,
             layers,
@@ -1735,8 +1676,11 @@ impl<'a> GptOssVk<'a> {
                 chunk_io,
                 chunk_hidden,
                 chunk_cs_dev,
+                experts,
+                set,
                 ..
             } = self;
+            let experts = experts.as_ref().ok_or_else(|| err("no experts"))?;
             let dev = Dev { vk, pipes };
             for (il, layer) in layers.iter_mut().enumerate() {
                 layer.forward_chunk(
@@ -1747,11 +1691,26 @@ impl<'a> GptOssVk<'a> {
                     chunk_hidden,
                     chunk_cs_dev,
                     il + 1 == n_layer,
+                    (experts, set, il),
                 )?;
             }
         }
         self.pos += 1;
         self.chunk_io.out.read_f32(e)
+    }
+
+    /// Whether the paths that route in the shader may run: MXFP4 experts, every one of them resident.
+    fn shader_routing_ready(&self) -> bool {
+        matches!(&self.experts, Some(GpExperts::Stacks(x)) if x.is_full())
+    }
+
+    /// What [`crate::ExpertTier`] works on.
+    pub(crate) fn pooled_parts(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
+        let pool: &dyn TierPool = match self.experts.as_ref()? {
+            GpExperts::Mats(x) => x,
+            GpExperts::Stacks(x) => x,
+        };
+        Some((&self.vk, self.set, pool))
     }
 
     fn head(&self, dev: &Dev, x: &[f32]) -> Result<Vec<f32>, VkError> {
@@ -1762,6 +1721,9 @@ impl<'a> GptOssVk<'a> {
     /// buffer; route ids and expert ids never leave the device, and the hidden vector is copied device-to-device between
     /// layers, so only the embedding upload and the logits readback cross the bus.
     fn step_fast_mx(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
+        let Some(GpExperts::Stacks(stacks)) = &self.experts else {
+            return Err(err("the shader-routed path needs MXFP4 experts"));
+        };
         let hp = self.model.hp.clone();
         let e = hp.n_embd;
         let vocab = hp.n_vocab;
@@ -1812,7 +1774,7 @@ impl<'a> GptOssVk<'a> {
                         );
                         dev.vk.barrier(&mut rec);
                     }
-                    layer.forward_token_dev(&dev, &mut rec, &self.fast_cs)?;
+                    layer.forward_token_dev(&dev, &mut rec, &self.fast_cs, &stacks.stack(i))?;
                 }
                 let last = self
                     .layers
@@ -1876,7 +1838,7 @@ impl<'a> GptOssVk<'a> {
     /// [`VkError`] for an out-of-vocabulary token, a full context, or a device failure.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(&[token])?;
-        if self.layers.iter().all(|l| l.mx.is_some()) {
+        if self.shader_routing_ready() {
             return self.step_fast_mx(token);
         }
         let x = self.run_layers(token)?;
@@ -1896,6 +1858,9 @@ impl<'a> GptOssVk<'a> {
         part: &[u32],
         is_last: bool,
     ) -> Result<Option<Vec<f32>>, VkError> {
+        let Some(GpExperts::Stacks(stacks)) = &self.experts else {
+            return Err(err("the shader-routed path needs MXFP4 experts"));
+        };
         let e = self.model.hp.n_embd;
         let hd = self.model.hp.head_dim;
         let rope_scaling = self.model.rope_scaling();
@@ -1951,7 +1916,7 @@ impl<'a> GptOssVk<'a> {
                 }
                 layer.record_attn(&dev, &mut rec, t, &self.chunk_cs_dev)?;
                 layer.record_moe_prep(&dev, &mut rec, t)?;
-                layer.record_moe_routed_mx_rows_dev(&dev, &mut rec, t)?;
+                layer.record_moe_routed_mx_rows_dev(&dev, &mut rec, t, &stacks.stack(il))?;
                 self.vk.barrier(&mut rec);
                 self.vk.copy_range(
                     &mut rec,
@@ -1994,7 +1959,7 @@ impl<'a> GptOssVk<'a> {
     /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
-        if !self.layers.is_empty() && self.layers.iter().all(|l| l.mx.is_some()) {
+        if self.shader_routing_ready() {
             let chunks = tokens.chunks(CHUNKG).count();
             let mut last_hidden: Option<Vec<f32>> = None;
             for (ci, part) in tokens.chunks(CHUNKG).enumerate() {
@@ -2040,8 +2005,11 @@ impl<'a> GptOssVk<'a> {
                     chunk_io,
                     chunk_hidden,
                     chunk_cs_dev,
+                    experts,
+                    set,
                     ..
                 } = self;
+                let experts = experts.as_ref().ok_or_else(|| err("no experts"))?;
                 let dev = Dev { vk, pipes };
                 for (il, layer) in layers.iter_mut().enumerate() {
                     let first = il == 0;
@@ -2054,6 +2022,7 @@ impl<'a> GptOssVk<'a> {
                         chunk_hidden,
                         chunk_cs_dev,
                         read_hidden,
+                        (experts, set, il),
                     )?;
                 }
             }
