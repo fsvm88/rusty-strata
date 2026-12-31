@@ -29,7 +29,8 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
   ones onto the GPU while it runs (`device.expert_adapt_every`) and can save the counts for the next start
   (`device.expert_profile_save`). The llama.cpp fork we studied uses a fixed layout computed offline.
 - **Built to share the machine.** The engine keeps a set amount of video memory free for the desktop and shrinks or
-  grows its expert cache to match (`qwen4exp`, `nemochonk`). Rarely used `qwen4exp` experts can stay in the model file
+  grows the experts it holds there to match: `qwen4exp`, `nemochonk` and the other mixture-of-experts engines except
+  `deepseek2` and `gpt-oss`, so such a model can be larger than the card. Rarely used `qwen4exp` experts can stay in the model file
   on the SSD behind a host RAM cache, so a model larger than the RAM can run. Tensors uploaded to the GPU are dropped
   from the process's resident memory.
 - **Specified claim by claim.** Each behaviour has a numbered requirement in `ai-docs/specs/`; 673 of the 690

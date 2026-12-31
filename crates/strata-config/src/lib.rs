@@ -339,7 +339,8 @@ pub struct DeviceCfg {
     /// Hard cap on the bytes the device engine may place on the device, in MiB (unset: only the free memory minus the
     /// reserve limits it; spec S19-R071). On Vulkan it is honoured for the `qwen4exp` expert cache only.
     pub vram_budget_mib: Option<u64>,
-    /// The VRAM governor (ADR 0056, S19-R149/R150; Vulkan `qwen4exp`): the device expert cache is sized from `vram_reserve_mib`
+    /// The VRAM governor (ADR 0056 and 0063, S19-R149/R174; Vulkan `qwen4exp` and the engines with an expert pool): the
+    /// experts on the card are sized from `vram_reserve_mib`
     /// (the card's free memory minus the reserve and the non-expert bytes) and settled to the reserve after each load,
     /// with `expert_cache_mib` as a ceiling when set. Unset (the default) is on whenever `expert_profile`
     /// or `expert_adapt_every` gives a per-expert placement, off otherwise; `true` requires one; `false` opts out.
