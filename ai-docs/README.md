@@ -57,6 +57,7 @@ Retired entries are stubs: code and specs still cite their numbers.
 
 - [vulkan-engines.md](research/vulkan-engines.md): what each Vulkan engine covers, its evidence and limits
 - [lessons.md](research/lessons.md): rules and negative results worth not repeating
+- [shared-abstractions.md](research/shared-abstractions.md): proposed shared structs and traits (not implemented)
 - [qwen4-35b-a3b.md](research/qwen4-35b-a3b.md), [qwen4exp-ssd-queue.md](research/qwen4exp-ssd-queue.md),
   [qwen4-parity-harness/](research/qwen4-parity-harness/README.md): Qwen4 facts, storage tiers, old harness
 - [nemochonk-freshbench-2026-12-24.md](research/nemochonk-freshbench-2026-12-24.md)
