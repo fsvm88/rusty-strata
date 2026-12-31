@@ -1644,7 +1644,8 @@ impl Engine for VulkanBackedEngine {
             .fetch_add(seq.top_steps, Ordering::Relaxed);
         let VkSeq { last, .. } = seq;
         *lock(&self.session) = Some(last);
-        if self.tier_counts() {
+        // a pool's routing counts rank what a grow loads first
+        if self.tier_counts() || has_expert_pool(self.arch) {
             self.end_request(live, device_steps);
         } else {
             if let Some(tier) = live.eng.expert_tier() {
