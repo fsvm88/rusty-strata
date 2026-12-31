@@ -194,6 +194,10 @@ pub struct Vulkan {
 /// The most host-visible memory [`Vulkan::download_many`] keeps as its staging buffer.
 pub const READBACK_STAGE: u64 = 128 << 20;
 
+/// The largest copy [`Vulkan::upload`] and [`Vulkan::download`] route through the kept staging buffers (1 MiB) instead of
+/// allocating a staging buffer per call.
+const KEPT_COPY_MAX: u64 = 1 << 20;
+
 /// A device-local buffer.
 ///
 /// It frees itself when dropped, so it must be dropped before the [`Vulkan`] it came from (declare the device first in a struct or scope).
@@ -905,6 +909,7 @@ impl Vulkan {
     }
 
     /// Copies `data` into the device-local buffer `dst` (at offset 0) through a host-visible staging buffer; waits for the copy.
+    /// Word-multiple copies up to `KEPT_COPY_MAX` (1 MiB) reuse a kept staging buffer.
     ///
     /// # Errors
     /// [`VkError`] when `data` is larger than the buffer or an API call fails.
@@ -915,6 +920,11 @@ impl Vulkan {
                 data.len(),
                 dst.size
             )));
+        }
+        let len = data.len() as u64;
+        if len > 0 && len <= KEPT_COPY_MAX && len.is_multiple_of(4) {
+            // The separate stage, not the shared upload stage: that one may hold staged data that pending GPU work reads.
+            return self.upload_many_separate(&[(dst, 0, data)]);
         }
         let stage = self.host_buffer(data.len() as u64, vk::MemoryPropertyFlags::empty())?;
         // SAFETY: the staging memory is host-visible and coherent, mapped for its whole size, and `data` fits it.
@@ -1394,6 +1404,7 @@ impl Vulkan {
     }
 
     /// Reads `size` bytes from the start of the device-local buffer `src` through a host-visible staging buffer.
+    /// Word-multiple reads up to `KEPT_COPY_MAX` (1 MiB) reuse the kept readback buffer.
     ///
     /// # Errors
     /// [`VkError`] when `size` is larger than the buffer or an API call fails.
@@ -1403,6 +1414,12 @@ impl Vulkan {
                 "{size} bytes from a buffer of {}",
                 src.size
             )));
+        }
+        if size > 0 && size <= KEPT_COPY_MAX && size.is_multiple_of(4) {
+            return self
+                .download_many(&[(src, size)])?
+                .pop()
+                .ok_or_else(|| VkError::new("download_many returned no buffer".into()));
         }
         let stage = self.host_buffer(size, vk::MemoryPropertyFlags::HOST_CACHED)?;
         let r = self.copy(src, &stage, size);
@@ -2567,6 +2584,35 @@ mod tests {
         want[16..24].copy_from_slice(&[1, 2, 3, 0, 0, 0, 0, 0]);
         want[40..48].copy_from_slice(&[4, 5, 6, 7, 8, 0, 0, 0]);
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn upload_and_download_round_trip_across_the_kept_size_limit_beside_staged_data() {
+        let Ok(vk) = Vulkan::new() else { return };
+        // Sizes on both sides of the kept-buffer path (word multiples, a non-word size, and one just over 1 MiB).
+        for size in [4usize, 6, 4096, 1 << 20, (1 << 20) + 4] {
+            let data: Vec<u8> = (0..size)
+                .map(|i| ((i % 251) as u8).wrapping_add(size as u8))
+                .collect();
+            let dst = vk.buffer(size as u64).unwrap();
+            vk.upload(&dst, &data).unwrap();
+            assert_eq!(vk.download(&dst, size as u64).unwrap(), data, "size {size}");
+        }
+        // Staged data in the shared upload stage must survive a small upload() made while it is pending.
+        vk.reserve_upload_staging(64).unwrap();
+        let staged: Vec<u8> = (0..64).map(|i| 0x80 + i as u8).collect();
+        vk.stage_upload_parts(0, &[(&staged, 64)]).unwrap();
+        let other = vk.buffer(64).unwrap();
+        vk.upload(&other, &[0x3Cu8; 64]).unwrap();
+        let out = vk.buffer(64).unwrap();
+        let mut rec = vk.record().unwrap();
+        vk.record_staged_copies(&mut rec, &[(&out, 0, 0, 64)])
+            .unwrap();
+        vk.finish(&rec).unwrap();
+        vk.submit(&rec).unwrap();
+        vk.free_recorder(rec);
+        assert_eq!(vk.download(&out, 64).unwrap(), staged);
+        assert_eq!(vk.download(&other, 64).unwrap(), [0x3Cu8; 64]);
     }
 
     #[test]

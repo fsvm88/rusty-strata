@@ -25,7 +25,7 @@ Effort is a judgement of code size and risk. Gains are estimates until the "Resu
 | # | Item | Effort | Models | Estimated gain | Result |
 |---|---|---|---|---|---|
 | 1 | Read `gpt-oss` logits from host-cached memory | one line | `gpt-oss` decode | ~3 ms of ~14 per token | **done**: fast path 84-85 to 131-135 tok/s (engine test, experts all on the card). The host-routed path, which the governor-on default takes, is unchanged |
-| 2 | `Vulkan::upload`/`download` use a kept staging buffer | one file | every per-layer engine | 3-8% decode | |
+| 2 | `Vulkan::upload`/`download` use a kept staging buffer | one file | every per-layer engine | 3-8% decode | **done** (copies up to 1 MiB): `qwen3-4b` decode 48 to 57 tok/s, `qwen2moe` 32 to 52; prompt 0-12% (256-token prompt, old and new alternating). Larger than estimated; the old copy also blocked on the fence without spinning (cause not isolated) |
 | 3 | `qwen4exp`: large layer-major prefill above 16k context | few lines, unknown constraint | the daily driver | 2-5x long prompts (5x seen between 64k and 16k context) | |
 | 4 | Keep the hidden row and rope tables on the card between layers | small per engine | `qwen3`, `qwen2moe`, Mixtral, then `qwen35`, `lfm2`, `granite`, `gemma4`, `nemotron` | 30-60% decode | |
 | 5 | One command buffer per token, routing on the card | medium per engine | the same, resident files | to within barriers of the floor | |
