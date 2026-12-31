@@ -25,6 +25,7 @@ fn synthetic_nemotron_h_moe(dir: &Path) -> PathBuf {
     path
 }
 
+// covers S24-R020
 #[test]
 fn nemotron_h_moe_vulkan_engine_matches_the_cpu_engine_tokens() {
     let dir = tempfile::tempdir().unwrap();

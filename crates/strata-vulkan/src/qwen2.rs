@@ -1191,6 +1191,7 @@ mod tests {
         })
     }
 
+    // covers S19-R052
     #[test]
     fn synthetic_qwen2moe_decode_f32_and_q8_matches_cpu() {
         for quantised in [false, true] {

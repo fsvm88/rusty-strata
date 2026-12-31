@@ -139,7 +139,7 @@ fn greedy_is_argmax_with_lowest_index_on_ties_and_ignores_nan() {
     );
 }
 
-// covers S05-R001 (a vocabulary of many chunks: the spec's loop, ties across chunk boundaries, NaN, infinities, signed zeros)
+// covers S05-R001 (a vocabulary of many chunks, S19-R163: the spec's loop, ties across chunk boundaries, NaN, infinities, signed zeros)
 #[test]
 fn greedy_over_a_large_vocabulary_is_the_plain_argmax_loop() {
     let p = SamplerParams {

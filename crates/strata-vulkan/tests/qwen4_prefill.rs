@@ -102,6 +102,7 @@ fn check(label: &str, cfg: &Cfg4, tokens: &[u32], tol: f64) {
     let _ = _BONSAI_CHUNK;
 }
 
+// covers S19-R106, S19-R109
 #[test]
 fn qwen4_prefill_matches_token_steps() {
     let tokens = [3u32, 17, 41, 8, 90, 2, 55, 7, 12, 33];

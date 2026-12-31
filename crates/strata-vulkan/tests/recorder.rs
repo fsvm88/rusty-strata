@@ -155,7 +155,7 @@ fn finish_and_start(
     (finish, start)
 }
 
-// covers S11-R011: ADR 0041; nothing refused here is submitted
+// covers S11-R011, S19-R035: ADR 0041; nothing refused here is submitted
 #[test]
 fn a_dispatch_refuses_a_range_outside_its_buffer() {
     let Ok(vk) = Vulkan::new() else {
@@ -438,7 +438,7 @@ fn a_pair_submission_orders_buffers_and_refuses_an_invalid_second() {
     vk.free_pipeline(pipe);
 }
 
-// covers S27-R021: the offload writes its inputs and reads its outputs through these
+// covers S27-R021, S19-R035: the offload writes its inputs and reads its outputs through these
 #[test]
 fn a_host_buffer_refuses_ranges_outside_it() {
     let Ok(vk) = Vulkan::new() else {

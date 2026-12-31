@@ -25,6 +25,7 @@ fn synthetic_gemma4(dir: &Path) -> PathBuf {
     path
 }
 
+// covers S24-R021
 #[test]
 fn gemma4_vulkan_engine_matches_the_cpu_engine_tokens() {
     let dir = tempfile::tempdir().unwrap();

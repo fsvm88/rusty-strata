@@ -2388,6 +2388,7 @@ mod tests {
         assert!(e.contains("output.weight") || e.contains("model:"), "{e}");
     }
 
+    // covers S24-R013
     #[test]
     fn synthetic_gptoss_prefill_and_slots_match_cpu() {
         let bytes = model_bytes();
@@ -2438,6 +2439,7 @@ mod tests {
         assert!(worst(&got_cpu, &cpu_next) < 2e-4);
     }
 
+    // covers S24-R015
     #[test]
     fn synthetic_gptoss_mxfp4_multi_chunk_prefill_matches_cpu() {
         let bytes = testkit::tiny_gptoss_opts(
@@ -2460,6 +2462,7 @@ mod tests {
         assert_eq!(dev.positions(), tokens.len());
     }
 
+    // covers S24-R011
     #[test]
     fn synthetic_gptoss_multi_chunk_prefill_matches_cpu() {
         let bytes = model_bytes();

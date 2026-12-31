@@ -25,6 +25,7 @@ fn synthetic_lfm2moe(dir: &Path) -> PathBuf {
     path
 }
 
+// covers S24-R017
 #[test]
 fn lfm2moe_vulkan_engine_matches_the_cpu_engine_tokens() {
     let dir = tempfile::tempdir().unwrap();

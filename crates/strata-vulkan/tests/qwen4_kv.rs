@@ -188,6 +188,7 @@ fn qwen4_f16_kv_quant_fixture_parity() {
     let _ = (c32, l32);
 }
 
+// covers S19-R126
 #[test]
 fn qwen4_quant_kv_formats_match_cpu_and_round_trip() {
     let cfg = cfg();

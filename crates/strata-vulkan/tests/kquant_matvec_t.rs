@@ -335,6 +335,7 @@ fn check_kind(
     }
 }
 
+// covers S19-R107
 #[test]
 fn kquant_matvec_t_matches_single_token() {
     let Some(vk) = device() else { return };

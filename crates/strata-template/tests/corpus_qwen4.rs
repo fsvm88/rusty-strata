@@ -11,7 +11,7 @@ fn root() -> PathBuf {
 
 // covers S03-R001
 // covers S03-R002
-// covers S03-R003
+// covers S03-R003, S03-R015
 #[test]
 fn every_qwen4_case_matches_the_python_reference() {
     let f: serde_json::Value =

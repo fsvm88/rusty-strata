@@ -90,6 +90,7 @@ fn qsa_key_ref(
     out
 }
 
+// covers S19-R110, S19-R113
 #[test]
 fn qsa_key_matches_cpu() {
     let Some(vk) = device() else { return };

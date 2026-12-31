@@ -159,6 +159,7 @@ fn mode_scores(mode: usize, n: usize, rng: &mut Rng) -> Vec<f32> {
     }
 }
 
+// covers S19-R168
 #[test]
 fn selection_edge_scores_across_ratios_and_sizes() {
     let Some(vk) = device() else { return };
@@ -187,6 +188,7 @@ fn selection_edge_scores_across_ratios_and_sizes() {
     vk.free_pipeline(pipe);
 }
 
+// covers S19-R168
 #[test]
 fn selection_covers_budget_edges_and_rest_zero() {
     let Some(vk) = device() else { return };
@@ -219,6 +221,7 @@ fn selection_covers_budget_edges_and_rest_zero() {
     vk.free_pipeline(pipe);
 }
 
+// covers S19-R111, S19-R113
 #[test]
 fn selection_matches_at_long_contexts() {
     let Some(vk) = device() else { return };

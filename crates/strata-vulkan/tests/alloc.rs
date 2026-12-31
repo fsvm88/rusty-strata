@@ -2,6 +2,7 @@
 #![allow(missing_docs)]
 
 use strata_vulkan::{Vulkan, device_bytes};
+// covers S19-R040
 #[test]
 fn allocations_count_only_device_buffers_and_transfer() {
     let Ok(vk) = Vulkan::new() else {

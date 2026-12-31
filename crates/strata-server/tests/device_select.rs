@@ -139,6 +139,7 @@ fn vulkan_deepseek32_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
 }
 
 // Queue item 12: gemma4 has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
+// covers S24-R021
 #[test]
 fn vulkan_gemma4_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     let d = tempfile::tempdir().unwrap();
@@ -171,6 +172,7 @@ fn vulkan_gemma4_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
 }
 
 // Queue item 13: nemotron_h_moe has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
+// covers S24-R020
 #[test]
 fn vulkan_nemotron_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     let d = tempfile::tempdir().unwrap();
@@ -203,6 +205,7 @@ fn vulkan_nemotron_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
 }
 
 // Queue item 14: lfm2moe has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
+// covers S24-R017
 #[test]
 fn vulkan_lfm2_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     let d = tempfile::tempdir().unwrap();
@@ -235,6 +238,7 @@ fn vulkan_lfm2_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
 }
 
 // Queue item 15: granitehybrid has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
+// covers S24-R018
 #[test]
 fn vulkan_granite_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     let d = tempfile::tempdir().unwrap();
@@ -267,6 +271,7 @@ fn vulkan_granite_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
 }
 
 // Queue item 16: bailingmoe3 has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
+// covers S24-R019
 #[test]
 fn vulkan_bailing_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     let d = tempfile::tempdir().unwrap();

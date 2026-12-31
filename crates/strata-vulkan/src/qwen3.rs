@@ -1182,6 +1182,7 @@ mod tests {
         })
     }
 
+    // covers S19-R049, S19-R052
     #[test]
     fn synthetic_qwen3moe_decode_f32_and_q8_matches_cpu() {
         for quantised in [false, true] {
@@ -1209,6 +1210,7 @@ mod tests {
         }
     }
 
+    // covers S19-R051
     #[test]
     fn synthetic_qwen3moe_tied_output_matches_cpu() {
         let bytes = testkit::tiny_qwen3moe_opts(
@@ -1406,6 +1408,7 @@ mod tests {
         assert!(err < 2e-5, "dense multi-chunk prefill error {err:e}");
     }
 
+    // covers S19-R047
     #[test]
     fn qwen3_engine_refuses_another_architecture() {
         let other = testkit::tiny_qwen2moe_opts(11, &testkit::Qwen2Opts::default());

@@ -25,6 +25,7 @@ fn synthetic_granitehybrid(dir: &Path) -> PathBuf {
     path
 }
 
+// covers S24-R018
 #[test]
 fn granitehybrid_vulkan_engine_matches_the_cpu_engine_tokens() {
     let dir = tempfile::tempdir().unwrap();

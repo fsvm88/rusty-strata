@@ -574,6 +574,7 @@ mod tests {
         assert_eq!(c.bytes(), 0);
     }
 
+    // covers S19-R171
     #[test]
     fn the_lru_evicts_the_coldest_entry_and_keeps_kept_ones() {
         let policy = HostExpertPolicy::test(20, 40, 0, 80);

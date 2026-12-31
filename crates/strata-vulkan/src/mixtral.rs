@@ -1140,6 +1140,7 @@ mod tests {
         })
     }
 
+    // covers S19-R052
     #[test]
     fn synthetic_mixtral_decode_f32_and_q8_matches_cpu() {
         for quantised in [false, true] {
@@ -1167,6 +1168,7 @@ mod tests {
         }
     }
 
+    // covers S19-R051
     #[test]
     fn synthetic_mixtral_tied_output_matches_cpu() {
         let bytes = testkit::tiny_mixtral_opts(

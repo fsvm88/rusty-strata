@@ -58,6 +58,7 @@ fn assert_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
     eprintln!("{what}: worst relative {worst:.2e}");
 }
 
+// covers S19-R108
 #[test]
 fn hc_rows_match_single_and_cpu() {
     let Some(vk) = device() else { return };
@@ -232,6 +233,7 @@ fn hc_rows_match_single_and_cpu() {
     }
 }
 
+// covers S19-R097
 #[test]
 fn ple_rows_match_single_and_cpu() {
     let Some(vk) = device() else { return };

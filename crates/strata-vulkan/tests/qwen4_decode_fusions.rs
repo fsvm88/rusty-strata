@@ -17,6 +17,7 @@ fn push_words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
+// covers S19-R143
 #[test]
 fn delta_head_gate_q8_matches_base_then_quant() {
     let Ok(vk) = Vulkan::new() else { return };
@@ -126,6 +127,7 @@ fn delta_head_gate_q8_matches_base_then_quant() {
     vk.free_pipeline(fused);
 }
 
+// covers S19-R147
 #[test]
 fn up_gate_matvec_matches_silu_up_then_hc_gate_q8() {
     let Ok(vk) = Vulkan::new() else { return };

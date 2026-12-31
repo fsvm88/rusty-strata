@@ -15,7 +15,7 @@ Read a prompt (up to the full context) into the sequence state quickly, in large
 - **S09-R004 Progress reporting:** a callback `(tokens_done, tokens_total, elapsed)` per chunk, feeding SSE keep-alive/`prompt_progress` (**S12-R015**) and cancellation checks between chunks (**S12-R016**).
 - **S09-R005 MoE in prefill:** tokens in a chunk are grouped by expert (sort by expert, one read per expert per chunk); experts missing from VRAM may be streamed layer-ahead (performance, M4) or computed on CPU ("CPU share" for short prompts, opt-in upstream).
 - **S09-R006 Memory:** activations for a chunk are bounded by `chunk × width`; chunk size is reduced automatically on OOM (typed error + retry smaller), never abort.
-- **S09-R007 Targets (informative, upstream, RTX 5070/Ryzen 5 7600):** 285-571 tokens/s prompt processing, >1,000 tokens/s on long documents in large chunks; our CPU reference engine is expected to be orders of magnitude slower — not a requirement.
+- S09-R007 (informative) **Targets (informative, upstream, RTX 5070/Ryzen 5 7600):** 285-571 tokens/s prompt processing, >1,000 tokens/s on long documents in large chunks; our CPU reference engine is expected to be orders of magnitude slower — not a requirement.
 
 ## Tests
 Chunk-invariance property tests on the synthetic model (random chunk partitions); cancellation between chunks; OOM retry with an injected allocator failure; progress callback monotonicity.

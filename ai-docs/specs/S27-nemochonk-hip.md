@@ -42,7 +42,7 @@ can answer that now, with no device code.
   included, so the curve does not depend on the block numbers (test).
   **Decode only:** `--prompt-lens N,N,...` gives the prompt length of each sequence, in trace order; rows at `pos < N` are dropped, so the
   curve covers generated tokens alone (the gate is about decode). The count must equal the number of sequences, else the tool refuses.
-- **S27-R005 What the numbers can and cannot say.** The curve is over the corpora named in the ADR's status (ordered by when they are
+- S27-R005 (informative) **What the numbers can and cannot say.** The curve is over the corpora named in the ADR's status (ordered by when they are
   run); it measures the model's routing on that text, not the user's traffic, and it is computed with equal-size experts (every expert is
   3,342,336 bytes in this file). It does not include the host tier, the CPU pool's cost, or PCIe. This rule has no automated test: it
   constrains how the measured numbers are interpreted, not executable behaviour.
@@ -57,7 +57,7 @@ Bonsai-only scope, on the same request.
 - **S27-R006 Tensor set.** `nemochonk::dense_tensors` lists every `Q8_0` matrix the engine multiplies by (all blocks that run, plus
   `output.weight`): no expert stack (`*_exps`), no `token_embd.weight`, no vector or `F32` tensor, and not `ffn_latent_down` (it
   belongs to the experts' task, which runs beside the mixer's device work).
-- **S27-R007 HIP.** `HipOffload` holds the whole set (or refuses with the bytes needed against the budget) and its products are the CPU's
+- S27-R007 (superseded by S27-R008, ADR 0061) **HIP.** `HipOffload` holds the whole set (or refuses with the bytes needed against the budget) and its products are the CPU's
   bits: logits with the offload registered equal logits without it at every position (synthetic Q8_0 model with the indexer path, and
   the real file). The test also asserts the device ran (`calls > 0`, `failed_calls == 0`).
 - **S27-R008 Vulkan.** `VkOffload` with the same set and the same bit-exactness requirement as R007: the shader keeps the CPU's order
@@ -217,7 +217,7 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
   text of plain decoding on both devices, over 166 verify windows in two replies; second reply 33.3 against 30.7 tok/s on HIP and 35.3
   against 31.8 on Vulkan (one run per arm). Lookup is off by default. The batched head was not timed against one head product per token.
 
-- **S27-R017 Fused FFN (HIP).** A dense or shared FFN whose two matrices the HIP device holds runs as one submission: `up`, the
+- S27-R017 (superseded by S27-R020, ADR 0061) **Fused FFN (HIP).** A dense or shared FFN whose two matrices the HIP device holds runs as one submission: `up`, the
   activation `max(tanh(x / c) * c, 0)^2`, `down`. The device's activation gives the CPU engine's bits for every `f32`
   (`strata-hip/tests/relu_sq_exact.rs`, exhaustive with `--ignored`; glibc 2.44's `tanhf` is matched by the double `tanh` rounded to
   float, so a C library change needs that run again). Last exhaustive run: 2026-12-24 at `13eb156d`, all 2^32 inputs, none differ,
@@ -340,7 +340,7 @@ and one quantisation of the activation, a kernel launch for each matrix (two whe
   (`strata-reference/tests/expf_simd.rs`), the attention adds four values per pass (`strata-gguf/tests/simd_parity.rs`), the GDP
   convolution runs lag by lag, and a token alone shares out its convolution channels and delta-rule heads on the side pool (S27-R024).
   Untested: splitting one convolution over several side-pool tasks needs more than 2,048 channels; the synthetic model has fewer.
-- **S27-R023 Exact `Q8_0` product on HIP.** The kernel reads its blocks as words, multiplies with the packed dot product and converts
+- S27-R023 (superseded by S27-R008, ADR 0061) **Exact `Q8_0` product on HIP.** The kernel reads its blocks as words, multiplies with the packed dot product and converts
   the block scales in hardware; the bits are the CPU's for every finite half-precision scale (`strata-hip/tests/rows_hip.rs`). The
   offload quantises from pinned host memory and its last kernels write into pinned host memory; a failed call waits for what it
   queued before the buffers are used again. Several activations of one matrix are taken eight at a time from one read of the weights

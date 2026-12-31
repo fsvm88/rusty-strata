@@ -3492,6 +3492,7 @@ mod tests {
         })
     }
 
+    // covers S24-R022
     #[test]
     fn synthetic_deepseek2_decodes_match_cpu_v2_v3_lite() {
         for (name, opts) in [
@@ -3583,6 +3584,7 @@ mod tests {
         assert!(worst(&next, &want_next) < 2e-4);
     }
 
+    // covers S24-R014
     #[test]
     fn synthetic_deepseek2_device_routed_experts_match_cpu() {
         for (name, opts) in [
@@ -3722,6 +3724,7 @@ mod tests {
         );
     }
 
+    // covers S24-R026
     #[test]
     fn synthetic_deepseek32_sparse_selection_and_slots_match_cpu() {
         let bytes = model_bytes(&testkit::Deepseek2Opts {

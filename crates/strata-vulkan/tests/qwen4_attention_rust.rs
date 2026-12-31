@@ -150,6 +150,7 @@ fn case(
     }
 }
 
+// covers S19-R007
 #[test]
 fn attention_decode_matches_cpu_dense_and_masked() {
     case(4, 2, 64, 5, 0, 0, 0, 5);

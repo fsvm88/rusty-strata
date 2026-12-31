@@ -25,6 +25,7 @@ fn synthetic_bailingmoe3(dir: &Path) -> PathBuf {
     path
 }
 
+// covers S24-R019
 #[test]
 fn bailingmoe3_vulkan_engine_matches_the_cpu_engine_tokens() {
     let dir = tempfile::tempdir().unwrap();

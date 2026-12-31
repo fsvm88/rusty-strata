@@ -188,6 +188,7 @@ fn run_kind(
     eprintln!("kquant kind {kind} {rows}x{cols}: worst {worst:.2e}");
 }
 
+// covers S19-R023, S19-R026, S19-R027, S19-R033
 #[test]
 fn kquant_matvec_matches_the_cpu() {
     let Some(vk) = device() else { return };

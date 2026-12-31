@@ -45,6 +45,7 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
     })
 }
 
+// covers S19-R112
 #[test]
 fn sparse_coop_attention_matches_scalar_rows() {
     let Ok(vk) = Vulkan::new() else { return };

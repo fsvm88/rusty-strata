@@ -24,6 +24,7 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
     })
 }
 
+// covers S19-R093, S19-R097, S19-R113
 #[test]
 fn qwen4_synthetic_decode_matches_cpu() {
     if device().is_none() {

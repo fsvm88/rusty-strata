@@ -46,6 +46,7 @@ fn run3(
     Some(out)
 }
 
+// covers S19-R005
 #[test]
 fn rmsnorm_matches_the_cpu() {
     let Some(vk) = device() else { return };
@@ -663,6 +664,7 @@ fn silu_hadamard_q8_is_bit_identical_to_silu_mul_then_hadamard_q8() {
     }
 }
 
+// covers S19-R008
 #[test]
 fn add_and_silu_mul_match_the_cpu() {
     let Some(vk) = device() else { return };

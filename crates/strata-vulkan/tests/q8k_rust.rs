@@ -115,6 +115,7 @@ fn cpu_q8k(x: &[f32]) -> (Vec<u32>, Vec<f32>) {
     (qa, da)
 }
 
+// covers S19-R022
 #[test]
 fn quant_q8_k_matches_cpu() {
     let Some(vk) = device() else { return };
@@ -159,6 +160,7 @@ fn quant_q8_k_matches_cpu() {
     }
 }
 
+// covers S19-R028
 #[test]
 fn swiglu_quant_k_matches_cpu_silu_and_quant_q8_k() {
     let Some(vk) = device() else { return };
@@ -404,6 +406,7 @@ fn quant_f16_dequantises_q8_0_and_q8_k() {
     }
 }
 
+// covers S19-R003
 #[test]
 fn quant_q8_0_matches_cpu() {
     let Some(vk) = device() else { return };
@@ -453,6 +456,7 @@ fn quant_q8_0_matches_cpu() {
     }
 }
 
+// covers S19-R028
 #[test]
 fn swiglu_quant_k_exp_matches_silu_mul_then_quant_q8_k() {
     let Some(vk) = device() else { return };

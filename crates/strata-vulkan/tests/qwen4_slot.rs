@@ -14,6 +14,7 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
     })
 }
 
+// covers S19-R104
 #[test]
 fn qwen4_vulkan_slot_round_trip_and_prefix_continue() {
     let cfg = Cfg4 {

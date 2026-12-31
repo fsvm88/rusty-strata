@@ -110,6 +110,7 @@ fn tied_logits(rng: &mut Rng, n: usize) -> Vec<f32> {
     lg
 }
 
+// covers S19-R014
 #[test]
 fn route_fast_matches_cpu() {
     let Some(vk) = device() else { return };
@@ -350,6 +351,7 @@ fn combine_cpu(
     out
 }
 
+// covers S19-R017
 #[test]
 fn moe_combine_matches_cpu() {
     let Some(vk) = device() else { return };

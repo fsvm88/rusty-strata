@@ -54,6 +54,7 @@ fn close(got: &[f32], want: &[f32], tol: f64, what: &str) {
     assert!(worst / scale < tol, "{what}: {:.2e}", worst / scale);
 }
 
+// covers S19-R006
 #[test]
 fn rope_split_and_gate_match_the_cpu() {
     let Some(vk) = device() else { return };
@@ -675,6 +676,7 @@ fn the_cooperative_matrix_attention_matches_a_cpu_softmax() {
     vk.free_pipeline(p_unpack);
 }
 
+// covers S24-R023
 #[test]
 fn split_attention_matches_a_cpu_softmax_and_a_row_ignores_the_others() {
     let Some(vk) = device() else { return };
