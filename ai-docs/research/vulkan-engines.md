@@ -63,6 +63,13 @@ engine holds the whole model in device memory, so a file larger than the card do
 | `granitehybrid` | `granite.rs` | device | 1 | real |
 | `bailingmoe3` | `bailing.rs` | matrix products on device; state, MLA, routing on host | 1 | real |
 
+### Chat comparison, 2026-12-31
+
+The `VkEngine` refactor (ADR 0062) against `main`: the same greedy text from the release server on the real files of
+`qwen3`, `qwen2moe`, `qwen3moe`, `qwen35` (9B and 35B), `gpt-oss`, `deepseek2`, `granitehybrid`, `lfm2moe`,
+`bailingmoe3`, Bonsai and `qwen4exp`. Only `qwen4exp` accepts a VRAM cap (13.5 GB); the others ran uncapped. It compares
+the two builds with each other, not with the CPU engine. Details are in ADR 0062.
+
 ### Real-file figures
 
 Engine-level crate tests unless noted, f32 KV. "rel" is the largest logit difference from the CPU engine as a fraction
@@ -91,8 +98,11 @@ Ling's greedy continuation diverges at step 2.
 Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that it runs.
 
 - Run on Vulkan: the files in the table above (`bonsai25/` also holds PQ2_0 and PTQ1_0 packs).
-- Present, cannot run on Vulkan: `qwen3moe-30b` (18.6 GB, kinds supported), `gemma4-26b` (16.9 GB, Q5_1),
-  `nemotron-3-nano` (24.6 GB, Q5_1), Mixtral and the second Qwen1.5-MoE file (Q2_K/Q3_K).
+- Present, cannot run on Vulkan: `gemma4-26b` (head width 512, the attention kernel holds 256; also Q5_1),
+  `nemotron-3-nano` (Q5_1 shared expert), Mixtral (the file has no `blk.0.ffn_gate_exps.weight`; also Q2_K/Q3_K) and the
+  second Qwen1.5-MoE file (Q2_K/Q3_K).
+- `qwen3moe-30b` (18.6 GB) was listed here before; on 2026-12-31 it loaded and answered with all 48 layers on the
+  device, without a VRAM cap.
 - Present, never run on Vulkan: `deepseek4/` (V4-Flash UD-Q4_K_XL, five shards, 145 GiB), `deepseek41/`
   (V4.1-Flash UD-IQ1_S, five shards, 217 GiB), and `deepseek32/` (V3.2 UD-TQ1_0, 161 GB; its architecture key is
   `deepseek2`, it has no indexer, and it uses kinds without a kernel).

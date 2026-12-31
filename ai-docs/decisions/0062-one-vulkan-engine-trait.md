@@ -4,11 +4,11 @@ Status: **accepted**. The order of work is built (`strata-vulkan/src/vk_engine.r
 `strata-vulkan/tests/engine_contract.rs`).
 
 Real files, `main` against this branch, 2026-12-31 on the RX 9070 XT: two greedy chats (48 tokens each) gave the same
-text on `qwen3`, `qwen2moe`, `qwen3moe`, `qwen35` (9B and 35B), `gpt-oss`, `deepseek2` (V2-Lite), `granite`, `lfm2`,
+text (only `qwen4exp` accepts a VRAM cap; the others ran uncapped) on `qwen3`, `qwen2moe`, `qwen3moe`, `qwen35` (9B and 35B), `gpt-oss`, `deepseek2` (V2-Lite), `granite`, `lfm2`,
 `bailingmoe3`, Bonsai (PTQ1_0 and Q2_0) and `qwen4exp` (13.5 GB cap). The only `/metrics` differences in KV, layer and
 expert-cache series were the split of decision 8 (`granite` 57.6 to 2.25 MiB of `kv_bytes`, `ling` 20.6 to 1.29, `lfm2`
-2.23 to 1.95). On Bonsai and `qwen4exp` a prompt-lookup drafting run with a slot save and restore also matched, with
-byte-identical slot files, and so did a `qwen4exp` shrink and grow through `/v1/vram` with the governor on. Not run on a
+2.23 to 1.95). On Bonsai and `qwen4exp` a run with MTP drafting (`DraftHead` and `ResidualStream`; `--lookup-draft 4`) and a slot save
+and restore also matched, with byte-identical slot files, and so did a `qwen4exp` shrink and grow through `/v1/vram` with the governor on. Not run on a
 real file: `nemotron_h_moe`, `mixtral` and `gemma4` (both builds refuse the files here: weight type, missing tensor,
 head width), `deepseek4`, `deepseek41` and `deepseek32` (too large to try here).
 

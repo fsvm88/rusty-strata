@@ -12,8 +12,9 @@ Short resume file: where things stand and what is open. Durable facts belong in 
   on a synthetic 2-bit file (ADR 0062).
 - `strata.service` runs release `74b4b9c0` (Vulkan), installed 2026-12-31. The last HIP binary and config are kept as
   `strata.bak-2026-12-31` and `.hip-2026-12-31`.
-- Last real-file runs after the HIP/wgpu retirement: Qwen4 parity (two tokens) and the device top-K A/B. Bonsai and
-  NemoChonk were run before the conformance pass. The other families' tests are synthetic.
+- Real-file runs after the HIP/wgpu retirement: Qwen4 parity (two tokens), the device top-K A/B, and the 2026-12-31
+  chat comparison of the refactor against `main` (ADR 0062 lists the families). NemoChonk was run before the conformance
+  pass.
 
 ## Open items
 
