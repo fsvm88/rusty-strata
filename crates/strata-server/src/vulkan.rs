@@ -562,7 +562,47 @@ impl VulkanBackedEngine {
         Ok((freed, added))
     }
 
+    /// An engine that cannot give memory back says so before a load that looks too big for the card less the reserve,
+    /// and loads anyway (S19-R175). `deepseek4`/`deepseek41` keep their experts in host memory.
+    fn warn_if_too_big(&self) {
+        if self.arch == Arch::Qwen4Exp || has_expert_pool(self.arch) {
+            return;
+        }
+        let Some(free) = strata_vulkan::Vulkan::new()
+            .ok()
+            .and_then(|vk| vk.free_bytes_now())
+        else {
+            return;
+        };
+        let experts = if matches!(self.arch, Arch::Deepseek4 | Arch::Deepseek41) {
+            0
+        } else {
+            crate::vram_governor::expert_split_bytes(self.set).1
+        };
+        let estimate = crate::vram_governor::device_non_expert_bytes(self.set)
+            .saturating_add(experts)
+            .saturating_add(crate::vram_governor::governed_kv_estimate(
+                self.set,
+                self.context,
+                kv_format(self.options.kv),
+            ));
+        let reserve = self.effective_reserve();
+        if let Some(short) = crate::vram_governor::load_shortfall(estimate, free, reserve) {
+            tracing::warn!(
+                target: "strata::device",
+                estimate_mib = estimate >> 20,
+                free_mib = free >> 20,
+                reserve_mib = reserve >> 20,
+                short_mib = short >> 20,
+                "{} has no VRAM governor and looks too big for the card less the reserve: loading anyway, and the \
+                 driver may put part of it in system memory or refuse it",
+                self.name
+            );
+        }
+    }
+
     fn build(&self) -> Result<Live, Refusal> {
+        self.warn_if_too_big();
         let qwen35vk = self.arch == Arch::Qwen35Moe
             || (self.arch == Arch::Qwen35 && !strata_engine::hadamard::is_folded(self.set));
         let eng = if self.arch == Arch::Qwen4Exp {

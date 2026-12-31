@@ -12,6 +12,16 @@ use strata_engine::offload::StoreState;
 #[cfg(feature = "vulkan")]
 use strata_gguf::GgufSet;
 
+/// The bytes by which a load of `estimate` bytes would cut into the `reserve` of a card with `free` bytes; `None` when it
+/// fits. For the engines that cannot give memory back: they warn and load anyway (S19-R175).
+#[must_use]
+pub fn load_shortfall(estimate: u64, free: u64, reserve: u64) -> Option<u64> {
+    match estimate.saturating_sub(free.saturating_sub(reserve)) {
+        0 => None,
+        short => Some(short),
+    }
+}
+
 /// The smallest grow worth a resize pass after a load (S19-R150): below it the settle holds.
 pub const MIN_GROW_BYTES: u64 = 64 << 20;
 
@@ -675,6 +685,14 @@ mod store_guard_tests {
 
 #[cfg(test)]
 mod tests {
+    // covers S19-R175
+    #[test]
+    fn a_load_that_cuts_into_the_reserve_says_by_how_much() {
+        assert_eq!(super::load_shortfall(70, 100, 30), None);
+        assert_eq!(super::load_shortfall(71, 100, 30), Some(1));
+        assert_eq!(super::load_shortfall(5, 10, 30), Some(5));
+    }
+
     fn quick() -> Governor {
         Governor::new(Policy {
             dwell_secs: 10.0,
