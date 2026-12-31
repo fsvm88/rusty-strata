@@ -20,6 +20,11 @@ Short resume file: where things stand and what is open. Durable facts belong in 
   chat comparison of the refactor against `main` (ADR 0062 lists the families). NemoChonk was run before the conformance
   pass.
 
+- 2026-12-31: per-model execution analysis in `ai-docs/research/execution-plans.md` (baselines, pseudocode, work list
+  cheapest first; user's order). Items 1-3 done and committed (`gpt-oss` logit readback, kept copy staging, `qwen4exp`
+  layer-major prefill to a 64k context); CI passed after them. Item 4 (hidden row stays on the card) is next, `qwen3`
+  first. The installed service binary predates all three.
+
 ## Open items
 
 Unmet requirements are marked **Not met** in their specs; this list is only what is worth doing next.
