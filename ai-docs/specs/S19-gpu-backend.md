@@ -293,6 +293,7 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
 - **S19-R172 Routed experts live in a resizable pool.** A Vulkan MoE engine holds at most the pool's budget of expert
   bytes and loads a routed expert that is not resident before it runs it; a step or chunk that needs more than fits runs
   in batches. A budget below one expert still holds one. A `gpt-oss` MXFP4 stack holds at least one slot per layer.
+  A resize that fails leaves a pool that still computes the same rows and takes the next resize.
 - **S19-R173 The pool's size never changes the logits.** Full, at its smallest, and after a shrink and a grow give
   bit-identical rows (`engine_contract.rs`, every pooled engine, synthetic models). `deepseek2`/`deepseek32` with
   shader-routable experts and `gpt-oss` MXFP4 are the exception: a full pool routes in the shader and a smaller one on the host, and the two

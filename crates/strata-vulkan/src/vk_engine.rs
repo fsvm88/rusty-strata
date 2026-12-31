@@ -85,7 +85,11 @@ pub trait VkEngine: Send {
             layers_on_device: Some(self.layer_count() as u64),
             kv: self.kv_usage(),
             recurrent: self.recurrent_usage(),
-            expert: self.expert_tier().map(|t| t.take_expert_stats()),
+            // the shader-routed paths count nothing: absent then, not zero (S23-R010)
+            expert: self
+                .expert_tier()
+                .map(|t| t.take_expert_stats())
+                .filter(|s| s.hits + s.misses > 0),
             ..EngineMetrics::default()
         }
     }

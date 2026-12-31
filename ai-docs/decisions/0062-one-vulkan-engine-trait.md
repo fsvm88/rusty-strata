@@ -50,6 +50,8 @@ model or a new measurement means editing all of them, and there is no place to w
 6. **Metrics:** one struct in `strata-engine` (`strata-vulkan` cannot see the server's `StepStats`) with every metric
    any engine has, filled by each engine. A metric an engine does not measure stays `None` and is not rendered, as
    S23-R010 requires. Rendering it as 0 instead would change `/metrics` and S23; it is left out of this refactor.
+   Amended with ADR 0063: a pooled engine whose shader-routed path counted nothing reports the expert counters as
+   absent, not zero.
 7. **No functional change** in the trait steps: the same output and the same `/metrics`. The memory governor's logic is
    out of scope; only the way it reaches the engine changes.
 8. **One deliberate exception, in its own commit with an S23 update:** split recurrent-state bytes from attention KV.

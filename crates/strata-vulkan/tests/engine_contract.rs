@@ -151,7 +151,11 @@ fn shape(case: &Case, set: &GgufSet) {
     }
     assert_eq!(m.kv, kv);
     assert_eq!(m.layers_on_device, Some(e.layer_count() as u64));
-    assert_eq!(m.expert.is_some(), case.caps.expert_tier);
+    assert!(m.expert.is_none() || case.caps.expert_tier);
+    assert!(
+        m.expert.is_none_or(|s| s.hits + s.misses > 0),
+        "no fake zeros"
+    );
     assert!(m.cpu_pool.is_none(), "the CPU pool is off unless asked for");
     let c = case.caps;
     assert_eq!(e.expert_tier().is_some(), c.expert_tier);
@@ -429,6 +433,18 @@ fn pooled(bytes: Vec<u8>, open: OpenPooled, two_paths: bool) {
     };
     let steady = turns(full.as_mut(), false);
     same(&turns(full.as_mut(), true), &steady, "resized mid-sequence");
+
+    // a small shrink drops little: the experts that still fit stay where they are
+    let layers = full.layer_count();
+    let tier = full.expert_tier_mut().unwrap();
+    tier.resize_expert_cache_bytes(total).unwrap();
+    tier.preload_hottest(&[], usize::MAX).unwrap();
+    tier.resize_expert_cache_bytes(total - 1).unwrap();
+    assert!(
+        tier.expert_resident_slots() >= all - layers,
+        "one expert a layer at most"
+    );
+    same(&rows(full.as_mut()), &want, "after a one-slot shrink");
 
     let tier = full.expert_tier_mut().unwrap();
     tier.resize_expert_cache_bytes(total / 2).unwrap();

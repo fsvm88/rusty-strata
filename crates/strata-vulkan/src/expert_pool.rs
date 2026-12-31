@@ -196,6 +196,15 @@ impl<W> ExpertPool<W> {
         before - self.used
     }
 
+    /// Every resident expert's flat index and weights, to move the weights elsewhere.
+    pub(crate) fn weights_mut(&mut self) -> impl Iterator<Item = (usize, &mut W)> {
+        self.generation += 1;
+        self.held
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(flat, h)| Some((flat, &mut h.as_mut()?.weights)))
+    }
+
     /// Loads the non-resident experts of `order` (flat indices, hottest first) while they fit. Returns how many.
     ///
     /// # Errors

@@ -289,6 +289,22 @@ impl Experts {
     }
 }
 
+/// Waits for the driver to report `freed` bytes back, from `before` free. It reports them some time after the buffers
+/// are destroyed, and a resize decided on the old figure would give the same memory back twice (as `qwen4exp`'s cache
+/// does; 2 s at most, since another program may be taking memory meanwhile).
+pub(crate) fn wait_freed(vk: &Vulkan, before: Option<u64>, freed: u64) {
+    let Some(before) = before.filter(|_| freed > 0) else {
+        return;
+    };
+    let want = before.saturating_add(freed);
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(2)
+        && vk.free_bytes_now().is_some_and(|free| free < want)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// What [`crate::ExpertTier`] needs from an engine's pool, whatever its layout on the card.
 pub(crate) trait TierPool {
     fn n_expert(&self) -> usize;
@@ -339,10 +355,12 @@ impl TierPool for Experts {
     fn total_bytes(&self) -> u64 {
         self.pool().total_bytes()
     }
-    fn resize(&self, _: &Vulkan, budget: u64) -> Result<(u64, u64), VkError> {
+    fn resize(&self, vk: &Vulkan, budget: u64) -> Result<(u64, u64), VkError> {
+        let free = vk.free_bytes_now();
         let mut pool = self.pool_mut();
         let before = pool.capacity_bytes();
         let freed = pool.set_budget(budget);
+        wait_freed(vk, free, freed);
         Ok((freed, pool.capacity_bytes().saturating_sub(before)))
     }
     fn fill(

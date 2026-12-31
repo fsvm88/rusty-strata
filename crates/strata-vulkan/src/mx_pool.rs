@@ -10,7 +10,7 @@ use strata_gguf::{GgmlType, GgufSet};
 
 use crate::expert_pool::ExpertPool;
 use crate::pooled::{Routed, TierPool};
-use crate::{VkError, Vulkan};
+use crate::{Bind, VkError, Vulkan};
 
 /// One projection of a layer's experts: `rows` rows of `nb` 20-byte blocks per slot.
 pub(crate) struct MxMat {
@@ -30,8 +30,10 @@ pub(crate) struct MxStack {
 struct MxLayer {
     stack: MxStack,
     pool: ExpertPool<usize>,
-    /// Slots handed out so far.
-    next: usize,
+    /// Slots in the stacks. A resize that failed part way leaves layers of different sizes.
+    slots: usize,
+    /// Slots nobody holds, the lowest last.
+    free: Vec<usize>,
 }
 
 /// The MXFP4 experts of every layer.
@@ -39,8 +41,6 @@ pub(crate) struct MxPool {
     n_expert: usize,
     /// `(tensor, cols, rows)` of gate, up and down, per layer.
     tensors: Vec<[(String, usize, usize); 3]>,
-    /// Slots per layer.
-    slots: std::cell::Cell<usize>,
     layers: RefCell<Vec<MxLayer>>,
 }
 
@@ -82,6 +82,8 @@ fn expert_bytes(t: &[(String, usize, usize); 3]) -> u64 {
 
 fn mx_mat(vk: &Vulkan, cols: usize, rows: usize, slots: usize) -> Result<MxMat, VkError> {
     let nb = cols / 32;
+    #[cfg(test)]
+    crate::fault(strata_testkit::faults::Fault::ExpertNoMemory)?;
     Ok(MxMat {
         buf: vk.buffer((slots * rows * nb * 20) as u64)?,
         rows,
@@ -129,7 +131,6 @@ impl MxPool {
         let this = Self {
             n_expert,
             tensors,
-            slots: std::cell::Cell::new(0),
             layers: RefCell::new(Vec::new()),
         };
         let slots = this.slots_for(budget);
@@ -149,11 +150,10 @@ impl MxPool {
             .clamp(1, self.n_expert.max(1))
     }
 
-    /// Replaces the stacks with empty ones of `slots` slots, the old ones freed first.
+    /// Gives every layer empty stacks of `slots` slots.
     fn allocate(&self, vk: &Vulkan, slots: usize) -> Result<(), VkError> {
         let mut layers = self.layers.borrow_mut();
         layers.clear();
-        self.slots.set(0);
         for t in &self.tensors {
             let stack = MxStack {
                 gate: mx_mat(vk, t[0].1, t[0].2, slots)?,
@@ -164,17 +164,18 @@ impl MxPool {
             layers.push(MxLayer {
                 stack,
                 pool: ExpertPool::new(self.n_expert, vec![bytes], slots as u64 * bytes),
-                next: 0,
+                slots,
+                free: (0..slots).rev().collect(),
             });
         }
-        self.slots.set(slots);
         Ok(())
     }
 
-    /// Writes expert `id` into the slot it gets: the evicted one, its own when there is one per expert, else the next.
+    /// Writes expert `id` into the slot it gets: its own number when there is a slot per expert, else the evicted
+    /// one or a free one. A failed write leaves the slot free.
     #[allow(
         clippy::too_many_arguments,
-        reason = "device, file, the layer's tensors and stack, the slot rule and the expert are all in scope"
+        reason = "device, file, the layer's tensors, stacks and slots, and the expert are all in scope"
     )]
     fn write(
         &self,
@@ -182,41 +183,137 @@ impl MxPool {
         set: &GgufSet,
         il: usize,
         stack: &MxStack,
-        next: &mut usize,
+        slots: usize,
+        free: &mut Vec<usize>,
         id: usize,
         recycle: Option<usize>,
     ) -> Result<usize, VkError> {
-        let slots = self.slots.get();
-        let slot = recycle.unwrap_or_else(|| {
-            if slots == self.n_expert {
-                id
-            } else {
-                *next += 1;
-                *next - 1
+        let slot = if slots == self.n_expert {
+            free.retain(|&s| s != id);
+            id
+        } else {
+            recycle
+                .or_else(|| free.pop())
+                .ok_or_else(|| VkError::new("no free expert slot".into()))?
+        };
+        let done = (|| {
+            let t = &self.tensors[il];
+            let parts = [
+                pack(set, &t[0], self.n_expert, id)?,
+                pack(set, &t[1], self.n_expert, id)?,
+                pack(set, &t[2], self.n_expert, id)?,
+            ];
+            let writes: Vec<_> = [&stack.gate, &stack.up, &stack.down]
+                .iter()
+                .zip(&parts)
+                .map(|(m, p)| (&m.buf, (slot * m.slot_words * 4) as u64, p.as_slice()))
+                .collect();
+            vk.upload_many(&writes)
+        })();
+        match done {
+            Ok(()) => Ok(slot),
+            Err(e) => {
+                free.push(slot);
+                Err(e)
             }
-        });
-        if slot >= slots {
-            return Err(VkError::new(format!("no slot {slot} of {slots}")));
         }
-        let t = &self.tensors[il];
-        let parts = [
-            pack(set, &t[0], self.n_expert, id)?,
-            pack(set, &t[1], self.n_expert, id)?,
-            pack(set, &t[2], self.n_expert, id)?,
-        ];
-        let mats = [&stack.gate, &stack.up, &stack.down];
-        let writes: Vec<_> = mats
-            .iter()
-            .zip(&parts)
-            .map(|(m, p)| (&m.buf, (slot * m.slot_words * 4) as u64, p.as_slice()))
+    }
+
+    /// Stacks of `slots` slots per layer, one layer at a time: the least recently used experts that no longer fit are
+    /// dropped and the others copied over on the card. A layer whose stacks cannot be made or filled keeps its old
+    /// ones, and the layers before it keep the new size.
+    fn restack(&self, vk: &Vulkan, slots: usize) -> Result<(), VkError> {
+        let mut layers = self.layers.borrow_mut();
+        for (layer, t) in layers.iter_mut().zip(&self.tensors) {
+            if layer.slots == slots {
+                continue;
+            }
+            // both stacks are held for the copy: nothing changes if the new one does not fit
+            let new = MxStack {
+                gate: mx_mat(vk, t[0].1, t[0].2, slots)?,
+                up: mx_mat(vk, t[1].1, t[1].2, slots)?,
+                down: mx_mat(vk, t[2].1, t[2].2, slots)?,
+            };
+            let bytes = expert_bytes(t);
+            layer.pool.set_budget(slots as u64 * bytes);
+            match self.copy_experts(vk, layer, &new, slots) {
+                Ok(to) => {
+                    let mut free: Vec<usize> = (0..slots).rev().collect();
+                    free.retain(|s| !to.contains(s));
+                    for ((_, slot), to) in layer.pool.weights_mut().zip(to) {
+                        *slot = to;
+                    }
+                    layer.stack = new;
+                    layer.slots = slots;
+                    layer.free = free;
+                }
+                Err(e) => {
+                    layer.pool.set_budget(layer.slots as u64 * bytes);
+                    let held: Vec<usize> = layer.pool.weights_mut().map(|(_, s)| *s).collect();
+                    layer.free = (0..layer.slots)
+                        .rev()
+                        .filter(|s| !held.contains(s))
+                        .collect();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies the resident experts of `layer` into `new`, of `slots` slots. Returns the slot each got, in the pool's
+    /// order: the one of its number when there is a slot per expert.
+    fn copy_experts(
+        &self,
+        vk: &Vulkan,
+        layer: &mut MxLayer,
+        new: &MxStack,
+        slots: usize,
+    ) -> Result<Vec<usize>, VkError> {
+        let held: Vec<(usize, usize)> = layer
+            .pool
+            .weights_mut()
+            .map(|(id, slot)| (id, *slot))
             .collect();
-        vk.upload_many(&writes)?;
-        Ok(slot)
+        let to: Vec<usize> = if slots == self.n_expert {
+            held.iter().map(|&(id, _)| id).collect()
+        } else {
+            (0..slots).take(held.len()).collect()
+        };
+        if to.len() != held.len() {
+            return Err(VkError::new("more experts than slots".into()));
+        }
+        if held.is_empty() {
+            return Ok(to);
+        }
+        let mut rec = vk.record()?;
+        for (&(_, from), &to) in held.iter().zip(&to) {
+            for (old, new) in [
+                (&layer.stack.gate, &new.gate),
+                (&layer.stack.up, &new.up),
+                (&layer.stack.down, &new.down),
+            ] {
+                let len = (old.slot_words * 4) as u64;
+                vk.copy_range(
+                    &mut rec,
+                    Bind::range(&old.buf, from as u64 * len, len),
+                    Bind::range(&new.buf, to as u64 * len, len),
+                    len,
+                );
+            }
+        }
+        vk.barrier(&mut rec);
+        let done = vk.finish(&rec).and_then(|()| vk.submit(&rec));
+        vk.free_recorder(rec);
+        done.map(|()| to)
     }
 
     /// Whether every expert is resident, each in the slot of its number: what the shader-routed paths need.
     pub(crate) fn is_full(&self) -> bool {
-        self.slots.get() == self.n_expert && self.layers.borrow().iter().all(|l| l.pool.is_full())
+        self.layers
+            .borrow()
+            .iter()
+            .all(|l| l.slots == self.n_expert && l.pool.is_full())
     }
 
     /// The stacks of layer `il`.
@@ -246,9 +343,14 @@ impl MxPool {
         for (n, batch) in batches.iter().enumerate() {
             {
                 let mut layers = self.layers.borrow_mut();
-                let MxLayer { stack, pool, next } = &mut layers[il];
+                let MxLayer {
+                    stack,
+                    pool,
+                    slots,
+                    free,
+                } = &mut layers[il];
                 pool.ensure(0, batch, |_, id, old| {
-                    self.write(vk, set, il, stack, next, id, old)
+                    self.write(vk, set, il, stack, *slots, free, id, old)
                 })?;
             }
             let layers = self.layers.borrow();
@@ -280,7 +382,7 @@ impl TierPool for MxPool {
         self.n_expert
     }
     fn slots(&self) -> usize {
-        self.slots.get() * self.tensors.len()
+        self.layers.borrow().iter().map(|l| l.slots).sum()
     }
     fn resident(&self) -> usize {
         self.layers.borrow().iter().map(|l| l.pool.resident()).sum()
@@ -289,21 +391,29 @@ impl TierPool for MxPool {
         self.flat(ExpertPool::residency)
     }
     fn capacity_bytes(&self) -> u64 {
-        self.slots.get() as u64 * self.layer_bytes()
+        self.layers
+            .borrow()
+            .iter()
+            .zip(&self.tensors)
+            .map(|(l, t)| l.slots as u64 * expert_bytes(t))
+            .sum()
     }
     fn total_bytes(&self) -> u64 {
         self.n_expert as u64 * self.layer_bytes()
     }
-    /// New stacks of the new size, empty: the experts load again on demand or through a fill.
+    /// Stacks of the new size that keep what fits; a grow's new slots load on demand or through a fill.
     fn resize(&self, vk: &Vulkan, budget: u64) -> Result<(u64, u64), VkError> {
         let slots = self.slots_for(budget);
         let before = self.capacity_bytes();
-        if slots == self.slots.get() {
+        if self.layers.borrow().iter().all(|l| l.slots == slots) {
             return Ok((0, 0));
         }
-        self.allocate(vk, slots)?;
+        let free = vk.free_bytes_now();
+        self.restack(vk, slots)?;
         let after = self.capacity_bytes();
-        Ok((before.saturating_sub(after), after.saturating_sub(before)))
+        let freed = before.saturating_sub(after);
+        crate::pooled::wait_freed(vk, free, freed);
+        Ok((freed, after.saturating_sub(before)))
     }
     fn fill(
         &self,
@@ -319,11 +429,17 @@ impl TierPool for MxPool {
                 break;
             }
             let (il, id) = (flat / self.n_expert, flat % self.n_expert);
-            let Some(MxLayer { stack, pool, next }) = layers.get_mut(il) else {
+            let Some(MxLayer {
+                stack,
+                pool,
+                slots,
+                free,
+            }) = layers.get_mut(il)
+            else {
                 continue;
             };
             loaded += pool.fill([id], 1, |_, id, old| {
-                self.write(vk, set, il, stack, next, id, old)
+                self.write(vk, set, il, stack, *slots, free, id, old)
             })?;
         }
         Ok(loaded)
@@ -342,9 +458,14 @@ impl TierPool for MxPool {
             .zip(counts.chunks(self.n_expert))
             .enumerate()
         {
-            let MxLayer { stack, pool, next } = l;
+            let MxLayer {
+                stack,
+                pool,
+                slots,
+                free,
+            } = l;
             swaps += pool.adapt(c, max_swaps - swaps, |_, id, old| {
-                self.write(vk, set, il, stack, next, id, old)
+                self.write(vk, set, il, stack, *slots, free, id, old)
             })?;
         }
         Ok(swaps)
@@ -372,5 +493,90 @@ impl TierPool for MxPool {
             .iter()
             .flat_map(|l| l.pool.route_counts())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use strata_gguf::GgufSet;
+    use strata_testkit::faults::{self, Fault};
+    use strata_testkit::{self as testkit, require};
+
+    use crate::{GptOssVk, VkEngine, Vulkan};
+
+    const PROMPT: [u32; 12] = [7, 19, 3, 42, 11, 5, 23, 31, 2, 17, 13, 29];
+
+    fn rows(e: &mut dyn VkEngine) -> Vec<Vec<f32>> {
+        e.reset().unwrap();
+        e.prefill(&PROMPT).unwrap();
+        vec![e.step(42).unwrap(), e.step(7).unwrap()]
+    }
+
+    /// The full pool routes in the shader and a smaller one on the host, which differ in the last bits.
+    fn same(e: &mut dyn VkEngine, want: &[Vec<f32>], what: &str) {
+        for (g, w) in rows(e).iter().zip(want) {
+            assert_eq!(g.len(), w.len(), "{what}");
+            for (x, y) in g.iter().zip(w) {
+                let err = (x - y).abs() / y.abs().max(1.0);
+                assert!(err < 2e-5, "{what}: {err:e}");
+            }
+        }
+    }
+
+    fn resize(e: &mut dyn VkEngine, budget: u64) -> Result<(u64, u64), crate::VkError> {
+        e.expert_tier_mut()
+            .unwrap()
+            .resize_expert_cache_bytes(budget)
+    }
+
+    /// A resize that fails at the second layer, having resized the first, leaves a pool that still computes the same
+    /// and takes the next resize. `skip` lets the first layer's calls of `kind` through.
+    fn survives(kind: Fault, skip: usize) {
+        if Vulkan::new().is_err() {
+            require::missing("vulkan", "no Vulkan device");
+            return;
+        }
+        let _one = faults::lock();
+        let opts = testkit::GptOssOpts {
+            mxfp4: true,
+            ..testkit::GptOssOpts::default()
+        };
+        let set = GgufSet::from_bytes(testkit::tiny_gptoss_opts(11, &opts)).unwrap();
+        let mut e = GptOssVk::open_pooled(&set, 32, u64::MAX).unwrap();
+        let want = rows(&mut e);
+        let total = e.expert_tier().unwrap().expert_total_bytes();
+        let all = e.expert_tier().unwrap().expert_resident_slots();
+
+        for (from, to) in [(total, total / 3), (total / 3, total)] {
+            resize(&mut e, from).unwrap();
+            e.expert_tier_mut()
+                .unwrap()
+                .preload_hottest(&[], usize::MAX)
+                .unwrap();
+            faults::arm(kind, skip, 1);
+            let failed = resize(&mut e, to);
+            assert_eq!(faults::disarm(), 1, "the fault was not reached");
+            assert!(failed.is_err());
+            same(&mut e, &want, "after a failed resize");
+
+            resize(&mut e, total).unwrap();
+            let tier = e.expert_tier_mut().unwrap();
+            tier.preload_hottest(&[], usize::MAX).unwrap();
+            assert_eq!(tier.expert_resident_slots(), all);
+            assert_eq!(tier.expert_cache_capacity_bytes(), total);
+            same(&mut e, &want, "after the next resize");
+        }
+    }
+
+    // covers S19-R172
+    #[test]
+    fn a_resize_that_cannot_allocate_leaves_a_working_pool() {
+        survives(Fault::ExpertNoMemory, 3);
+    }
+
+    // covers S19-R172
+    #[test]
+    fn a_resize_whose_copy_fails_leaves_a_working_pool() {
+        survives(Fault::Record, 1);
     }
 }
