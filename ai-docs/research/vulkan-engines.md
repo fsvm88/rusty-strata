@@ -72,7 +72,8 @@ the two builds with each other, not with the CPU engine. Details are in ADR 0062
 
 ### Expert pools, 2026-12-31
 
-Every MoE engine but `deepseek2` and `gpt-oss` keeps its routed experts in a resizable pool sized from free card
+Every MoE engine keeps its routed experts in a resizable pool (`deepseek4`/`deepseek41` excepted: their quantised
+experts stay on the CPU) sized from free card
 memory (ADR 0063, which has the real-file speeds). `qwen3moe-30b` holds 9.6 of its 16.7 GB of experts on this card.
 
 ### Real-file figures

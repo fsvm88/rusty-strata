@@ -292,9 +292,13 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
 
 - **S19-R172 Routed experts live in a resizable pool.** A Vulkan MoE engine holds at most the pool's budget of expert
   bytes and loads a routed expert that is not resident before it runs it; a step or chunk that needs more than fits runs
-  in batches. A budget below one expert still holds one. **Not met:** `deepseek2`/`deepseek32` and `gpt-oss` have no pool (ADR 0063).
+  in batches. A budget below one expert still holds one. A `gpt-oss` MXFP4 stack holds at least one slot per layer.
 - **S19-R173 The pool's size never changes the logits.** Full, at its smallest, and after a shrink and a grow give
-  bit-identical rows (`engine_contract.rs`, every pooled engine, synthetic models).
+  bit-identical rows (`engine_contract.rs`, every pooled engine, synthetic models). `deepseek2`/`deepseek32` with
+  shader-routable experts and `gpt-oss` MXFP4 are the exception: a full pool routes in the shader and a smaller one on the host, and the two
+  differ. Sizes on the same path are bit-identical (checked on the real V2-Lite file too); across the paths the synthetic
+  models agree within 2e-5, but on the real Q4_K_M file the logits differ by up to about 1 relative and greedy text can
+  change (there both paths are about equally far from the CPU engine).
 - **S19-R174 A load sizes the pool from measured memory.** After the other weights, the KV cache and the scratch buffers,
   the pool takes what is free less `device.vram_reserve_mib`, capped by `device.expert_cache_mib` and
   `device.vram_budget_mib`. `device.vram_governor = false` without a byte limit loads every expert.

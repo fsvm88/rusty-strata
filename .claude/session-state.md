@@ -10,8 +10,9 @@ Short resume file: where things stand and what is open. Durable facts belong in 
   contract test, every engine figure on `/metrics`). One visible change: recurrent state left `kv_bytes` for
   `recurrent_state_bytes`. CI passes; real-file
   comparison with `main` in ADR 0062. ADR 0063: shared memory budget rules, and resizable expert
-  pools in every MoE engine except `deepseek2` and `gpt-oss` (not built; reasons in the ADR, user to decide). The
-  governor is on by default for pooled engines. Open: Bonsai returns zero logits on a synthetic 2-bit file (ADR 0062).
+  pools in every MoE engine whose experts reach the card. The governor is on by default for pooled engines; on this
+  card it slows `gpt-oss` 20B (62 to 54 tok/s) by leaving it short of room. Open: Bonsai returns zero logits on a
+  synthetic 2-bit file (ADR 0062).
 - `strata.service` runs release `74b4b9c0` (Vulkan), installed 2026-12-31. The last HIP binary and config are kept as
   `strata.bak-2026-12-31` and `.hip-2026-12-31`.
 - Real-file runs after the HIP/wgpu retirement: Qwen4 parity (two tokens), the device top-K A/B, and the 2026-12-31

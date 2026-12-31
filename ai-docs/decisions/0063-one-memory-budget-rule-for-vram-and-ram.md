@@ -43,16 +43,21 @@ pool sits in that gap: make the routed experts resident, record, submit.
 | Engine | Pool |
 | --- | --- |
 | `qwen3moe`, `qwen2moe`, `mixtral`, `qwen35moe`, `nemotron_h_moe`, `lfm2moe`, `granitehybrid`, `gemma4`, `bailingmoe3` | built |
-| `deepseek2`, `deepseek32`, `gpt-oss` | **not built**: see below. They load everything and warn (S19-R175) |
+| `deepseek2`, `deepseek32` | built; see below |
+| `gpt-oss` | built, separate matrices and MXFP4 stacks; see below |
 | dense `qwen3` and `qwen35`, Bonsai | warning: no experts |
 | `deepseek4`, `deepseek41` | warning: only F32 matrix products reach the card, quantised experts stay on the CPU |
 | `nemochonk` | unchanged: its store is dropped or rebuilt whole (S27-R025), not resized by slot |
 
-**Why `deepseek2` and `gpt-oss` are not built.** Their faster paths pick experts in the shader, without the host
-readback the pool sits in. `deepseek2` indexes a table of each expert's buffer address, so a pool has to rebuild the
-table after every load and use the readback path whenever an expert is missing; a stale address can lose the device.
-`gpt-oss` MXFP4 (the layout of the real 20B file) keeps all experts of a projection in one stacked buffer indexed by
-expert id, so shrinking it needs a new slot layout and a way to map ids to slots.
+**Paths that route in the shader.** `deepseek2` and `gpt-oss` MXFP4 pick experts without the host readback the pool
+sits in, so those paths run only while every expert is resident; with fewer, the host-routed path runs.
+
+- `deepseek2` rebuilds its table of expert addresses whenever the pool changes. The two paths quantise differently:
+  on the real V2-Lite file their logits differ by up to about 1 relative and a shrink changed the greedy text after
+  ten tokens (both are about as far from the CPU engine; sizes on one path are bit-identical).
+- `gpt-oss` MXFP4 (`mx_pool.rs`) keeps a stack of fewer slots per layer and passes slot numbers where the kernels
+  take expert ids; with a slot for every expert the two are equal, which the shader path needs. A resize replaces the
+  stacks, so experts load again. On the real 20B file the text was the same at every size.
 
 **Real files**, RX 9070 XT, 2026-12-31: three greedy chat turns, the same text as the build before the pool in every
 case. Decode in tok/s:
@@ -62,6 +67,9 @@ case. Decode in tok/s:
 | `qwen3moe` 30B Q4_K_M (18.6 GB) | 8.8 | 13 to 16 | 3,537 of 6,144 (9.6 of 16.7 GB) |
 | `qwen35moe` 35B IQ2_M | 11.5 | 19.5 | about 10,000 (9.1 of 9.3 GB) |
 | `qwen2moe` Q4_K_M | 33 | 39 | all |
+| `deepseek2` V2-Lite Q4_K_M | 106 to 131 | 110 to 136 | all |
+| `gpt-oss` 20B MXFP4, governor on | 62 to 64 | 53 to 55 | 9.3 of 11.4 GB |
+| `gpt-oss` 20B MXFP4, governor off | 62 to 64 | 62 | all |
 | `granitehybrid` tiny, `lfm2moe` 8B | 26, 75 | the same within run-to-run noise | all |
 | `bailingmoe3` tiny | 3.0 | 18 | all |
 
@@ -72,6 +80,10 @@ case. Decode in tok/s:
   after the other buffers; why that helps was not measured.
 - `/v1/vram` on `qwen3moe`: reserves of 6,000 and 9,000 MiB freed 4.5 and 7.6 GB (5.4 and 7.5 GB then free), 1,024
   grew it back, the text was the same each time and the grow reloaded the most used experts.
+- `gpt-oss` 20B does not fit beside its other buffers with 1,024 MiB reserved, so the default governor puts it on the
+  host-routed path: slower, and the first token takes 0.7 to 1.0 s against 0.2 to 0.4. `device.vram_governor = false`
+  restores it.
+- After a shrink the driver reports the freed memory a few seconds late.
 - `nemotron_h_moe`, `mixtral` and `gemma4` have no real file that starts on Vulkan here: synthetic evidence only.
 
 **Limits.** Adaptive swaps and expert profiles stay `qwen4exp` only. The governor is on by default for pooled engines
