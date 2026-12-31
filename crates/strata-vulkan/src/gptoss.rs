@@ -1537,7 +1537,8 @@ impl<'a> GptOssVk<'a> {
         let embed_host = vk.host_buffer_mapped(4 * e as u64)?;
         let cs_host = vk.host_buffer_mapped(4 * hp.head_dim.max(1) as u64)?;
         let fast_cs = zero(&vk, 4 * hp.head_dim.max(1) as u64)?;
-        let logits_host = vk.host_buffer_mapped(4 * hp.n_vocab as u64)?;
+        // host-cached: the CPU reads it back every token (uncached memory took 3 ms for this row)
+        let logits_host = vk.host_readback_mapped(4 * hp.n_vocab as u64)?;
         let chunk_io = ChunkIo::new(&vk, e, hp.head_dim, hp.n_expert_used)?;
         let chunk_hidden = zero(&vk, (4 * CHUNKG * e) as u64)?;
         let chunk_cs_dev = zero(&vk, (4 * CHUNKG * hp.head_dim) as u64)?;

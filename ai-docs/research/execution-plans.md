@@ -14,7 +14,8 @@ shapes or code; **estimate** = a model of the above, not tested. Predicted gains
 - **Prompts are the worst case.** Five engines prefill one token at a time; the k-quant engines re-read each matrix per
   token.
 - **`qwen4exp` decode already has the target shape.** Its long-context prefill does not (512-row chunks above 32k).
-- Bonsai's decode is at the target shape; `gpt-oss` and DeepSeek V2-Lite submit once but run at 2-3x their floor.
+- Bonsai's decode is at the target shape; DeepSeek V2-Lite submits once but runs at 2-3x its floor, and `gpt-oss`
+  submits once only when the governor leaves all its experts on the card.
 
 ### Work items, cheapest first
 
@@ -23,7 +24,7 @@ Effort is a judgement of code size and risk. Gains are estimates until the "Resu
 
 | # | Item | Effort | Models | Estimated gain | Result |
 |---|---|---|---|---|---|
-| 1 | Read `gpt-oss` logits from host-cached memory | one line | `gpt-oss` decode | ~3 ms of ~14 per token | |
+| 1 | Read `gpt-oss` logits from host-cached memory | one line | `gpt-oss` decode | ~3 ms of ~14 per token | **done**: fast path 84-85 to 131-135 tok/s (engine test, experts all on the card). The host-routed path, which the governor-on default takes, is unchanged |
 | 2 | `Vulkan::upload`/`download` use a kept staging buffer | one file | every per-layer engine | 3-8% decode | |
 | 3 | `qwen4exp`: large layer-major prefill above 16k context | few lines, unknown constraint | the daily driver | 2-5x long prompts (5x seen between 64k and 16k context) | |
 | 4 | Keep the hidden row and rope tables on the card between layers | small per engine | `qwen3`, `qwen2moe`, Mixtral, then `qwen35`, `lfm2`, `granite`, `gemma4`, `nemotron` | 30-60% decode | |
@@ -120,7 +121,7 @@ accept none). "Predicted" is floor + KV read + waits x 0.12 ms (+ barriers for o
 | qwen2moe | 327 | 25.9 | 39 | 24 | 171 |
 | qwen3moe 30B | 44 (20-67) | 8.9 | 113 | 44 | 339 + misses |
 | qwen35 35B | 121 | 11.7 | 86 | 29 | 213 + misses |
-| gpt-oss 20B | 242 | 71.3 | 14 | 8 (with the 3 ms logit read) | 1 |
+| gpt-oss 20B | 242 | 71.3 | 14 | 10 | 51: host-routed path (see below) |
 | DeepSeek V2-Lite | 548 | 114.8 | 8.7 | 3.4 | 1 |
 | LFM2 8B | 69 | 62.5 | 16 | 10 | ~72 |
 | Granite tiny (512 prompt) | 26 | 26.1 | 38 | 17 | ~124 |
@@ -138,6 +139,11 @@ prompt, automatic store):
 
 The two `qwen4exp` contexts differ 5x in prompt speed with everything else equal, which is the 512-row chunk of 6.1.
 Why decode differs between them was not looked at.
+
+Checked afterwards: `strata bench` ran `gpt-oss` on the **host-routed** path (2L + 3 waits), because the governor leaves
+the expert pool short on this card. With every expert resident the same build decodes at 84-85 tok/s (engine test) and
+the one-submit path applies. So the default configuration costs `gpt-oss` nearly half its decode speed on this card.
+Whether DeepSeek V2-Lite's run took its one-submit path was not checked.
 
 What this says:
 
@@ -309,11 +315,10 @@ come back to the host, which records the expert batch with the right bindings.
 
 24 layers, sink attention, window on every other layer, 32 experts top-4 of 2,880, MXFP4 experts, Q8_0 dense.
 
-Decode already has the target shape (one submit, on-card routing). Two gaps:
+With every expert on the card, decode has the target shape (one submit, on-card routing). Gaps:
 
-- **Logits are read from uncached mapped memory** (`gptoss.rs`: `logits_host` uses `host_buffer_mapped`; Bonsai uses
-  `host_readback_mapped`): ~3.1 ms of ~15 per token, measured by probe. One-line change. Or use the device top-K.
-- ~6 ms more than the floor plus barriers is **not explained**. Candidates: the MXFP4 decode cost per block, the
+- Logits were read from uncached mapped memory (~3.1 ms by probe). Fixed: 11.8 to 7.5 ms per token.
+- ~2.5 ms more than the floor plus barriers is **not explained**. Candidates: the MXFP4 decode cost per block, the
   gather of three biases, barrier drain over ~800 dispatches. Needs per-dispatch timestamps (only Bonsai records them).
 - With the governor on, this card drops to the host-routed path (2L + 3 waits): the pool is short by ~2 GB. Smaller
   scratch, or the flag/event pattern for the missing experts, would avoid the cliff.
