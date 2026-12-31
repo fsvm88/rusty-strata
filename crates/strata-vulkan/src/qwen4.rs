@@ -12,6 +12,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use strata_engine::metrics::CpuPoolCounts;
 
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::deltanet::LinearState;
@@ -1320,28 +1321,6 @@ struct CpuLayer<'a> {
     gate: ExpertSet<'a>,
     up: ExpertSet<'a>,
     down: ExpertSet<'a>,
-}
-
-/// Counters of the CPU expert pool: layer steps seen, routed experts total, how many the CPU computed, and the CPU
-/// experts' wall time (nanoseconds).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CpuPoolCounts {
-    /// Decode layer steps where the pool was active.
-    pub layers: u64,
-    /// Routed experts selected in those steps.
-    pub routed: u64,
-    /// Of those, the experts the CPU computed.
-    pub taken: u64,
-    /// Summed wall time of the CPU experts, nanoseconds.
-    pub job_ns: u64,
-}
-
-impl CpuPoolCounts {
-    /// Routed experts left to the device.
-    #[must_use]
-    pub fn left_to_device(&self) -> u64 {
-        self.routed.saturating_sub(self.taken)
-    }
 }
 
 /// Atomic counters behind [`CpuPoolCounts`]. Same field names/order as HIP's fancier pool so the numbers line up.

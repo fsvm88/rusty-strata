@@ -27,6 +27,7 @@ pub mod le_bytes;
 pub mod lfm2;
 pub mod linear;
 pub mod mamba2;
+pub mod metrics;
 pub mod mixtral;
 pub mod model;
 pub mod model4;

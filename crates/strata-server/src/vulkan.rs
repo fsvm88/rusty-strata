@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use strata_engine::arch::Arch;
-use strata_engine::attention::KvUsage;
+use strata_engine::metrics::{EngineMetrics, HostCacheStats};
 use strata_engine::model4::Qwen4Exp;
 use strata_engine::mtp::MtpTuning;
 use strata_gguf::GgufSet;
@@ -1596,20 +1596,17 @@ fn no_rollback_point() -> VkError {
 }
 
 /// Logs the Qwen4 host cache counters at request end (the HIP engine's policy line up to the staging clause).
-fn log_host_cache_stats(e: &dyn ExpertTier) {
-    if !e.host_expert_cache_enabled() {
-        return;
-    }
-    let (hits, misses, resident, soft) = e.host_expert_cache_stats();
-    let (copy_ns, copy_bytes, _) = e.take_host_copy();
+fn log_host_cache_stats(c: &HostCacheStats) {
     tracing::info!(
         target: "strata::engine",
-        "host expert cache: {hits} hits, {misses} misses, {} MiB resident, soft {} MiB; \
+        "host expert cache: {} hits, {} misses, {} MiB resident, soft {} MiB; \
          staged {} MiB from the file in {:.2} s",
-        resident >> 20,
-        soft >> 20,
-        copy_bytes >> 20,
-        copy_ns as f64 / 1e9
+        c.hits,
+        c.misses,
+        c.resident_bytes >> 20,
+        c.soft_bytes >> 20,
+        c.staged_bytes >> 20,
+        c.staging_ns as f64 / 1e9
     );
 }
 
@@ -2001,18 +1998,12 @@ impl DeviceSeq for VkSeq<'_> {
         None
     }
 
-    fn take_expert_stats(&mut self) -> Option<strata_engine::expert_plan::ExpertStats> {
-        let tier = self.live.eng.expert_tier()?;
-        log_host_cache_stats(tier);
-        Some(tier.take_expert_stats())
-    }
-
-    fn layers_on_device(&self) -> usize {
-        self.live.eng.layer_count()
-    }
-
-    fn kv_usage(&self) -> KvUsage {
-        self.live.eng.kv_usage()
+    fn take_metrics(&mut self) -> EngineMetrics {
+        let metrics = self.live.eng.take_metrics();
+        if let Some(cache) = &metrics.host_cache {
+            log_host_cache_stats(cache);
+        }
+        metrics
     }
 }
 

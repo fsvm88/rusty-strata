@@ -59,7 +59,11 @@ model or a new measurement means editing all of them, and there is no place to w
    capabilities only: on a synthetic folded file with 2-bit weights the device returns all-zero logits where the CPU
    does not. The cause has not been looked for (the Bonsai engine and shaders are unchanged); the real-file test
    `bonsai_real.rs` covers its logits.
-5. The metrics struct (decision 6).
+5. The metrics struct (decision 6). Built: `strata_engine::metrics::EngineMetrics`, returned by `VkEngine::take_metrics`.
+   `DeviceSeq` takes it in one `take_metrics` call in place of `take_expert_stats`, `layers_on_device` and `kv_usage`
+   (an exception to "`DeviceSeq` stays as it is"). The host cache and CPU pool figures are logged, not on `/metrics`.
+   Server-level counters (governor resizes, expert swaps, device top-K steps, draft acceptance) stay in the server, and
+   no engine reports phase times, so the struct has no field for them.
 6. The recurrent-state split (decision 8).
 
 ## Alternatives

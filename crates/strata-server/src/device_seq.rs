@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use strata_engine::attention::KvUsage;
+use strata_engine::metrics::EngineMetrics;
 use strata_engine::model::ModelError;
 use strata_engine::model4::Qwen4Exp;
 use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpSubsetHead, MtpTuning};
@@ -304,12 +304,8 @@ pub trait DeviceSeq {
 
     /// The seconds spent per pass phase since the last call (S23-R010), when the model times them.
     fn take_phase_secs(&mut self) -> Option<[f64; 4]>;
-    /// The routed-expert counters since the last call (S23-R018), when the model counts them.
-    fn take_expert_stats(&mut self) -> Option<strata_engine::expert_plan::ExpertStats>;
-    /// How many layers run on the device.
-    fn layers_on_device(&self) -> usize;
-    /// The KV bytes the sequence holds now, by place (S23-R018).
-    fn kv_usage(&self) -> KvUsage;
+    /// What the engine measures (S23-R018), read at the end of a request; its "since the last read" counters restart.
+    fn take_metrics(&mut self) -> EngineMetrics;
 }
 
 /// What [`DeviceSeq::step_top`] returns (S05-R014).
@@ -745,15 +741,15 @@ fn run_checked<S: DeviceSeq>(
     }
     // an MTP drafter reports its own counters (S06-R016); the lookup wrapper's are zero when it is not the one used
     let mtp_stats = mtp_drafter.as_ref().map(MtpDrafter::stats);
-    steps.layers_on_device = Some(seq.layers_on_device() as u64);
-    if let Some(e) = seq.take_expert_stats() {
+    let metrics = seq.take_metrics();
+    steps.layers_on_device = metrics.layers_on_device;
+    if let Some(e) = metrics.expert {
         steps.expert_cache_hits = Some(e.hits);
         steps.expert_cache_misses = Some(e.misses);
         steps.expert_cache_read_bytes = Some(e.read_bytes);
     }
-    let usage = seq.kv_usage();
-    steps.kv_device_bytes = usage.device;
-    steps.kv_host_bytes = usage.host;
+    steps.kv_device_bytes = metrics.kv.device;
+    steps.kv_host_bytes = metrics.kv.host;
     // a sequence with its own draft head (the Vulkan engine) proposes through `self_draft`, not through the lookup drafter
     steps.drafter = (max_draft > 0).then_some(if mtp_drafter.is_some() || own_draft > 0 {
         "mtp"
@@ -1171,17 +1167,16 @@ mod tests {
             let logits = self.step(token)?;
             Ok((logits, vec![0.25; 4]))
         }
-        fn layers_on_device(&self) -> usize {
-            self.on_device
-        }
-        fn kv_usage(&self) -> KvUsage {
-            KvUsage {
-                device: (self.kv_device > 0).then_some(self.kv_device),
-                host: (self.kv_host > 0).then_some(self.kv_host),
+        fn take_metrics(&mut self) -> EngineMetrics {
+            EngineMetrics {
+                layers_on_device: Some(self.on_device as u64),
+                kv: strata_engine::attention::KvUsage {
+                    device: (self.kv_device > 0).then_some(self.kv_device),
+                    host: (self.kv_host > 0).then_some(self.kv_host),
+                },
+                expert: self.stats.take(),
+                ..EngineMetrics::default()
             }
-        }
-        fn take_expert_stats(&mut self) -> Option<strata_engine::expert_plan::ExpertStats> {
-            self.stats.take()
         }
         fn prefill_piece(&self) -> usize {
             self.piece

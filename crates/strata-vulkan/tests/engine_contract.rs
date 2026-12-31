@@ -135,6 +135,11 @@ fn shape(case: &Case, set: &GgufSet) {
     };
     assert_eq!((kv.device.is_some(), kv.host.is_some()), (device, host));
     assert!(kv.device.unwrap_or(0) + kv.host.unwrap_or(0) > 0);
+    let m = e.take_metrics();
+    assert_eq!(m.kv, kv);
+    assert_eq!(m.layers_on_device, Some(e.layer_count() as u64));
+    assert_eq!(m.expert.is_some(), case.caps.expert_tier);
+    assert_eq!(m.cpu_pool.is_some(), case.caps.expert_tier);
     let c = case.caps;
     assert_eq!(e.expert_tier().is_some(), c.expert_tier);
     assert_eq!(e.expert_tier_mut().is_some(), c.expert_tier);

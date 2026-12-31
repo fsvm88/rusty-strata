@@ -1,0 +1,60 @@
+//! What a device engine can report about itself (ADR 0062). Every engine fills [`EngineMetrics`]; a figure an engine
+//! does not measure stays `None` and is not rendered (spec S23-R010: never a fake zero). `/metrics` renders a part of
+//! it (spec S23); the rest is logged.
+
+use crate::attention::KvUsage;
+use crate::expert_plan::ExpertStats;
+
+/// The metrics of one engine, as read at the end of a request.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EngineMetrics {
+    /// Layers on the device; a level.
+    pub layers_on_device: Option<u64>,
+    /// KV bytes held now, by place; a level.
+    pub kv: KvUsage,
+    /// Routed-expert counters since the last read.
+    pub expert: Option<ExpertStats>,
+    /// The host RAM expert cache.
+    pub host_cache: Option<HostCacheStats>,
+    /// The CPU expert pool.
+    pub cpu_pool: Option<CpuPoolCounts>,
+}
+
+/// The host RAM cache of routed experts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostCacheStats {
+    /// Lookups served from RAM, since the load.
+    pub hits: u64,
+    /// Lookups that went to the file, since the load.
+    pub misses: u64,
+    /// Bytes resident now.
+    pub resident_bytes: u64,
+    /// The soft limit, bytes.
+    pub soft_bytes: u64,
+    /// Time staging from the file since the last read, nanoseconds.
+    pub staging_ns: u64,
+    /// Bytes staged from the file since the last read.
+    pub staged_bytes: u64,
+}
+
+/// Counters of the CPU expert pool since the load: layer steps seen, routed experts total, how many the CPU computed,
+/// and the CPU experts' wall time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CpuPoolCounts {
+    /// Decode layer steps where the pool was active.
+    pub layers: u64,
+    /// Routed experts selected in those steps.
+    pub routed: u64,
+    /// Of those, the experts the CPU computed.
+    pub taken: u64,
+    /// Summed wall time of the CPU experts, nanoseconds.
+    pub job_ns: u64,
+}
+
+impl CpuPoolCounts {
+    /// Routed experts left to the device.
+    #[must_use]
+    pub fn left_to_device(&self) -> u64 {
+        self.routed.saturating_sub(self.taken)
+    }
+}

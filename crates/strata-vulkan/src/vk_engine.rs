@@ -3,6 +3,7 @@
 
 use strata_engine::attention::KvUsage;
 use strata_engine::expert_plan::ExpertStats;
+use strata_engine::metrics::{EngineMetrics, HostCacheStats};
 use strata_engine::slotfile::{Slot, SlotEncoder};
 
 use crate::qwen4::HostPreloadReport;
@@ -70,6 +71,15 @@ pub trait VkEngine: Send {
 
     /// Where the KV cells are and how many bytes they take.
     fn kv_usage(&self) -> KvUsage;
+
+    /// Everything the engine measures; the counters an [`EngineMetrics`] field counts "since the last read" restart.
+    fn take_metrics(&mut self) -> EngineMetrics {
+        EngineMetrics {
+            layers_on_device: Some(self.layer_count() as u64),
+            kv: self.kv_usage(),
+            ..EngineMetrics::default()
+        }
+    }
 
     /// Upper bound of the engine state inside a slot file, without ids and logits (0: not estimated).
     fn slot_estimate(&self) -> usize;
@@ -191,10 +201,6 @@ pub trait ExpertTier {
     fn cpu_pool_counts(&self) -> CpuPoolCounts;
     /// Whether experts are also cached in host RAM.
     fn host_expert_cache_enabled(&self) -> bool;
-    /// Host cache hits, misses, resident bytes and soft limit.
-    fn host_expert_cache_stats(&self) -> (u64, u64, u64, u64);
-    /// Staging copies from the file since the last call: nanoseconds, bytes, copies.
-    fn take_host_copy(&self) -> (u64, u64, u64);
     /// Fills the host cache up to `budget` bytes.
     ///
     /// # Errors
@@ -378,6 +384,27 @@ impl VkEngine for Qwen4Vk<'_> {
     fn finish_prefill(&mut self) -> Result<usize, VkError> {
         self.restore_profile_placement()
     }
+    fn take_metrics(&mut self) -> EngineMetrics {
+        let host_cache = self.host_expert_cache_enabled().then(|| {
+            let (hits, misses, resident_bytes, soft_bytes) = self.host_expert_cache_stats();
+            let (staging_ns, staged_bytes, _) = self.take_host_copy();
+            HostCacheStats {
+                hits,
+                misses,
+                resident_bytes,
+                soft_bytes,
+                staging_ns,
+                staged_bytes,
+            }
+        });
+        EngineMetrics {
+            layers_on_device: Some(self.n_layer() as u64),
+            kv: self.kv_usage(),
+            expert: Some(Qwen4Vk::take_expert_stats(self)),
+            host_cache,
+            cpu_pool: Some(Qwen4Vk::cpu_pool_counts(self)),
+        }
+    }
     fn kv_usage(&self) -> KvUsage {
         KvUsage {
             device: Some(self.kv_bytes() as u64),
@@ -487,12 +514,6 @@ impl ExpertTier for Qwen4Vk<'_> {
     }
     fn host_expert_cache_enabled(&self) -> bool {
         Qwen4Vk::host_expert_cache_enabled(self)
-    }
-    fn host_expert_cache_stats(&self) -> (u64, u64, u64, u64) {
-        Qwen4Vk::host_expert_cache_stats(self)
-    }
-    fn take_host_copy(&self) -> (u64, u64, u64) {
-        Qwen4Vk::take_host_copy(self)
     }
     fn preload_host_experts(&self, budget: u64) -> Result<HostPreloadReport, VkError> {
         Qwen4Vk::preload_host_experts(self, budget)
@@ -622,6 +643,14 @@ mod tests {
         let mut e = Mock(Vec::new());
         assert_eq!(e.window_piece(), usize::MAX);
         assert_eq!(e.finish_prefill().unwrap(), 0);
+    }
+
+    #[test]
+    fn by_default_the_metrics_are_the_layers_and_the_kv_bytes() {
+        let m = Mock(Vec::new()).take_metrics();
+        assert_eq!(m.layers_on_device, Some(1));
+        assert_eq!((m.kv.device, m.kv.host), (None, None));
+        assert!(m.expert.is_none() && m.host_cache.is_none() && m.cpu_pool.is_none());
     }
 
     #[test]
