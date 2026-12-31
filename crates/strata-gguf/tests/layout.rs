@@ -28,6 +28,34 @@ fn the_table_round_trips_every_id_and_name() {
     }
 }
 
+// covers S19-R031
+// The raw GGUF bytes per weight of each K-quant and IQ kind the Vulkan weights keep as stored (S19-R031's table).
+// The Q8_K activation and the IQ2_S grid bytes of that requirement are not asserted here.
+#[test]
+fn the_raw_bytes_per_weight_of_each_stored_kind_match_the_spec_table() {
+    let table: [(GgmlType, f64); 12] = [
+        (GgmlType::Q8_0, 1.0625),
+        (GgmlType::Q2_0, 0.281),
+        (GgmlType::Iq4Nl, 0.5625),
+        (GgmlType::Iq2S, 0.320),
+        (GgmlType::Iq2Xxs, 0.258),
+        (GgmlType::Iq3Xxs, 0.383),
+        (GgmlType::Iq3S, 0.430),
+        (GgmlType::Iq1M, 0.219),
+        (GgmlType::Iq4Xs, 0.531),
+        (GgmlType::Q4K, 0.5625),
+        (GgmlType::Q5K, 0.6875),
+        (GgmlType::Q6K, 0.820),
+    ];
+    for (ty, spec) in table {
+        let per_weight = ty.block_bytes() as f64 / ty.block_elems() as f64;
+        assert!(
+            (per_weight - spec).abs() < 0.0005,
+            "{ty:?}: {per_weight} bytes per weight, the spec says {spec}"
+        );
+    }
+}
+
 // covers S01-R001
 #[test]
 fn a_block_of_every_type_dequantises_to_its_declared_width() {

@@ -64,6 +64,7 @@ fn qwen4exp_vulkan_engine_matches_the_cpu_engine_tokens() {
     assert_eq!(got, want, "Vulkan qwen4exp greedy ids vs CPU");
 }
 
+// covers S19-R012
 #[test]
 fn qwen4exp_vulkan_context_overflow_is_the_typed_context_full_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -158,6 +159,100 @@ fn qwen4exp_vulkan_expert_cache_resizes_and_keeps_the_text() {
     // the governor tick runs between requests without breaking anything.
     vk.governor_tick();
     assert_eq!(run(&vk), want);
+}
+
+// covers S19-R152
+#[test]
+fn a_shrink_stages_the_demoted_experts_into_the_host_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen4(dir.path());
+    let options = VulkanOptions {
+        expert_cache_mib: Some(4),
+        vram_governor: true,
+        vram_reserve_mib: 0,
+        ..VulkanOptions::default()
+    };
+    let vk = VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap();
+    // grow the pool to its ceiling, then route a request so the pool holds experts to demote
+    let grown = vk.resize_expert_cache(0).expect("grow");
+    assert_eq!(grown["in_place"], true);
+    let req = request_greedy(PROMPT.to_vec(), 4);
+    vk.generate(&req, &AtomicBool::new(false), &mut |_| {})
+        .expect("generate");
+    let (device_before, _) = vk
+        .expert_cache_residency()
+        .expect("a qwen4exp model is loaded");
+    let demoted: Vec<usize> = device_before
+        .iter()
+        .enumerate()
+        .filter_map(|(flat, &resident)| resident.then_some(flat))
+        .collect();
+    assert!(!demoted.is_empty(), "the request made experts resident");
+    // a huge reserve shrinks the pool to its floor; the experts it lets go must be staged before the next request
+    let shrunk = vk.resize_expert_cache(1_000_000).expect("shrink");
+    assert!(shrunk["freed_mib"].as_u64().is_some());
+    let (device, host) = vk.expert_cache_residency().unwrap();
+    let kept = device.iter().filter(|&&d| d).count();
+    assert!(
+        kept < demoted.len(),
+        "the shrink demoted experts: {kept} kept of {}",
+        demoted.len()
+    );
+    for (flat, &resident) in device.iter().enumerate() {
+        if !resident {
+            assert!(
+                host[flat],
+                "expert {flat} is off the device but not in the host cache"
+            );
+        }
+    }
+}
+
+// covers S19-R158
+#[test]
+fn a_governor_tick_shrinks_the_pool_below_the_reserve() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen4(dir.path());
+    let cpu: Arc<dyn Engine> = Arc::new(CpuEngine::open_lazy(&path, "m", 64).unwrap());
+    let options = VulkanOptions {
+        expert_cache_mib: Some(4),
+        vram_governor: true,
+        vram_reserve_mib: 0,
+        ..VulkanOptions::default()
+    };
+    let vk = VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap();
+    assert!(vk.governs_vram());
+    vk.resize_expert_cache(0).expect("grow");
+    // generate once so the pool holds experts the governor can take back
+    let req = request_greedy(PROMPT.to_vec(), 4);
+    let mut out = Vec::new();
+    vk.generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
+        .expect("generate");
+    let mut want = Vec::new();
+    cpu.generate(&req, &AtomicBool::new(false), &mut |t| want.push(t))
+        .expect("cpu generate");
+    assert_eq!(out, want);
+    let (device, _) = vk.expert_cache_residency().unwrap();
+    let resident_before = device.iter().filter(|&&d| d).count();
+    assert!(
+        resident_before > 0,
+        "the pool holds experts before the tick"
+    );
+    let resizes = vk.governor_resizes();
+    // the card now holds less free than the reserve: the tick must shrink the pool, at once and without a dwell
+    vk.set_governor_reserve_unapplied_mib(1 << 30);
+    vk.governor_tick();
+    let (device, _) = vk.expert_cache_residency().unwrap();
+    let resident_after = device.iter().filter(|&&d| d).count();
+    assert!(
+        resident_after < resident_before,
+        "the tick shrank the pool: {resident_after} resident, {resident_before} before"
+    );
+    assert_eq!(
+        vk.governor_resizes(),
+        resizes + 1,
+        "the applied resize is counted"
+    );
 }
 
 #[test]

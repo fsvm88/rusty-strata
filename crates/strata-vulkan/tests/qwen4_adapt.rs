@@ -277,3 +277,134 @@ fn host_cache_preloads_nonresident_experts_once_and_keeps_decode_working() {
     let routed: u64 = counts.iter().sum();
     assert_eq!(routed, (3 * hp.n_layer * hp.n_expert_used) as u64);
 }
+
+// covers S19-R151
+#[test]
+fn a_grow_adds_the_global_prefix_not_a_layers_cold_tail() {
+    let cfg = Cfg4 {
+        state: 128,
+        ..Cfg4::base(79, Kinds4::a(), GgmlType::Bf16)
+    };
+    let set = set_of(&cfg);
+    let cpu = strata_engine::model4::Qwen4Exp::load(&set).unwrap();
+    let hp = &cpu.hp;
+    let nexp = hp.n_expert;
+    assert!(hp.n_layer >= 2 && nexp >= 3, "fixture too small");
+    let vk = Qwen4Vk::open_with(&set, 64, 8 << 20, None).expect("open");
+    // Layer 0 holds the single hottest expert; layer 1 holds a cold tail whose total is larger than layer 0's offer.
+    // The grow must follow the global order (the hottest first), not the layer with the largest total.
+    let mut scores = vec![0u64; hp.n_layer * nexp];
+    scores[0] = 100;
+    for id in 0..nexp {
+        scores[nexp + id] = 10;
+    }
+    let (device, _) = vk.expert_residency();
+    assert!(!device[0], "fixture starts without expert (0, 0)");
+    let before = vk.expert_resident_slots();
+    assert_eq!(vk.preload_hottest(&scores, 1).expect("grow by one"), 1);
+    let (device, _) = vk.expert_residency();
+    assert!(device[0], "the hottest expert is loaded first");
+    assert_eq!(vk.expert_resident_slots(), before + 1);
+    // The next grow takes the hottest of the rest: layer 1's experts, lowest ids first (ties by layer, then expert).
+    assert_eq!(vk.preload_hottest(&scores, 2).expect("grow by two"), 2);
+    let (device, _) = vk.expert_residency();
+    assert!(
+        device[nexp] && device[nexp + 1],
+        "layer 1 ids 0 and 1 follow"
+    );
+    assert!(!device[nexp + 2], "only the two slots offered were filled");
+    assert_eq!(vk.expert_resident_slots(), before + 3);
+}
+
+// covers S19-R012
+#[test]
+fn a_scores_length_mismatch_is_refused_before_any_upload() {
+    let cfg = Cfg4 {
+        state: 128,
+        ..Cfg4::base(81, Kinds4::a(), GgmlType::Bf16)
+    };
+    let set = set_of(&cfg);
+    let cpu = strata_engine::model4::Qwen4Exp::load(&set).unwrap();
+    let total = cpu.hp.n_layer * cpu.hp.n_expert;
+    let vk = Qwen4Vk::open_with(&set, 64, 8 << 20, None).expect("open");
+    let resident = vk.expert_resident_slots();
+    let before = vk.expert_residency();
+    let short = vec![1u64; total - 1];
+    let err = vk
+        .preload_hottest(&short, 4)
+        .expect_err("a scores vector one short is a size error");
+    assert!(err.to_string().contains("cells"), "{err}");
+    assert_eq!(vk.expert_resident_slots(), resident, "nothing was uploaded");
+    assert_eq!(vk.expert_residency(), before);
+}
+
+// covers S19-R170
+#[test]
+fn host_cache_staged_experts_hold_the_gguf_bytes() {
+    // k-quant expert matrices, so the host cache holds raw stored bytes (the pread path)
+    let kinds = Kinds4 {
+        mix: GgmlType::Q8_0,
+        exp_gu: GgmlType::Q5K,
+        exp_down: GgmlType::Q6K,
+        sh_gu: GgmlType::Q8_0,
+        sh_down: GgmlType::Q4K,
+    };
+    let cfg = Cfg4 {
+        state: 128,
+        ..Cfg4::base(83, kinds, GgmlType::Bf16)
+    };
+    let set = set_of(&cfg);
+    let cpu = strata_engine::model4::Qwen4Exp::load(&set).unwrap();
+    let hp = &cpu.hp;
+    let mut ranked = Vec::with_capacity(hp.n_layer * hp.n_expert);
+    for l in 0..hp.n_layer {
+        for e in 0..hp.n_expert {
+            ranked.push((l as u16, e as u16));
+        }
+    }
+    let profile = strata_engine::expert_plan::Profile {
+        n_layers: hp.n_layer as u32,
+        n_expert: hp.n_expert as u32,
+        slots: 0,
+        ranked,
+    };
+    // a pool too small for every expert of the k-quant kinds, so some experts are left for the host cache
+    let vk = Qwen4Vk::open_with(&set, 64, 1 << 20, Some(&profile)).expect("open");
+    if !vk.host_expert_cache_enabled() {
+        return;
+    }
+    let report = vk
+        .preload_host_experts(u64::MAX)
+        .expect("preload host cache");
+    assert!(report.experts > 0, "some experts are nonresidential");
+    let names = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
+    let (device, host) = vk.expert_residency();
+    let mut checked = 0usize;
+    for il in 0..hp.n_layer {
+        let tensors: Vec<&[u8]> = names
+            .iter()
+            .map(|n| set.tensor_data(&format!("blk.{il}.{n}.weight")).unwrap())
+            .collect();
+        for id in 0..hp.n_expert {
+            let flat = il * hp.n_expert + id;
+            if device[flat] || !host[flat] {
+                continue;
+            }
+            let staged = vk
+                .host_expert_raw(il, id)
+                .expect("a cached k-quant expert is raw");
+            assert_eq!(staged.len(), 3);
+            for (j, data) in tensors.iter().enumerate() {
+                let per = data.len() / hp.n_expert;
+                assert_eq!(
+                    staged[j].as_slice(),
+                    &data[id * per..(id + 1) * per],
+                    "layer {il} expert {id} matrix {} differs from the GGUF",
+                    names[j]
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, report.experts, "every staged expert was compared");
+}

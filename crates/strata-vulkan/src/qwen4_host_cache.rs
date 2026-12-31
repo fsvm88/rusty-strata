@@ -308,6 +308,11 @@ impl HostCache {
         self.entries.contains_key(&flat)
     }
 
+    /// The cached entry for `flat`, without touching the LRU or the hit counters (test accessor).
+    pub(crate) fn peek(&self, flat: u32) -> Option<Arc<HostExpert>> {
+        self.entries.get(&flat).map(|e| Arc::clone(&e.host))
+    }
+
     /// Drops coldest entries back to the soft ceiling at the `MemAvailable` reserve, keeping `keep` and at least one
     /// chunk of entries. Throttled to one memory check per [`CHECK_EVERY`] calls.
     pub(crate) fn relieve(&mut self, keep: &[u32]) {

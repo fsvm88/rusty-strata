@@ -3359,6 +3359,26 @@ impl<'a> Qwen4Vk<'a> {
         self.cache.borrow().resident
     }
 
+    /// Device and host residency of every routed expert, layer-major (`il * n_expert + id`): whether the device slot pool
+    /// holds it, and whether the host expert cache does. A test and diagnostic accessor.
+    #[must_use]
+    pub fn expert_residency(&self) -> (Vec<bool>, Vec<bool>) {
+        let c = self.cache.borrow();
+        let h = self.host_cache.borrow();
+        let device = c.slot_of.iter().map(Option::is_some).collect();
+        let host = (0..c.slot_of.len()).map(|f| h.contains(f as u32)).collect();
+        (device, host)
+    }
+
+    /// The raw stored bytes of expert `id` of layer `il` in the host cache, one `Vec` per matrix (gate, up, down), or
+    /// `None` when it is not cached or the cache holds prepared device bytes. A test accessor.
+    #[must_use]
+    pub fn host_expert_raw(&self, il: usize, id: usize) -> Option<Vec<Vec<u8>>> {
+        let flat = u32::try_from(il * self.cpu.hp.n_expert + id).ok()?;
+        let host = self.host_cache.borrow().peek(flat)?;
+        host.raw.then(|| host.mats.to_vec())
+    }
+
     /// Routed-expert cache counters since the last call (hits, misses, missed bytes read from host memory).
     pub fn take_expert_stats(&self) -> strata_engine::expert_plan::ExpertStats {
         let mut c = self.cache.borrow_mut();

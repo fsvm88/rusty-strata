@@ -46,15 +46,7 @@ llama.cpp in S17e-S17i).
 - S24-R006 (retired, ADR 0061) **gpt-oss engine, real file:** the real gpt-oss-20b MXFP4 file (Q8_0 attention and head, MXFP4 experts, F32 biases) with all 24
   layers and the head on the device (`plan_split`, 11000 MiB budget) is bit-identical to the CPU engine on five tokens, worst logit
   difference 0 (`gptoss_real_hip.rs`, hand-run).
-- **S24-R007 gpt-oss in the server:** `HipEngine` serves `gpt-oss` (greedy text equal to the CPU engine's, prefix reuse by rollback, slot
-  files) on the synthetic F32 and MXFP4 files: `crates/strata-server/tests/hip_gptoss.rs`. Measured (`strata bench`, gpt-oss-20b, 128-token prompt, 32 generated, 2 reps, all 24 layers on the
-  device): decode **45.9 tok/s** against the CPU engine's 11.3, prefill 54.0 against its batched 28.3. Two changes took it there from 23.7 / 28.0, both
-  bit-identical: the exact Q8_0 matvec kernel now uses eight threads per row (one per accumulator lane of the CPU's dot, the lanes combined in the CPU's
-  order through shuffles), and a layer makes seven transfers instead of about twenty-two (the projections, every expert's gate and up, and every expert's
-  down come back in one readback each, through sub-buffer views; the experts' activations go up in one upload and are quantised in one launch).
-  `rocprofv3` before the change: 12.5 ms of kernels in a 36 ms step, the rest launch and copy latency. The activation (`swiglu_oai`) stays on
-  the host on purpose: the device `expf` was checked against the host's on 60 million inputs and one differed, so a device activation would not be
-  bit-identical.
+- **S24-R007 gpt-oss in the server.** `VulkanBackedEngine` serves `gpt-oss` with the CPU engine's greedy tokens, prefix reuse and slots.
 - **deepseek4 / deepseek41 (S24-R008 to R010), removed on 2026-12-27** (the user's cleanup; last in `25b1a013`). `HipDeepseek4x` ran the unchanged CPU
   engine with the matrices of the leading layers on the device: bit-identical on the synthetic files and on five tokens of V4-Flash 0731 UD-Q4_K_XL
   (3 of 43 layers) and V4.1 UD-IQ1_S (26 of 40), and slower. Measured with `strata bench` on V4-Flash (32-token prompt, 8 generated, 1 rep, warm page
@@ -63,11 +55,7 @@ llama.cpp in S17e-S17i).
   benchmarked. The HIP engine now refuses both by name from the file header, before `lifecycle.before_load` runs (S19-R117). What was general in it, the
   `MatvecOffload` registry and `HipOffload`, serves `nemochonk` (S27).
 - **S24-R011 gpt-oss chunked prefill.** Prompt tokens run in chunks; a prompt over one chunk matches the CPU within 2e-4.
-- **S24-R012 deepseek2 / deepseek32 chunked prefill:** `HipDeepseek2::prefill` runs chunks of up to 16 tokens: every product of a chunk is one launch
-  (`matvec_rows`; the routed experts through per-row expert ids, the weighted sum, the shared and the dense experts all on the device), the attention
-  core runs per token on the host; about nine transfers a layer for any chunk size. Bit-identical to feeding the tokens one at a time on the synthetic
-  V2, lite, V3, V3.2 and legacy fixtures (splits 1, 2 and all layers, 37 tokens) and on the real DeepSeek-Coder-V2-Lite. Measured: prefill
-  79.6 tok/s (39.9 token by token, CPU 22.6).
+- **S24-R012 deepseek2 chunked prefill.** A prompt over one chunk (128 rows) is prefilled in chunks and matches the CPU within 2e-4, as does the decode step after it.
 
 ## Open
 (Done since: the deepseek2 output head moved to the device when every layer is on it,: real DeepSeek-Coder-V2-Lite decode 29.9 -> 34.3 tok/s, still bit-identical; V4.1 offload measured warm and alternating at 1.33 tok/s decode against the CPU engine's 1.62, about 18% slower, like V4.)
@@ -87,7 +75,7 @@ The remaining gpt-oss fusion and the large-pack device runs are recorded as not 
 - **S24-R013 gpt-oss device attention.** Biases, rope, KV append and sink-softmax attention run on the device for decode and prefill; slot state round-trips.
 - **S24-R014 deepseek2 device routing, experts and MLA attention.** Routing, experts and MLA run on the device within 2e-4 of the CPU.
 - **S24-R015 gpt-oss MXFP4 prompt chunks.** Grouped MXFP4 experts take prompt chunks and match the CPU within 2e-4.
-- **S24-R016 deepseek2 grouped prompt chunks** (ADR 0034): with R014's device MLA attention and routing on and grouped-capable experts and fast matrices everywhere, `HipDeepseek2` takes prefill chunks of 256 rows: batched MLA (`k_mla_cache_rows`, row-wise `k_mla_q`, grouped per-head absorption and expansion, split attention over rows in pieces of 16) and grouped routed experts. **Evidence (GLM-4.7-Flash UD-IQ2_M, 12288 MiB cap, 2 reps):** prefill 130 to 527 tok/s at 512 tokens, 380 at 2048; synthetic `wide_mla` 2e-7 of scale. **Not done:** the V3.2 indexer (legacy `attn_kv_b` since R022).
+- **S24-R016 deepseek2 grouped prompt chunks.** Device MLA, routing and grouped experts take the prompt in chunks of up to 128 rows.
 - **S24-R017 lfm2moe on the device.** The whole model runs on the Vulkan device with the CPU engine's greedy tokens (synthetic file); non-f32 KV and `qwen4exp`-only options are refused.
 - **S24-R018 granitehybrid on the device.** The whole model runs on the Vulkan device with the CPU engine's greedy tokens (synthetic file); non-f32 KV and `qwen4exp`-only options are refused.
 - **S24-R019 bailingmoe3 on the device.** The whole model runs on the Vulkan device with the CPU engine's greedy tokens (synthetic file); non-f32 KV and `qwen4exp`-only options are refused.

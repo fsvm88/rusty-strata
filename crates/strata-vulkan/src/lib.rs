@@ -178,6 +178,8 @@ pub struct Vulkan {
     memory_budget: bool,
     /// The device enables Vulkan 1.2 `bufferDeviceAddress` (needed by the slot-indexed expert kernels).
     bda: bool,
+    /// `maxMemoryAllocationSize`: the largest buffer [`Vulkan::allocate`] asks the driver for.
+    max_allocation: u64,
 }
 
 /// The most host-visible memory [`Vulkan::download_many`] keeps as its staging buffer.
@@ -666,10 +668,14 @@ impl Vulkan {
         // SAFETY: as above.
         let props = unsafe { instance.get_physical_device_properties(pdev) };
         let mut sg = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
-        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg);
+        let mut m3 = vk::PhysicalDeviceMaintenance3Properties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut sg)
+            .push_next(&mut m3);
         // SAFETY: as above.
         unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
         let subgroup_range = (sg.min_subgroup_size, sg.max_subgroup_size);
+        let max_allocation = m3.max_memory_allocation_size;
         Ok(Self {
             push_desc: khr::push_descriptor::Device::new(&instance, &device),
             coop: khr::cooperative_matrix::Instance::new(&entry, &instance),
@@ -690,6 +696,7 @@ impl Vulkan {
             float64,
             memory_budget,
             bda,
+            max_allocation,
         })
     }
 
@@ -806,6 +813,12 @@ impl Vulkan {
 
     /// A buffer of `size` bytes with memory chosen by `policy`. A failure frees whatever the call created before returning.
     fn allocate(&self, size: u64, policy: MemoryPolicy) -> Result<Buffer, VkError> {
+        if size > self.max_allocation {
+            return Err(VkError::new(format!(
+                "a buffer of {size} bytes is over the device's largest allocation of {}",
+                self.max_allocation
+            )));
+        }
         let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
@@ -1929,6 +1942,12 @@ impl Vulkan {
         }
         if size > available {
             return Err(invalid());
+        }
+        let max_range = u64::from(self.props.limits.max_storage_buffer_range);
+        if storage && size > max_range {
+            return Err(VkError::new(format!(
+                "a binding of {size} bytes is over the device's largest storage range of {max_range}"
+            )));
         }
         Ok(b.offset + size)
     }

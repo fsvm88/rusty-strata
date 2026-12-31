@@ -456,3 +456,22 @@ fn a_host_buffer_refuses_ranges_outside_it() {
     assert!(b.read(8, usize::MAX - 7).is_err());
     vk.free_host_buffer(b);
 }
+
+// covers S19-R037
+/// A buffer over the device's largest allocation is refused on the host, naming both sizes.
+#[test]
+fn a_buffer_over_the_largest_allocation_is_refused_by_name() {
+    let Ok(vk) = strata_vulkan::Vulkan::new() else {
+        return;
+    };
+    let size = 1u64 << 48;
+    let err = vk
+        .buffer(size)
+        .err()
+        .expect("no card holds 256 TiB")
+        .to_string();
+    assert!(
+        err.contains(&size.to_string()) && err.contains("largest allocation"),
+        "{err}"
+    );
+}

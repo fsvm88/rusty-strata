@@ -143,10 +143,11 @@ fn payload(r: &mut Rng, ty: GgmlType, n: usize, scale: f32) -> Vec<u8> {
         GgmlType::Q6K => blocks_q6k(r, n),
         GgmlType::Q2K => blocks_q2k(r, n),
         GgmlType::Q3K => blocks_q3k(r, n),
+        // A legacy type the device engines refuse as a weight: the refusal tests (S19-R048) need its bytes.
+        GgmlType::Q4_0 => blocks(r, n, 32, 18, 0.0, 0.004),
         GgmlType::Mxfp4 => unreachable!("MXFP4 has no device fixture (CPU engine only)"),
         GgmlType::I32 => unreachable!("an integer table has no device fixture"),
-        GgmlType::Q4_0
-        | GgmlType::Q4_1
+        GgmlType::Q4_1
         | GgmlType::Q5_0
         | GgmlType::Q5_1
         | GgmlType::Iq1S

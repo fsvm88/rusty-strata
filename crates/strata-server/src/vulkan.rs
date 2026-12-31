@@ -1310,6 +1310,24 @@ impl VulkanBackedEngine {
         self.governor_resizes.load(Ordering::Relaxed)
     }
 
+    /// Test accessor (S19-R152): device and host residency of every routed expert, layer-major, or `None` when no
+    /// qwen4exp model is loaded.
+    #[must_use]
+    pub fn expert_cache_residency(&self) -> Option<(Vec<bool>, Vec<bool>)> {
+        let guard = lock(&self.live);
+        match &guard.as_ref()?.eng {
+            VulkanModel::Qwen4(e) => Some(e.expert_residency()),
+            _ => None,
+        }
+    }
+
+    /// Test hook (S19-R158): sets the governor's reserve the way `resize_expert_cache` does, but does not resize the
+    /// pool, so a following `governor_tick` sees the shortfall itself.
+    pub fn set_governor_reserve_unapplied_mib(&self, reserve_mib: u64) {
+        self.governor_reserve
+            .store(reserve_mib.saturating_mul(1 << 20), Ordering::Relaxed);
+    }
+
     /// One line for the start-up log.
     #[must_use]
     pub fn describe(&self) -> String {

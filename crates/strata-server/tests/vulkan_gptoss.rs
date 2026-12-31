@@ -29,6 +29,7 @@ fn synthetic_gptoss(dir: &Path) -> PathBuf {
     path
 }
 
+// covers S24-R007
 #[test]
 fn gptoss_vulkan_engine_matches_the_cpu_engine_tokens() {
     let dir = tempfile::tempdir().unwrap();
@@ -111,6 +112,7 @@ fn lazy_vulkan_gptoss_opens_unloaded_and_loads_on_demand() {
     );
 }
 
+// covers S24-R007
 #[test]
 fn gptoss_vulkan_slots_save_restore_and_resave_identically() {
     let dir = tempfile::tempdir().unwrap();
@@ -143,6 +145,7 @@ fn gptoss_vulkan_slots_save_restore_and_resave_identically() {
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
 }
 
+// covers S24-R007
 #[test]
 fn gptoss_vulkan_repeats_reuse_the_prompt_session() {
     let dir = tempfile::tempdir().unwrap();

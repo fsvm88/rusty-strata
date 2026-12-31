@@ -173,8 +173,26 @@ fn run_kind(
         got.iter().any(|v| *v != 0.0),
         "all-zero output proves nothing"
     );
+    // the requirement is norm-wise; rows of the two small shapes are also held one by one
+    let norm = |v: &mut dyn Iterator<Item = f64>| v.map(|x| x * x).sum::<f64>().sqrt();
+    let off = norm(
+        &mut got
+            .iter()
+            .zip(&want)
+            .map(|(&g, &w)| f64::from(g) - f64::from(w)),
+    );
+    let size = norm(&mut want.iter().map(|&w| f64::from(w)));
+    assert!(
+        off <= 1e-5 * size,
+        "kind {kind} {rows}x{cols}: norm-wise {off:.2e} of {size:.2e}"
+    );
     let mut worst = 0f64;
-    for r in 0..rows {
+    let per_row = if matches!((rows, cols), (3, 256) | (10, 1536)) {
+        rows
+    } else {
+        0
+    };
+    for r in 0..per_row {
         let (g, w) = (got[r], want[r]);
         let diff = (f64::from(g) - f64::from(w)).abs();
         let scale = f64::from(w.abs()).max(1.0);
@@ -188,7 +206,7 @@ fn run_kind(
     eprintln!("kquant kind {kind} {rows}x{cols}: worst {worst:.2e}");
 }
 
-// covers S19-R023, S19-R026, S19-R027, S19-R033
+// covers S19-R023, S19-R026, S19-R027, S19-R033, S19-R030
 #[test]
 fn kquant_matvec_matches_the_cpu() {
     let Some(vk) = device() else { return };
@@ -210,6 +228,14 @@ fn kquant_matvec_matches_the_cpu() {
         // (3, 256): a partial workgroup; (10, 1536): two workgroups with a partial tail, and items beyond one per lane.
         run_kind(&vk, &pipe, kind, ty, 3, 256, &mut rng);
         run_kind(&vk, &pipe, kind, ty, 10, 1536, &mut rng);
+    }
+    // one row, one over a workgroup's worth of rows, and the widest row count a `u16` indexes (their own generator, so
+    // the data of the two shapes above stays what it was)
+    let mut rng = Rng(0x4b51_0030);
+    for (kind, ty) in kinds {
+        for (rows, cols) in [(1, 256), (7, 256), (33, 512), (65_535, 256)] {
+            run_kind(&vk, &pipe, kind, ty, rows, cols, &mut rng);
+        }
     }
     vk.free_pipeline(pipe);
 }

@@ -242,8 +242,7 @@ and the graph's view code),. Status of each requirement below: **spec only until
 - **S04-R073 Fused hyper-connection tensors.** `hc_attn_down_inject.weight` / `hc_ffn_down_inject.weight [dh, hc_rank + hc]` may replace
   `hc_*_down.weight [dh, hc_rank]` + `hc_*_inject.weight [dh, hc]`: output rows `[down | inject]`. Same rule as S04-R072. (llama.cpp scales
   both parts by `1/hc` before the split; the existing forward already applies each part's own scale, so nothing else changes.)
-- **S04-R074 Geometry independence.** Nothing may assume the Swift geometry (48 layers, 2560 wide, 512 experts, 10 used, PLE row width 160).
-  The Qwen4-35B-A3B values are 40 + 1 layers, 2048, 256 experts, 8 used, expert/shared FFN 512, 16 heads, 32 V heads, PLE row width 128.
+- **S04-R074 No assumed geometry.** Nothing may assume the Swift geometry (48 layers, 2560 wide, 512 experts, 10 used, PLE row width 160); the device tests run a much smaller synthetic `qwen4exp`.
 - **Status (real file):** S04-R071..R073 implemented in the CPU engine (`Qwen4Exp::load`, `matrix_pair`), tested on a synthetic packed model
   (`strata_testkit::tiny_qwen4_packed_*`, `tests/packed4.rs`: bit-identical logits to the unpacked file; a wrong-height fused tensor is refused) **and run on
   the real unsloth Qwen4-35B-A3B UD-Q5_K_XL** (40 main layers; greedy "The capital of France is" -> " Paris."). Against llama.cpp 8b8de44 (CPU, one thread, F32 KV,

@@ -811,7 +811,7 @@ fn auto_on_qwen3moe_without_an_adapter_falls_back_with_a_reason() {
     }
 }
 
-// covers S19-R069
+// covers S19-R069, S19-R012
 #[test]
 fn vulkan_without_an_adapter_is_a_typed_refusal_not_a_fallback() {
     let d = tempfile::tempdir().unwrap();

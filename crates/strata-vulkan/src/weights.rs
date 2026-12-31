@@ -438,6 +438,7 @@ mod tests {
         (cfg, set)
     }
 
+    // covers S19-R002
     #[test]
     fn synthetic_qwen35_matrices_prepare_in_device_layout() {
         let (cfg, set) = fixture();
@@ -555,6 +556,25 @@ mod tests {
         assert!(matches!(router.kind, PreparedKind::F32));
     }
 
+    // covers S19-R089
+    /// A BF16 matrix reaches the device as the exact f32 values of its stored halves.
+    #[test]
+    fn a_16_bit_matrix_is_uploaded_as_its_exact_f32_values() {
+        let (cfg, set) = fixture();
+        let name = "blk.0.ssm_alpha.weight";
+        let got = prep_rows(&set, name, cfg.e, cfg.nv, 0, None).unwrap();
+        assert!(matches!(got.kind, PreparedKind::F32));
+        let want: Vec<u8> = set
+            .tensor_data(name)
+            .unwrap()
+            .chunks(2)
+            .flat_map(|h| (u32::from(u16::from_le_bytes([h[0], h[1]])) << 16).to_le_bytes())
+            .collect();
+        assert_eq!(set.tensor_info(name).unwrap().ty, GgmlType::Bf16);
+        assert_eq!(got.bytes, want);
+    }
+
+    // covers S19-R029
     #[test]
     fn qwen35_role_policy_accepts_the_supported_types_and_refuses_the_rest() {
         let (cfg, set) = fixture();

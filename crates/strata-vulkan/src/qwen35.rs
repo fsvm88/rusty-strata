@@ -3035,7 +3035,7 @@ mod tests {
         worst_rel
     }
 
-    // covers S19-R098
+    // covers S19-R098, S19-R092
     #[test]
     fn synthetic_qwen35_moe_layer_matches_cpu() {
         for il in [0usize, 1] {
@@ -3103,7 +3103,7 @@ mod tests {
         );
     }
 
-    // covers S19-R098
+    // covers S19-R098, S19-R090
     #[test]
     fn synthetic_qwen35_delta_mixer_matches_cpu() {
         let cfg = config(false);
@@ -3112,7 +3112,7 @@ mod tests {
         assert!(worst < 2e-4, "delta mixer worst relative error {worst:e}");
     }
 
-    // covers S19-R098
+    // covers S19-R098, S19-R091
     #[test]
     fn synthetic_qwen35_attention_mixer_matches_cpu() {
         let cfg = config(true);

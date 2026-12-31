@@ -26,7 +26,7 @@ fn a_full_chunk_of_a_large_head_has_the_cpu_bits() {
     });
 }
 
-// covers S27-R008, S27-R016: every number of activations, so every rest a kernel for several of them leaves
+// covers S27-R008, S27-R016, S19-R004: every number of activations, so every rest a kernel for several of them leaves
 #[test]
 fn every_number_of_activations_has_the_scalar_kernels_bits() {
     let Ok(vk) = Vulkan::new() else {
