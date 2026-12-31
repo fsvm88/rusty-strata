@@ -168,8 +168,8 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
   ([S27](S27-nemochonk-hip.md)). Another architecture is refused by name.
 - **S19-R071 Budget and placement.** The device allocation fits the free device memory less `device.vram_reserve_mib`;
   `vulkan` refuses with the bytes needed and the budget, `auto` falls back. **Not met:** only the `qwen4exp` expert cache
-  (S19-R149) and the `nemochonk` store are sized against free memory; the other families upload the whole model and fail if
-  the allocation does.
+  (S19-R149), the expert pools (S19-R174) and the `nemochonk` store are sized against free memory; dense models and the
+  engines without a pool upload the whole model and fail if the allocation does.
 - **S19-R073 Refused on the device.** An option the device engine does not implement is refused naming it, never
   approximated: a KV format other than f32 (`qwen4exp` and folded `qwen35` also take f16, int8, q4_0 and k8v4),
   `device.kv_resident`, `--mtp` outside `qwen4exp`, rope scaling, and the governor outside `qwen4exp`.
@@ -292,16 +292,15 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
 
 - **S19-R172 Routed experts live in a resizable pool.** A Vulkan MoE engine holds at most the pool's budget of expert
   bytes and loads a routed expert that is not resident before it runs it; a step or chunk that needs more than fits runs
-  in batches. A budget below one expert still holds one. **Not met:** `qwen3moe` only so far (ADR 0063).
+  in batches. A budget below one expert still holds one. **Not met:** `deepseek2`/`deepseek32` and `gpt-oss` have no pool (ADR 0063).
 - **S19-R173 The pool's size never changes the logits.** Full, at its smallest, and after a shrink and a grow give
-  bit-identical rows. **Not met:** as S19-R172.
+  bit-identical rows (`engine_contract.rs`, every pooled engine, synthetic models).
 - **S19-R174 A load sizes the pool from measured memory.** After the other weights, the KV cache and the scratch buffers,
   the pool takes what is free less `device.vram_reserve_mib`, capped by `device.expert_cache_mib` and
-  `device.vram_budget_mib`. `device.vram_governor = false` without a byte limit loads every expert. **Not met:** as
-  S19-R172.
+  `device.vram_budget_mib`. `device.vram_governor = false` without a byte limit loads every expert.
 - **S19-R175 A model that cannot give memory back warns.** A dense model, or an engine without a pool, that looks larger
-  than the free memory less the reserve logs the figures and loads anyway; an explicit `device.vram_budget_mib` still
-  refuses. **Not met:** not built.
+  than the free memory less the reserve logs the figures and loads anyway. An explicit `device.vram_budget_mib` is
+  still refused for them. Untested: the warning on a real load (its rule has a unit test).
 
 ## Host-side rules
 
