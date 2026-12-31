@@ -168,7 +168,8 @@ hashes still differ between placements.
 
 Chunk rows depend on context, cache budget and free memory (`chunk_rows_for`): 4096 up to ctx 8k with a cache of at most
 7 GiB, 2048 up to 16k (cache at most 8 GiB, or enough free memory), 1024 up to 32k, else 512; narrow fixtures use 512.
-With chunks of at most 2,048 rows and ctx at most 16k, layer-major prefill runs macro chunks of up to 12,288 rows and
+With chunks of at most 2,048 rows and ctx at most 64k (`LAYER_MAJOR_MAX_CTX`; 16k until 2026-12-31, figures in
+[execution-plans.md](execution-plans.md)), layer-major prefill runs macro chunks of up to 12,288 rows and
 prefetches the next layer's experts. The governor then keeps 768 MiB extra free.
 
 ### Storage tiers and memory

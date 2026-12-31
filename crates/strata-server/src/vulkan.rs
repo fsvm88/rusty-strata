@@ -44,6 +44,19 @@ use crate::spec_support::SnapshotCache;
 /// another program on the desktop grows a little during the load.
 const QWEN4_PREFILL_RESERVE: u64 = 768 << 20;
 
+/// Headroom for the layer-major prefill's temporary device buffers ([`QWEN4_PREFILL_RESERVE`]); zero unless the model is
+/// a production-width `qwen4exp` in the context range where layer-major prefill runs (above 8k, where the chunk is at most
+/// 2,048 rows, up to [`strata_vulkan::LAYER_MAJOR_MAX_CTX`]).
+fn prefill_headroom(arch: Arch, embed: Option<u64>, context: usize) -> u64 {
+    let production = embed.is_some_and(|e| e >= 1024);
+    let layer_major = context > 8192 && context <= strata_vulkan::LAYER_MAJOR_MAX_CTX;
+    if arch == Arch::Qwen4Exp && production && layer_major {
+        QWEN4_PREFILL_RESERVE
+    } else {
+        0
+    }
+}
+
 /// Default host RAM cache preload at load: the HIP server's `DEFAULT_HOST_EXPERT_PRELOAD_MIB`, bounded by the host
 /// cache's soft/hard ceilings and `MemAvailable` reserve.
 const DEFAULT_HOST_EXPERT_PRELOAD_MIB: u64 = 16384;
@@ -440,19 +453,10 @@ impl VulkanBackedEngine {
         ceiling.min(total)
     }
 
-    /// Headroom for the layer-major prefill's temporary device buffers (`QWEN4_PREFILL_RESERVE`); zero when the model
-    /// is not a production-width `qwen4exp` in the context range where layer-major prefill runs.
+    /// [`prefill_headroom`] of the loaded file.
     fn prefill_headroom(&self) -> u64 {
-        let production = self
-            .set
-            .get_u64("qwen4exp.embedding_length")
-            .is_some_and(|e| e >= 1024);
-        if self.arch == Arch::Qwen4Exp && production && self.context > 8192 && self.context <= 16384
-        {
-            QWEN4_PREFILL_RESERVE
-        } else {
-            0
-        }
+        let embed = self.set.get_u64("qwen4exp.embedding_length");
+        prefill_headroom(self.arch, embed, self.context)
     }
 
     /// The reserve the governor and settles actually keep free: the configured reserve plus the Qwen4 prefill
@@ -2115,6 +2119,30 @@ impl DeviceSeq for VkSeq<'_> {
 impl Drop for VulkanBackedEngine {
     fn drop(&mut self) {
         let _ = self.unload();
+    }
+}
+
+#[cfg(test)]
+mod headroom_tests {
+    use super::{Arch, QWEN4_PREFILL_RESERVE, prefill_headroom};
+
+    #[test]
+    fn the_governor_keeps_layer_major_headroom_for_every_context_that_prefills_layer_major() {
+        let max = strata_vulkan::LAYER_MAJOR_MAX_CTX;
+        for (context, want) in [
+            (8192, 0),
+            (16384, QWEN4_PREFILL_RESERVE),
+            (65536, QWEN4_PREFILL_RESERVE),
+            (max + 1, 0),
+        ] {
+            assert_eq!(
+                prefill_headroom(Arch::Qwen4Exp, Some(2048), context),
+                want,
+                "context {context}"
+            );
+        }
+        assert_eq!(prefill_headroom(Arch::Qwen4Exp, Some(64), 65536), 0);
+        assert_eq!(prefill_headroom(Arch::Qwen35, Some(2048), 65536), 0);
     }
 }
 

@@ -49,7 +49,7 @@ pub use mixtral::MixtralVk;
 pub use nemotron::NemotronVk;
 pub use qwen2::Qwen2Vk;
 pub use qwen3::Qwen3Vk;
-pub use qwen4::Qwen4Vk;
+pub use qwen4::{LAYER_MAJOR_MAX_CTX, Qwen4Vk};
 pub use qwen35::Qwen35Vk;
 pub use strata_engine::metrics::CpuPoolCounts;
 pub use vk_engine::{

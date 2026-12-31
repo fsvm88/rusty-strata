@@ -13,7 +13,8 @@ shapes or code; **estimate** = a model of the above, not tested. Predicted gains
   layer (~120 us each) and move the hidden row over PCIe between layers.
 - **Prompts are the worst case.** Five engines prefill one token at a time; the k-quant engines re-read each matrix per
   token.
-- **`qwen4exp` decode already has the target shape.** Its long-context prefill does not (512-row chunks above 32k).
+- **`qwen4exp` decode already has the target shape.** Its long-context prefill did not; it now does up to 65,536
+  (~4x at 32k tokens).
 - Bonsai's decode is at the target shape; DeepSeek V2-Lite submits once but runs at 2-3x its floor, and `gpt-oss`
   submits once only when the governor leaves all its experts on the card.
 
@@ -26,7 +27,7 @@ Effort is a judgement of code size and risk. Gains are estimates until the "Resu
 |---|---|---|---|---|---|
 | 1 | Read `gpt-oss` logits from host-cached memory | one line | `gpt-oss` decode | ~3 ms of ~14 per token | **done**: fast path 84-85 to 131-135 tok/s (engine test, experts all on the card). The host-routed path, which the governor-on default takes, is unchanged |
 | 2 | `Vulkan::upload`/`download` use a kept staging buffer | one file | every per-layer engine | 3-8% decode | **done** (copies up to 1 MiB): `qwen3-4b` decode 48 to 57 tok/s, `qwen2moe` 32 to 52; prompt 0-12% (256-token prompt, old and new alternating). Larger than estimated; the old copy also blocked on the fence without spinning (cause not isolated) |
-| 3 | `qwen4exp`: large layer-major prefill above 16k context | few lines, unknown constraint | the daily driver | 2-5x long prompts (5x seen between 64k and 16k context) | |
+| 3 | `qwen4exp`: large layer-major prefill above 16k context | few lines, unknown constraint | the daily driver | 2-5x long prompts (5x seen between 64k and 16k context) | **done** (limit 65,536, governor headroom with it): see below |
 | 4 | Keep the hidden row and rope tables on the card between layers | small per engine | `qwen3`, `qwen2moe`, Mixtral, then `qwen35`, `lfm2`, `granite`, `gemma4`, `nemotron` | 30-60% decode | |
 | 5 | One command buffer per token, routing on the card | medium per engine | the same, resident files | to within barriers of the floor | |
 | 6 | Chunked prefill (scan shaders, chunk router and combine) | large | `lfm2`, `granite`, `gemma4`, `nemotron` | 10x or more prompt speed | |
@@ -34,6 +35,16 @@ Effort is a judgement of code size and risk. Gains are estimates until the "Resu
 | 8 | CPU computes missed experts behind a flag and event | large | `qwen3moe` | unknown, measure first | |
 | 9 | `bailingmoe3` device graph | rewrite | Ling | 55 ms to a few ms | |
 | 10 | `nemochonk` native device graph | very large | NemoChonk | 2-3x decode, more for prompts | |
+
+**Item 3 results** (UD-Q5_K_XL, int8 KV, context 65,536, 2026-12-31):
+
+- Engine test, fixed 6,144 MiB cache: 8,192-token prompt 411-497 to 1,930 tok/s (expert reads 176 to 23 GB); 32,768
+  tokens 456 to 1,893 tok/s (747 to 69 GB). At 8,192 the final logits differ from the CPU engine's by the same 9.16e-2
+  before and after, with the same top token.
+- Server with the service's config (governor, profile), old and new alternating: 27,862-token prompt, time to first
+  token 61 s to 16-18 s; 7,148 tokens, 16.8 s to 7-12 s (varies between runs, not explained). Decode 76-89 before,
+  83-93 after. The governor's budget drops by the 768 MiB headroom (7,191 to 6,996 MiB of experts).
+- Contexts above 65,536 still use 512-row chunks; not measured there.
 
 ## 1. Machine constants
 
@@ -263,7 +274,7 @@ The only structural difference from 5.1 is that routing goes through the host ev
 Decode levers left, all bytes: a higher expert hit rate (slots), fewer bytes per missed expert (quantisation), and the
 ~40 MiB of dense weights per layer. No restructuring.
 
-**Prefill is not at the target.** Non-resident experts per pass ~14 GB, so the transfer-bound ceiling is
+**Prefill was not at the target** (the 16k limit below is now 65,536, item 3 in section 0; 512 rows still apply above it). Non-resident experts per pass ~14 GB, so the transfer-bound ceiling is
 `C / 0.55 s`:
 
 | Chunk C | Ceiling tok/s |
@@ -277,9 +288,8 @@ Decode levers left, all bytes: a higher expert hit rate (slots), fewer bytes per
 prefill (412 tok/s, 697,324 expert misses, 1.5 TiB read) matches: 128 chunks x 40 layers x ~135 misses.
 The target is 5.3 at any context: residual (`[C, 8192 f32]`, 400 MB at C = 12,288) on the card, one layer's missing
 experts staged once per macro chunk. KV for layer L is complete for the macro chunk before layer L+1 starts, so causality
-is unchanged; QSA selection per row already works that way at 16k. **Unknown:** why the limit is 16k (the 384 MiB
-residual cap is independent of context; the constraint may be KV plus scratch in VRAM, or an untested selection path).
-Estimate: 2-5x on long prompts; attention at 64k and uncounted scratch make the range wide.
+is unchanged; QSA selection per row already works that way at 16k. No reason for the 16k limit
+was recorded; raising it needed only the governor to keep the same headroom free (measured, section 0).
 
 Second-order prefill items: three waited submits per layer per subchunk, five blocking uploads per chunk, and expert
 copies on the same compute queue as the GEMMs. A second compute queue for copies is possible (four exist) but **unmeasured**

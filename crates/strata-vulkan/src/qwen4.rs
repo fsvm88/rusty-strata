@@ -66,6 +66,10 @@ pub const CHUNK: usize = 4096;
 /// The chunk size used when the longer 2,048-row chunk would not fit the long-context VRAM cap.
 const LONG_CHUNK: usize = 512;
 
+/// The longest context that prefills layer-major (the largest one measured on the real file). The server keeps free
+/// card memory for that path up to the same context.
+pub const LAYER_MAJOR_MAX_CTX: usize = 65536;
+
 /// The prompt chunk height for a model, context, expert-cache budget and the card's free device memory before the
 /// cache is allocated: production-width models take 2,048 rows while the context is up to 16k and either the cache
 /// fits a ~7-8 GiB budget or the free memory leaves room for the cache plus the 2,048-row scratch (the governed
@@ -4124,7 +4128,7 @@ impl<'a> Qwen4Vk<'a> {
     /// little free device memory for the prompt's temporary residual and expert staging buffers).
     fn layer_major_rows(&self) -> Option<usize> {
         let hp = &self.cpu.hp;
-        if hp.n_embd < 1024 || self.chunk > 2048 || self.max_ctx > 16384 {
+        if hp.n_embd < 1024 || self.chunk > 2048 || self.max_ctx > LAYER_MAJOR_MAX_CTX {
             return None;
         }
         let stage = (0..hp.n_layer)
