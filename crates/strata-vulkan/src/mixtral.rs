@@ -13,6 +13,7 @@ use strata_engine::rope::RopeScalingType;
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
+use crate::pooled::{ExpertW, Experts, LayerExperts, Routed};
 use crate::qwen35::{
     ActScratch, Dev, Mat, PAD_ROWS, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm,
     rope_pairs, silu_mul_flat, vec_f32, zero,
@@ -58,29 +59,6 @@ impl MxRole {
     }
 }
 
-fn load_mat_ex(
-    vk: &Vulkan,
-    set: &GgufSet,
-    name: &str,
-    cols: usize,
-    rows: usize,
-    expert: Option<(usize, usize)>,
-    role: MxRole,
-) -> Result<Mat, VkError> {
-    let shape = MatShape {
-        cols,
-        rows,
-        base_row: 0,
-        expert,
-    };
-    let rule = WeightRule {
-        arch: "mixtral",
-        role: role.name(),
-        allowed: &|ty| role.allowed(ty),
-    };
-    load_checked(vk, set, name, shape, &rule)
-}
-
 fn load_mat(
     vk: &Vulkan,
     set: &GgufSet,
@@ -89,13 +67,18 @@ fn load_mat(
     rows: usize,
     role: MxRole,
 ) -> Result<Mat, VkError> {
-    load_mat_ex(vk, set, name, cols, rows, None, role)
-}
-
-struct ExpertW {
-    gate: Mat,
-    up: Mat,
-    down: Mat,
+    let shape = MatShape {
+        cols,
+        rows,
+        base_row: 0,
+        expert: None,
+    };
+    let rule = WeightRule {
+        arch: "mixtral",
+        role: role.name(),
+        allowed: &|ty| role.allowed(ty),
+    };
+    load_checked(vk, set, name, shape, &rule)
 }
 
 struct ChunkMxScratch {
@@ -187,7 +170,7 @@ struct MixtralLayer<'a> {
     bk: Option<Buffer>,
     bv: Option<Buffer>,
     router: Mat,
-    experts: Vec<ExpertW>,
+    ff: usize,
     scratch: ActScratch,
     cs: ChunkMxScratch,
     e: usize,
@@ -260,38 +243,6 @@ impl<'a> MixtralLayer<'a> {
         let bk = opt_vec_f32(vk, set, &t("attn_k.bias"), kvdim)?;
         let bv = opt_vec_f32(vk, set, &t("attn_v.bias"), kvdim)?;
         let router = load_mat(vk, set, &t("ffn_gate_inp.weight"), e, ne, MxRole::Router)?;
-        let mut experts = Vec::with_capacity(ne);
-        for ex in 0..ne {
-            experts.push(ExpertW {
-                gate: load_mat_ex(
-                    vk,
-                    set,
-                    &t("ffn_gate_exps.weight"),
-                    e,
-                    ff,
-                    Some((ex, ne)),
-                    MxRole::Matrix,
-                )?,
-                up: load_mat_ex(
-                    vk,
-                    set,
-                    &t("ffn_up_exps.weight"),
-                    e,
-                    ff,
-                    Some((ex, ne)),
-                    MxRole::Matrix,
-                )?,
-                down: load_mat_ex(
-                    vk,
-                    set,
-                    &t("ffn_down_exps.weight"),
-                    ff,
-                    e,
-                    Some((ex, ne)),
-                    MxRole::Matrix,
-                )?,
-            });
-        }
         let max_cols = e.max(qdim).max(kvdim).max(ff);
         let scratch = ActScratch::new(vk, max_cols, PAD_ROWS)?;
         let cs = ChunkMxScratch::new(vk, max_ctx, e, qdim, kvdim, ff, ne, hp.n_expert_used, hd)?;
@@ -306,7 +257,7 @@ impl<'a> MixtralLayer<'a> {
             bk,
             bv,
             router,
-            experts,
+            ff,
             scratch,
             cs,
             e,
@@ -520,60 +471,26 @@ impl<'a> MixtralLayer<'a> {
         Ok(())
     }
 
+    /// The experts of one batch of a routed chunk, and the combine step with the last one.
     fn record_moe_routed(
         &self,
         dev: &Dev,
         rec: &mut Recorder,
-        ids_rows: &[Vec<usize>],
+        routed: &Routed,
+        held: &[(usize, &ExpertW)],
+        t: usize,
+        last: bool,
     ) -> Result<(), VkError> {
         let cs = &self.cs;
-        let t = ids_rows.len();
-        let (e, k, ff) = (self.e, self.n_expert_used, self.experts[0].gate.rows);
-        let mut groups: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
-        for (ti, ids) in ids_rows.iter().enumerate() {
-            if ids.len() != k {
-                return Err(err(format!(
-                    "route returned {} experts for token {ti}, expected {k}",
-                    ids.len()
-                )));
-            }
-            for (slot, &id) in ids.iter().enumerate() {
-                if id >= self.experts.len() {
-                    return Err(err(format!(
-                        "expert {id} outside {} experts",
-                        self.experts.len()
-                    )));
-                }
-                if let Some(g) = groups.iter_mut().find(|(gid, _)| *gid == id) {
-                    g.1.push((ti, slot));
-                } else {
-                    groups.push((id, vec![(ti, slot)]));
-                }
-            }
-        }
-        groups.sort_by_key(|(id, _)| *id);
-        let total_uses: usize = groups.iter().map(|(_, uses)| uses.len()).sum();
-        let mut idx = Vec::with_capacity(2 * total_uses * 4);
-        for (_, uses) in &groups {
-            for &(ti, _) in uses {
-                idx.extend_from_slice(&(ti as u32).to_le_bytes());
-            }
-        }
-        for (_, uses) in &groups {
-            for &(ti, slot) in uses {
-                idx.extend_from_slice(&((ti * k + slot) as u32).to_le_bytes());
-            }
-        }
-        dev.vk.upload(&cs.expert_idx, &idx)?;
+        let (e, k, ff) = (self.e, self.n_expert_used, self.ff);
+        let total_uses = routed.uses();
         let rows = dev
             .pipes
             .rows
             .as_ref()
             .ok_or_else(|| err("rows gather_scatter pipeline missing"))?;
-        let mut cursor = 0usize;
-        for (id, uses) in &groups {
-            let ex = &self.experts[*id];
-            let n_rows = uses.len();
+        for &(id, ex) in held {
+            let (cursor, n_rows) = routed.span(id);
             let n_vals = n_rows * e;
             d(
                 dev.vk,
@@ -607,7 +524,9 @@ impl<'a> MixtralLayer<'a> {
                 &pc(&[e as u32, n_rows as u32, 1, 0]),
                 [(n_vals as u32).div_ceil(256).max(1), 1, 1],
             )?;
-            cursor += n_rows;
+        }
+        if !last {
+            return Ok(());
         }
         let combine = dev
             .pipes
@@ -636,6 +555,7 @@ impl<'a> MixtralLayer<'a> {
         dev: &Dev,
         x: &[f32],
         t: usize,
+        experts: (&Experts, &GgufSet, usize),
     ) -> Result<Vec<f32>, VkError> {
         if t == 0 || t > CHUNKMX {
             return Err(err(format!("a chunk holds 1..={CHUNKMX} tokens, not {t}")));
@@ -681,13 +601,18 @@ impl<'a> MixtralLayer<'a> {
             .map(|c| u32::from_le_bytes(*c) as usize)
             .collect();
         let ids_rows: Vec<Vec<usize>> = vals.chunks(k).map(<[usize]>::to_vec).collect();
-        let mut rec = dev.vk.record()?;
-        let res = self
-            .record_moe_routed(dev, &mut rec, &ids_rows)
-            .and_then(|()| dev.vk.finish(&rec))
-            .and_then(|()| dev.vk.submit(&rec));
-        dev.vk.free_recorder(rec);
-        res?;
+        let (experts, set, il) = experts;
+        let routed = Routed::new(&ids_rows, k, self.n_expert)?;
+        dev.vk.upload(&self.cs.expert_idx, &routed.index_bytes(k))?;
+        experts.run_batches(dev.vk, set, il, &routed, |held, last| {
+            let mut rec = dev.vk.record()?;
+            let res = self
+                .record_moe_routed(dev, &mut rec, &routed, held, t, last)
+                .and_then(|()| dev.vk.finish(&rec))
+                .and_then(|()| dev.vk.submit(&rec));
+            dev.vk.free_recorder(rec);
+            res
+        })?;
         let raw = dev
             .vk
             .download(&self.cs.final_out, (4 * t * self.e) as u64)?;
@@ -702,6 +627,8 @@ pub struct MixtralVk<'a> {
     model: Mixtral<'a>,
     id: String,
     layers: Vec<MixtralLayer<'a>>,
+    experts: Experts,
+    set: &'a GgufSet,
     pipes: Pipes,
     head: Head,
     max_ctx: usize,
@@ -716,6 +643,19 @@ impl<'a> MixtralVk<'a> {
     /// # Errors
     /// [`VkError`] for an unsupported model/kind/rope scaling, a shader or device allocation failure.
     pub fn open(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
+        Self::open_pooled(set, max_ctx, u64::MAX)
+    }
+
+    /// As [`Self::open`], with at most `expert_budget` bytes of routed experts on the device (ADR 0063): the experts
+    /// that fit are loaded now, the others when a token is routed to them.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_pooled(
+        set: &'a GgufSet,
+        max_ctx: usize,
+        expert_budget: u64,
+    ) -> Result<Self, VkError> {
         if max_ctx == 0 {
             return Err(err("context must be at least one cell"));
         }
@@ -744,17 +684,42 @@ impl<'a> MixtralVk<'a> {
             layers.push(MixtralLayer::load(&vk, set, &hp, il, max_ctx)?);
         }
         let head = Head::load(&vk, set, output, e)?;
+        // the experts last: what they may take is what the rest has left
+        let ff = hp.n_ff;
+        let tensors = (0..hp.n_layer)
+            .map(|il| LayerExperts {
+                names: ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]
+                    .map(|n| format!("blk.{il}.{n}.weight")),
+                shapes: [(e, ff), (e, ff), (ff, e)],
+            })
+            .collect();
+        let experts = Experts::new(
+            set,
+            "mixtral",
+            |ty| MxRole::Matrix.allowed(ty),
+            hp.n_expert,
+            tensors,
+            expert_budget,
+        )?;
+        experts.fill_all(&vk, set)?;
         let id = set.model_id().to_string();
         Ok(Self {
             model,
             id,
             layers,
+            experts,
+            set,
             pipes,
             head,
             max_ctx,
             pos: 0,
             vk,
         })
+    }
+
+    /// What [`crate::ExpertTier`] works on.
+    pub(crate) fn pooled_parts(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
+        Some((&self.vk, self.set, &self.experts))
     }
 
     /// Tokens already run in the current sequence.
@@ -831,8 +796,8 @@ impl<'a> MixtralVk<'a> {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        for layer in &mut self.layers {
-            x = layer.forward_chunk(&dev, &x, 1)?;
+        for (il, layer) in self.layers.iter_mut().enumerate() {
+            x = layer.forward_chunk(&dev, &x, 1, (&self.experts, self.set, il))?;
         }
         self.pos += 1;
         Ok(x)
@@ -879,8 +844,8 @@ impl<'a> MixtralVk<'a> {
                     vk: &self.vk,
                     pipes: &self.pipes,
                 };
-                for layer in &mut self.layers {
-                    x = layer.forward_chunk(&dev, &x, t)?;
+                for (il, layer) in self.layers.iter_mut().enumerate() {
+                    x = layer.forward_chunk(&dev, &x, t, (&self.experts, self.set, il))?;
                 }
             }
             last = x[(t - 1) * e..t * e].to_vec();

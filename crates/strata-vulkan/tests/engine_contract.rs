@@ -406,6 +406,14 @@ macro_rules! pooled_tests {
 }
 
 pooled_tests! {
+    mixtral_pool => MixtralVk, testkit::tiny_mixtral_opts(
+        SEED,
+        &testkit::MixtralOpts { quantised: false, ..Default::default() },
+    );
+    qwen2moe_pool => Qwen2Vk, testkit::tiny_qwen2moe_opts(
+        SEED,
+        &testkit::Qwen2Opts { quantised: false, ..Default::default() },
+    );
     qwen3moe_pool => Qwen3Vk, testkit::tiny_qwen3moe_opts(
         SEED,
         &testkit::Qwen3Opts { quantised: false, ..Default::default() },
@@ -461,18 +469,18 @@ contract_tests! {
         cpu!(Qwen3Moe),
         Kv::Device,
     ) };
-    qwen2moe => layered(
+    qwen2moe => Case { caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
         testkit::tiny_qwen2moe_opts(SEED, &testkit::Qwen2Opts { quantised: false, ..Default::default() }),
         open!(Qwen2Vk::open),
         cpu!(Qwen2Moe),
         Kv::Device,
-    );
-    mixtral => layered(
+    ) };
+    mixtral => Case { caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
         testkit::tiny_mixtral_opts(SEED, &testkit::MixtralOpts { quantised: false, ..Default::default() }),
         open!(MixtralVk::open),
         cpu!(Mixtral),
         Kv::Device,
-    );
+    ) };
     gptoss => layered(
         testkit::tiny_gptoss_opts(SEED, &testkit::GptOssOpts::default()),
         open!(GptOssVk::open),

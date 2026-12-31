@@ -890,14 +890,12 @@ impl VulkanBackedEngine {
 
     #[inline(never)]
     fn build_qwen2(&self) -> Result<Box<dyn VkEngine>, Refusal> {
-        let eng = Qwen2Vk::open(self.set, self.context).map_err(refusal)?;
-        Ok(Box::new(eng))
+        self.build_pooled(|budget| Qwen2Vk::open_pooled(self.set, self.context, budget))
     }
 
     #[inline(never)]
     fn build_mixtral(&self) -> Result<Box<dyn VkEngine>, Refusal> {
-        let eng = MixtralVk::open(self.set, self.context).map_err(refusal)?;
-        Ok(Box::new(eng))
+        self.build_pooled(|budget| MixtralVk::open_pooled(self.set, self.context, budget))
     }
 
     #[inline(never)]

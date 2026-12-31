@@ -369,7 +369,7 @@ fn vulkan_qwen3_dense_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
 
 // Queue item 6: mixtral has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
 #[test]
-fn vulkan_mixtral_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
+fn vulkan_mixtral_accepts_f32_and_the_pool_limits_and_refuses_other_kv_or_qwen4_options() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("mixtral.gguf");
     std::fs::write(&p, engine_common::tiny_mixtral_bytes(11)).unwrap();
@@ -393,16 +393,19 @@ fn vulkan_mixtral_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     }
     let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.expert_cache_mib = Some(64);
+    spec.vram_budget_mib = Some(4096);
+    spec.vram_governor = Some(true);
     let r = reason(choose(&spec, Probe::Absent));
-    assert!(
-        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
-        "{r:?}"
-    );
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter, "{r:?}");
+    } else {
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    }
 }
 
 // Queue item 5: qwen2moe has a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
 #[test]
-fn vulkan_qwen2moe_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
+fn vulkan_qwen2moe_accepts_f32_and_the_pool_limits_and_refuses_other_kv_or_qwen4_options() {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "qwen2moe");
     let hook: Vec<String> = Vec::new();
@@ -425,11 +428,14 @@ fn vulkan_qwen2moe_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     }
     let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.expert_cache_mib = Some(64);
+    spec.vram_budget_mib = Some(4096);
+    spec.vram_governor = Some(true);
     let r = reason(choose(&spec, Probe::Absent));
-    assert!(
-        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
-        "{r:?}"
-    );
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter, "{r:?}");
+    } else {
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    }
 }
 
 // Queue item 4: qwen3moe has a Vulkan path (f32 KV only). Its experts sit in a resizable pool (ADR 0063), so the

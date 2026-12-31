@@ -13,7 +13,7 @@ use crate::engine::Engine;
 
 /// Whether the Vulkan engine of `arch` keeps its routed experts in a resizable pool (ADR 0063, S19-R172).
 pub(crate) fn has_expert_pool(arch: Arch) -> bool {
-    arch == Arch::Qwen3Moe
+    matches!(arch, Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral)
 }
 
 /// What the user asked for (spec S19-R068).
