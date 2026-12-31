@@ -19,19 +19,23 @@ and the host expert cache computed its own shortfall. ADR 0056 (the `qwen4exp` V
   on everything the kernel writes; they differed on lines without ` kB` or with trailing text.
 - `StoreAction` stays: a store is one allocation, so it has no byte count.
 
+Real file, 2026-12-31: `qwen4exp` gave the same text, slot file and `/v1/vram` shrink and grow figures as `main`.
+
 ## Part 2: proposal, not built
 
-Today only `qwen4exp` can give memory back: it has a pool of expert slots. The other Vulkan engines upload the whole
-model, fail when it does not fit, and refuse `device.vram_budget_mib`. A shared governor can only do something for them
-**at load**.
+Today only `qwen4exp` can give memory back: it has a pool of expert slots. The other Vulkan engines upload their
+weights at load with no size check of their own, and refuse `device.vram_budget_mib`. A file larger than the card can
+still load: `qwen3moe-30b` (18.6 GB) answered on the 16 GB card on 2026-12-31. Where its bytes sat was not measured
+(the driver may place some in system memory). A shared governor can only do something for these engines **at load**.
 
 | Option | What it does | Cost |
 | --- | --- | --- |
-| A. Admission check (recommended) | Before a load, estimate the device bytes (`device_non_expert_bytes`, expert bytes, KV estimate) and compare with free memory less the reserve. Over it: refuse with the figures (`--device auto` then takes the CPU engine). Honour `vram_budget_mib` the same way. | Small. The estimate errs high (ADR 0056 G1), so it can refuse a model that loads today. |
+| A. Admission check | Before a load, estimate the device bytes (`device_non_expert_bytes`, expert bytes, KV estimate) and compare with free memory less the reserve. Over it: refuse with the figures (`--device auto` then takes the CPU engine). Honour `vram_budget_mib` the same way. | Small. It would refuse models that load today (`qwen3moe-30b` above), or move them to the CPU engine under `auto`; the estimate also errs high (ADR 0056 G1). |
+| A2. The same check, warning only (recommended) | Log the figures and load anyway; refuse only over an explicit `vram_budget_mib`. | Small. Nothing that loads today stops loading; it protects nothing by itself. |
 | B. Per-engine expert pools | Give the other MoE engines a resizable expert pool, so the existing governor drives them. | Large: each engine's kernels read its experts in place. |
 | C. Nothing | Keep the reserve a `qwen4exp` setting. | None. |
 
-With A, `governor_tick` stays `qwen4exp` only. S19-R159 (the in-request guard) is independent of all three.
+With A or A2, `governor_tick` stays `qwen4exp` only. S19-R159 (the in-request guard) is independent of all three.
 
 ## Alternatives
 

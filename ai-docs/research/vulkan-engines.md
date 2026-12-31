@@ -101,8 +101,8 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
 - Present, cannot run on Vulkan: `gemma4-26b` (head width 512, the attention kernel holds 256; also Q5_1),
   `nemotron-3-nano` (Q5_1 shared expert), Mixtral (the file has no `blk.0.ffn_gate_exps.weight`; also Q2_K/Q3_K) and the
   second Qwen1.5-MoE file (Q2_K/Q3_K).
-- `qwen3moe-30b` (18.6 GB) was listed here before; on 2026-12-31 it loaded and answered with all 48 layers on the
-  device, without a VRAM cap.
+- `qwen3moe-30b` (18.6 GB) was listed here before; on 2026-12-31 it loaded and answered without a VRAM cap. The log's
+  "48 of 48 layers" is the model's layer count, not a measurement of what is in video memory.
 - Present, never run on Vulkan: `deepseek4/` (V4-Flash UD-Q4_K_XL, five shards, 145 GiB), `deepseek41/`
   (V4.1-Flash UD-IQ1_S, five shards, 217 GiB), and `deepseek32/` (V3.2 UD-TQ1_0, 161 GB; its architecture key is
   `deepseek2`, it has no indexer, and it uses kinds without a kernel).

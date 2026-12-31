@@ -460,6 +460,28 @@ fn the_host_cache_and_cpu_pool_series_keep_since_load_figures_and_sum_the_staged
     );
 }
 
+/// An unloaded model holds no host cache and runs no CPU pool, so their series go with its load info.
+// covers S23-R018
+#[test]
+fn the_host_cache_and_cpu_pool_series_are_dropped_when_the_model_unloads() {
+    let m = Metrics::new("m", 128);
+    m.steps(&StepStats {
+        host_cache: Some(HostCacheStats::default()),
+        cpu_pool: Some(CpuPoolCounts::default()),
+        ..StepStats::default()
+    });
+    assert!(
+        m.prometheus()
+            .contains("strata:host_expert_cache_resident_bytes")
+    );
+    m.set_load_info(None);
+    let t = m.prometheus();
+    assert!(
+        !t.contains("strata:host_expert_cache") && !t.contains("strata:cpu_pool"),
+        "{t}"
+    );
+}
+
 /// The counters the engine keeps between requests are read at the scrape; absent ones are not emitted.
 // covers S23-R018
 #[test]

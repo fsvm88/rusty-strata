@@ -702,13 +702,13 @@ fn device_families(out: &mut String, lab: &str, m: &Strata) {
         ),
         (
             "host_expert_cache_staged_bytes_total",
-            "Bytes read from the model file into the host RAM cache.",
+            "Bytes read from the model file into the host RAM cache; the load's own preload is not counted.",
             "counter",
             c.map(|c| n(c.staged_bytes)),
         ),
         (
             "host_expert_cache_staging_seconds_total",
-            "Time spent reading the model file into the host RAM cache.",
+            "Time spent reading the model file into the host RAM cache; the load's own preload is not counted.",
             "counter",
             c.map(|c| secs(c.staging_ns)),
         ),
@@ -1890,6 +1890,11 @@ impl Metrics {
         let mut i = self.lock();
         if let Some(r) = info.as_ref().and_then(|l| l.oom_retries) {
             i.strata.oom_loads = Some(i.strata.oom_loads.map_or(r, |o| o.max(r)));
+        }
+        if info.is_none() {
+            // nothing is loaded: these describe the model's own caches, which went with it
+            i.strata.host_cache = None;
+            i.strata.cpu_pool = None;
         }
         i.strata.load = info;
     }
