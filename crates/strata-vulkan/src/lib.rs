@@ -10,6 +10,7 @@ use ash::{khr, vk};
 
 pub mod engine;
 pub use engine::{CHUNK, KvKind, SNAP_ROWS, VkBonsai, WINDOW_MAX};
+mod expert_pool;
 mod experts;
 pub use experts::{EXPERT_KINDS, act_q8_on_device, relu_sq_on_device};
 pub mod offload;
@@ -26,6 +27,7 @@ mod lfm2;
 mod mixtral;
 mod nemotron;
 mod plan;
+mod pooled;
 mod qwen2;
 mod qwen3;
 mod qwen35;
@@ -49,7 +51,9 @@ pub use qwen3::Qwen3Vk;
 pub use qwen4::Qwen4Vk;
 pub use qwen35::Qwen35Vk;
 pub use strata_engine::metrics::CpuPoolCounts;
-pub use vk_engine::{DeviceTopK, DraftHead, ExpertTier, ResidualStream, Rollback, VkEngine};
+pub use vk_engine::{
+    DeviceTopK, DraftHead, ExpertTier, HostTier, ResidualStream, Rollback, VkEngine,
+};
 
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 include!(concat!(env!("OUT_DIR"), "/shaders_rust.rs"));

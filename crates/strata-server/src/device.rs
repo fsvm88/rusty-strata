@@ -11,6 +11,11 @@ use strata_gguf::GgufSet;
 
 use crate::engine::Engine;
 
+/// Whether the Vulkan engine of `arch` keeps its routed experts in a resizable pool (ADR 0063, S19-R172).
+pub(crate) fn has_expert_pool(arch: Arch) -> bool {
+    arch == Arch::Qwen3Moe
+}
+
 /// What the user asked for (spec S19-R068).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeviceKind {
@@ -454,10 +459,12 @@ fn vulkan_attempt(
     if req.mtp_path.is_some() && !qwen4 {
         return Err(refuse("--mtp", "the MTP head comes from the main file"));
     }
-    if req.vram_governor == Some(true) && !qwen4 {
+    // the engines whose experts sit in a resizable pool (ADR 0063)
+    let pooled = has_expert_pool(arch);
+    if req.vram_governor == Some(true) && !qwen4 && !pooled {
         return Err(refuse(
             "device.vram_governor",
-            "the governor resizes only the qwen4exp expert cache on Vulkan (ADR 0056, S19-R149)",
+            "the governor resizes only an expert cache or pool on Vulkan, and this architecture has none (ADR 0063)",
         ));
     }
     // S08-R013 / ADR 0021 / ADR 0056 for qwen4exp on Vulkan, matching the HIP rules: the adaptive pass and the
@@ -466,7 +473,7 @@ fn vulkan_attempt(
     let governor = if qwen4 {
         req.vram_governor.unwrap_or(placed)
     } else {
-        false
+        pooled && req.vram_governor.unwrap_or(true)
     };
     if qwen4 {
         let budgeted = req.expert_cache_mib.is_some() || governor;
@@ -512,7 +519,7 @@ fn vulkan_attempt(
                 "only qwen4exp preloads an expert profile on Vulkan",
             ));
         }
-        if req.expert_cache_mib.is_some() {
+        if req.expert_cache_mib.is_some() && !pooled {
             return Err(refuse(
                 "device.expert_cache_mib",
                 "only qwen4exp has an expert cache on Vulkan",
@@ -571,7 +578,7 @@ fn vulkan_attempt(
             "the Vulkan engine takes no --mtp path (the head comes from the main file)",
         ));
     }
-    if req.vram_budget_mib.is_some() && !qwen4 {
+    if req.vram_budget_mib.is_some() && !qwen4 && !pooled {
         return Err(refuse(
             "device.vram_budget_mib",
             "only the qwen4exp expert cache honours a device-memory cap on Vulkan",

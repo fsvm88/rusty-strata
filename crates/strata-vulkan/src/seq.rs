@@ -81,15 +81,14 @@ pub(crate) fn load_checked(
     upload_prepared(vk, name, shape.cols, shape.rows, p)
 }
 
-/// Uploads prepared rows as a `rows` by `cols` matrix.
-pub(crate) fn upload_prepared(
-    vk: &Vulkan,
+/// The device kind of prepared rows, with the F32 size checked.
+pub(crate) fn device_kind(
     name: &str,
-    cols: usize,
     rows: usize,
-    p: PreparedMat,
-) -> Result<Mat, VkError> {
-    let kind = match p.kind {
+    cols: usize,
+    p: &PreparedMat,
+) -> Result<WKind, VkError> {
+    Ok(match p.kind {
         PreparedKind::F32 => {
             if p.bytes.len() != rows * cols * 4 {
                 return Err(err(format!(
@@ -102,7 +101,18 @@ pub(crate) fn upload_prepared(
         }
         PreparedKind::Q8_0 => WKind::Q8_0,
         PreparedKind::Quant(k) => WKind::Quant(k),
-    };
+    })
+}
+
+/// Uploads prepared rows as a `rows` by `cols` matrix.
+pub(crate) fn upload_prepared(
+    vk: &Vulkan,
+    name: &str,
+    cols: usize,
+    rows: usize,
+    p: PreparedMat,
+) -> Result<Mat, VkError> {
+    let kind = device_kind(name, rows, cols, &p)?;
     if p.bytes.is_empty() {
         return Err(err(format!("{name}: prepared no bytes")));
     }

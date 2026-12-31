@@ -23,11 +23,11 @@ use strata_tok::{SpecialTokens, Tokenizer};
 use strata_vulkan::topk::TopK;
 use strata_vulkan::{
     BailingVk, Deepseek2Vk, Deepseek4Vk, Deepseek41Vk, ExpertTier, Gemma4Vk, GptOssVk, GraniteVk,
-    Lfm2Vk, MixtralVk, NemotronVk, Qwen2Vk, Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai, VkEngine,
-    VkError,
+    HostTier, Lfm2Vk, MixtralVk, NemotronVk, Qwen2Vk, Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai,
+    VkEngine, VkError,
 };
 
-use crate::device::Refusal;
+use crate::device::{Refusal, has_expert_pool};
 use crate::device_seq::{
     DeviceSeq, MtpSource, RequestCtx, SNAPSHOT_ENTRIES, TopStep, check_request, run_request,
     snapshot_budget,
@@ -51,7 +51,7 @@ const DEFAULT_HOST_EXPERT_PRELOAD_MIB: u64 = 16384;
 /// Stages the profile's hottest non-resident experts into the Vulkan host cache at load
 /// (`STRATA_HOST_EXPERT_PRELOAD_MIB`, 0 disables), so the first requests' device misses come from RAM.
 fn preload_host_cache(
-    e: &dyn ExpertTier,
+    e: &dyn HostTier,
 ) -> Result<strata_vulkan::qwen4::HostPreloadReport, strata_vulkan::VkError> {
     let mib = strata_gguf::switch::number::<u64>("STRATA_HOST_EXPERT_PRELOAD_MIB")
         .unwrap_or(DEFAULT_HOST_EXPERT_PRELOAD_MIB);
@@ -499,7 +499,8 @@ impl VulkanBackedEngine {
             return Ok(0);
         }
         let ranking = self.resize_ranking();
-        if ranking.is_empty() {
+        // a pool has no ranking yet and fills in file order: the governor counts its budget as taken
+        if ranking.is_empty() && !has_expert_pool(self.arch) {
             return Ok(0);
         }
         let loaded = e.preload_hottest(&ranking, free)?;
@@ -519,11 +520,14 @@ impl VulkanBackedEngine {
     /// correction pass.
     fn apply_resize(
         &self,
-        e: &mut dyn ExpertTier,
+        eng: &mut dyn VkEngine,
         target: u64,
         reserve: u64,
         correct_overshoot: bool,
     ) -> Result<(u64, u64), String> {
+        let Some(e) = eng.expert_tier_mut() else {
+            return Ok((0, 0));
+        };
         let (mut freed, mut added) = e
             .resize_expert_cache_bytes(target)
             .map_err(|err| format!("VRAM: {err}"))?;
@@ -548,8 +552,9 @@ impl VulkanBackedEngine {
                 .map_err(|err| format!("VRAM: {err}"))?;
         }
         if freed > 0
-            && e.host_expert_cache_enabled()
-            && let Err(err) = preload_host_cache(e)
+            && let Some(host) = eng.host_tier()
+            && host.host_expert_cache_enabled()
+            && let Err(err) = preload_host_cache(host)
         {
             tracing::warn!(target: "strata::device", error = %err,
                 "host expert cache preload after a shrink failed");
@@ -835,8 +840,52 @@ impl VulkanBackedEngine {
 
     #[inline(never)]
     fn build_qwen3(&self) -> Result<Box<dyn VkEngine>, Refusal> {
-        let eng = Qwen3Vk::open(self.set, self.context).map_err(refusal)?;
-        Ok(Box::new(eng))
+        self.build_pooled(|budget| Qwen3Vk::open_pooled(self.set, self.context, budget))
+    }
+
+    /// An engine with an expert pool. With the governor or a byte limit, the engine loads everything else first and
+    /// the pool then takes what the card has free above the reserve, up to the limits (S19-R174); else every expert.
+    fn build_pooled<E: VkEngine + 'static>(
+        &self,
+        open: impl FnOnce(u64) -> Result<E, VkError>,
+    ) -> Result<Box<dyn VkEngine>, Refusal> {
+        let sized = has_expert_pool(self.arch)
+            && (self.options.vram_governor
+                || self.options.expert_cache_mib.is_some()
+                || self.options.vram_budget_mib.is_some());
+        let mut eng: Box<dyn VkEngine> =
+            Box::new(open(if sized { 0 } else { u64::MAX }).map_err(refusal)?);
+        if sized {
+            self.size_pool(eng.as_mut()).map_err(Refusal::Failed)?;
+        }
+        Ok(eng)
+    }
+
+    /// Gives the empty pool of a fresh engine its budget and fills it.
+    fn size_pool(&self, eng: &mut dyn VkEngine) -> Result<(), String> {
+        let Some(tier) = eng.expert_tier_mut() else {
+            return Ok(());
+        };
+        let total = tier.expert_total_bytes();
+        let mut budget = self.expert_ceiling(total, 0);
+        if self.options.vram_governor {
+            match tier.device_free_bytes() {
+                Some(free) => budget = budget.min(free.saturating_sub(self.effective_reserve())),
+                None => tracing::warn!(target: "strata::device",
+                    "the Vulkan driver does not report a memory budget: the expert pool is not sized from the card"),
+            }
+        }
+        tier.resize_expert_cache_bytes(budget)
+            .and_then(|_| tier.preload_hottest(&[], usize::MAX))
+            .map_err(|e| format!("VRAM: {e}"))?;
+        tracing::info!(
+            target: "strata::device",
+            experts = tier.expert_resident_slots(),
+            pool_mib = tier.expert_cache_capacity_bytes() >> 20,
+            all_mib = total >> 20,
+            "expert pool filled"
+        );
+        Ok(())
     }
 
     #[inline(never)]
@@ -1076,7 +1125,7 @@ impl VulkanBackedEngine {
         }
         let c = live
             .eng
-            .expert_tier()
+            .host_tier()
             .map(|t| t.cpu_pool_counts())
             .unwrap_or_default();
         if c.layers > 0 {
@@ -1119,7 +1168,7 @@ impl VulkanBackedEngine {
     pub fn cpu_pool_counts(&self) -> strata_vulkan::CpuPoolCounts {
         lock(&self.live)
             .as_ref()
-            .and_then(|l| l.eng.expert_tier())
+            .and_then(|l| l.eng.host_tier())
             .map(|t| t.cpu_pool_counts())
             .unwrap_or_default()
     }
@@ -1132,7 +1181,7 @@ impl VulkanBackedEngine {
     /// [`VkError`] when the host views cannot be loaded.
     pub fn set_cpu_experts(&self, k: usize) -> Result<(), VkError> {
         if let Some(live) = lock(&self.live).as_mut()
-            && let Some(tier) = live.eng.expert_tier_mut()
+            && let Some(tier) = live.eng.host_tier_mut()
         {
             tier.set_cpu_experts(k)?;
         }
@@ -1175,9 +1224,10 @@ impl Engine for VulkanBackedEngine {
     }
     /// Read from atomics only: a generation holds the engine lock for the whole request.
     fn device_counters(&self) -> Option<DeviceCounters> {
-        if self.arch != Arch::Qwen4Exp {
+        if self.arch != Arch::Qwen4Exp && !has_expert_pool(self.arch) {
             return None;
         }
+        let qwen4 = self.arch == Arch::Qwen4Exp;
         Some(DeviceCounters {
             governor_resizes: self
                 .governs_vram()
@@ -1186,14 +1236,12 @@ impl Engine for VulkanBackedEngine {
                 .options
                 .expert_adapt_every
                 .map(|_| self.expert_swaps.load(Ordering::Relaxed)),
-            device_top_k_steps: self
-                .device_top_k
-                .load(Ordering::Relaxed)
+            device_top_k_steps: (qwen4 && self.device_top_k.load(Ordering::Relaxed))
                 .then(|| self.device_top_steps.load(Ordering::Relaxed)),
         })
     }
     fn governs_vram(&self) -> bool {
-        self.arch == Arch::Qwen4Exp && self.options.vram_governor
+        (self.arch == Arch::Qwen4Exp || has_expert_pool(self.arch)) && self.options.vram_governor
     }
     fn governor_tick(&self) {
         if !self.governs_vram() {
@@ -1237,7 +1285,7 @@ impl Engine for VulkanBackedEngine {
         let target = target.min(ceiling).min(total);
         let mut applied = (0u64, 0u64);
         if target != current {
-            match self.apply_resize(e, target, reserve, true) {
+            match self.apply_resize(l.eng.as_mut(), target, reserve, true) {
                 Ok((freed, added)) => {
                     applied = (freed, added);
                     if freed > 0 || added > 0 {
@@ -1271,7 +1319,7 @@ impl Engine for VulkanBackedEngine {
         }
     }
     fn resize_expert_cache(&self, reserve_mib: u64) -> Result<serde_json::Value, String> {
-        if self.arch != Arch::Qwen4Exp {
+        if self.arch != Arch::Qwen4Exp && !has_expert_pool(self.arch) {
             return Err(
                 "VRAM needs a qwen4exp engine on Vulkan (it resizes the expert slot pool); this engine has no \
                  expert cache"
@@ -1291,7 +1339,7 @@ impl Engine for VulkanBackedEngine {
             }));
         };
         let Some(e) = l.eng.expert_tier_mut() else {
-            return Err("VRAM needs a qwen4exp engine on Vulkan".to_owned());
+            return Err("VRAM needs an engine with expert slots".to_owned());
         };
         let free = e
             .device_free_bytes()
@@ -1320,8 +1368,15 @@ impl Engine for VulkanBackedEngine {
             }
         };
         let target = target.min(ceiling).min(total);
-        let (freed, added) =
-            self.apply_resize(e, target, effective_reserve, self.governs_vram())?;
+        let (freed, added) = self.apply_resize(
+            l.eng.as_mut(),
+            target,
+            effective_reserve,
+            self.governs_vram(),
+        )?;
+        let Some(e) = l.eng.expert_tier() else {
+            return Err("VRAM needs an engine with expert slots".to_owned());
+        };
         let after = e.device_free_bytes().unwrap_or(0);
         Ok(serde_json::json!({
             "status": if freed == 0 && added == 0 { "held" } else { "ok" },

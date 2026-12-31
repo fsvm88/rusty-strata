@@ -1,0 +1,371 @@
+//! The bookkeeping of a resizable routed-expert pool (ADR 0063 part 2, S19-R172): which experts are resident under a
+//! byte budget, what to evict, how to batch a step that needs more than fit, and the counters. No device code: `W` is
+//! whatever holds one expert's weights, and the caller's loader fills it.
+
+use strata_engine::expert_plan::ExpertStats;
+
+struct Held<W> {
+    weights: W,
+    used: u64,
+}
+
+/// Experts are addressed `(layer, id)`; flat indices are `layer * n_expert + id`.
+pub(crate) struct ExpertPool<W> {
+    n_expert: usize,
+    /// Device bytes of one expert, per layer (0: the layer has none).
+    bytes: Vec<u64>,
+    held: Vec<Option<Held<W>>>,
+    budget: u64,
+    used: u64,
+    tick: u64,
+    stats: ExpertStats,
+    routes: Vec<u64>,
+}
+
+impl<W> ExpertPool<W> {
+    /// An empty pool for `n_expert` experts in each layer of `bytes` (one expert's device bytes, 0 for a layer without
+    /// experts).
+    pub(crate) fn new(n_expert: usize, bytes: Vec<u64>, budget: u64) -> Self {
+        let total = n_expert * bytes.len();
+        Self {
+            n_expert,
+            bytes,
+            held: (0..total).map(|_| None).collect(),
+            budget,
+            used: 0,
+            tick: 0,
+            stats: ExpertStats::default(),
+            routes: vec![0; total],
+        }
+    }
+
+    pub(crate) fn n_expert(&self) -> usize {
+        self.n_expert
+    }
+
+    /// Device bytes of every expert.
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.bytes.iter().map(|b| b * self.n_expert as u64).sum()
+    }
+
+    /// Device bytes the resident experts hold.
+    #[cfg(test)]
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.used
+    }
+
+    /// The budget, or every expert's bytes when that is smaller.
+    pub(crate) fn capacity_bytes(&self) -> u64 {
+        self.budget.min(self.total_bytes())
+    }
+
+    pub(crate) fn resident(&self) -> usize {
+        self.held.iter().filter(|h| h.is_some()).count()
+    }
+
+    /// How many experts the budget holds, by the mean expert size.
+    pub(crate) fn slots(&self) -> usize {
+        let total = self.total_bytes();
+        if total == 0 {
+            return 0;
+        }
+        let n = (u128::from(self.capacity_bytes()) * self.held.len() as u128 / u128::from(total))
+            as usize;
+        n.max(self.resident())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_resident(&self, il: usize, id: usize) -> bool {
+        self.get(il, id).is_some()
+    }
+
+    pub(crate) fn get(&self, il: usize, id: usize) -> Option<&W> {
+        self.held
+            .get(il * self.n_expert + id)?
+            .as_ref()
+            .map(|h| &h.weights)
+    }
+
+    /// Splits the distinct experts `ids` of layer `il` into groups that each fit the budget (one expert at least),
+    /// keeping their order.
+    pub(crate) fn batches(&self, il: usize, ids: &[usize]) -> Vec<Vec<usize>> {
+        let per = self.bytes.get(il).copied().unwrap_or(0).max(1);
+        let fit = usize::try_from(self.budget / per)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let mut unique = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        unique.chunks(fit).map(<[usize]>::to_vec).collect()
+    }
+
+    /// The least recently used resident expert outside `keep`, one of `size` bytes before any other.
+    fn victim(&self, keep: &[usize], size: u64) -> Option<usize> {
+        let per = |flat: usize| self.bytes[flat / self.n_expert];
+        self.held
+            .iter()
+            .enumerate()
+            .filter_map(|(flat, h)| Some((flat, h.as_ref()?.used)))
+            .filter(|(flat, _)| !keep.contains(flat))
+            .min_by_key(|&(flat, used)| (per(flat) != size, used, flat))
+            .map(|(flat, _)| flat)
+    }
+
+    fn evict(&mut self, flat: usize) -> Option<W> {
+        let held = self.held[flat].take()?;
+        self.used -= self.bytes[flat / self.n_expert];
+        Some(held.weights)
+    }
+
+    /// Makes the experts `ids` of layer `il` resident, evicting others as the budget requires. `load` gets the weights of
+    /// an evicted expert of the same size to overwrite, when there is one. `ids` is one of [`Self::batches`].
+    ///
+    /// # Errors
+    /// An id outside the layer (as `E` from `bad`), or what `load` returns; the pool stays consistent.
+    pub(crate) fn ensure<E>(
+        &mut self,
+        il: usize,
+        ids: &[usize],
+        mut load: impl FnMut(usize, usize, Option<W>) -> Result<W, E>,
+    ) -> Result<(), E> {
+        let size = self.bytes[il];
+        let keep: Vec<usize> = ids.iter().map(|&id| il * self.n_expert + id).collect();
+        self.tick += 1;
+        for &id in ids {
+            let flat = il * self.n_expert + id;
+            if let Some(h) = &mut self.held[flat] {
+                h.used = self.tick;
+                self.stats.hits += 1;
+                continue;
+            }
+            let mut recycle = None;
+            while self.used + size > self.budget {
+                let Some(victim) = self.victim(&keep, size) else {
+                    break;
+                };
+                let same = self.bytes[victim / self.n_expert] == size;
+                let weights = self.evict(victim);
+                if same {
+                    // one buffer set is enough; any other is freed here
+                    recycle = weights;
+                }
+            }
+            let weights = load(il, id, recycle)?;
+            self.held[flat] = Some(Held {
+                weights,
+                used: self.tick,
+            });
+            self.used += size;
+            self.stats.misses += 1;
+            self.stats.read_bytes += size;
+        }
+        Ok(())
+    }
+
+    /// Changes the budget, dropping the least recently used experts that no longer fit. Returns the bytes freed.
+    pub(crate) fn set_budget(&mut self, budget: u64) -> u64 {
+        self.budget = budget;
+        let before = self.used;
+        while self.used > self.budget {
+            let Some(victim) = self.victim(&[], 0) else {
+                break;
+            };
+            drop(self.evict(victim));
+        }
+        before - self.used
+    }
+
+    /// Loads the non-resident experts of `order` (flat indices, hottest first) while they fit. Returns how many.
+    ///
+    /// # Errors
+    /// What `load` returns.
+    pub(crate) fn fill<E>(
+        &mut self,
+        order: impl IntoIterator<Item = usize>,
+        max: usize,
+        mut load: impl FnMut(usize, usize, Option<W>) -> Result<W, E>,
+    ) -> Result<usize, E> {
+        let mut loaded = 0;
+        for flat in order {
+            if loaded == max {
+                break;
+            }
+            if flat >= self.held.len() || self.held[flat].is_some() {
+                continue;
+            }
+            let (il, id) = (flat / self.n_expert, flat % self.n_expert);
+            let size = self.bytes[il];
+            if size == 0 || self.used + size > self.budget {
+                continue;
+            }
+            let weights = load(il, id, None)?;
+            self.held[flat] = Some(Held { weights, used: 0 });
+            self.used += size;
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
+
+    /// Records the experts a token of layer `il` was routed to.
+    pub(crate) fn count_routes(&mut self, il: usize, ids: &[usize]) {
+        for &id in ids {
+            if let Some(c) = self.routes.get_mut(il * self.n_expert + id) {
+                *c += 1;
+            }
+        }
+    }
+
+    pub(crate) fn route_counts(&self) -> Vec<u64> {
+        self.routes.clone()
+    }
+
+    pub(crate) fn take_route_counts(&mut self) -> Vec<u64> {
+        std::mem::replace(&mut self.routes, vec![0; self.held.len()])
+    }
+
+    pub(crate) fn take_stats(&mut self) -> ExpertStats {
+        std::mem::take(&mut self.stats)
+    }
+
+    /// Swaps in non-resident experts that `counts` ranks above a resident one of the same size, at most `max` of them.
+    ///
+    /// # Errors
+    /// What `load` returns.
+    pub(crate) fn adapt<E>(
+        &mut self,
+        counts: &[u64],
+        max: usize,
+        mut load: impl FnMut(usize, usize, Option<W>) -> Result<W, E>,
+    ) -> Result<usize, E> {
+        let count = |flat: usize| counts.get(flat).copied().unwrap_or(0);
+        let mut wanted: Vec<usize> = (0..self.held.len())
+            .filter(|&f| self.held[f].is_none() && count(f) > 0)
+            .collect();
+        wanted.sort_by_key(|&f| (u64::MAX - count(f), f));
+        let mut swaps = 0;
+        for flat in wanted {
+            if swaps == max {
+                break;
+            }
+            let (il, id) = (flat / self.n_expert, flat % self.n_expert);
+            let size = self.bytes[il];
+            let coldest = (0..self.held.len())
+                .filter(|&f| self.held[f].is_some() && self.bytes[f / self.n_expert] == size)
+                .min_by_key(|&f| (count(f), f));
+            let Some(coldest) = coldest.filter(|&c| count(c) < count(flat)) else {
+                continue;
+            };
+            let recycle = self.evict(coldest);
+            let weights = load(il, id, recycle)?;
+            self.held[flat] = Some(Held {
+                weights,
+                used: self.tick,
+            });
+            self.used += size;
+            swaps += 1;
+        }
+        Ok(swaps)
+    }
+
+    /// Which experts are resident, flat.
+    pub(crate) fn residency(&self) -> Vec<bool> {
+        self.held.iter().map(Option::is_some).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExpertPool;
+    use std::convert::Infallible;
+
+    /// The "weights" say which expert they were loaded for and whether a buffer was reused.
+    type W = (usize, usize, bool);
+
+    fn load(il: usize, id: usize, old: Option<W>) -> Result<W, Infallible> {
+        Ok((il, id, old.is_some()))
+    }
+
+    /// Two layers of four experts; layer 1's are twice the size.
+    fn pool(budget: u64) -> ExpertPool<W> {
+        ExpertPool::new(4, vec![10, 20], budget)
+    }
+
+    #[test]
+    fn a_step_that_needs_more_than_fits_runs_in_batches() {
+        let p = pool(25);
+        assert_eq!(p.batches(0, &[3, 1, 3, 0]), [vec![3, 1], vec![0]]);
+        assert_eq!(p.batches(1, &[2, 0]), [vec![2], vec![0]]);
+        // a budget below one expert still takes one at a time
+        assert_eq!(pool(0).batches(0, &[1, 2]), [vec![1], vec![2]]);
+        assert_eq!(pool(1000).batches(0, &[1, 2]), [vec![1, 2]]);
+    }
+
+    #[test]
+    fn the_least_recently_used_expert_makes_room_and_its_buffers_are_reused() {
+        let mut p = pool(20);
+        p.ensure(0, &[0, 1], load).unwrap();
+        p.ensure(0, &[0], load).unwrap();
+        p.ensure(0, &[2], load).unwrap();
+        assert!(p.is_resident(0, 0) && !p.is_resident(0, 1));
+        assert_eq!(p.get(0, 2), Some(&(0, 2, true)));
+        assert_eq!(p.used_bytes(), 20);
+        let s = p.take_stats();
+        assert_eq!((s.hits, s.misses, s.read_bytes), (1, 3, 30));
+    }
+
+    #[test]
+    fn the_experts_of_the_running_batch_are_never_evicted() {
+        let mut p = pool(10);
+        p.ensure(0, &[1, 2], load).unwrap();
+        assert!(
+            p.is_resident(0, 1) && p.is_resident(0, 2),
+            "kept over budget"
+        );
+    }
+
+    #[test]
+    fn a_shrink_drops_the_oldest_and_a_fill_stops_at_the_budget() {
+        let mut p = pool(40);
+        p.ensure(0, &[0], load).unwrap();
+        p.ensure(0, &[1], load).unwrap();
+        p.ensure(1, &[0], load).unwrap();
+        assert_eq!(p.set_budget(30), 10);
+        assert!(!p.is_resident(0, 0));
+        assert_eq!(p.set_budget(70), 0);
+        // experts 0..4 are layer 0, 4..8 layer 1
+        assert_eq!(p.fill(0..8, usize::MAX, load).unwrap(), 3);
+        assert_eq!((p.used_bytes(), p.resident()), (60, 5));
+        assert!(p.is_resident(0, 3) && !p.is_resident(1, 1));
+        assert_eq!(pool(1000).total_bytes(), 120);
+        assert_eq!(pool(60).slots(), 4);
+    }
+
+    #[test]
+    fn adapt_swaps_in_hotter_experts_of_the_same_size_only() {
+        let mut p = pool(20);
+        p.ensure(0, &[0, 1], load).unwrap();
+        p.count_routes(0, &[0]);
+        for _ in 0..3 {
+            p.count_routes(0, &[2]);
+            p.count_routes(1, &[1]);
+        }
+        let counts = p.take_route_counts();
+        assert_eq!(p.adapt(&counts, 8, load).unwrap(), 1);
+        assert!(p.is_resident(0, 2) && p.is_resident(0, 0) && !p.is_resident(0, 1));
+        assert_eq!(p.route_counts(), vec![0; 8]);
+    }
+
+    #[test]
+    fn a_failed_load_leaves_the_pool_consistent() {
+        let mut p = pool(10);
+        p.ensure(0, &[0], load).unwrap();
+        let r = p.ensure(0, &[1], |_, _, _| Err::<W, _>("disk"));
+        assert_eq!(r, Err("disk"));
+        assert_eq!((p.used_bytes(), p.resident()), (0, 0));
+        p.ensure(0, &[1], load).unwrap();
+        assert!(p.is_resident(0, 1));
+    }
+}

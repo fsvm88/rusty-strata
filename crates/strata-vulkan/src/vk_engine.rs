@@ -5,13 +5,15 @@ use strata_engine::attention::KvUsage;
 use strata_engine::expert_plan::ExpertStats;
 use strata_engine::metrics::{EngineMetrics, HostCacheStats};
 use strata_engine::slotfile::{Slot, SlotEncoder};
+use strata_gguf::GgufSet;
 
+use crate::pooled::Experts;
 use crate::qwen4::HostPreloadReport;
 use crate::topk::Top;
 use crate::{
     BailingVk, CHUNK, CpuPoolCounts, Deepseek2Vk, Deepseek4Vk, Deepseek41Vk, Gemma4Vk, GptOssVk,
     GraniteVk, Lfm2Vk, MixtralVk, NemotronVk, Qwen2Vk, Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai,
-    VkError, WINDOW_MAX,
+    VkError, Vulkan, WINDOW_MAX,
 };
 
 /// One model on the Vulkan device with one live sequence. The engine keeps positions; the caller keeps the token
@@ -83,6 +85,7 @@ pub trait VkEngine: Send {
             layers_on_device: Some(self.layer_count() as u64),
             kv: self.kv_usage(),
             recurrent: self.recurrent_usage(),
+            expert: self.expert_tier().map(|t| t.take_expert_stats()),
             ..EngineMetrics::default()
         }
     }
@@ -115,6 +118,16 @@ pub trait VkEngine: Send {
 
     /// [`Self::expert_tier`] for the methods that change the engine.
     fn expert_tier_mut(&mut self) -> Option<&mut dyn ExpertTier> {
+        None
+    }
+
+    /// The host side of the experts.
+    fn host_tier(&self) -> Option<&dyn HostTier> {
+        None
+    }
+
+    /// [`Self::host_tier`] for the methods that change the engine.
+    fn host_tier_mut(&mut self) -> Option<&mut dyn HostTier> {
         None
     }
 
@@ -159,7 +172,7 @@ pub trait VkEngine: Send {
     }
 }
 
-/// Routed experts cached on the device (`qwen4exp`): its size, placement, routing counts and the caches behind it.
+/// Routed experts in a resizable pool on the device: its size, placement and routing counts.
 pub trait ExpertTier {
     /// Routed experts of one layer.
     fn n_expert(&self) -> usize;
@@ -198,6 +211,10 @@ pub trait ExpertTier {
     /// # Errors
     /// [`VkError`] from the device or the file.
     fn adapt_from_counts(&mut self, counts: &[u64], max_swaps: usize) -> Result<usize, VkError>;
+}
+
+/// The host side of `qwen4exp`'s experts: the RAM cache and the CPU pool.
+pub trait HostTier {
     /// Sets the CPU expert pool size (0: off).
     ///
     /// # Errors
@@ -321,15 +338,110 @@ macro_rules! forward_layered {
     };
 }
 
+/// An engine whose routed experts sit in an [`Experts`] pool; [`ExpertTier`] follows from it.
+trait PooledEngine {
+    /// The device, the file and the pool; `None` for a model without experts.
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)>;
+}
+
+impl<T: PooledEngine> ExpertTier for T {
+    fn n_expert(&self) -> usize {
+        self.pooled().map_or(0, |(_, _, x)| x.pool().n_expert())
+    }
+    fn expert_slots(&self) -> usize {
+        self.pooled().map_or(0, |(_, _, x)| x.pool().slots())
+    }
+    fn expert_resident_slots(&self) -> usize {
+        self.pooled().map_or(0, |(_, _, x)| x.pool().resident())
+    }
+    /// No host tier: nothing is resident there.
+    fn expert_residency(&self) -> (Vec<bool>, Vec<bool>) {
+        let device = self
+            .pooled()
+            .map_or_else(Vec::new, |(_, _, x)| x.pool().residency());
+        let host = vec![false; device.len()];
+        (device, host)
+    }
+    /// Highest score first, file order among equals.
+    fn preload_hottest(&self, scores: &[u64], max_experts: usize) -> Result<usize, VkError> {
+        let Some((vk, set, x)) = self.pooled() else {
+            return Ok(0);
+        };
+        let total = x.pool().residency().len();
+        let mut order: Vec<usize> = (0..total).collect();
+        order.sort_by_key(|&f| u64::MAX - scores.get(f).copied().unwrap_or(0));
+        x.fill(vk, set, order, max_experts)
+    }
+    fn expert_cache_capacity_bytes(&self) -> u64 {
+        self.pooled()
+            .map_or(0, |(_, _, x)| x.pool().capacity_bytes())
+    }
+    fn expert_total_bytes(&self) -> u64 {
+        self.pooled().map_or(0, |(_, _, x)| x.pool().total_bytes())
+    }
+    /// `(freed, added)`: the bytes of the experts dropped, and the room a grow opened (not yet loaded).
+    fn resize_expert_cache_bytes(&mut self, budget: u64) -> Result<(u64, u64), VkError> {
+        let Some((_, _, x)) = self.pooled() else {
+            return Ok((0, 0));
+        };
+        let mut pool = x.pool_mut();
+        let before = pool.capacity_bytes();
+        let freed = pool.set_budget(budget);
+        Ok((freed, pool.capacity_bytes().saturating_sub(before)))
+    }
+    fn device_memory_bytes(&self) -> Option<(u64, u64)> {
+        self.pooled().and_then(|(vk, _, _)| vk.memory_budget_now())
+    }
+    fn device_free_bytes(&self) -> Option<u64> {
+        self.pooled().and_then(|(vk, _, _)| vk.free_bytes_now())
+    }
+    fn take_expert_stats(&self) -> ExpertStats {
+        self.pooled()
+            .map_or_else(ExpertStats::default, |(_, _, x)| x.pool_mut().take_stats())
+    }
+    fn take_route_counts(&self) -> Vec<u64> {
+        self.pooled()
+            .map_or_else(Vec::new, |(_, _, x)| x.pool_mut().take_route_counts())
+    }
+    fn route_counts_snapshot(&self) -> Vec<u64> {
+        self.pooled()
+            .map_or_else(Vec::new, |(_, _, x)| x.pool().route_counts())
+    }
+    fn adapt_from_counts(&mut self, counts: &[u64], max_swaps: usize) -> Result<usize, VkError> {
+        let Some((vk, set, x)) = self.pooled() else {
+            return Ok(0);
+        };
+        x.adapt(vk, set, counts, max_swaps)
+    }
+}
+
+impl PooledEngine for Qwen3Vk<'_> {
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
+        self.pooled_parts()
+    }
+}
+
 /// An engine with chunked prefill and its KV cells in one place, `device` or `host`.
 macro_rules! chunked_engine {
-    ($ty:ident, $encode:ident, $place:ident $(, $recurrent:ident)?) => {
+    ($ty:ident, $encode:ident, $place:ident $(, $recurrent:ident)? $(; pooled $tier:ident)?) => {
         #[deny(unconditional_recursion)]
         impl VkEngine for $ty<'_> {
             forward_layered!($ty, $encode);
             fn prefill_piece(&self) -> usize {
                 self.chunk_rows()
             }
+            $(
+                fn expert_tier(&self) -> Option<&dyn ExpertTier> {
+                    self.pooled().is_some().then_some(self as &dyn ExpertTier)
+                }
+                fn $tier(&mut self) -> Option<&mut dyn ExpertTier> {
+                    if self.pooled().is_some() {
+                        Some(self)
+                    } else {
+                        None
+                    }
+                }
+            )?
             fn kv_usage(&self) -> KvUsage {
                 let mut usage = KvUsage {
                     device: None,
@@ -352,7 +464,7 @@ macro_rules! chunked_engine {
 }
 
 chunked_engine!(Qwen35Vk, encode_qwen35, device, recurrent_usage);
-chunked_engine!(Qwen3Vk, encode_qwen3, device);
+chunked_engine!(Qwen3Vk, encode_qwen3, device; pooled expert_tier_mut);
 chunked_engine!(Qwen2Vk, encode_qwen2, device);
 chunked_engine!(MixtralVk, encode_mixtral, device);
 chunked_engine!(GptOssVk, encode_gptoss, device);
@@ -372,6 +484,12 @@ impl VkEngine for Qwen4Vk<'_> {
         Some(self)
     }
     fn expert_tier_mut(&mut self) -> Option<&mut dyn ExpertTier> {
+        Some(self)
+    }
+    fn host_tier(&self) -> Option<&dyn HostTier> {
+        Some(self)
+    }
+    fn host_tier_mut(&mut self) -> Option<&mut dyn HostTier> {
         Some(self)
     }
     fn rollback_point(&self) -> Option<&dyn Rollback> {
@@ -536,6 +654,10 @@ impl ExpertTier for Qwen4Vk<'_> {
     fn adapt_from_counts(&mut self, counts: &[u64], max_swaps: usize) -> Result<usize, VkError> {
         Qwen4Vk::adapt_from_counts(self, counts, max_swaps)
     }
+}
+
+#[deny(unconditional_recursion)]
+impl HostTier for Qwen4Vk<'_> {
     fn set_cpu_experts(&mut self, k: usize) -> Result<(), VkError> {
         Qwen4Vk::set_cpu_experts(self, k)
     }

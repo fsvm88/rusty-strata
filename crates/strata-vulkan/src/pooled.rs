@@ -1,0 +1,275 @@
+//! The routed experts of an engine that keeps them in a resizable [`ExpertPool`] (ADR 0063 part 2): where their
+//! tensors are, how a slot is filled, and the batched run of a routed step.
+
+use std::cell::RefCell;
+
+use strata_gguf::{GgmlType, GgufSet};
+
+use crate::expert_pool::ExpertPool;
+use crate::qwen35::Mat;
+use crate::seq::upload_prepared;
+use crate::weights::{PreparedMat, prep_rows};
+use crate::{VkError, Vulkan};
+
+/// One expert's three matrices on the device.
+pub(crate) struct ExpertW {
+    pub(crate) gate: Mat,
+    pub(crate) up: Mat,
+    pub(crate) down: Mat,
+}
+
+/// Where one layer's experts are in the file: the three tensors and their `(cols, rows)` per expert.
+pub(crate) struct LayerExperts {
+    pub(crate) names: [String; 3],
+    pub(crate) shapes: [(usize, usize); 3],
+}
+
+/// The routed experts of one engine.
+pub(crate) struct Experts {
+    arch: &'static str,
+    allowed: fn(GgmlType) -> bool,
+    n_expert: usize,
+    layers: Vec<LayerExperts>,
+    pool: RefCell<ExpertPool<ExpertW>>,
+}
+
+/// The token rows of one chunk grouped by the expert they were routed to, in expert order.
+pub(crate) struct Routed {
+    /// `(expert, [(token row, choice)])`.
+    groups: Vec<(usize, Vec<(usize, usize)>)>,
+    uses: usize,
+}
+
+impl Routed {
+    /// Groups the route ids of each token row (`k` experts each, all below `n_expert`).
+    pub(crate) fn new(ids_rows: &[Vec<usize>], k: usize, n_expert: usize) -> Result<Self, VkError> {
+        let mut groups: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        for (ti, ids) in ids_rows.iter().enumerate() {
+            if ids.len() != k {
+                return Err(VkError::new(format!(
+                    "route returned {} experts for token {ti}, expected {k}",
+                    ids.len()
+                )));
+            }
+            for (choice, &id) in ids.iter().enumerate() {
+                if id >= n_expert {
+                    return Err(VkError::new(format!(
+                        "expert {id} outside {n_expert} experts"
+                    )));
+                }
+                if let Some(g) = groups.iter_mut().find(|(gid, _)| *gid == id) {
+                    g.1.push((ti, choice));
+                } else {
+                    groups.push((id, vec![(ti, choice)]));
+                }
+            }
+        }
+        groups.sort_by_key(|(id, _)| *id);
+        Ok(Self {
+            groups,
+            uses: ids_rows.len() * k,
+        })
+    }
+
+    /// Rows the whole chunk sends to experts.
+    pub(crate) fn uses(&self) -> usize {
+        self.uses
+    }
+
+    fn ids(&self) -> Vec<usize> {
+        self.groups.iter().map(|(id, _)| *id).collect()
+    }
+
+    /// The gather and scatter indices of every group, in order: all token rows, then all `row * k + choice`.
+    pub(crate) fn index_bytes(&self, k: usize) -> Vec<u8> {
+        let rows = self.groups.iter().flat_map(|(_, uses)| uses.iter());
+        let mut out = Vec::with_capacity(8 * self.uses);
+        for &(ti, _) in rows.clone() {
+            out.extend_from_slice(&(ti as u32).to_le_bytes());
+        }
+        for &(ti, choice) in rows {
+            out.extend_from_slice(&((ti * k + choice) as u32).to_le_bytes());
+        }
+        out
+    }
+
+    /// `(first index, rows)` of expert `id` within [`Self::index_bytes`]'s halves.
+    pub(crate) fn span(&self, id: usize) -> (usize, usize) {
+        let mut at = 0;
+        for (gid, uses) in &self.groups {
+            if *gid == id {
+                return (at, uses.len());
+            }
+            at += uses.len();
+        }
+        (at, 0)
+    }
+}
+
+impl Experts {
+    /// An empty pool of at most `budget` bytes over `layers`. One expert of each layer is prepared to learn its size,
+    /// which also refuses an unsupported type.
+    pub(crate) fn new(
+        set: &GgufSet,
+        arch: &'static str,
+        allowed: fn(GgmlType) -> bool,
+        n_expert: usize,
+        layers: Vec<LayerExperts>,
+        budget: u64,
+    ) -> Result<Self, VkError> {
+        let mut this = Self {
+            arch,
+            allowed,
+            n_expert,
+            layers,
+            pool: RefCell::new(ExpertPool::new(n_expert, Vec::new(), budget)),
+        };
+        let mut bytes = Vec::with_capacity(this.layers.len());
+        for il in 0..this.layers.len() {
+            let mut size = 0u64;
+            for m in 0..3 {
+                size += this.prepare(set, il, 0, m)?.bytes.len() as u64;
+            }
+            bytes.push(size);
+        }
+        this.pool = RefCell::new(ExpertPool::new(n_expert, bytes, budget));
+        Ok(this)
+    }
+
+    fn prepare(
+        &self,
+        set: &GgufSet,
+        il: usize,
+        id: usize,
+        m: usize,
+    ) -> Result<PreparedMat, VkError> {
+        let layer = &self.layers[il];
+        let name = &layer.names[m];
+        let (cols, rows) = layer.shapes[m];
+        let info = set
+            .tensor_info(name)
+            .ok_or_else(|| VkError::new(format!("missing tensor {name}")))?;
+        if !(self.allowed)(info.ty) {
+            return Err(VkError::new(format!(
+                "{name}: {:?} is not supported as a matrix weight for {} on Vulkan",
+                info.ty, self.arch
+            )));
+        }
+        prep_rows(set, name, cols, rows, 0, Some((id, self.n_expert)))
+    }
+
+    /// Fills a slot with expert `id` of layer `il`, overwriting `old`'s buffers where the shapes match.
+    fn load(
+        &self,
+        vk: &Vulkan,
+        set: &GgufSet,
+        il: usize,
+        id: usize,
+        old: Option<ExpertW>,
+    ) -> Result<ExpertW, VkError> {
+        let mut old = old.map(|w| [Some(w.gate), Some(w.up), Some(w.down)]);
+        let mut mat = |m: usize| -> Result<Mat, VkError> {
+            let p = self.prepare(set, il, id, m)?;
+            let (cols, rows) = self.layers[il].shapes[m];
+            let name = &self.layers[il].names[m];
+            let reuse = old
+                .as_mut()
+                .and_then(|o| o[m].take())
+                .filter(|o| o.rows == rows && o.cols == cols && o.buf.size == p.bytes.len() as u64);
+            match reuse {
+                Some(mut o) => {
+                    let fresh_kind = crate::seq::device_kind(name, rows, cols, &p)?;
+                    vk.upload(&o.buf, &p.bytes)?;
+                    o.kind = fresh_kind;
+                    o.round = p.round;
+                    Ok(o)
+                }
+                None => upload_prepared(vk, name, cols, rows, p),
+            }
+        };
+        Ok(ExpertW {
+            gate: mat(0)?,
+            up: mat(1)?,
+            down: mat(2)?,
+        })
+    }
+
+    /// Makes every expert resident that the budget holds, in file order.
+    pub(crate) fn fill_all(&self, vk: &Vulkan, set: &GgufSet) -> Result<usize, VkError> {
+        let total = self.layers.len() * self.n_expert;
+        self.fill(vk, set, 0..total, usize::MAX)
+    }
+
+    /// Loads non-resident experts of `order` while they fit, at most `max`.
+    pub(crate) fn fill(
+        &self,
+        vk: &Vulkan,
+        set: &GgufSet,
+        order: impl IntoIterator<Item = usize>,
+        max: usize,
+    ) -> Result<usize, VkError> {
+        self.pool
+            .borrow_mut()
+            .fill(order, max, |il, id, old| self.load(vk, set, il, id, old))
+    }
+
+    /// One adaptive pass over the pool.
+    pub(crate) fn adapt(
+        &self,
+        vk: &Vulkan,
+        set: &GgufSet,
+        counts: &[u64],
+        max_swaps: usize,
+    ) -> Result<usize, VkError> {
+        self.pool
+            .borrow_mut()
+            .adapt(counts, max_swaps, |il, id, old| {
+                self.load(vk, set, il, id, old)
+            })
+    }
+
+    pub(crate) fn pool(&self) -> std::cell::Ref<'_, ExpertPool<ExpertW>> {
+        self.pool.borrow()
+    }
+
+    pub(crate) fn pool_mut(&self) -> std::cell::RefMut<'_, ExpertPool<ExpertW>> {
+        self.pool.borrow_mut()
+    }
+
+    /// Runs the experts of a routed chunk in as many batches as the pool needs: `run` gets each batch's resident
+    /// experts and whether it is the last, and has to submit its work before it returns, since the next batch may
+    /// overwrite these slots.
+    pub(crate) fn run_batches(
+        &self,
+        vk: &Vulkan,
+        set: &GgufSet,
+        il: usize,
+        routed: &Routed,
+        mut run: impl FnMut(&[(usize, &ExpertW)], bool) -> Result<(), VkError>,
+    ) -> Result<(), VkError> {
+        for (id, uses) in &routed.groups {
+            let mut pool = self.pool.borrow_mut();
+            for _ in uses {
+                pool.count_routes(il, &[*id]);
+            }
+        }
+        let batches = self.pool.borrow().batches(il, &routed.ids());
+        for (n, batch) in batches.iter().enumerate() {
+            self.pool
+                .borrow_mut()
+                .ensure(il, batch, |il, id, old| self.load(vk, set, il, id, old))?;
+            let pool = self.pool.borrow();
+            let held: Vec<(usize, &ExpertW)> = batch
+                .iter()
+                .filter_map(|&id| Some((id, pool.get(il, id)?)))
+                .collect();
+            if held.len() != batch.len() {
+                return Err(VkError::new(
+                    "an expert of the batch is not resident".into(),
+                ));
+            }
+            run(&held, n + 1 == batches.len())?;
+        }
+        Ok(())
+    }
+}

@@ -288,6 +288,21 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
 - S19-R142 (informative) The host cache is an LRU under a soft and a hard ceiling that follows the hit rate
   (`qwen4_host_cache.rs`).
 
+## Expert pools of the other MoE engines (ADR 0063 part 2)
+
+- **S19-R172 Routed experts live in a resizable pool.** A Vulkan MoE engine holds at most the pool's budget of expert
+  bytes and loads a routed expert that is not resident before it runs it; a step or chunk that needs more than fits runs
+  in batches. A budget below one expert still holds one. **Not met:** `qwen3moe` only so far (ADR 0063).
+- **S19-R173 The pool's size never changes the logits.** Full, at its smallest, and after a shrink and a grow give
+  bit-identical rows. **Not met:** as S19-R172.
+- **S19-R174 A load sizes the pool from measured memory.** After the other weights, the KV cache and the scratch buffers,
+  the pool takes what is free less `device.vram_reserve_mib`, capped by `device.expert_cache_mib` and
+  `device.vram_budget_mib`. `device.vram_governor = false` without a byte limit loads every expert. **Not met:** as
+  S19-R172.
+- **S19-R175 A model that cannot give memory back warns.** A dense model, or an engine without a pool, that looks larger
+  than the free memory less the reserve logs the figures and loads anyway; an explicit `device.vram_budget_mib` still
+  refuses. **Not met:** not built.
+
 ## Host-side rules
 
 - **S19-R143 Fused delta head gate.** The fused delta-rule head gate writes the same output, Q8 words and scales as the

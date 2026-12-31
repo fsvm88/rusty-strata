@@ -93,6 +93,42 @@ fn qwen3moe_vulkan_engine_matches_the_cpu_engine_tokens() {
     assert_eq!(gst.steps.layers_on_device, Some(3));
 }
 
+/// A budget that leaves the pool nothing: one expert at a time on the card, the CPU's tokens, and a later `/v1/vram`
+/// is accepted.
+// covers S19-R172, S19-R174
+#[test]
+fn qwen3moe_with_no_room_for_experts_keeps_the_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen3moe(dir.path());
+    let cpu = CpuEngine::open_lazy(&path, "m", 64).unwrap();
+    let options = VulkanOptions {
+        vram_budget_mib: Some(1),
+        ..VulkanOptions::default()
+    };
+    let vk = VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap();
+    let req = request_greedy(PROMPT.to_vec(), 8);
+    let run = |e: &dyn Engine| {
+        let mut out = Vec::new();
+        let st = e
+            .generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
+            .expect("generate");
+        (out, st)
+    };
+    let (want, _) = run(&cpu);
+    let (got, st) = run(&vk);
+    assert_eq!(got, want);
+    assert!(
+        st.steps.expert_cache_misses.is_some_and(|m| m > 0),
+        "{st:?}"
+    );
+    let (device, _) = vk.expert_cache_residency().expect("a pool");
+    assert_eq!(device.iter().filter(|&&r| r).count(), 1);
+    // with no reserve to keep the pool may grow, but only as far as the byte limit leaves
+    let reply = vk.resize_expert_cache(0).expect("a resize");
+    assert_eq!(reply["expert_cache_mib"], 0, "{reply}");
+    assert_eq!(run(&vk).0, want, "after the resize");
+}
+
 #[test]
 fn qwen3moe_vulkan_context_overflow_is_the_typed_context_full_error() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,6 +1,6 @@
 # ADR 0063: one memory budget rule for VRAM and RAM
 
-Status: **part 1 accepted and built; part 2 is a proposal that needs the user's decision.**
+Status: **accepted** (user, 2026-12-31). Part 1 is built; part 2 is being built, engine by engine.
 
 ## Context
 
@@ -21,21 +21,40 @@ and the host expert cache computed its own shortfall. ADR 0056 (the `qwen4exp` V
 
 Real file, 2026-12-31: `qwen4exp` gave the same text, slot file and `/v1/vram` shrink and grow figures as `main`.
 
-## Part 2: proposal, not built
+## Part 2: a resizable expert pool in every MoE engine, a warning for the rest
 
-Today only `qwen4exp` can give memory back: it has a pool of expert slots. The other Vulkan engines upload their
-weights at load with no size check of their own, and refuse `device.vram_budget_mib`. A file larger than the card can
-still load: `qwen3moe-30b` (18.6 GB) answered on the 16 GB card on 2026-12-31. Where its bytes sat was not measured
-(the driver may place some in system memory). A shared governor can only do something for these engines **at load**.
+User's decision: every engine that routes experts keeps them in a resizable pool, so the governor can size it at load and
+between requests. An engine that cannot (dense models, and those below) warns when its model looks too big and loads
+anyway.
 
-| Option | What it does | Cost |
-| --- | --- | --- |
-| A. Admission check | Before a load, estimate the device bytes (`device_non_expert_bytes`, expert bytes, KV estimate) and compare with free memory less the reserve. Over it: refuse with the figures (`--device auto` then takes the CPU engine). Honour `vram_budget_mib` the same way. | Small. It would refuse models that load today (`qwen3moe-30b` above), or move them to the CPU engine under `auto`; the estimate also errs high (ADR 0056 G1). |
-| A2. The same check, warning only (recommended) | Log the figures and load anyway; refuse only over an explicit `vram_budget_mib`. | Small. Nothing that loads today stops loading; it protects nothing by itself. |
-| B. Per-engine expert pools | Give the other MoE engines a resizable expert pool, so the existing governor drives them. | Large: each engine's kernels read its experts in place. |
-| C. Nothing | Keep the reserve a `qwen4exp` setting. | None. |
+**Why it needs no new kernels.** The engines already read the route ids back before they record the expert work. The
+pool sits in that gap: make the routed experts resident, record, submit.
 
-With A or A2, `governor_tick` stays `qwen4exp` only. S19-R159 (the in-request guard) is independent of all three.
+- `strata-vulkan/src/expert_pool.rs`: the bookkeeping, with no device code (LRU by expert, byte budget, batching).
+  The engine supplies a loader that fills a slot, reusing the evicted one's buffers where the layout matches.
+- A chunk may need more experts than fit. They run in batches, each submitted before the next overwrites a slot; the
+  combine step comes last. With everything resident it is one batch, the commands recorded today.
+- Misses re-read the model file (through the page cache) and repeat any load-time repacking.
+- `qwen4exp` keeps its own cache (`ExpertCache`), which has a host tier the others do not get.
+- The server loads an engine's other weights first and then fills the pool from the card's measured free memory less the
+  reserve. With room for everything, every expert is resident, as before this change.
+- The same kernels run on the same bytes, so the logits are bit-identical at any pool size. The contract test asserts it.
+
+| Engine | Pool |
+| --- | --- |
+| `qwen3moe`, `qwen2moe`, `mixtral`, `qwen35moe`, `nemotron_h_moe`, `lfm2moe`, `granitehybrid`, `gemma4`, `bailingmoe3`, `deepseek2`, `gpt-oss` | to build, in this order of work: `qwen3moe` first (its real file exceeds the card), then the others, `gpt-oss` last (its MXFP4 path routes on the device) |
+| dense `qwen3` and `qwen35`, Bonsai | warning: no experts |
+| `deepseek4`, `deepseek41` | warning: only F32 matrix products reach the card, quantised experts stay on the CPU |
+| `nemochonk` | unchanged: its store is dropped or rebuilt whole (S27-R025), not resized by slot |
+
+**`qwen3moe`, built.** Real file (30B A3B Q4_K_M, 18.6 GB; 16.7 GB of experts) on the RX 9070 XT, 2026-12-31, three
+chat turns of 128 tokens, same text in every arm. The pool held 3,537 of 6,144 experts (9.6 GB). Decode: 8.8 to 8.9
+tok/s with the build before the pool, 13 to 16 with it, about 12.8 with the governor off (every expert loaded, now
+after the other buffers). The first request's first token took 1.7 to 2.6 s against 0.5 s, the misses. Two runs of each
+arm; where the driver put the spilled bytes was not measured.
+
+`nemotron_h_moe`, `mixtral` and `gemma4` have no real file that starts on Vulkan here, so their pools will have
+synthetic evidence only.
 
 ## Alternatives
 
@@ -43,4 +62,4 @@ Moving `Governor` into `strata-engine` as well: nothing outside the server calls
 
 ## Invalidation
 
-A second engine with a resizable pool (then the stateful governor needs a trait, not only the rules).
+A pool that is slower than the driver's own placement of a too-large model.

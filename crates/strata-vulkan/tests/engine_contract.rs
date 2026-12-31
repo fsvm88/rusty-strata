@@ -47,6 +47,7 @@ enum Kv {
 #[derive(Clone, Copy, Default)]
 struct Caps {
     expert_tier: bool,
+    host_tier: bool,
     rollback: bool,
     draft_head: bool,
     residual: bool,
@@ -159,6 +160,8 @@ fn shape(case: &Case, set: &GgufSet) {
     assert_eq!(e.rollback_point_mut().is_some(), c.rollback);
     assert_eq!(e.draft_head().is_some(), c.draft_head);
     assert_eq!(e.draft_head_mut().is_some(), c.draft_head);
+    assert_eq!(e.host_tier().is_some(), c.host_tier);
+    assert_eq!(e.host_tier_mut().is_some(), c.host_tier);
     assert_eq!(e.residual_stream().is_some(), c.residual);
     assert_eq!(e.residual_stream_mut().is_some(), c.residual);
     assert_eq!(e.device_top().is_some(), c.device_top);
@@ -335,6 +338,80 @@ fn folded_bytes() -> Vec<u8> {
     write(&c)
 }
 
+type OpenPooled = for<'a> fn(&'a GgufSet, usize, u64) -> Result<Box<dyn VkEngine + 'a>, VkError>;
+
+/// Longer than one expert each and more rows than one token, so a small pool needs several batches.
+const LONG: [u32; 12] = [7, 19, 3, 42, 11, 5, 23, 31, 2, 17, 13, 29];
+
+/// A prompt chunk and two decoded tokens from an empty sequence.
+fn rows(e: &mut dyn VkEngine) -> Vec<Vec<f32>> {
+    e.reset().unwrap();
+    let block = e.window(&LONG).unwrap();
+    e.reset().unwrap();
+    e.prefill(&LONG).unwrap();
+    vec![block, e.step(NEXT).unwrap(), e.step(7).unwrap()]
+}
+
+/// The pool's size changes where the experts are, never the bits (S19-R173).
+// covers S19-R172, S19-R173
+fn pooled(bytes: Vec<u8>, open: OpenPooled) {
+    let set = GgufSet::from_bytes(bytes).unwrap();
+    let mut full = open(&set, 32, u64::MAX).unwrap();
+    let want = rows(full.as_mut());
+    let tier = full.expert_tier().unwrap();
+    let total = tier.expert_total_bytes();
+    let all = tier.expert_residency().0.len();
+    assert_eq!(tier.expert_resident_slots(), all, "everything fits");
+    assert_eq!(tier.expert_cache_capacity_bytes(), total);
+    tier.take_expert_stats();
+
+    let mut one = open(&set, 32, 0).unwrap();
+    assert_eq!(one.expert_tier().unwrap().expert_resident_slots(), 0);
+    assert_eq!(rows(one.as_mut()), want, "one expert at a time");
+    let tier = one.expert_tier().unwrap();
+    assert_eq!(tier.expert_resident_slots(), 1);
+    assert!(tier.take_expert_stats().misses > 1);
+    assert!(tier.take_route_counts().iter().any(|&c| c > 0));
+
+    let tier = full.expert_tier_mut().unwrap();
+    let (freed, added) = tier.resize_expert_cache_bytes(total / 3).unwrap();
+    assert!(freed > 0 && added == 0);
+    assert!(tier.expert_resident_slots() < all);
+    assert_eq!(rows(full.as_mut()), want, "after a shrink");
+    let tier = full.expert_tier_mut().unwrap();
+    let (freed, added) = tier.resize_expert_cache_bytes(total).unwrap();
+    assert!(freed == 0 && added > 0);
+    tier.preload_hottest(&[], usize::MAX).unwrap();
+    assert_eq!(tier.expert_resident_slots(), all);
+    assert_eq!(rows(full.as_mut()), want, "after a grow");
+
+    let tier = full.expert_tier_mut().unwrap();
+    tier.resize_expert_cache_bytes(total / 2).unwrap();
+    let hot: Vec<u64> = (0..all as u64).collect();
+    tier.adapt_from_counts(&hot, 4).unwrap();
+    assert_eq!(rows(full.as_mut()), want, "after an adaptive pass");
+}
+
+macro_rules! pooled_tests {
+    ($($name:ident => $ty:ident, $bytes:expr;)+) => {
+        $(
+            #[test]
+            fn $name() {
+                pooled($bytes, |set, ctx, budget| {
+                    Ok(Box::new($ty::open_pooled(set, ctx, budget)?))
+                });
+            }
+        )+
+    };
+}
+
+pooled_tests! {
+    qwen3moe_pool => Qwen3Vk, testkit::tiny_qwen3moe_opts(
+        SEED,
+        &testkit::Qwen3Opts { quantised: false, ..Default::default() },
+    );
+}
+
 macro_rules! contract_tests {
     ($($name:ident => $case:expr;)+) => {
         $(
@@ -364,6 +441,7 @@ contract_tests! {
         recurrent: true,
         caps: Caps {
             expert_tier: true,
+            host_tier: true,
             rollback: true,
             residual: true,
             device_top: true,
@@ -377,12 +455,12 @@ contract_tests! {
         cpu!(Qwen35Moe),
         Kv::Device,
     ) };
-    qwen3moe => layered(
+    qwen3moe => Case { caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
         testkit::tiny_qwen3moe_opts(SEED, &testkit::Qwen3Opts { quantised: false, ..Default::default() }),
         open!(Qwen3Vk::open),
         cpu!(Qwen3Moe),
         Kv::Device,
-    );
+    ) };
     qwen2moe => layered(
         testkit::tiny_qwen2moe_opts(SEED, &testkit::Qwen2Opts { quantised: false, ..Default::default() }),
         open!(Qwen2Vk::open),
