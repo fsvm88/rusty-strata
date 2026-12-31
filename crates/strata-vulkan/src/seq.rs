@@ -9,7 +9,7 @@ use crate::qwen35::{
     ActScratch, Dev, Mat, bytes_f32, err, f32s, matvec_rows, rmsnorm, vec_f32, zero,
 };
 use crate::weights::{PreparedKind, PreparedMat, WKind, prep_rows};
-use crate::{Bind, Buffer, VkError, Vulkan};
+use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
 
 /// The checks every prompt and decode step makes before touching the device. The server tells a full context apart by
 /// the words "leave the context of", so the texts must not change.
@@ -286,9 +286,47 @@ impl Head {
     pub(crate) fn run(&self, dev: &Dev, x: &[f32], eps: f32) -> Result<Vec<f32>, VkError> {
         dev.vk.upload(&self.x, &f32s(x))?;
         let mut rec = dev.vk.record()?;
-        let res = rmsnorm(
-            dev.vk,
+        let res = self
+            .record_logits(dev, &mut rec, eps)
+            .and_then(|()| dev.vk.finish(&rec))
+            .and_then(|()| dev.vk.submit(&rec));
+        dev.vk.free_recorder(rec);
+        res?;
+        self.read_logits(dev)
+    }
+
+    /// The logits of the row at byte `offset` of the device buffer `hidden`: the row is copied into the head first, so
+    /// no host round trip is taken for the hidden state.
+    pub(crate) fn run_rows(
+        &self,
+        dev: &Dev,
+        hidden: &Buffer,
+        offset: u64,
+        eps: f32,
+    ) -> Result<Vec<f32>, VkError> {
+        let bytes = 4 * self.output.cols as u64;
+        let mut rec = dev.vk.record()?;
+        dev.vk.copy_range(
             &mut rec,
+            Bind::range(hidden, offset, bytes),
+            Bind::all(&self.x),
+            bytes,
+        );
+        dev.vk.barrier(&mut rec);
+        let res = self
+            .record_logits(dev, &mut rec, eps)
+            .and_then(|()| dev.vk.finish(&rec))
+            .and_then(|()| dev.vk.submit(&rec));
+        dev.vk.free_recorder(rec);
+        res?;
+        self.read_logits(dev)
+    }
+
+    /// Records the output norm and the output matrix over `self.x`.
+    fn record_logits(&self, dev: &Dev, rec: &mut Recorder, eps: f32) -> Result<(), VkError> {
+        rmsnorm(
+            dev.vk,
+            rec,
             &dev.pipes.rmsnorm,
             &self.x,
             &self.norm,
@@ -296,22 +334,19 @@ impl Head {
             self.output.cols,
             1,
             eps,
+        )?;
+        matvec_rows(
+            dev,
+            &self.scratch,
+            rec,
+            &self.output,
+            Bind::all(&self.normed),
+            Bind::all(&self.logits),
+            1,
         )
-        .and_then(|()| {
-            matvec_rows(
-                dev,
-                &self.scratch,
-                &mut rec,
-                &self.output,
-                Bind::all(&self.normed),
-                Bind::all(&self.logits),
-                1,
-            )
-        })
-        .and_then(|()| dev.vk.finish(&rec))
-        .and_then(|()| dev.vk.submit(&rec));
-        dev.vk.free_recorder(rec);
-        res?;
+    }
+
+    fn read_logits(&self, dev: &Dev) -> Result<Vec<f32>, VkError> {
         let raw = dev.vk.download(&self.logits, 4 * self.output.rows as u64)?;
         Ok(bytes_f32(&raw))
     }
