@@ -5,18 +5,18 @@
 
 use std::marker::PhantomData;
 
-use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::gptoss::{GptOss, GptOssHparams};
-use strata_engine::model::{LayerState, SeqState};
+use strata_engine::model::SeqState;
 use strata_engine::rope::rope_pair_cos_sin;
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::qwen35::{
-    ActScratch, Dev, Mat, PAD_ROWS, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm,
-    vec_f32, zero,
+    ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_rows, pc, rmsnorm, vec_f32, zero,
 };
-use crate::weights::{PreparedKind, WKind, prep_rows};
+use crate::seq::{
+    AttnKv, Head, MatShape, WeightRule, download_attn, install_attn, load_checked, validate_tokens,
+};
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 const CHUNKG: usize = 64;
@@ -64,43 +64,18 @@ fn load_mat_ex(
     expert: Option<(usize, usize)>,
     role: GptRole,
 ) -> Result<Mat, VkError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| err(format!("missing tensor {name}")))?;
-    if !role.allowed(info.ty) {
-        return Err(err(format!(
-            "{name}: {:?} is not supported as a {} weight for gptoss on Vulkan",
-            info.ty,
-            role.name()
-        )));
-    }
-    let p = prep_rows(set, name, cols, rows, 0, expert)?;
-    let kind = match p.kind {
-        PreparedKind::F32 => {
-            if p.bytes.len() != rows * cols * 4 {
-                return Err(err(format!(
-                    "{name}: prepared {} bytes, expected {}",
-                    p.bytes.len(),
-                    rows * cols * 4
-                )));
-            }
-            WKind::F32
-        }
-        PreparedKind::Q8_0 => WKind::Q8_0,
-        PreparedKind::Quant(k) => WKind::Quant(k),
-    };
-    if p.bytes.is_empty() {
-        return Err(err(format!("{name}: prepared no bytes")));
-    }
-    let buf = vk.buffer(p.bytes.len() as u64)?;
-    vk.upload(&buf, &p.bytes)?;
-    Ok(Mat {
-        buf,
-        rows,
+    let shape = MatShape {
         cols,
-        kind,
-        round: p.round,
-    })
+        rows,
+        base_row: 0,
+        expert,
+    };
+    let rule = WeightRule {
+        arch: "gptoss",
+        role: role.name(),
+        allowed: &|ty| role.allowed(ty),
+    };
+    load_checked(vk, set, name, shape, &rule)
 }
 
 fn load_mat(
@@ -1598,12 +1573,7 @@ pub struct GptOssVk<'a> {
     id: String,
     layers: Vec<GptOssLayer<'a>>,
     pipes: Pipes,
-    output_norm: Buffer,
-    output: Mat,
-    head_x: Buffer,
-    head_normed: Buffer,
-    head_scratch: ActScratch,
-    logits: Buffer,
+    head: Head,
     /// Host-mapped embedding upload, RoPE table and logits readback for the one-submission MXFP4 decode path.
     embed_host: HostBuffer,
     cs_host: HostBuffer,
@@ -1644,16 +1614,12 @@ impl<'a> GptOssVk<'a> {
         let vk = Vulkan::new()?;
         let e = hp.n_embd;
         let pipes = Pipes::load(&vk, false, true, true, e)?;
-        let output_norm = vec_f32(&vk, set, "output_norm.weight", e)?;
         let output = load_mat(&vk, set, "output.weight", e, hp.n_vocab, GptRole::Matrix)?;
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
             layers.push(GptOssLayer::load(&vk, set, &hp, il, max_ctx)?);
         }
-        let head_x = zero(&vk, 4 * e as u64)?;
-        let head_normed = zero(&vk, 4 * e as u64)?;
-        let head_scratch = ActScratch::new(&vk, e, 1)?;
-        let logits = zero(&vk, 4 * hp.n_vocab as u64)?;
+        let head = Head::load(&vk, set, output, e)?;
         let embed_host = vk.host_buffer_mapped(4 * e as u64)?;
         let cs_host = vk.host_buffer_mapped(4 * hp.head_dim.max(1) as u64)?;
         let fast_cs = zero(&vk, 4 * hp.head_dim.max(1) as u64)?;
@@ -1667,12 +1633,7 @@ impl<'a> GptOssVk<'a> {
             id,
             layers,
             pipes,
-            output_norm,
-            output,
-            head_x,
-            head_normed,
-            head_scratch,
-            logits,
+            head,
             embed_host,
             cs_host,
             fast_cs,
@@ -1748,24 +1709,7 @@ impl<'a> GptOssVk<'a> {
     }
 
     fn validate_tokens(&self, tokens: &[u32]) -> Result<(), VkError> {
-        if tokens.is_empty() {
-            return Err(err("no tokens"));
-        }
-        let n_vocab = self.model.hp.n_vocab;
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= n_vocab) {
-            return Err(err(format!(
-                "token {t} outside the vocabulary of {n_vocab}"
-            )));
-        }
-        if self.pos + tokens.len() > self.max_ctx {
-            return Err(err(format!(
-                "{} + {} tokens leave the context of {} cells",
-                self.pos,
-                tokens.len(),
-                self.max_ctx
-            )));
-        }
-        Ok(())
+        validate_tokens(tokens, self.model.hp.n_vocab, self.pos, self.max_ctx)
     }
 
     fn run_layers(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
@@ -1811,37 +1755,7 @@ impl<'a> GptOssVk<'a> {
     }
 
     fn head(&self, dev: &Dev, x: &[f32]) -> Result<Vec<f32>, VkError> {
-        let hp = &self.model.hp;
-        dev.vk.upload(&self.head_x, &f32s(x))?;
-        let mut rec = dev.vk.record()?;
-        let res = rmsnorm(
-            dev.vk,
-            &mut rec,
-            &dev.pipes.rmsnorm,
-            &self.head_x,
-            &self.output_norm,
-            &self.head_normed,
-            hp.n_embd,
-            1,
-            hp.eps,
-        )
-        .and_then(|()| {
-            matvec_rows(
-                dev,
-                &self.head_scratch,
-                &mut rec,
-                &self.output,
-                Bind::all(&self.head_normed),
-                Bind::all(&self.logits),
-                1,
-            )
-        })
-        .and_then(|()| dev.vk.finish(&rec))
-        .and_then(|()| dev.vk.submit(&rec));
-        dev.vk.free_recorder(rec);
-        res?;
-        let raw = dev.vk.download(&self.logits, 4 * hp.n_vocab as u64)?;
-        Ok(bytes_f32(&raw))
+        self.head.run(dev, x, self.model.hp.eps)
     }
 
     /// Fast decode path for an all-MXFP4 model: the whole token (every layer and the head) is recorded in one command
@@ -1907,7 +1821,7 @@ impl<'a> GptOssVk<'a> {
                 dev.vk.copy_range(
                     &mut rec,
                     Bind::all(&last.cs.final_out),
-                    Bind::all(&self.head_x),
+                    Bind::all(&self.head.x),
                     (4 * e) as u64,
                 );
                 dev.vk.barrier(&mut rec);
@@ -1915,26 +1829,26 @@ impl<'a> GptOssVk<'a> {
                     dev.vk,
                     &mut rec,
                     &dev.pipes.rmsnorm,
-                    &self.head_x,
-                    &self.output_norm,
-                    &self.head_normed,
+                    &self.head.x,
+                    &self.head.norm,
+                    &self.head.normed,
                     e,
                     1,
                     hp.eps,
                 )?;
                 matvec_rows(
                     &dev,
-                    &self.head_scratch,
+                    &self.head.scratch,
                     &mut rec,
-                    &self.output,
-                    Bind::all(&self.head_normed),
-                    Bind::all(&self.logits),
+                    &self.head.output,
+                    Bind::all(&self.head.normed),
+                    Bind::all(&self.head.logits),
                     1,
                 )?;
                 dev.vk.barrier(&mut rec);
                 dev.vk.copy_range(
                     &mut rec,
-                    Bind::all(&self.logits),
+                    Bind::all(&self.head.logits),
                     Bind::all(self.logits_host.buffer()),
                     (4 * vocab) as u64,
                 );
@@ -2161,38 +2075,7 @@ impl<'a> GptOssVk<'a> {
     /// # Errors
     /// [`VkError`] on a readback failure.
     pub fn state(&self) -> Result<SeqState, VkError> {
-        let hp = &self.model.hp;
-        let width = hp.n_head_kv * hp.head_dim;
-        let cells = self.pos * width;
-        let mut parts: Vec<(&Buffer, u64)> = Vec::new();
-        for layer in &self.layers {
-            if cells > 0 {
-                parts.push((&layer.cs.kc, (4 * cells) as u64));
-                parts.push((&layer.cs.vc, (4 * cells) as u64));
-            }
-        }
-        let mut got = self.vk.download_many(&parts)?.into_iter();
-        let mut layers = Vec::with_capacity(self.layers.len());
-        for _ in &self.layers {
-            let (k, v) = if cells > 0 {
-                (
-                    bytes_f32(&got.next().unwrap_or_default()),
-                    bytes_f32(&got.next().unwrap_or_default()),
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            layers.push(LayerState::Attn(KvCache {
-                format: KvFormat::F32,
-                k: KvStore::F32(k),
-                v: KvStore::F32(v),
-                index: Default::default(),
-            }));
-        }
-        Ok(SeqState {
-            pos: self.pos as u32,
-            layers,
-        })
+        download_attn(&self.vk, &self.attn_kv(), self.pos)
     }
 
     /// Replaces the sequence with `st`; every layer must be an attention cache of `pos` whole f32 rows.
@@ -2200,56 +2083,24 @@ impl<'a> GptOssVk<'a> {
     /// # Errors
     /// [`VkError`] for a state that does not fit this model or an upload failure.
     pub fn install_state(&mut self, st: &SeqState) -> Result<(), VkError> {
-        let hp = &self.model.hp;
-        let width = hp.n_head_kv * hp.head_dim;
-        let pos = st.pos as usize;
-        if pos > self.max_ctx {
-            return Err(err(format!(
-                "the state holds {pos} positions, the cache {}",
-                self.max_ctx
-            )));
-        }
-        if st.layers.len() != self.layers.len() {
-            return Err(err(format!(
-                "the state has {} layers, the model {}",
-                st.layers.len(),
-                self.layers.len()
-            )));
-        }
-        for (il, ls) in st.layers.iter().enumerate() {
-            let LayerState::Attn(c) = ls else {
-                return Err(err(format!("layer {il} is not an attention cache")));
-            };
-            if c.index.dim != 0 || !c.index.raw.is_empty() || !c.index.pooled.is_empty() {
-                return Err(err(format!(
-                    "attention layer {il} carries indexer keys this model has no use for"
-                )));
-            }
-            let n = pos * width;
-            if c.k.as_f32().len() != n || c.v.as_f32().len() != n {
-                return Err(err(format!(
-                    "the KV of attention layer {il} does not hold {pos} cells of {width}"
-                )));
-            }
-        }
-        let vk = &self.vk;
-        for (il, (layer, ls)) in self.layers.iter_mut().zip(&st.layers).enumerate() {
-            let LayerState::Attn(c) = ls else {
-                return Err(err(format!("layer {il} is not an attention cache")));
-            };
-            if pos == 0 {
-                vk.fill_zero(&layer.cs.kc)?;
-                vk.fill_zero(&layer.cs.vc)?;
-            } else {
-                let k = c.k.as_f32();
-                let v = c.v.as_f32();
-                vk.upload(&layer.cs.kc, &f32s(&k))?;
-                vk.upload(&layer.cs.vc, &f32s(&v))?;
-            }
+        let pos = install_attn(&self.vk, &self.attn_kv(), st, self.max_ctx)?;
+        for layer in &mut self.layers {
             layer.pos = pos;
         }
         self.pos = pos;
         Ok(())
+    }
+
+    fn attn_kv(&self) -> Vec<AttnKv<'_>> {
+        let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
+        self.layers
+            .iter()
+            .map(|l| AttnKv {
+                kc: &l.cs.kc,
+                vc: &l.cs.vc,
+                width,
+            })
+            .collect()
     }
 
     /// The session as a `gpt-oss` slot file (the CPU engine's own kind).
@@ -2280,6 +2131,7 @@ impl<'a> GptOssVk<'a> {
 mod tests {
     use super::*;
     use strata_testkit as testkit;
+    use strata_testkit::moe_trio::argmax;
 
     fn set_of(bytes: &[u8]) -> GgufSet {
         GgufSet::from_bytes(bytes.to_vec()).unwrap()
@@ -2295,14 +2147,6 @@ mod tests {
             .iter()
             .map(|&t| model.forward(&mut st, t).unwrap())
             .collect()
-    }
-
-    fn argmax(v: &[f32]) -> usize {
-        v.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i)
-            .unwrap_or(0)
     }
 
     fn worst(a: &[f32], b: &[f32]) -> f64 {

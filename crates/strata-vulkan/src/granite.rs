@@ -20,7 +20,10 @@ use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm, silu_mul_flat,
     vec_f32, zero,
 };
-use crate::weights::{PreparedKind, WKind, prep_rows};
+use crate::seq::{
+    MatShape, WeightRule, check_attn_layer, check_state_shape, load_checked, upload_kv,
+    validate_tokens,
+};
 use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
 
 fn allowed_granite(ty: GgmlType) -> bool {
@@ -47,42 +50,18 @@ fn load_mat_ex(
     rows: usize,
     expert: Option<(usize, usize)>,
 ) -> Result<Mat, VkError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| err(format!("missing tensor {name}")))?;
-    if !allowed_granite(info.ty) {
-        return Err(err(format!(
-            "{name}: {:?} is not supported as a matrix weight for granitehybrid on Vulkan",
-            info.ty
-        )));
-    }
-    let p = prep_rows(set, name, cols, rows, 0, expert)?;
-    let kind = match p.kind {
-        PreparedKind::F32 => {
-            if p.bytes.len() != rows * cols * 4 {
-                return Err(err(format!(
-                    "{name}: prepared {} bytes, expected {}",
-                    p.bytes.len(),
-                    rows * cols * 4
-                )));
-            }
-            WKind::F32
-        }
-        PreparedKind::Q8_0 => WKind::Q8_0,
-        PreparedKind::Quant(k) => WKind::Quant(k),
-    };
-    if p.bytes.is_empty() {
-        return Err(err(format!("{name}: prepared no bytes")));
-    }
-    let buf = vk.buffer(p.bytes.len() as u64)?;
-    vk.upload(&buf, &p.bytes)?;
-    Ok(Mat {
-        buf,
-        rows,
+    let shape = MatShape {
         cols,
-        kind,
-        round: p.round,
-    })
+        rows,
+        base_row: 0,
+        expert,
+    };
+    let rule = WeightRule {
+        arch: "granitehybrid",
+        role: "matrix",
+        allowed: &|ty| allowed_granite(ty),
+    };
+    load_checked(vk, set, name, shape, &rule)
 }
 
 fn load_mat(
@@ -542,24 +521,7 @@ impl<'a> GraniteVk<'a> {
     }
 
     fn validate_tokens(&self, tokens: &[u32]) -> Result<(), VkError> {
-        if tokens.is_empty() {
-            return Err(err("no tokens"));
-        }
-        let n_vocab = self.model.hp.n_vocab;
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= n_vocab) {
-            return Err(err(format!(
-                "token {t} outside the vocabulary of {n_vocab}"
-            )));
-        }
-        if self.pos + tokens.len() > self.max_ctx {
-            return Err(err(format!(
-                "{} + {} tokens leave the context of {} cells",
-                self.pos,
-                tokens.len(),
-                self.max_ctx
-            )));
-        }
-        Ok(())
+        validate_tokens(tokens, self.model.hp.n_vocab, self.pos, self.max_ctx)
     }
 
     fn mv(
@@ -1207,20 +1169,7 @@ impl<'a> GraniteVk<'a> {
     /// [`VkError`] for a state that does not fit this model or an upload failure.
     pub fn install_state(&mut self, st: &SeqState) -> Result<(), VkError> {
         let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
-        let pos = st.pos as usize;
-        if pos > self.max_ctx {
-            return Err(err(format!(
-                "the state holds {pos} positions, the cache {}",
-                self.max_ctx
-            )));
-        }
-        if st.layers.len() != self.layers.len() {
-            return Err(err(format!(
-                "the state has {} layers, the model {}",
-                st.layers.len(),
-                self.layers.len()
-            )));
-        }
+        let pos = check_state_shape(st, self.layers.len(), self.max_ctx)?;
         for (il, (layer, ls)) in self.layers.iter().zip(&st.layers).enumerate() {
             match (&layer.mixer, ls) {
                 (GrMixer::Mamba(_), LayerState::Linear(s)) => {
@@ -1232,18 +1181,8 @@ impl<'a> GraniteVk<'a> {
                         )));
                     }
                 }
-                (GrMixer::Attn(_), LayerState::Attn(c)) => {
-                    if c.index.dim != 0 || !c.index.raw.is_empty() || !c.index.pooled.is_empty() {
-                        return Err(err(format!(
-                            "attention layer {il} carries indexer keys this model has no use for"
-                        )));
-                    }
-                    let n = pos * width;
-                    if c.k.as_f32().len() != n || c.v.as_f32().len() != n {
-                        return Err(err(format!(
-                            "the KV of attention layer {il} does not hold {pos} cells of {width}"
-                        )));
-                    }
+                (GrMixer::Attn(_), LayerState::Attn(_)) => {
+                    check_attn_layer(il, ls, pos, width)?;
                 }
                 _ => return Err(err(format!("layer {il} has the wrong state kind"))),
             }
@@ -1255,13 +1194,7 @@ impl<'a> GraniteVk<'a> {
                     self.vk.upload(&m.s_state, &f32s(&s.s))?;
                 }
                 (GrMixer::Attn(a), LayerState::Attn(c)) => {
-                    if pos == 0 {
-                        self.vk.fill_zero(&a.kc)?;
-                        self.vk.fill_zero(&a.vc)?;
-                    } else {
-                        self.vk.upload(&a.kc, &f32s(&c.k.as_f32()))?;
-                        self.vk.upload(&a.vc, &f32s(&c.v.as_f32()))?;
-                    }
+                    upload_kv(&self.vk, &a.kc, &a.vc, c, pos)?;
                 }
                 _ => {}
             }
@@ -1298,6 +1231,7 @@ impl<'a> GraniteVk<'a> {
 mod tests {
     use super::*;
     use strata_testkit as testkit;
+    use strata_testkit::moe_trio::argmax;
 
     fn set_of(bytes: &[u8]) -> GgufSet {
         GgufSet::from_bytes(bytes.to_vec()).unwrap()
@@ -1313,14 +1247,6 @@ mod tests {
             .iter()
             .map(|&t| model.forward(&mut st, t).unwrap())
             .collect()
-    }
-
-    fn argmax(v: &[f32]) -> usize {
-        v.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i)
-            .unwrap_or(0)
     }
 
     fn worst(a: &[f32], b: &[f32]) -> f64 {

@@ -57,6 +57,8 @@ Extend these instead of adding inline conditions:
 - `strata-engine/src/{expert_plan,indexer,ngram,le_bytes,model_support,deltanet}.rs`: placement, indexer selection,
   n-gram table extent, byte reads, shared model arithmetic.
 - `strata-vulkan/src/{offload,qwen4,qwen4_host_cache}.rs`: per-engine helpers.
+- `strata-vulkan/src/seq.rs`: the token checks, matrix loading, attention-KV state and dense output head that several
+  engines share. An engine keeps only what differs (its allowed weight types, its recurrent state).
 - `strata-server/src/reply_route.rs` (`ReplyRoute`): reply text in, events out (reasoning, rescued calls, tool parser,
   stop strings).
 - `strata-cli/src/cmd/launch/plan.rs`: context, key, identity, server arguments and reports. The identity strings are

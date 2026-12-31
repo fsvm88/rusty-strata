@@ -14,7 +14,8 @@ use strata_engine::rope::{Sections, pair_on_extra_track, theta_scale};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
-use crate::weights::{PreparedKind, Q35Role, WKind, kquant_tables_words, q35_prep_rows};
+use crate::seq::{upload_prepared, validate_tokens};
+use crate::weights::{Q35Role, WKind, kquant_tables_words, q35_prep_rows};
 use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader};
 
 /// Maximum tokens in one batched prefill chunk.
@@ -617,33 +618,7 @@ fn load_mat_ex(
     role: Q35Role,
 ) -> Result<Mat, VkError> {
     let p = q35_prep_rows(set, name, cols, rows, 0, expert, role)?;
-    let kind = match p.kind {
-        PreparedKind::F32 => {
-            if p.bytes.len() != rows * cols * 4 {
-                return Err(err(format!(
-                    "{name}: prepared {} bytes, expected {}",
-                    p.bytes.len(),
-                    rows * cols * 4
-                )));
-            }
-            WKind::F32
-        }
-        PreparedKind::Q8_0 => WKind::Q8_0,
-        PreparedKind::Quant(k) => WKind::Quant(k),
-    };
-    if p.bytes.is_empty() {
-        return Err(err(format!("{name}: prepared no bytes")));
-    }
-    let round = p.round;
-    let buf = vk.buffer(p.bytes.len() as u64)?;
-    vk.upload(&buf, &p.bytes)?;
-    Ok(Mat {
-        buf,
-        rows,
-        cols,
-        kind,
-        round,
-    })
+    upload_prepared(vk, name, cols, rows, p)
 }
 
 fn load_mat(
@@ -2786,24 +2761,7 @@ impl<'a> Qwen35Vk<'a> {
     }
 
     fn validate_tokens(&self, tokens: &[u32]) -> Result<(), VkError> {
-        if tokens.is_empty() {
-            return Err(err("no tokens"));
-        }
-        let n_vocab = self.model.hp.n_vocab;
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= n_vocab) {
-            return Err(err(format!(
-                "token {t} outside the vocabulary of {n_vocab}"
-            )));
-        }
-        if self.pos + tokens.len() > self.max_ctx {
-            return Err(err(format!(
-                "{} + {} tokens leave the context of {} cells",
-                self.pos,
-                tokens.len(),
-                self.max_ctx
-            )));
-        }
-        Ok(())
+        validate_tokens(tokens, self.model.hp.n_vocab, self.pos, self.max_ctx)
     }
 
     fn run_layers(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
@@ -2921,6 +2879,7 @@ mod tests {
     use strata_engine::model::Tracer;
     use strata_testkit::device::qwen4::Kinds4;
     use strata_testkit::device::qwen35::{Cfg35, set_of};
+    use strata_testkit::moe_trio::argmax;
 
     fn config(attn_sections: bool) -> Cfg35 {
         let f32_kinds = Kinds4 {
@@ -3122,14 +3081,6 @@ mod tests {
             worst < 2e-4,
             "attention mixer worst relative error {worst:e}"
         );
-    }
-
-    fn argmax(v: &[f32]) -> usize {
-        v.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i)
-            .unwrap_or(0)
     }
 
     fn cpu_logits(model: &Qwen35Moe<'_>, tokens: &[u32]) -> Vec<Vec<f32>> {

@@ -250,12 +250,12 @@ pub(crate) fn install_attn(
 
 /// The output norm and head of a dense engine, for one position.
 pub(crate) struct Head {
-    x: Buffer,
-    norm: Buffer,
-    normed: Buffer,
-    output: Mat,
-    scratch: ActScratch,
-    logits: Buffer,
+    pub(crate) x: Buffer,
+    pub(crate) norm: Buffer,
+    pub(crate) normed: Buffer,
+    pub(crate) output: Mat,
+    pub(crate) scratch: ActScratch,
+    pub(crate) logits: Buffer,
 }
 
 impl Head {

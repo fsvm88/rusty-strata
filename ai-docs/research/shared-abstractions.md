@@ -1,6 +1,10 @@
 # Shared structs and traits across model engines: proposal
 
-Status: **proposal, nothing implemented or measured**. Survey of 2026-12-31 (codebase-memory index, grep, method-body
+Status: **item 1 is mostly done** (`strata-vulkan/src/seq.rs`: token checks, matrix loading, attention state, the head
+of `qwen2`/`qwen3`/`mixtral`/`gptoss`, test `argmax`). Left: `load_mat` (a thin wrapper), `prefill` (belongs with the
+trait), and the identical `head` of `lfm2`/`nemotron` (open). Item 2 is decided in
+[ADR 0062](../decisions/0062-one-vulkan-engine-trait.md), not implemented; the rest is proposal. The text below describes
+the code before item 1. Survey of 2026-12-31 (codebase-memory index, grep, method-body
 hashing). Line counts are approximate and signatures are sketches, not compiled. A picked item gets an ADR before code.
 
 ## What already exists
@@ -67,7 +71,7 @@ pub trait ExpertTier {
 }
 ```
 
-- `SlotEncoder` is defined in the server and has to move down (to `strata-engine` or `strata-vulkan`).
+- `SlotEncoder` is defined in the server and has to move down (to `strata-engine`).
 - Removes: most of the ~900 lines of `match`, and the `let VulkanModel::Qwen4(e) = … else` sites in the governor and
   resize paths. 14 of the `window` arms repeat `DeviceSeq`'s default step loop.
 - **Changes a prior decision:** ADR 0026 says "There is no generic device engine; load, unload, locking and the expert

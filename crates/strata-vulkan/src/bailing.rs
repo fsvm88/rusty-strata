@@ -18,7 +18,8 @@ use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::qwen35::{ActScratch, Dev, Mat, Pipes, bytes_f32, err, f32s, matvec_rows};
-use crate::weights::{PreparedKind, WKind, prep_rows, row_bytes};
+use crate::seq::{MatShape, WeightRule, load_checked, validate_tokens};
+use crate::weights::row_bytes;
 use crate::{Bind, Buffer, VkError, Vulkan};
 
 fn allowed_bailing(ty: GgmlType) -> bool {
@@ -45,42 +46,18 @@ fn load_mat_ex(
     rows: usize,
     expert: Option<(usize, usize)>,
 ) -> Result<Mat, VkError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| err(format!("missing tensor {name}")))?;
-    if !allowed_bailing(info.ty) {
-        return Err(err(format!(
-            "{name}: {:?} is not supported as a matrix weight for bailingmoe3 on Vulkan",
-            info.ty
-        )));
-    }
-    let p = prep_rows(set, name, cols, rows, 0, expert)?;
-    let kind = match p.kind {
-        PreparedKind::F32 => {
-            if p.bytes.len() != rows * cols * 4 {
-                return Err(err(format!(
-                    "{name}: prepared {} bytes, expected {}",
-                    p.bytes.len(),
-                    rows * cols * 4
-                )));
-            }
-            WKind::F32
-        }
-        PreparedKind::Q8_0 => WKind::Q8_0,
-        PreparedKind::Quant(k) => WKind::Quant(k),
-    };
-    if p.bytes.is_empty() {
-        return Err(err(format!("{name}: prepared no bytes")));
-    }
-    let buf = vk.buffer(p.bytes.len() as u64)?;
-    vk.upload(&buf, &p.bytes)?;
-    Ok(Mat {
-        buf,
-        rows,
+    let shape = MatShape {
         cols,
-        kind,
-        round: p.round,
-    })
+        rows,
+        base_row: 0,
+        expert,
+    };
+    let rule = WeightRule {
+        arch: "bailingmoe3",
+        role: "matrix",
+        allowed: &|ty| allowed_bailing(ty),
+    };
+    load_checked(vk, set, name, shape, &rule)
 }
 
 fn load_mat(
@@ -581,24 +558,7 @@ impl<'a> BailingVk<'a> {
     }
 
     fn validate_tokens(&self, tokens: &[u32]) -> Result<(), VkError> {
-        if tokens.is_empty() {
-            return Err(err("no tokens"));
-        }
-        let n_vocab = self.model.hp.n_vocab;
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= n_vocab) {
-            return Err(err(format!(
-                "token {t} outside the vocabulary of {n_vocab}"
-            )));
-        }
-        if self.pos + tokens.len() > self.max_ctx {
-            return Err(err(format!(
-                "{} + {} tokens leave the context of {} cells",
-                self.pos,
-                tokens.len(),
-                self.max_ctx
-            )));
-        }
-        Ok(())
+        validate_tokens(tokens, self.model.hp.n_vocab, self.pos, self.max_ctx)
     }
 
     fn run_token(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, VkError> {
@@ -911,6 +871,7 @@ impl<'a> BailingVk<'a> {
 mod tests {
     use super::*;
     use strata_testkit as testkit;
+    use strata_testkit::moe_trio::argmax;
 
     fn set_of(bytes: &[u8]) -> GgufSet {
         GgufSet::from_bytes(bytes.to_vec()).unwrap()
@@ -926,14 +887,6 @@ mod tests {
             .iter()
             .map(|&t| model.forward(&mut st, t).unwrap())
             .collect()
-    }
-
-    fn argmax(v: &[f32]) -> usize {
-        v.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i)
-            .unwrap_or(0)
     }
 
     fn worst(a: &[f32], b: &[f32]) -> f64 {

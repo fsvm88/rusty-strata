@@ -15,6 +15,7 @@ use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
 use crate::qwen35::{bytes_f32, f32s, pc};
+use crate::seq::validate_tokens;
 use crate::{Bind, Buffer, Pipeline, VkError, Vulkan, shader};
 
 const DEFAULT_BUDGET: u64 = 512 << 20;
@@ -262,24 +263,12 @@ impl<'a> Deepseek4Vk<'a> {
     }
 
     fn validate_tokens(&self, tokens: &[u32]) -> Result<(), VkError> {
-        if tokens.is_empty() {
-            return Err(VkError::new("no tokens".into()));
-        }
-        let n_vocab = self.model.hp.n_vocab;
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= n_vocab) {
-            return Err(VkError::new(format!(
-                "token {t} outside the vocabulary of {n_vocab}"
-            )));
-        }
-        let pos = self.state.pos as usize;
-        if pos + tokens.len() > self.max_ctx {
-            return Err(VkError::new(format!(
-                "{pos} + {} tokens leave the context of {} cells",
-                tokens.len(),
-                self.max_ctx
-            )));
-        }
-        Ok(())
+        validate_tokens(
+            tokens,
+            self.model.hp.n_vocab,
+            self.state.pos as usize,
+            self.max_ctx,
+        )
     }
 
     /// Feeds one token and returns its logits.
@@ -466,24 +455,12 @@ impl<'a> Deepseek41Vk<'a> {
     }
 
     fn validate_tokens(&self, tokens: &[u32]) -> Result<(), VkError> {
-        if tokens.is_empty() {
-            return Err(VkError::new("no tokens".into()));
-        }
-        let n_vocab = self.model.hp.n_vocab;
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= n_vocab) {
-            return Err(VkError::new(format!(
-                "token {t} outside the vocabulary of {n_vocab}"
-            )));
-        }
-        let pos = self.state.pos as usize;
-        if pos + tokens.len() > self.max_ctx {
-            return Err(VkError::new(format!(
-                "{pos} + {} tokens leave the context of {} cells",
-                tokens.len(),
-                self.max_ctx
-            )));
-        }
-        Ok(())
+        validate_tokens(
+            tokens,
+            self.model.hp.n_vocab,
+            self.state.pos as usize,
+            self.max_ctx,
+        )
     }
 
     /// Feeds one token and returns its logits.
@@ -570,14 +547,7 @@ impl<'a> Deepseek41Vk<'a> {
 mod tests {
     use super::*;
     use strata_testkit as testkit;
-
-    fn argmax(v: &[f32]) -> usize {
-        v.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i)
-            .unwrap_or(0)
-    }
+    use strata_testkit::moe_trio::argmax;
 
     fn worst(a: &[f32], b: &[f32]) -> f64 {
         let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);

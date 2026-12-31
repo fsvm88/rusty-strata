@@ -4,7 +4,10 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 
 ## Where things stand
 
-- Branch `retire-hip-wgpu`, ahead of `main`, **not pushed**. Push only when asked.
+- `retire-hip-wgpu` is merged into `main`. Current work: branch `refactor/shared-vk-engine`, **not pushed**. Push only
+  when asked.
+- Shared-structure refactor, no functional change: the helpers in `strata-vulkan/src/seq.rs` are done (synthetic tests
+  and CI pass; no real-file run since). Next: the `VkEngine` trait, ADR 0062. The memory governor comes after that.
 - `strata.service` runs release `74b4b9c0` (Vulkan), installed 2026-12-31. The last HIP binary and config are kept as
   `strata.bak-2026-12-31` and `.hip-2026-12-31`.
 - Last real-file runs after the HIP/wgpu retirement: Qwen4 parity (two tokens) and the device top-K A/B. Bonsai and

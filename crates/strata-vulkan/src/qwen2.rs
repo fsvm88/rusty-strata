@@ -1006,6 +1006,7 @@ impl<'a> Qwen2Vk<'a> {
 mod tests {
     use super::*;
     use strata_testkit as testkit;
+    use testkit::moe_trio::argmax;
 
     fn set_of(bytes: &[u8]) -> GgufSet {
         GgufSet::from_bytes(bytes.to_vec()).unwrap()
@@ -1027,14 +1028,6 @@ mod tests {
             .iter()
             .map(|&t| model.forward(&mut st, t).unwrap())
             .collect()
-    }
-
-    fn argmax(v: &[f32]) -> usize {
-        v.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i)
-            .unwrap_or(0)
     }
 
     fn worst(a: &[f32], b: &[f32]) -> f64 {

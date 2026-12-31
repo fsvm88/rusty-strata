@@ -7,9 +7,8 @@
 
 use std::marker::PhantomData;
 
-use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::mixtral::{Mixtral, MixtralHparams};
-use strata_engine::model::{LayerState, SeqState};
+use strata_engine::model::SeqState;
 use strata_engine::rope::RopeScalingType;
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
@@ -18,7 +17,9 @@ use crate::qwen35::{
     ActScratch, Dev, Mat, PAD_ROWS, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm,
     rope_pairs, silu_mul_flat, vec_f32, zero,
 };
-use crate::weights::{PreparedKind, WKind, prep_rows};
+use crate::seq::{
+    AttnKv, Head, MatShape, WeightRule, download_attn, install_attn, load_checked, validate_tokens,
+};
 use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
 
 const CHUNKMX: usize = 64;
@@ -66,43 +67,18 @@ fn load_mat_ex(
     expert: Option<(usize, usize)>,
     role: MxRole,
 ) -> Result<Mat, VkError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| err(format!("missing tensor {name}")))?;
-    if !role.allowed(info.ty) {
-        return Err(err(format!(
-            "{name}: {:?} is not supported as a {} weight for mixtral on Vulkan",
-            info.ty,
-            role.name()
-        )));
-    }
-    let p = prep_rows(set, name, cols, rows, 0, expert)?;
-    let kind = match p.kind {
-        PreparedKind::F32 => {
-            if p.bytes.len() != rows * cols * 4 {
-                return Err(err(format!(
-                    "{name}: prepared {} bytes, expected {}",
-                    p.bytes.len(),
-                    rows * cols * 4
-                )));
-            }
-            WKind::F32
-        }
-        PreparedKind::Q8_0 => WKind::Q8_0,
-        PreparedKind::Quant(k) => WKind::Quant(k),
-    };
-    if p.bytes.is_empty() {
-        return Err(err(format!("{name}: prepared no bytes")));
-    }
-    let buf = vk.buffer(p.bytes.len() as u64)?;
-    vk.upload(&buf, &p.bytes)?;
-    Ok(Mat {
-        buf,
-        rows,
+    let shape = MatShape {
         cols,
-        kind,
-        round: p.round,
-    })
+        rows,
+        base_row: 0,
+        expert,
+    };
+    let rule = WeightRule {
+        arch: "mixtral",
+        role: role.name(),
+        allowed: &|ty| role.allowed(ty),
+    };
+    load_checked(vk, set, name, shape, &rule)
 }
 
 fn load_mat(
@@ -727,12 +703,7 @@ pub struct MixtralVk<'a> {
     id: String,
     layers: Vec<MixtralLayer<'a>>,
     pipes: Pipes,
-    output_norm: Buffer,
-    output: Mat,
-    head_x: Buffer,
-    head_normed: Buffer,
-    head_scratch: ActScratch,
-    logits: Buffer,
+    head: Head,
     max_ctx: usize,
     pos: usize,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
@@ -762,7 +733,6 @@ impl<'a> MixtralVk<'a> {
         let vk = Vulkan::new()?;
         let e = hp.n_embd;
         let pipes = Pipes::load(&vk, false, true, true, e)?;
-        let output_norm = vec_f32(&vk, set, "output_norm.weight", e)?;
         let out_name = if set.tensor_info("output.weight").is_some() {
             "output.weight"
         } else {
@@ -773,22 +743,14 @@ impl<'a> MixtralVk<'a> {
         for il in 0..hp.n_layer {
             layers.push(MixtralLayer::load(&vk, set, &hp, il, max_ctx)?);
         }
-        let head_x = zero(&vk, 4 * e as u64)?;
-        let head_normed = zero(&vk, 4 * e as u64)?;
-        let head_scratch = ActScratch::new(&vk, e, 1)?;
-        let logits = zero(&vk, 4 * hp.n_vocab as u64)?;
+        let head = Head::load(&vk, set, output, e)?;
         let id = set.model_id().to_string();
         Ok(Self {
             model,
             id,
             layers,
             pipes,
-            output_norm,
-            output,
-            head_x,
-            head_normed,
-            head_scratch,
-            logits,
+            head,
             max_ctx,
             pos: 0,
             vk,
@@ -857,24 +819,7 @@ impl<'a> MixtralVk<'a> {
     }
 
     fn validate_tokens(&self, tokens: &[u32]) -> Result<(), VkError> {
-        if tokens.is_empty() {
-            return Err(err("no tokens"));
-        }
-        let n_vocab = self.model.hp.n_vocab;
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= n_vocab) {
-            return Err(err(format!(
-                "token {t} outside the vocabulary of {n_vocab}"
-            )));
-        }
-        if self.pos + tokens.len() > self.max_ctx {
-            return Err(err(format!(
-                "{} + {} tokens leave the context of {} cells",
-                self.pos,
-                tokens.len(),
-                self.max_ctx
-            )));
-        }
-        Ok(())
+        validate_tokens(tokens, self.model.hp.n_vocab, self.pos, self.max_ctx)
     }
 
     fn run_layers(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
@@ -894,37 +839,7 @@ impl<'a> MixtralVk<'a> {
     }
 
     fn head(&self, dev: &Dev, x: &[f32]) -> Result<Vec<f32>, VkError> {
-        let hp = &self.model.hp;
-        dev.vk.upload(&self.head_x, &f32s(x))?;
-        let mut rec = dev.vk.record()?;
-        let res = rmsnorm(
-            dev.vk,
-            &mut rec,
-            &dev.pipes.rmsnorm,
-            &self.head_x,
-            &self.output_norm,
-            &self.head_normed,
-            hp.n_embd,
-            1,
-            hp.eps,
-        )
-        .and_then(|()| {
-            matvec_rows(
-                dev,
-                &self.head_scratch,
-                &mut rec,
-                &self.output,
-                Bind::all(&self.head_normed),
-                Bind::all(&self.logits),
-                1,
-            )
-        })
-        .and_then(|()| dev.vk.finish(&rec))
-        .and_then(|()| dev.vk.submit(&rec));
-        dev.vk.free_recorder(rec);
-        res?;
-        let raw = dev.vk.download(&self.logits, 4 * hp.n_vocab as u64)?;
-        Ok(bytes_f32(&raw))
+        self.head.run(dev, x, self.model.hp.eps)
     }
 
     /// Feeds one token and returns its logits (`n_vocab` values).
@@ -983,38 +898,7 @@ impl<'a> MixtralVk<'a> {
     /// # Errors
     /// [`VkError`] on a readback failure.
     pub fn state(&self) -> Result<SeqState, VkError> {
-        let hp = &self.model.hp;
-        let width = hp.n_head_kv * hp.head_dim;
-        let cells = self.pos * width;
-        let mut parts: Vec<(&Buffer, u64)> = Vec::new();
-        for layer in &self.layers {
-            if cells > 0 {
-                parts.push((&layer.cs.kc, (4 * cells) as u64));
-                parts.push((&layer.cs.vc, (4 * cells) as u64));
-            }
-        }
-        let mut got = self.vk.download_many(&parts)?.into_iter();
-        let mut layers = Vec::with_capacity(self.layers.len());
-        for _ in &self.layers {
-            let (k, v) = if cells > 0 {
-                (
-                    bytes_f32(&got.next().unwrap_or_default()),
-                    bytes_f32(&got.next().unwrap_or_default()),
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            layers.push(LayerState::Attn(KvCache {
-                format: KvFormat::F32,
-                k: KvStore::F32(k),
-                v: KvStore::F32(v),
-                index: Default::default(),
-            }));
-        }
-        Ok(SeqState {
-            pos: self.pos as u32,
-            layers,
-        })
+        download_attn(&self.vk, &self.attn_kv(), self.pos)
     }
 
     /// Replaces the sequence with `st`; every layer must be an attention cache of `pos` whole f32 rows.
@@ -1022,56 +906,24 @@ impl<'a> MixtralVk<'a> {
     /// # Errors
     /// [`VkError`] for a state that does not fit this model or an upload failure.
     pub fn install_state(&mut self, st: &SeqState) -> Result<(), VkError> {
-        let hp = &self.model.hp;
-        let width = hp.n_head_kv * hp.head_dim;
-        let pos = st.pos as usize;
-        if pos > self.max_ctx {
-            return Err(err(format!(
-                "the state holds {pos} positions, the cache {}",
-                self.max_ctx
-            )));
-        }
-        if st.layers.len() != self.layers.len() {
-            return Err(err(format!(
-                "the state has {} layers, the model {}",
-                st.layers.len(),
-                self.layers.len()
-            )));
-        }
-        for (il, ls) in st.layers.iter().enumerate() {
-            let LayerState::Attn(c) = ls else {
-                return Err(err(format!("layer {il} is not an attention cache")));
-            };
-            if c.index.dim != 0 || !c.index.raw.is_empty() || !c.index.pooled.is_empty() {
-                return Err(err(format!(
-                    "attention layer {il} carries indexer keys this model has no use for"
-                )));
-            }
-            let n = pos * width;
-            if c.k.as_f32().len() != n || c.v.as_f32().len() != n {
-                return Err(err(format!(
-                    "the KV of attention layer {il} does not hold {pos} cells of {width}"
-                )));
-            }
-        }
-        let vk = &self.vk;
-        for (il, (layer, ls)) in self.layers.iter_mut().zip(&st.layers).enumerate() {
-            let LayerState::Attn(c) = ls else {
-                return Err(err(format!("layer {il} is not an attention cache")));
-            };
-            if pos == 0 {
-                vk.fill_zero(&layer.cs.kc)?;
-                vk.fill_zero(&layer.cs.vc)?;
-            } else {
-                let k = c.k.as_f32();
-                let v = c.v.as_f32();
-                vk.upload(&layer.cs.kc, &f32s(&k))?;
-                vk.upload(&layer.cs.vc, &f32s(&v))?;
-            }
+        let pos = install_attn(&self.vk, &self.attn_kv(), st, self.max_ctx)?;
+        for layer in &mut self.layers {
             layer.pos = pos;
         }
         self.pos = pos;
         Ok(())
+    }
+
+    fn attn_kv(&self) -> Vec<AttnKv<'_>> {
+        let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
+        self.layers
+            .iter()
+            .map(|l| AttnKv {
+                kc: &l.cs.kc,
+                vc: &l.cs.vc,
+                width,
+            })
+            .collect()
     }
 
     /// The session as a `mixtral` slot file (the CPU engine's own kind).
@@ -1102,6 +954,7 @@ impl<'a> MixtralVk<'a> {
 mod tests {
     use super::*;
     use strata_testkit as testkit;
+    use testkit::moe_trio::argmax;
 
     fn set_of(bytes: &[u8]) -> GgufSet {
         GgufSet::from_bytes(bytes.to_vec()).unwrap()
@@ -1123,14 +976,6 @@ mod tests {
             .iter()
             .map(|&t| model.forward(&mut st, t).unwrap())
             .collect()
-    }
-
-    fn argmax(v: &[f32]) -> usize {
-        v.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i)
-            .unwrap_or(0)
     }
 
     fn worst(a: &[f32], b: &[f32]) -> f64 {

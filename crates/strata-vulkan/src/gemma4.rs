@@ -11,9 +11,8 @@
 
 use std::marker::PhantomData;
 
-use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::gemma4::Gemma4;
-use strata_engine::model::{LayerState, SeqState};
+use strata_engine::model::SeqState;
 use strata_engine::rope::theta_scale;
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
@@ -21,7 +20,9 @@ use strata_gguf::{GgmlType, GgufSet};
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm, vec_f32, zero,
 };
-use crate::weights::{PreparedKind, WKind, prep_rows};
+use crate::seq::{
+    AttnKv, MatShape, WeightRule, download_attn, install_attn, load_checked, validate_tokens,
+};
 use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
 
 fn allowed_gemma4(ty: GgmlType) -> bool {
@@ -49,42 +50,18 @@ fn load_mat_ex(
     base_row: usize,
     expert: Option<(usize, usize)>,
 ) -> Result<Mat, VkError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| err(format!("missing tensor {name}")))?;
-    if !allowed_gemma4(info.ty) {
-        return Err(err(format!(
-            "{name}: {:?} is not supported as a matrix weight for gemma4 on Vulkan",
-            info.ty
-        )));
-    }
-    let p = prep_rows(set, name, cols, rows, base_row, expert)?;
-    let kind = match p.kind {
-        PreparedKind::F32 => {
-            if p.bytes.len() != rows * cols * 4 {
-                return Err(err(format!(
-                    "{name}: prepared {} bytes, expected {}",
-                    p.bytes.len(),
-                    rows * cols * 4
-                )));
-            }
-            WKind::F32
-        }
-        PreparedKind::Q8_0 => WKind::Q8_0,
-        PreparedKind::Quant(k) => WKind::Quant(k),
-    };
-    if p.bytes.is_empty() {
-        return Err(err(format!("{name}: prepared no bytes")));
-    }
-    let buf = vk.buffer(p.bytes.len() as u64)?;
-    vk.upload(&buf, &p.bytes)?;
-    Ok(Mat {
-        buf,
-        rows,
+    let shape = MatShape {
         cols,
-        kind,
-        round: p.round,
-    })
+        rows,
+        base_row,
+        expert,
+    };
+    let rule = WeightRule {
+        arch: "gemma4",
+        role: "matrix",
+        allowed: &|ty| allowed_gemma4(ty),
+    };
+    load_checked(vk, set, name, shape, &rule)
 }
 
 fn load_mat(
@@ -560,24 +537,7 @@ impl<'a> Gemma4Vk<'a> {
     }
 
     fn validate_tokens(&self, tokens: &[u32]) -> Result<(), VkError> {
-        if tokens.is_empty() {
-            return Err(err("no tokens"));
-        }
-        let n_vocab = self.model.hp.n_vocab;
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= n_vocab) {
-            return Err(err(format!(
-                "token {t} outside the vocabulary of {n_vocab}"
-            )));
-        }
-        if self.pos + tokens.len() > self.max_ctx {
-            return Err(err(format!(
-                "{} + {} tokens leave the context of {} cells",
-                self.pos,
-                tokens.len(),
-                self.max_ctx
-            )));
-        }
-        Ok(())
+        validate_tokens(tokens, self.model.hp.n_vocab, self.pos, self.max_ctx)
     }
 
     fn mv(
@@ -1218,30 +1178,7 @@ impl<'a> Gemma4Vk<'a> {
     /// # Errors
     /// [`VkError`] on a readback failure.
     pub fn state(&self) -> Result<SeqState, VkError> {
-        let pos = self.pos;
-        let mut layers = Vec::with_capacity(self.layers.len());
-        for layer in &self.layers {
-            let width = layer.n_head_kv * layer.hd;
-            let cells = pos * width;
-            let (k, v) = if cells > 0 {
-                (
-                    bytes_f32(&self.vk.download(&layer.kc, (4 * cells) as u64)?),
-                    bytes_f32(&self.vk.download(&layer.vc, (4 * cells) as u64)?),
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            layers.push(LayerState::Attn(KvCache {
-                format: KvFormat::F32,
-                k: KvStore::F32(k),
-                v: KvStore::F32(v),
-                index: Default::default(),
-            }));
-        }
-        Ok(SeqState {
-            pos: pos as u32,
-            layers,
-        })
+        download_attn(&self.vk, &self.attn_kv(), self.pos)
     }
 
     /// Replaces the sequence with `st`; every layer must be an attention cache of `pos` whole f32 rows of that
@@ -1250,51 +1187,20 @@ impl<'a> Gemma4Vk<'a> {
     /// # Errors
     /// [`VkError`] for a state that does not fit this model or an upload failure.
     pub fn install_state(&mut self, st: &SeqState) -> Result<(), VkError> {
-        let pos = st.pos as usize;
-        if pos > self.max_ctx {
-            return Err(err(format!(
-                "the state holds {pos} positions, the cache {}",
-                self.max_ctx
-            )));
-        }
-        if st.layers.len() != self.layers.len() {
-            return Err(err(format!(
-                "the state has {} layers, the model {}",
-                st.layers.len(),
-                self.layers.len()
-            )));
-        }
-        for (il, (layer, ls)) in self.layers.iter().zip(&st.layers).enumerate() {
-            let LayerState::Attn(c) = ls else {
-                return Err(err(format!("layer {il} is not an attention cache")));
-            };
-            if c.index.dim != 0 || !c.index.raw.is_empty() || !c.index.pooled.is_empty() {
-                return Err(err(format!(
-                    "attention layer {il} carries indexer keys this model has no use for"
-                )));
-            }
-            let width = layer.n_head_kv * layer.hd;
-            let n = pos * width;
-            if c.k.as_f32().len() != n || c.v.as_f32().len() != n {
-                return Err(err(format!(
-                    "the KV of attention layer {il} does not hold {pos} cells of {width}"
-                )));
-            }
-        }
-        for (layer, ls) in self.layers.iter().zip(&st.layers) {
-            let LayerState::Attn(c) = ls else {
-                continue;
-            };
-            if pos == 0 {
-                self.vk.fill_zero(&layer.kc)?;
-                self.vk.fill_zero(&layer.vc)?;
-            } else {
-                self.vk.upload(&layer.kc, &f32s(&c.k.as_f32()))?;
-                self.vk.upload(&layer.vc, &f32s(&c.v.as_f32()))?;
-            }
-        }
+        let pos = install_attn(&self.vk, &self.attn_kv(), st, self.max_ctx)?;
         self.pos = pos;
         Ok(())
+    }
+
+    fn attn_kv(&self) -> Vec<AttnKv<'_>> {
+        self.layers
+            .iter()
+            .map(|l| AttnKv {
+                kc: &l.kc,
+                vc: &l.vc,
+                width: l.n_head_kv * l.hd,
+            })
+            .collect()
     }
 
     /// The session as a `gemma4` slot file (the CPU engine's own kind).
@@ -1325,6 +1231,7 @@ impl<'a> Gemma4Vk<'a> {
 mod tests {
     use super::*;
     use strata_testkit as testkit;
+    use strata_testkit::moe_trio::argmax;
 
     fn set_of(bytes: &[u8]) -> GgufSet {
         GgufSet::from_bytes(bytes.to_vec()).unwrap()
@@ -1340,14 +1247,6 @@ mod tests {
             .iter()
             .map(|&t| model.forward(&mut st, t).unwrap())
             .collect()
-    }
-
-    fn argmax(v: &[f32]) -> usize {
-        v.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(i, _)| i)
-            .unwrap_or(0)
     }
 
     fn worst(a: &[f32], b: &[f32]) -> f64 {
