@@ -834,8 +834,7 @@ impl VulkanBackedEngine {
 
     #[inline(never)]
     fn build_qwen35(&self) -> Result<Box<dyn VkEngine>, Refusal> {
-        let eng = Qwen35Vk::open(self.set, self.context).map_err(refusal)?;
-        Ok(Box::new(eng))
+        self.build_pooled(|budget| Qwen35Vk::open_pooled(self.set, self.context, budget))
     }
 
     #[inline(never)]

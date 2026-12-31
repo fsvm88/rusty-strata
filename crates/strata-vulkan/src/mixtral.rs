@@ -13,7 +13,7 @@ use strata_engine::rope::RopeScalingType;
 use strata_engine::slotfile::Slot;
 use strata_gguf::{GgmlType, GgufSet};
 
-use crate::pooled::{ExpertW, Experts, LayerExperts, Routed};
+use crate::pooled::{ExpertW, Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
     ActScratch, Dev, Mat, PAD_ROWS, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm,
     rope_pairs, silu_mul_flat, vec_f32, zero,
@@ -695,8 +695,11 @@ impl<'a> MixtralVk<'a> {
             .collect();
         let experts = Experts::new(
             set,
-            "mixtral",
-            |ty| MxRole::Matrix.allowed(ty),
+            |set, name, cols, rows, expert| {
+                prepare_checked(set, (name, cols, rows), expert, "mixtral", |ty| {
+                    MxRole::Matrix.allowed(ty)
+                })
+            },
             hp.n_expert,
             tensors,
             expert_budget,

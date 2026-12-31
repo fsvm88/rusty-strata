@@ -149,7 +149,7 @@ pub(crate) enum Q35Role {
 }
 
 impl Q35Role {
-    fn allowed(self, ty: GgmlType) -> bool {
+    pub(crate) fn allowed(self, ty: GgmlType) -> bool {
         match self {
             Self::Matrix => matches!(
                 ty,
@@ -174,7 +174,7 @@ impl Q35Role {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Matrix => "matrix",
             Self::Half => "F32/16-bit or Q8_0 ssm gate",

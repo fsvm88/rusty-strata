@@ -630,7 +630,7 @@ fn vulkan_qwen4_refuses_quantised_kv_and_ignored_option_keys() {
 
 // Queue item 3: qwen35moe/dense qwen35 have a Vulkan path (f32 KV only; qwen4-only options stay refused by name)
 #[test]
-fn vulkan_qwen35_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
+fn vulkan_qwen35_accepts_f32_and_the_pool_limits_and_refuses_other_kv_or_qwen4_options() {
     let d = tempfile::tempdir().unwrap();
     let p = header_only(d.path(), "qwen35moe");
     let hook: Vec<String> = Vec::new();
@@ -653,11 +653,26 @@ fn vulkan_qwen35_accepts_f32_and_refuses_other_kv_or_qwen4_options() {
     }
     let mut spec = request(DeviceKind::Vulkan, &p, &hook);
     spec.expert_cache_mib = Some(64);
+    spec.vram_budget_mib = Some(4096);
+    spec.vram_governor = Some(true);
     let r = reason(choose(&spec, Probe::Absent));
-    assert!(
-        matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
-        "{r:?}"
-    );
+    if cfg!(feature = "vulkan") {
+        assert_eq!(r, Refusal::NoAdapter, "{r:?}");
+    } else {
+        assert!(matches!(r, Refusal::NotBuiltVulkan), "{r:?}");
+    }
+    // the dense sibling has no experts to limit
+    let dense = tempfile::tempdir().unwrap();
+    let p = header_only(dense.path(), "qwen35");
+    let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+    spec.expert_cache_mib = Some(64);
+    let r = reason(choose(&spec, Probe::Absent));
+    if cfg!(feature = "vulkan") {
+        assert!(
+            matches!(r, Refusal::Option(_)) && r.to_string().contains("device.expert_cache_mib"),
+            "{r:?}"
+        );
+    }
 }
 
 // ADR 0047, S19-R117: the Vulkan choice honours the absent probe instead of opening a device

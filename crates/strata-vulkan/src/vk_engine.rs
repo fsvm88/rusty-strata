@@ -433,6 +433,12 @@ impl PooledEngine for MixtralVk<'_> {
     }
 }
 
+impl PooledEngine for Qwen35Vk<'_> {
+    fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
+        self.pooled_parts()
+    }
+}
+
 /// An engine with chunked prefill and its KV cells in one place, `device` or `host`.
 macro_rules! chunked_engine {
     ($ty:ident, $encode:ident, $place:ident $(, $recurrent:ident)? $(; pooled $tier:ident)?) => {
@@ -475,7 +481,7 @@ macro_rules! chunked_engine {
     };
 }
 
-chunked_engine!(Qwen35Vk, encode_qwen35, device, recurrent_usage);
+chunked_engine!(Qwen35Vk, encode_qwen35, device, recurrent_usage; pooled expert_tier_mut);
 chunked_engine!(Qwen3Vk, encode_qwen3, device; pooled expert_tier_mut);
 chunked_engine!(Qwen2Vk, encode_qwen2, device; pooled expert_tier_mut);
 chunked_engine!(MixtralVk, encode_mixtral, device; pooled expert_tier_mut);

@@ -24,10 +24,33 @@ pub(crate) struct LayerExperts {
     pub(crate) shapes: [(usize, usize); 3],
 }
 
+/// An engine's preparation of one expert's matrix: `(set, tensor, cols, rows, (expert, experts))`.
+pub(crate) type Prepare =
+    fn(&GgufSet, &str, usize, usize, (usize, usize)) -> Result<PreparedMat, VkError>;
+
+/// The preparation of the engines that take the common weight kinds: `allowed` types only.
+pub(crate) fn prepare_checked(
+    set: &GgufSet,
+    (name, cols, rows): (&str, usize, usize),
+    expert: (usize, usize),
+    arch: &str,
+    allowed: impl Fn(GgmlType) -> bool,
+) -> Result<PreparedMat, VkError> {
+    let info = set
+        .tensor_info(name)
+        .ok_or_else(|| VkError::new(format!("missing tensor {name}")))?;
+    if !allowed(info.ty) {
+        return Err(VkError::new(format!(
+            "{name}: {:?} is not supported as a matrix weight for {arch} on Vulkan",
+            info.ty
+        )));
+    }
+    prep_rows(set, name, cols, rows, 0, Some(expert))
+}
+
 /// The routed experts of one engine.
 pub(crate) struct Experts {
-    arch: &'static str,
-    allowed: fn(GgmlType) -> bool,
+    prepare: Prepare,
     n_expert: usize,
     layers: Vec<LayerExperts>,
     pool: RefCell<ExpertPool<ExpertW>>,
@@ -111,15 +134,13 @@ impl Experts {
     /// which also refuses an unsupported type.
     pub(crate) fn new(
         set: &GgufSet,
-        arch: &'static str,
-        allowed: fn(GgmlType) -> bool,
+        prepare: Prepare,
         n_expert: usize,
         layers: Vec<LayerExperts>,
         budget: u64,
     ) -> Result<Self, VkError> {
         let mut this = Self {
-            arch,
-            allowed,
+            prepare,
             n_expert,
             layers,
             pool: RefCell::new(ExpertPool::new(n_expert, Vec::new(), budget)),
@@ -144,18 +165,8 @@ impl Experts {
         m: usize,
     ) -> Result<PreparedMat, VkError> {
         let layer = &self.layers[il];
-        let name = &layer.names[m];
         let (cols, rows) = layer.shapes[m];
-        let info = set
-            .tensor_info(name)
-            .ok_or_else(|| VkError::new(format!("missing tensor {name}")))?;
-        if !(self.allowed)(info.ty) {
-            return Err(VkError::new(format!(
-                "{name}: {:?} is not supported as a matrix weight for {} on Vulkan",
-                info.ty, self.arch
-            )));
-        }
-        prep_rows(set, name, cols, rows, 0, Some((id, self.n_expert)))
+        (self.prepare)(set, &layer.names[m], cols, rows, (id, self.n_expert))
     }
 
     /// Fills a slot with expert `id` of layer `il`, overwriting `old`'s buffers where the shapes match.

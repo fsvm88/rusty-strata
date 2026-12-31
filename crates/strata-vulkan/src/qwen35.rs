@@ -14,6 +14,7 @@ use strata_engine::rope::{Sections, pair_on_extra_track, theta_scale};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
+use crate::pooled::{ExpertW, Experts, LayerExperts, Routed};
 use crate::seq::{upload_prepared, validate_tokens};
 use crate::weights::{Q35Role, WKind, kquant_tables_words, q35_prep_rows};
 use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader};
@@ -396,16 +397,36 @@ impl ChunkScratch {
     }
 }
 
-struct ExpertW {
+struct DenseW {
     gate: Mat,
     up: Mat,
     down: Mat,
 }
 
-struct DenseW {
-    gate: Mat,
-    up: Mat,
-    down: Mat,
+const EXPERT_TENSORS: [&str; 3] = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
+
+/// The pool of a `qwen35moe` file's routed experts.
+fn moe_experts(
+    set: &GgufSet,
+    hp: &strata_engine::model::Hparams,
+    budget: u64,
+) -> Result<Experts, VkError> {
+    let (e, ff) = (hp.n_embd, hp.n_ff_exp);
+    let tensors = (0..hp.n_layer)
+        .map(|il| LayerExperts {
+            names: EXPERT_TENSORS.map(|n| format!("blk.{il}.{n}.weight")),
+            shapes: [(e, ff), (e, ff), (ff, e)],
+        })
+        .collect();
+    Experts::new(
+        set,
+        |set, name, cols, rows, expert| {
+            q35_prep_rows(set, name, cols, rows, 0, Some(expert), Q35Role::Matrix)
+        },
+        hp.n_expert,
+        tensors,
+        budget,
+    )
 }
 
 struct MoeW {
@@ -414,7 +435,8 @@ struct MoeW {
     sh_up: Mat,
     sh_down: Mat,
     sh_gate_inp: Mat,
-    experts: Vec<ExpertW>,
+    /// Routed expert width.
+    ff: usize,
 }
 
 struct MoeScratch {
@@ -1109,37 +1131,19 @@ impl<'a> Qwen35Layer<'a> {
                 kind: WKind::F32,
                 round: None,
             };
-            let mut experts = Vec::with_capacity(ne);
-            for ex in 0..ne {
-                experts.push(ExpertW {
-                    gate: load_mat_ex(
-                        vk,
-                        set,
-                        &t("ffn_gate_exps.weight"),
-                        e,
-                        ff,
-                        Some((ex, ne)),
-                        Q35Role::Matrix,
-                    )?,
-                    up: load_mat_ex(
-                        vk,
-                        set,
-                        &t("ffn_up_exps.weight"),
-                        e,
-                        ff,
-                        Some((ex, ne)),
-                        Q35Role::Matrix,
-                    )?,
-                    down: load_mat_ex(
-                        vk,
-                        set,
-                        &t("ffn_down_exps.weight"),
-                        ff,
-                        e,
-                        Some((ex, ne)),
-                        Q35Role::Matrix,
-                    )?,
-                });
+            // the engine's pool holds the experts; their type is checked with the layer's other weights
+            for name in EXPERT_TENSORS {
+                let name = t(&format!("{name}.weight"));
+                let info = set
+                    .tensor_info(&name)
+                    .ok_or_else(|| err(format!("missing tensor {name}")))?;
+                if !Q35Role::Matrix.allowed(info.ty) {
+                    return Err(err(format!(
+                        "{name}: {:?} is not supported as a {} weight for qwen35moe on Vulkan",
+                        info.ty,
+                        Q35Role::Matrix.name()
+                    )));
+                }
             }
             let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer(4 * n.max(1) as u64) };
             let k = hp.n_expert_used;
@@ -1150,7 +1154,7 @@ impl<'a> Qwen35Layer<'a> {
                     sh_up,
                     sh_down,
                     sh_gate_inp,
-                    experts,
+                    ff,
                 },
                 MoeScratch {
                     logits: b(ne)?,
@@ -1558,6 +1562,10 @@ impl<'a> Qwen35Layer<'a> {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, weights, scratch and the batch are all in scope"
+    )]
     fn record_moe_experts(
         &self,
         dev: &Dev,
@@ -1565,21 +1573,25 @@ impl<'a> Qwen35Layer<'a> {
         m: &MoeW,
         s: &MoeScratch,
         ids: &[usize],
+        held: &[(usize, &ExpertW)],
+        (first, last): (bool, bool),
     ) -> Result<(), VkError> {
         let e = self.e;
         let sh = self.sh_ff;
-        let ff = m.experts.first().map_or(0, |x| x.gate.rows);
-        // shared expert: gate/up -> SwiGLU -> down; its scalar gate rides in `s.sg`.
-        matvec(dev, &self.scratch, rec, &m.sh_gate, &self.cur2, &self.g)?;
-        matvec(dev, &self.scratch, rec, &m.sh_up, &self.cur2, &self.u)?;
-        self.silu_mul(dev, rec, sh)?;
-        matvec(dev, &self.scratch, rec, &m.sh_down, &self.act, &s.sh_out)?;
-        matvec(dev, &self.scratch, rec, &m.sh_gate_inp, &self.cur2, &s.sg)?;
-        for (slot, &id) in ids.iter().enumerate() {
-            let ex = m
-                .experts
-                .get(id)
-                .ok_or_else(|| err(format!("expert {id} outside {} experts", m.experts.len())))?;
+        let ff = m.ff;
+        if first {
+            // shared expert: gate/up -> SwiGLU -> down; its scalar gate rides in `s.sg`.
+            matvec(dev, &self.scratch, rec, &m.sh_gate, &self.cur2, &self.g)?;
+            matvec(dev, &self.scratch, rec, &m.sh_up, &self.cur2, &self.u)?;
+            self.silu_mul(dev, rec, sh)?;
+            matvec(dev, &self.scratch, rec, &m.sh_down, &self.act, &s.sh_out)?;
+            matvec(dev, &self.scratch, rec, &m.sh_gate_inp, &self.cur2, &s.sg)?;
+        }
+        for &(id, ex) in held {
+            let slot = ids
+                .iter()
+                .position(|&i| i == id)
+                .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
             matvec(dev, &self.scratch, rec, &ex.gate, &self.cur2, &self.g)?;
             matvec(dev, &self.scratch, rec, &ex.up, &self.cur2, &self.u)?;
             self.silu_mul(dev, rec, ff)?;
@@ -1598,6 +1610,9 @@ impl<'a> Qwen35Layer<'a> {
                 (e * 4) as u64,
             );
             dev.vk.barrier(rec);
+        }
+        if !last {
+            return Ok(());
         }
         let combine = dev
             .pipes
@@ -2086,66 +2101,32 @@ impl<'a> Qwen35Layer<'a> {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, weights, scratch and the batch are all in scope"
+    )]
     fn record_moe_routed_chunk(
         &self,
         dev: &Dev,
         rec: &mut Recorder,
         m: &MoeW,
-        ids_rows: &[Vec<usize>],
+        routed: &Routed,
+        held: &[(usize, &ExpertW)],
+        t: usize,
+        last: bool,
     ) -> Result<(), VkError> {
         let cs = &self.chunk;
-        let t = ids_rows.len();
         let e = self.e;
         let k = self.n_expert_used;
-        let ff = m.experts.first().map_or(0, |x| x.gate.rows);
-        let mut groups: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
-        for (ti, ids) in ids_rows.iter().enumerate() {
-            if ids.len() != k {
-                return Err(err(format!(
-                    "route returned {} experts for token {ti}, expected {k}",
-                    ids.len()
-                )));
-            }
-            for (slot, &id) in ids.iter().enumerate() {
-                if id >= m.experts.len() {
-                    return Err(err(format!(
-                        "expert {id} outside {} experts",
-                        m.experts.len()
-                    )));
-                }
-                if let Some(g) = groups.iter_mut().find(|(gid, _)| *gid == id) {
-                    g.1.push((ti, slot));
-                } else {
-                    groups.push((id, vec![(ti, slot)]));
-                }
-            }
-        }
-        groups.sort_by_key(|(id, _)| *id);
-        let total_uses: usize = groups.iter().map(|(_, uses)| uses.len()).sum();
-        let mut idx = Vec::with_capacity(2 * total_uses * 4);
-        for (_, uses) in &groups {
-            for &(ti, _) in uses {
-                idx.extend_from_slice(&(ti as u32).to_le_bytes());
-            }
-        }
-        for (_, uses) in &groups {
-            for &(ti, slot) in uses {
-                idx.extend_from_slice(&((ti * k + slot) as u32).to_le_bytes());
-            }
-        }
-        dev.vk.upload(&cs.expert_idx, &idx)?;
+        let ff = m.ff;
+        let total_uses = routed.uses();
         let rows_pipe = dev
             .pipes
             .rows
             .as_ref()
             .ok_or_else(|| err("rows gather_scatter pipeline missing"))?;
-        let mut cursor = 0usize;
-        for (id, uses) in &groups {
-            let ex = m
-                .experts
-                .get(*id)
-                .ok_or_else(|| err(format!("expert {id} outside {} experts", m.experts.len())))?;
-            let n_rows = uses.len();
+        for &(id, ex) in held {
+            let (cursor, n_rows) = routed.span(id);
             let n_vals = n_rows * e;
             d(
                 dev.vk,
@@ -2203,7 +2184,9 @@ impl<'a> Qwen35Layer<'a> {
                 &pc(&[e as u32, n_rows as u32, 1, 0]),
                 [(n_vals as u32).div_ceil(256).max(1), 1, 1],
             )?;
-            cursor += n_rows;
+        }
+        if !last {
+            return Ok(());
         }
         let combine = dev
             .pipes
@@ -2250,6 +2233,7 @@ impl<'a> Qwen35Layer<'a> {
         dev: &Dev,
         x: &[f32],
         t: usize,
+        experts: Option<(&Experts, &GgufSet, usize)>,
     ) -> Result<Vec<f32>, VkError> {
         if t == 0 || t > CHUNK35 {
             return Err(err(format!("a chunk holds 1..={CHUNK35} tokens, not {t}")));
@@ -2311,13 +2295,23 @@ impl<'a> Qwen35Layer<'a> {
                     .map(|c| u32::from_le_bytes(*c) as usize)
                     .collect();
                 let ids_rows: Vec<Vec<usize>> = vals.chunks(k).map(|row| row.to_vec()).collect();
-                let mut rec = dev.vk.record()?;
-                let res = self
-                    .record_moe_routed_chunk(dev, &mut rec, m, &ids_rows)
-                    .and_then(|()| dev.vk.finish(&rec))
-                    .and_then(|()| dev.vk.submit(&rec));
-                dev.vk.free_recorder(rec);
-                res?;
+                let (experts, set, il) =
+                    experts.ok_or_else(|| err("routed qwen35 layer has no experts"))?;
+                if ids_rows.iter().any(|row| row.len() != k) {
+                    return Err(err("route returned a short row"));
+                }
+                let routed = Routed::new(&ids_rows, k, experts.pool().n_expert())?;
+                dev.vk
+                    .upload(&self.chunk.expert_idx, &routed.index_bytes(k))?;
+                experts.run_batches(dev.vk, set, il, &routed, |held, last| {
+                    let mut rec = dev.vk.record()?;
+                    let res = self
+                        .record_moe_routed_chunk(dev, &mut rec, m, &routed, held, t, last)
+                        .and_then(|()| dev.vk.finish(&rec))
+                        .and_then(|()| dev.vk.submit(&rec));
+                    dev.vk.free_recorder(rec);
+                    res
+                })?;
             }
         }
         let raw = dev
@@ -2372,7 +2366,12 @@ impl<'a> Qwen35Layer<'a> {
     ///
     /// # Errors
     /// [`VkError`] for a wrong input length, a full context, a bad route, or a device failure.
-    pub(crate) fn forward(&mut self, dev: &Dev, x: &[f32]) -> Result<Vec<f32>, VkError> {
+    pub(crate) fn forward(
+        &mut self,
+        dev: &Dev,
+        x: &[f32],
+        experts: Option<(&Experts, &GgufSet, usize)>,
+    ) -> Result<Vec<f32>, VkError> {
         if x.len() != self.e {
             return Err(err(format!(
                 "input has {} values, expected {}",
@@ -2414,13 +2413,21 @@ impl<'a> Qwen35Layer<'a> {
                     .iter()
                     .map(|c| u32::from_le_bytes(*c) as usize)
                     .collect();
-                let mut rec = dev.vk.record()?;
-                let res = self
-                    .record_moe_experts(dev, &mut rec, m, s, &ids)
-                    .and_then(|()| dev.vk.finish(&rec))
-                    .and_then(|()| dev.vk.submit(&rec));
-                dev.vk.free_recorder(rec);
-                res?;
+                let (experts, set, il) =
+                    experts.ok_or_else(|| err("routed qwen35 layer has no experts"))?;
+                // checks the ids, and counts the route
+                let routed = Routed::new(std::slice::from_ref(&ids), k, experts.pool().n_expert())?;
+                let mut first = true;
+                experts.run_batches(dev.vk, set, il, &routed, |held, last| {
+                    let mut rec = dev.vk.record()?;
+                    let res = self
+                        .record_moe_experts(dev, &mut rec, m, s, &ids, held, (first, last))
+                        .and_then(|()| dev.vk.finish(&rec))
+                        .and_then(|()| dev.vk.submit(&rec));
+                    dev.vk.free_recorder(rec);
+                    first = false;
+                    res
+                })?;
             }
         }
         let raw = dev.vk.download(&self.final_out, 4 * self.e as u64)?;
@@ -2445,6 +2452,9 @@ pub struct Qwen35Vk<'a> {
     model: Qwen35Moe<'a>,
     id: String,
     layers: Vec<Qwen35Layer<'a>>,
+    /// `None` for dense `qwen35`.
+    experts: Option<Experts>,
+    set: &'a GgufSet,
     pipes: Pipes,
     output_norm: Buffer,
     output: Mat,
@@ -2464,6 +2474,19 @@ impl<'a> Qwen35Vk<'a> {
     /// # Errors
     /// [`VkError`] for an unsupported model, kind, router size, shader or device allocation.
     pub fn open(set: &'a GgufSet, max_ctx: usize) -> Result<Self, VkError> {
+        Self::open_pooled(set, max_ctx, u64::MAX)
+    }
+
+    /// As [`Self::open`], with at most `expert_budget` bytes of routed experts on the device (ADR 0063): the experts
+    /// that fit are loaded now, the others when a token is routed to them.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_pooled(
+        set: &'a GgufSet,
+        max_ctx: usize,
+        expert_budget: u64,
+    ) -> Result<Self, VkError> {
         if max_ctx == 0 {
             return Err(err("context must be at least one cell"));
         }
@@ -2491,11 +2514,21 @@ impl<'a> Qwen35Vk<'a> {
         let head_normed = zero(&vk, 4 * e as u64)?;
         let head_scratch = ActScratch::new(&vk, e, 1)?;
         let logits = zero(&vk, 4 * hp.n_vocab as u64)?;
+        // the experts last: what they may take is what the rest has left
+        let experts = if hp.n_expert > 0 {
+            let experts = moe_experts(set, &hp, expert_budget)?;
+            experts.fill_all(&vk, set)?;
+            Some(experts)
+        } else {
+            None
+        };
         let id = set.model_id().to_string();
         Ok(Self {
             model,
             id,
             layers,
+            experts,
+            set,
             pipes,
             output_norm,
             output,
@@ -2536,6 +2569,11 @@ impl<'a> Qwen35Vk<'a> {
     #[must_use]
     pub fn n_layer(&self) -> usize {
         self.layers.len()
+    }
+
+    /// What [`crate::ExpertTier`] works on.
+    pub(crate) fn pooled_parts(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
+        self.experts.as_ref().map(|x| (&self.vk, self.set, x))
     }
 
     /// Routed experts per layer (0 for the dense sibling).
@@ -2785,8 +2823,8 @@ impl<'a> Qwen35Vk<'a> {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        for layer in &mut self.layers {
-            x = layer.forward(&dev, &x)?;
+        for (il, layer) in self.layers.iter_mut().enumerate() {
+            x = layer.forward(&dev, &x, self.experts.as_ref().map(|e| (e, self.set, il)))?;
         }
         self.pos += 1;
         Ok(x)
@@ -2870,8 +2908,13 @@ impl<'a> Qwen35Vk<'a> {
                     vk: &self.vk,
                     pipes: &self.pipes,
                 };
-                for layer in &mut self.layers {
-                    x = layer.forward_chunk(&dev, &x, t)?;
+                for (il, layer) in self.layers.iter_mut().enumerate() {
+                    x = layer.forward_chunk(
+                        &dev,
+                        &x,
+                        t,
+                        self.experts.as_ref().map(|e| (e, self.set, il)),
+                    )?;
                 }
             }
             last = x[(t - 1) * e..t * e].to_vec();
@@ -2977,6 +3020,14 @@ mod tests {
         worst_rel
     }
 
+    fn experts<'a>(
+        set: &'a GgufSet,
+        pool: &'a Option<Experts>,
+        il: usize,
+    ) -> Option<(&'a Experts, &'a GgufSet, usize)> {
+        pool.as_ref().map(|p| (p, set, il))
+    }
+
     fn check_layer_full(cfg: &Cfg35, il: usize) -> f64 {
         let set = set_of(cfg);
         let model = Qwen35Moe::load(&set).unwrap();
@@ -2993,15 +3044,24 @@ mod tests {
             vk: &vk,
             pipes: &pipes,
         };
+        let experts_pool = (model.hp.n_expert > 0).then(|| {
+            let pool = moe_experts(&set, &model.hp, u64::MAX).unwrap();
+            pool.fill_all(&vk, &set).unwrap();
+            pool
+        });
         let mut layer = Qwen35Layer::load(&vk, &set, il, 16).unwrap();
         let mut worst_rel = 0f64;
         for (x, w) in inputs.iter().zip(&want) {
-            let got = layer.forward(&dev, x).unwrap();
+            let got = layer
+                .forward(&dev, x, experts(&set, &experts_pool, il))
+                .unwrap();
             worst_rel = worst_rel.max(worst(&got, w));
         }
         assert_eq!(layer.positions(), tokens.len());
         layer.reset(&dev).unwrap();
-        let again = layer.forward(&dev, &inputs[0]).unwrap();
+        let again = layer
+            .forward(&dev, &inputs[0], experts(&set, &experts_pool, il))
+            .unwrap();
         assert!(worst(&again, &want[0]) <= worst_rel + 1e-7);
         worst_rel
     }

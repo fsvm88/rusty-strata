@@ -406,6 +406,7 @@ macro_rules! pooled_tests {
 }
 
 pooled_tests! {
+    qwen35moe_pool => Qwen35Vk, write(&qwen35_config());
     mixtral_pool => MixtralVk, testkit::tiny_mixtral_opts(
         SEED,
         &testkit::MixtralOpts { quantised: false, ..Default::default() },
@@ -457,7 +458,7 @@ contract_tests! {
         },
         ..layered(testkit::tiny_qwen4_bytes(SEED), open!(Qwen4Vk::open), None, Kv::Device)
     };
-    qwen35moe => Case { recurrent: true, ..layered(
+    qwen35moe => Case { recurrent: true, caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
         write(&qwen35_config()),
         open!(Qwen35Vk::open),
         cpu!(Qwen35Moe),
