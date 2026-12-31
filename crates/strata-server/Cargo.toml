@@ -45,7 +45,6 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 ureq = "3"
 
 [dev-dependencies]
-strata-reference = { path = "../strata-reference" }
 strata-testkit = { path = "../strata-testkit" }
 http-body-util = "0.1.5"
 tempfile = "3.27.0"

@@ -17,13 +17,6 @@ pub(crate) fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-/// The IQ2_S grid: 1024 entries of 8 weight bytes each (little-endian: byte `j` is bits `8j..8j+8`). Exposed for the
-/// wgpu spike (`strata-gpu`, ADR 0009), which uploads the same table; the integer kernels here read it too.
-#[must_use]
-pub fn iq2s_grid() -> &'static [u64; 1024] {
-    &IQ2S_GRID
-}
-
 /// The IQ2_XXS grid: 256 entries of 8 weight bytes each (little-endian). Exposed for the device kernels (`strata-gpu`,
 /// spec S19 G2b, ADR 0011); the integer kernels here read the same table.
 #[must_use]
@@ -31,28 +24,10 @@ pub fn iq2xxs_grid() -> &'static [u64; 256] {
     &IQ2XXS_GRID
 }
 
-/// The IQ2_XS grid: 512 entries of 8 weight bytes each (little-endian). Exposed for the device kernels.
-#[must_use]
-pub fn iq2xs_grid() -> &'static [u64; 512] {
-    &IQ2XS_GRID
-}
-
 /// The IQ3_XXS grid: 256 entries of 4 weight bytes each, one u32 per entry (little-endian). Exposed for `strata-gpu`.
 #[must_use]
 pub fn iq3xxs_grid() -> &'static [u32; 256] {
     &IQ3XXS_GRID
-}
-
-/// The IQ3_S grid: 512 entries of 4 weight bytes each, one u32 per entry (little-endian). Exposed for `strata-gpu`.
-#[must_use]
-pub fn iq3s_grid() -> &'static [u32; 512] {
-    &IQ3S_GRID
-}
-
-/// The IQ1_S grid used by IQ1_M: 2048 entries of 8 signed weight bytes each (little-endian). Exposed for `strata-gpu`.
-#[must_use]
-pub fn iq1s_grid() -> &'static [u64; 2048] {
-    &IQ1S_GRID
 }
 
 /// `ksigns_iq2xs`: the 128 sign masks of the IQ2_XXS, IQ3_XXS sign words (bit `j` set = negate value `j`). Exposed for

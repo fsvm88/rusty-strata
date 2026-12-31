@@ -231,12 +231,6 @@ impl<'a> GraniteHybrid<'a> {
         self.hp.n_head_kv * self.hp.head_dim
     }
 
-    /// The recurrent state size of a Mamba2 layer: `(conv, state)` lengths.
-    #[must_use]
-    pub fn mamba_state_lens(&self) -> (usize, usize) {
-        (self.shape.window_len(), self.shape.state_len())
-    }
-
     /// The feed-forward of layer `il` for the `t` normed token rows of `xs`: softmax over the experts, the best `n_expert_used`, weights
     /// renormalised (llama.cpp `build_moe_ffn`). One token keeps its own path, which picks the parallelism by the experts' size.
     fn ffn(&self, il: usize, xs: &[f32], t: usize) -> Vec<f32> {

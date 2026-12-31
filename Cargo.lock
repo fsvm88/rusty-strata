@@ -2649,7 +2649,6 @@ name = "strata-reference"
 version = "0.0.1"
 dependencies = [
  "strata-gguf",
- "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -2668,7 +2667,6 @@ dependencies = [
  "strata-config",
  "strata-engine",
  "strata-gguf",
- "strata-reference",
  "strata-template",
  "strata-testkit",
  "strata-tok",

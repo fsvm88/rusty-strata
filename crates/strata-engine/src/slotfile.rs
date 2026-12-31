@@ -745,46 +745,6 @@ impl Slot {
         self.into_seq(KIND_GPTOSS, m.hp.head_dim, m.hp.n_head_kv, m.new_state())
     }
 
-    /// As [`Slot::into_qwen3`], with the model's shape given instead of a CPU model (`n_layer`, `head_dim` and
-    /// `n_head_kv`). The device engines bind a restored session with these numbers (S19-R103).
-    ///
-    /// # Errors
-    /// [`SlotError::Mismatch`].
-    pub fn into_qwen3_shape(
-        self,
-        n_layer: usize,
-        head_dim: usize,
-        n_head_kv: usize,
-    ) -> Result<SeqState, SlotError> {
-        self.into_seq_shape(KIND_QWEN3MOE, n_layer, head_dim, n_head_kv)
-    }
-
-    /// As [`Slot::into_qwen3_shape`] for `qwen2moe`.
-    ///
-    /// # Errors
-    /// [`SlotError::Mismatch`].
-    pub fn into_qwen2_shape(
-        self,
-        n_layer: usize,
-        head_dim: usize,
-        n_head_kv: usize,
-    ) -> Result<SeqState, SlotError> {
-        self.into_seq_shape(KIND_QWEN2MOE, n_layer, head_dim, n_head_kv)
-    }
-
-    /// As [`Slot::into_qwen3_shape`] for Mixtral.
-    ///
-    /// # Errors
-    /// [`SlotError::Mismatch`].
-    pub fn into_mixtral_shape(
-        self,
-        n_layer: usize,
-        head_dim: usize,
-        n_head_kv: usize,
-    ) -> Result<SeqState, SlotError> {
-        self.into_seq_shape(KIND_MIXTRAL, n_layer, head_dim, n_head_kv)
-    }
-
     /// The reader of the state, past its position, when it is of `kind` and holds as many positions as the slot has tokens.
     fn open(&self, kind: u8) -> Result<(R<'_>, u32), SlotError> {
         if self.kind != kind {

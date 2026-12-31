@@ -45,12 +45,6 @@ pub fn default_on(name: &str) -> bool {
     on_unless_zero(var(name).as_deref())
 }
 
-/// [`off_unless_one`] of the variable `name`.
-#[must_use]
-pub fn default_off(name: &str) -> bool {
-    off_unless_one(var(name).as_deref())
-}
-
 /// [`set_and_not_zero`] of the variable `name`.
 #[must_use]
 pub fn given(name: &str) -> bool {

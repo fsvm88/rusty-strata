@@ -51,10 +51,6 @@ fn dense_qwen3_plan_and_chunk_identity() {
                     .iter()
                     .all(|l| l.ffn.dense && !l.ffn.shared_expert)
             );
-            assert!(
-                m.routed_moe(0).is_none(),
-                "a dense layer has no routed part"
-            );
             let mut a = m.new_state_with(KvFormat::F32);
             let mut one = Vec::new();
             for &t in &TOKENS {

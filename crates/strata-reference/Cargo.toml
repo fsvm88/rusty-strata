@@ -11,8 +11,5 @@ publish.workspace = true
 strata-gguf = { path = "../strata-gguf" }
 thiserror = "2.0.21"
 
-[dev-dependencies]
-tempfile = "3.27.0"
-
 [lints]
 workspace = true

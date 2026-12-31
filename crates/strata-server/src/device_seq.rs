@@ -14,7 +14,7 @@ use strata_engine::model4::Qwen4Exp;
 use strata_engine::mtp::{MtpDrafter, MtpOptions, MtpSubsetHead, MtpTuning};
 use strata_engine::sampler::SamplerParams;
 use strata_engine::speculate::{
-    DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, TopRow, decode,
+    DecodeError, DecodeParams, Decoder, DraftAccept, Drafter, Ending, decode,
 };
 use strata_gguf::GgufSet;
 
@@ -189,7 +189,7 @@ pub trait DeviceSeq {
     fn self_draft_len(&self) -> usize {
         0
     }
-    /// Drafts to follow `next` from the sequence's own draft head, when it has one (the HIP `qwen35` MTP head); `None` otherwise.
+    /// Drafts to follow `next` from the sequence's own draft head, when it has one (the Vulkan `qwen35` MTP head); `None` otherwise.
     fn self_draft(&mut self, _next: u32, _max_draft: usize) -> Option<Vec<u32>> {
         None
     }
@@ -288,52 +288,15 @@ pub trait DeviceSeq {
     fn last(&self) -> &[f32];
     /// Records the logits after the last fed token; an empty row when there are none for the end of the history.
     fn set_last(&mut self, logits: Vec<f32>);
-    /// One token, returning the first `k` candidates of its logits instead of the row (S05-R014), when the engine can:
-    /// the row stays on the device and [`Self::last`] does not hold it until [`Self::sync_last`]. `None` (the default):
-    /// not offered, nothing was run.
-    fn step_top(&mut self, token: u32, k: usize) -> Option<Result<TopStep, Self::Error>> {
-        let _ = (token, k);
-        None
-    }
-    /// Brings the row of the last [`Self::step_top`] into [`Self::last`]. The default does nothing.
-    ///
-    /// # Errors
-    /// The row could not be read back.
-    fn sync_last(&mut self) -> Result<(), Self::Error> {
-        Ok(())
-    }
 
-    /// Whether prompt-lookup drafts may run on this engine (a staged expert-cache engine has no window head, S19-R115).
-    fn lookup_drafts_ok(&self) -> bool {
-        true
-    }
     /// The seconds spent per pass phase since the last call (S23-R010), when the model times them.
     fn take_phase_secs(&mut self) -> Option<[f64; 4]>;
     /// The routed-expert counters since the last call (S23-R018), when the model counts them.
     fn take_expert_stats(&mut self) -> Option<strata_engine::expert_plan::ExpertStats>;
-    /// Whether those counts are derived from the placement rather than measured on the device (S23-R018).
-    fn expert_counts_derived(&self) -> bool {
-        false
-    }
     /// How many layers run on the device.
     fn layers_on_device(&self) -> usize;
     /// The KV bytes the sequence holds now, by place (S23-R018).
     fn kv_usage(&self) -> KvUsage;
-    /// Whether the device was lost (the sequence then runs on the CPU), for backends that can lose it.
-    fn device_lost(&self) -> Option<bool> {
-        None
-    }
-}
-
-/// What [`DeviceSeq::step_top`] returns (S05-R014).
-#[derive(Debug, Clone, PartialEq)]
-pub struct TopStep {
-    /// The row's length.
-    pub n_vocab: usize,
-    /// (value, id) in the sampler's selection order (larger first, lower id on ties, NaN and -inf left out).
-    pub candidates: Vec<(f32, u32)>,
-    /// The row's first non-finite value (id, value): the step is refused as [`finite`] refuses a full row.
-    pub first_bad: Option<(usize, f32)>,
 }
 
 /// The MTP draft head of a request: its file and the token subset of the head, when there is one (S16-R007).
@@ -669,15 +632,9 @@ fn run_checked<S: DeviceSeq>(
     drop(prefill_span);
     let _decode_span =
         tracing::debug_span!(target: "strata::engine", "decode", max_new = req.max_new).entered();
-    // a built-in draft head (the HIP qwen35 MTP head) drafts by default; `--lookup-draft` only shortens its chain
+    // a built-in draft head (the `qwen35` MTP head) drafts by default; `--lookup-draft` only shortens its chain
     let own_draft = seq.self_draft_len();
-    let drafting = mtp_active || own_draft > 0 || (ctx.spec_draft > 0 && seq.lookup_drafts_ok());
-    if ctx.spec_draft > 0 && !drafting {
-        tracing::info!(
-            target: "strata::request",
-            "lookup drafts are idle: this engine has no window head (a staged expert-cache engine, S19-R115)"
-        );
-    }
+    let drafting = mtp_active || own_draft > 0 || ctx.spec_draft > 0;
     let max_draft = if !drafting {
         0
     } else if own_draft > 0 {
@@ -765,12 +722,10 @@ fn run_checked<S: DeviceSeq>(
     // an MTP drafter reports its own counters (S06-R016); the lookup wrapper's are zero when it is not the one used
     let mtp_stats = mtp_drafter.as_ref().map(MtpDrafter::stats);
     steps.layers_on_device = Some(seq.layers_on_device() as u64);
-    steps.device_lost = seq.device_lost();
     if let Some(e) = seq.take_expert_stats() {
         steps.expert_cache_hits = Some(e.hits);
         steps.expert_cache_misses = Some(e.misses);
         steps.expert_cache_read_bytes = Some(e.read_bytes);
-        steps.expert_counts_derived = seq.expert_counts_derived();
     }
     let usage = seq.kv_usage();
     steps.kv_device_bytes = usage.device;
@@ -898,32 +853,6 @@ impl<S: DeviceSeq> Decoder for Run<'_, S> {
         finite(&logits, "logits")?;
         self.seq.set_last(logits.clone());
         Ok(logits)
-    }
-
-    fn feed_top(&mut self, token: u32, k: usize) -> Option<Result<TopRow, ModelError>> {
-        if let Err(e) = self.earlier_failure() {
-            return Some(Err(e));
-        }
-        Some(match self.seq.step_top(token, k)? {
-            Ok(top) => match top.first_bad {
-                // the error `finite` gives for the same row
-                Some((index, value)) => Err(ModelError::DeviceNonFinite {
-                    what: "logits",
-                    value,
-                    index,
-                    len: top.n_vocab,
-                }),
-                None => Ok(TopRow {
-                    n_vocab: top.n_vocab,
-                    candidates: top.candidates,
-                }),
-            },
-            Err(e) => Err(self.fail(e)),
-        })
-    }
-
-    fn sync_last(&mut self) -> Result<(), ModelError> {
-        self.seq.sync_last().map_err(|e| self.fail(e))
     }
 
     /// A verify window: the logits after **every** token, row after row (the backend's `window`).
@@ -1098,13 +1027,9 @@ mod tests {
         nan_step_at: Option<usize>,
         /// `step_residual` returns a residual row (`qwen4exp`).
         residual: bool,
-        /// `lookup_drafts_ok` is false (a staged expert-cache engine).
-        no_lookup: bool,
         /// The sequence's own draft head proposes this many tokens (`self_draft_len`); its drafts are the mock's own next tokens.
         own_draft: usize,
-        lost: Option<bool>,
         stats: Option<strata_engine::expert_plan::ExpertStats>,
-        derived: bool,
         on_device: usize,
         kv_device: u64,
         kv_host: u64,
@@ -1113,11 +1038,6 @@ mod tests {
         fed: Vec<u32>,
         /// The threads the session encodings ran on (S19-R125).
         encode_threads: Arc<Mutex<Vec<std::thread::ThreadId>>>,
-        /// Offer `step_top` (S05-R014): the row stays "on the device" (`pending`) until `sync_last`, and `last()` reads
-        /// as empty meanwhile, as the HIP sequence does.
-        top: bool,
-        pending: Option<Vec<f32>>,
-        top_steps: usize,
         /// The logits every session read was given.
         saved_logits: std::cell::RefCell<Vec<Vec<f32>>>,
     }
@@ -1162,9 +1082,6 @@ mod tests {
             self.fed.extend_from_slice(tokens);
             Ok(())
         }
-        fn lookup_drafts_ok(&self) -> bool {
-            !self.no_lookup
-        }
         fn self_draft_len(&self) -> usize {
             self.own_draft
         }
@@ -1198,9 +1115,6 @@ mod tests {
             }
             let logits = self.step(token)?;
             Ok((logits, vec![0.25; 4]))
-        }
-        fn device_lost(&self) -> Option<bool> {
-            self.lost
         }
         fn layers_on_device(&self) -> usize {
             self.on_device
@@ -1274,52 +1188,13 @@ mod tests {
             Ok((ids, logits))
         }
         fn last(&self) -> &[f32] {
-            if self.pending.is_some() {
-                &[]
-            } else {
-                &self.last
-            }
+            &self.last
         }
         fn set_last(&mut self, logits: Vec<f32>) {
             self.last = logits;
-            self.pending = None;
-        }
-        fn step_top(&mut self, token: u32, k: usize) -> Option<Result<TopStep, MockErr>> {
-            if !self.top {
-                return None;
-            }
-            self.pending = None;
-            self.top_steps += 1;
-            Some(self.step(token).map(|row| {
-                let first_bad = row.iter().position(|v| !v.is_finite()).map(|i| (i, row[i]));
-                let mut c: Vec<(f32, u32)> = row
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| (v, i as u32))
-                    .filter(|e| e.0 > f32::NEG_INFINITY)
-                    .collect();
-                c.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-                c.truncate(k);
-                let n_vocab = row.len();
-                self.pending = Some(row);
-                TopStep {
-                    n_vocab,
-                    candidates: if first_bad.is_some() { Vec::new() } else { c },
-                    first_bad,
-                }
-            }))
-        }
-        fn sync_last(&mut self) -> Result<(), MockErr> {
-            if let Some(row) = self.pending.take() {
-                self.last = row;
-            }
-            Ok(())
         }
         fn take_phase_secs(&mut self) -> Option<[f64; 4]> {
             None
-        }
-        fn expert_counts_derived(&self) -> bool {
-            self.derived
         }
     }
 
@@ -1690,23 +1565,6 @@ mod tests {
     }
 
     #[test]
-    fn a_staged_engine_without_a_window_head_does_not_draft() {
-        let mut fx = Fixture::new();
-        fx.spec_draft = 1;
-        let mut seq = Mock {
-            piece: usize::MAX,
-            no_lookup: true,
-            ..Mock::default()
-        };
-        let (stats, out) = run(&fx, &mut seq, &request(&[2, 3, 4, 5, 1, 2, 3], 2, None)).unwrap();
-        assert_eq!(out, [4, 5]);
-        assert_eq!(stats.draft_proposed, 0);
-        assert_eq!(stats.draft_accepted, 0);
-        assert_eq!(stats.steps.spec_rounds, None);
-        assert_eq!(stats.steps.drafter, None);
-    }
-
-    #[test]
     fn a_step_failure_during_the_prompt_is_the_backends_own_error() {
         let fx = Fixture::new();
         // the pin at 2 makes the second prompt token go through `step` (its logits are stored)
@@ -1765,8 +1623,6 @@ mod tests {
         let mut seq = Mock {
             piece: usize::MAX,
             on_device: 7,
-            lost: Some(true),
-            derived: true,
             kv_device: 11,
             kv_host: 13,
             stats: Some(strata_engine::expert_plan::ExpertStats {
@@ -1778,11 +1634,9 @@ mod tests {
         };
         let (stats, _) = run(&fx, &mut seq, &request(&[1, 2, 3], 1, None)).unwrap();
         assert_eq!(stats.steps.layers_on_device, Some(7));
-        assert_eq!(stats.steps.device_lost, Some(true));
         assert_eq!(stats.steps.expert_cache_hits, Some(2));
         assert_eq!(stats.steps.expert_cache_misses, Some(3));
         assert_eq!(stats.steps.expert_cache_read_bytes, Some(4));
-        assert!(stats.steps.expert_counts_derived);
         assert_eq!(stats.steps.kv_device_bytes, Some(11));
         assert_eq!(stats.steps.kv_host_bytes, Some(13));
         assert_eq!(stats.steps.drafter, None);
@@ -1810,66 +1664,6 @@ mod tests {
         };
         let (stats, _) = run(&fx, &mut fresh, &request(&next, 1, None)).unwrap();
         assert_eq!(stats.cached_tokens, 4);
-    }
-
-    // covers S05-R014
-    #[test]
-    fn the_candidate_steps_give_the_same_tokens_and_save_the_last_row() {
-        for sampling in [
-            SamplerParams {
-                temperature: 0.0,
-                ..SamplerParams::default()
-            },
-            SamplerParams {
-                temperature: 1.0,
-                top_k: 3,
-                seed: 5,
-                ..SamplerParams::default()
-            },
-        ] {
-            let mut outs = Vec::new();
-            for top in [false, true] {
-                let fx = Fixture::new();
-                let mut seq = Mock {
-                    recurrent: true,
-                    piece: usize::MAX,
-                    top,
-                    ..Mock::default()
-                };
-                let req = GenRequest {
-                    sampling,
-                    ..request(&[1, 2, 3], 4, None)
-                };
-                let (_, out) = run(&fx, &mut seq, &req).unwrap();
-                assert_eq!(seq.top_steps > 0, top);
-                // the reply-end session read got the row after the last fed token, never an empty or older one
-                let saved = seq
-                    .saved_logits
-                    .borrow()
-                    .last()
-                    .cloned()
-                    .expect("a reply-end session");
-                assert_eq!(saved, row(*seq.history.last().unwrap()), "top {top}");
-                assert!(seq.pending.is_none(), "synced");
-                outs.push((out, seq.history.clone()));
-            }
-            assert_eq!(outs[0], outs[1], "{sampling:?}");
-        }
-        // a non-finite logit fails the request with the full-row check's error
-        let fx = Fixture::new();
-        let mut seq = Mock {
-            piece: usize::MAX,
-            top: true,
-            nan_step_at: Some(3),
-            ..Mock::default()
-        };
-        let text = run(&fx, &mut seq, &request(&[1, 2, 3], 3, None))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            text.contains("non-finite") && text.contains("logits") && text.contains("index 3"),
-            "{text}"
-        );
     }
 
     #[test]

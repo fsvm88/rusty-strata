@@ -563,13 +563,6 @@ impl<'a, H: HasDims, F: MoeBlock> MoeModel<'a, H, F> {
         self.forward_traced_with(st, token, &mut NoTrace, &mut |_, _, _| {})
     }
 
-    /// Layer `il`'s routed experts as the CPU's own [`crate::moe::RoutedMoe`] (ADR 0018 slice 4: the host completes the
-    /// experts a partially resident device layer does not hold).
-    #[must_use]
-    pub fn routed_moe(&self, il: usize) -> Option<RoutedMoe<'_>> {
-        self.layers.get(il).and_then(|l| l.moe.routed_part())
-    }
-
     /// Runs `tokens` as one chunk and returns the logits after the last one (S17b-R005, S17c-R005, S17d-R005:
     /// bit-identical to feeding the tokens one by one with [`Self::forward`]).
     ///

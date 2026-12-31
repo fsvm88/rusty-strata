@@ -243,20 +243,20 @@ fn a_device_run_with_a_window_names_the_engine_and_the_window() {
         reps: 2,
     };
     let s = Settings {
-        engine: "gpu".into(),
+        engine: "vulkan".into(),
         kv_resident: Some(256),
         note: Some("device engine: 12 layers on the device".into()),
         ..settings(0)
     };
     let rep = bench::run(&scripted(0, 0, None), &plan, s).unwrap();
     let v = rep.to_json();
-    assert_eq!(v["engine"], "gpu");
+    assert_eq!(v["engine"], "vulkan");
     assert_eq!(v["kv_window"]["cells"], 256);
     let notes = rep.notes();
     assert!(
         notes
             .iter()
-            .any(|n| n.starts_with("KV window: 256 cells on the gpu engine")),
+            .any(|n| n.starts_with("KV window: 256 cells on the vulkan engine")),
         "{notes:?}"
     );
     assert!(notes.iter().any(|n| n.contains("12 layers on the device")));
@@ -270,7 +270,7 @@ fn a_device_run_with_a_window_names_the_engine_and_the_window() {
         &scripted(0, 0, None),
         &plan,
         Settings {
-            engine: "hip".into(),
+            engine: "vulkan".into(),
             ..settings(0)
         },
     )
@@ -279,7 +279,7 @@ fn a_device_run_with_a_window_names_the_engine_and_the_window() {
     assert!(
         full.notes()
             .iter()
-            .any(|n| n == "KV window: none (the hip engine keeps its full cache)")
+            .any(|n| n == "KV window: none (the vulkan engine keeps its full cache)")
     );
 }
 

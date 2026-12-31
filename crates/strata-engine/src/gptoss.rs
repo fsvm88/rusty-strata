@@ -197,18 +197,6 @@ struct Layer<'a> {
 /// The routing probe of [`GptOss::forward_traced`]: called with `(layer, selected experts, their weights)`.
 pub type RouteProbe<'a> = dyn FnMut(usize, &[usize], &[f32]) + 'a;
 
-/// The attention biases (each absent when the file has none) and sink logits of one layer ([`GptOss::attn_bias_sinks`]).
-pub struct AttnBiasSinks<'a> {
-    /// The query bias.
-    pub q: Option<&'a [f32]>,
-    /// The key bias.
-    pub k: Option<&'a [f32]>,
-    /// The value bias.
-    pub v: Option<&'a [f32]>,
-    /// The sink logit of every query head.
-    pub sinks: &'a [f32],
-}
-
 /// A loaded `gpt-oss` model borrowing the GGUF mapping.
 pub struct GptOss<'a> {
     /// Hyperparameters.
@@ -465,37 +453,6 @@ impl<'a> GptOss<'a> {
         );
         add_opt(&mut u, Some(&layer.up_b[expert * nff..(expert + 1) * nff]));
         g.iter().zip(&u).map(|(&g, &u)| swiglu_oai(g, u)).collect()
-    }
-
-    /// Layer `il`'s attention biases and per-head sink logits, for a device that runs the attention itself.
-    #[must_use]
-    pub fn attn_bias_sinks(&self, il: usize) -> AttnBiasSinks<'_> {
-        let l = &self.layers[il];
-        AttnBiasSinks {
-            q: l.bq.as_deref(),
-            k: l.bk.as_deref(),
-            v: l.bv.as_deref(),
-            sinks: &l.sinks,
-        }
-    }
-
-    /// Layer `il`'s router bias (`n_expert` values), for a device that routes itself.
-    #[must_use]
-    pub fn router_bias(&self, il: usize) -> &[f32] {
-        &self.layers[il].router_b
-    }
-
-    /// Layer `il`'s experts' gate and up biases (`n_expert * n_ff_exp` values each, expert-major), for a device that
-    /// applies `swiglu_oai` itself.
-    #[must_use]
-    pub fn gate_up_bias(&self, il: usize) -> (&[f32], &[f32]) {
-        (&self.layers[il].gate_b, &self.layers[il].up_b)
-    }
-
-    /// Layer `il`'s down-projection biases, `n_expert * n_embd` values (expert-major), for a device that adds them itself.
-    #[must_use]
-    pub fn down_bias(&self, il: usize) -> &[f32] {
-        &self.layers[il].down_b
     }
 
     /// The routed experts' sum for one token from their raw down products `downs[slot]` (the down bias added here), in slot order:

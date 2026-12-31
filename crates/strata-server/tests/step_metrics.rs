@@ -182,7 +182,6 @@ async fn an_engine_without_steps_emits_no_phase_series() {
     for absent in [
         "strata:step_seconds_total",
         "strata:layers_on_device",
-        "strata:device_lost_total",
         "strata:oom_retries_total",
         "strata:expert_cache_hits_total",
         "strata:kv_bytes",
@@ -204,7 +203,6 @@ async fn engine_steps_reach_the_step_counters() {
     s.expert_cache_read_bytes = Some(2048);
     s.layers_on_device = Some(14);
     s.oom_retries = Some(1);
-    s.device_lost = Some(true);
     let a = router(
         Arc::new(MockEngine::new(&["ok"]).with_steps(s)),
         ServerConfig::default(),
@@ -248,11 +246,6 @@ async fn engine_steps_reach_the_step_counters() {
     assert_eq!(
         value(&t, &format!("strata:oom_retries_total{{{m}}}")),
         Some(2.0)
-    );
-    // the loss stayed lost across both requests: one event
-    assert_eq!(
-        value(&t, &format!("strata:device_lost_total{{{m}}}")),
-        Some(1.0)
     );
 }
 
@@ -569,7 +562,7 @@ async fn unloading_clears_model_info() {
 fn oom_retries_stay_monotonic_across_unload_and_reload() {
     let info = |n| strata_server::engine::LoadInfo {
         arch: "qwen3moe".into(),
-        device: "gpu",
+        device: "vulkan",
         seconds: 1.0,
         quant: None,
         oom_retries: Some(n),
@@ -775,7 +768,7 @@ fn speculation_is_counted_per_drafter_and_load_retries_show() {
     m.spec(&StepStats::default(), 5, 5); // no drafter: nothing recorded
     m.set_load_info(Some(strata_server::engine::LoadInfo {
         arch: "qwen3moe".into(),
-        device: "gpu",
+        device: "vulkan",
         seconds: 1.5,
         quant: Some("q4k".into()),
         oom_retries: Some(2),
@@ -808,5 +801,5 @@ fn speculation_is_counted_per_drafter_and_load_retries_show() {
         value(&t, r#"strata:oom_retries_total{model_name="m"}"#),
         Some(2.0)
     );
-    assert!(t.contains(r#"device="gpu",quant="q4k"} 1"#), "{t}");
+    assert!(t.contains(r#"device="vulkan",quant="q4k"} 1"#), "{t}");
 }

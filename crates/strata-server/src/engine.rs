@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use strata_engine::model::ModelError;
 use strata_engine::sampler::SamplerParams;
-use strata_engine::speculate::{Decoder, TopRow};
+use strata_engine::speculate::Decoder;
 use strata_template::ChatTemplate;
 use strata_tok::Tokenizer;
 
@@ -102,8 +102,6 @@ pub struct StepStats {
     pub layers_on_device: Option<u64>,
     /// Allocation retries with fewer layers.
     pub oom_retries: Option<u64>,
-    /// The device was lost (and the request replayed on the CPU); `None` = the backend cannot report it.
-    pub device_lost: Option<bool>,
     /// Verify windows run (speculation rounds); `None` when the request did not draft.
     pub spec_rounds: Option<u64>,
     /// The drafter of the request (`lookup` or `mtp`); `None` when it did not draft. The later value wins on merge.
@@ -118,10 +116,6 @@ pub struct StepStats {
     /// `kv_bytes{place=device}`): the cells written so far in the device caches, in their stored format. `None` = the
     /// backend does not report it (the CPU engine, a lost device, the recurrent device engines). A level, as the host one.
     pub kv_device_bytes: Option<u64>,
-    /// The expert counts are derived from the placement and the top-k, not measured per routed id (S23-R018): no
-    /// hit rate (`last_hit_rate`, a request's `hit_rate`) is published from them. `false` for measured counts
-    /// and for no counts. Set when any merged part is derived.
-    pub expert_counts_derived: bool,
 }
 
 impl StepStats {
@@ -137,8 +131,7 @@ impl StepStats {
         self.phase_seconds[phase.index()]
     }
 
-    /// Adds `other` to `self`: times and counters sum, `layers_on_device` takes `other`'s when it has one, and
-    /// `device_lost` is true when either side saw a loss.
+    /// Adds `other` to `self`: times and counters sum, `layers_on_device` takes `other`'s when it has one.
     pub fn merge(&mut self, other: &Self) {
         fn sum<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
             match (a, b) {
@@ -158,13 +151,8 @@ impl StepStats {
         self.reused_checkpoint = sum(self.reused_checkpoint, other.reused_checkpoint);
         self.kv_host_bytes = other.kv_host_bytes.or(self.kv_host_bytes);
         self.kv_device_bytes = other.kv_device_bytes.or(self.kv_device_bytes);
-        self.expert_counts_derived |= other.expert_counts_derived;
         self.drafter = other.drafter.or(self.drafter);
         self.layers_on_device = other.layers_on_device.or(self.layers_on_device);
-        self.device_lost = match (self.device_lost, other.device_lost) {
-            (Some(a), Some(b)) => Some(a || b),
-            (a, b) => a.or(b),
-        };
     }
 }
 
@@ -236,12 +224,6 @@ impl<D: Decoder> Decoder for Timed<'_, D> {
         all_rows: bool,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
         self.time(all_rows, |d| d.feed_traced(tokens, all_rows))
-    }
-    fn feed_top(&mut self, token: u32, k: usize) -> Option<Result<TopRow, ModelError>> {
-        self.time(false, |d| d.feed_top(token, k))
-    }
-    fn sync_last(&mut self) -> Result<(), ModelError> {
-        self.inner.sync_last()
     }
     fn self_draft(&mut self, next: u32, max_draft: usize) -> Option<Vec<u32>> {
         self.inner.self_draft(next, max_draft)
@@ -870,7 +852,6 @@ mod tests {
         b.add_phase(Phase::Head, 0.1);
         b.expert_cache_hits = Some(4);
         b.layers_on_device = Some(12);
-        b.device_lost = Some(true);
         a.merge(&b);
         assert_eq!(a.phase(Phase::Forward), Some(0.75));
         assert_eq!(a.phase(Phase::Head), Some(0.1));
@@ -882,7 +863,6 @@ mod tests {
             Some(12),
             "a level: the later value wins"
         );
-        assert_eq!(a.device_lost, Some(true));
     }
 
     #[test]
