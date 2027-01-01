@@ -5,6 +5,7 @@
 //! MTP are later slices. Matrices are F32/F16/BF16 (dequantised, with activation rounding) or Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/
 //! IQ4_NL with the existing quantised activation + exact/k-quant matvec kernels.
 
+use std::cell::RefCell;
 use std::marker::PhantomData;
 
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
@@ -15,9 +16,9 @@ use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
 use crate::pooled::{ExpertW, Experts, LayerExperts, Routed};
-use crate::seq::{upload_prepared, validate_tokens};
+use crate::seq::{submit_with, upload_prepared, validate_tokens};
 use crate::weights::{Q35Role, WKind, kquant_tables_words, q35_prep_rows};
-use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader};
+use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader};
 
 /// Maximum tokens in one batched prefill chunk.
 const CHUNK35: usize = 64;
@@ -367,7 +368,11 @@ struct ChunkScratch {
     zero: Buffer,
     expert_x: Buffer,
     expert_out: Buffer,
-    expert_idx: Buffer,
+    /// The row indices of each expert batch, written by the host (never read back): a mapped device buffer. Behind a
+    /// `RefCell` so the layers can be borrowed shared while the host writes them.
+    expert_idx: RefCell<HostBuffer>,
+    /// The route ids of the chunk, copied here by the prefix; the host reads them after that submission.
+    route_host: HostBuffer,
 }
 
 impl ChunkScratch {
@@ -425,7 +430,9 @@ impl ChunkScratch {
             zero: zero(vk, 4 * e as u64)?,
             expert_x: b(t * e)?,
             expert_out: b(t * e)?,
-            expert_idx: b(2 * t * k)?,
+            // sized at least 4 bytes: a dense model has no experts used, and a zero-byte buffer is refused
+            expert_idx: RefCell::new(vk.device_buffer_mapped((8 * t * k).max(4) as u64)?),
+            route_host: vk.host_readback_mapped((4 * t * k).max(4) as u64)?,
         })
     }
 }
@@ -486,6 +493,8 @@ struct MoeScratch {
     sg: Buffer,
     down_all: Buffer,
     zero: Buffer,
+    /// The route ids of the token, copied here by the prefix; the host reads them after that submission.
+    route_host: HostBuffer,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1197,6 +1206,7 @@ impl<'a> Qwen35Layer<'a> {
                     sg: b(1)?,
                     down_all: b(k * e)?,
                     zero: zero(vk, 4 * e as u64)?,
+                    route_host: vk.host_readback_mapped((4 * k).max(4) as u64)?,
                 },
             )
         };
@@ -2197,6 +2207,7 @@ impl<'a> Qwen35Layer<'a> {
         let k = self.n_expert_used;
         let ff = m.ff;
         let total_uses = routed.uses();
+        let idx = cs.expert_idx.borrow();
         let rows_pipe = dev
             .pipes
             .rows
@@ -2211,7 +2222,7 @@ impl<'a> Qwen35Layer<'a> {
                 rows_pipe,
                 &[
                     Bind::all(&cs.norm2),
-                    Bind::range(&cs.expert_idx, (cursor * 4) as u64, (n_rows * 4) as u64),
+                    Bind::range(idx.buffer(), (cursor * 4) as u64, (n_rows * 4) as u64),
                     Bind::all(&cs.expert_x),
                 ],
                 &pc(&[e as u32, n_rows as u32, 0, 0]),
@@ -2252,7 +2263,7 @@ impl<'a> Qwen35Layer<'a> {
                 &[
                     Bind::all(&cs.expert_out),
                     Bind::range(
-                        &cs.expert_idx,
+                        idx.buffer(),
                         ((total_uses + cursor) * 4) as u64,
                         (n_rows * 4) as u64,
                     ),
@@ -2300,12 +2311,89 @@ impl<'a> Qwen35Layer<'a> {
         )
     }
 
-    /// One batched prefill chunk of `t` rows through this layer. The rows are `hidden` and `table` holds their RoPE table,
-    /// both uploaded by [`Qwen35Vk::upload_rows`]; the output replaces `hidden` in place. The route ids are the only
-    /// host read (the MoE layers); the hidden rows themselves stay on the device.
+    fn moe_parts(&self) -> Result<(&MoeW, &MoeScratch), VkError> {
+        match &self.ffn {
+            Ffn::Moe(m, s) => Ok((m, s)),
+            Ffn::Dense(_) => Err(err("a dense layer has no routed path")),
+        }
+    }
+
+    /// The prefix of a routed layer over `t` rows (ADR 0064, step A): the mixer, post-norm, router and shared expert,
+    /// then the route ids copied to the host-read buffer. `batched` selects the chunk kernels (prefill); otherwise the
+    /// single-token kernels (decode). Nothing is submitted here; the caller ends and submits the recording.
+    fn record_routed_prefix(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        batched: bool,
+        t: usize,
+        hidden: &Buffer,
+        table: &Buffer,
+    ) -> Result<(), VkError> {
+        let (m, s) = self.moe_parts()?;
+        if self.pos + t > self.max_ctx {
+            return Err(err(format!(
+                "{} + {} tokens leave the context of {}",
+                self.pos, t, self.max_ctx
+            )));
+        }
+        if batched {
+            self.record_mixer_chunk(dev, rec, t, hidden, table)?;
+            self.record_post_norm_chunk(dev, rec, t)?;
+            self.record_moe_prep_chunk(dev, rec, m, t)?;
+            let bytes = (4 * t * self.n_expert_used) as u64;
+            dev.vk.copy_range(
+                rec,
+                Bind::range(&self.chunk.route_ids, 0, bytes),
+                Bind::range(self.chunk.route_host.buffer(), 0, bytes),
+                bytes,
+            );
+        } else {
+            self.record_mixer(dev, rec, hidden, table)?;
+            self.record_post_norm(dev, rec)?;
+            self.record_moe_router(dev, rec, m, s)?;
+            let bytes = (4 * self.n_expert_used) as u64;
+            dev.vk.copy_range(
+                rec,
+                Bind::range(&s.ids, 0, bytes),
+                Bind::range(s.route_host.buffer(), 0, bytes),
+                bytes,
+            );
+        }
+        dev.vk.barrier(rec);
+        Ok(())
+    }
+
+    /// The route ids of the last prefix, one row per token (one row for decode), from the host-read buffer: valid once
+    /// that submission has finished.
+    fn read_routes(&self, batched: bool, t: usize) -> Result<Vec<Vec<usize>>, VkError> {
+        let k = self.n_expert_used;
+        let (_, s) = self.moe_parts()?;
+        let raw = if batched {
+            self.chunk.route_host.read(0, 4 * t * k)?
+        } else {
+            s.route_host.read(0, 4 * k)?
+        };
+        let vals: Vec<usize> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c) as usize)
+            .collect();
+        let rows: Vec<Vec<usize>> = vals.chunks(k).map(<[usize]>::to_vec).collect();
+        if rows.iter().any(|row| row.len() != k) {
+            return Err(err("route returned a short row"));
+        }
+        Ok(rows)
+    }
+
+    /// One batched prefill chunk of `t` rows through this layer on its own (the test oracle of the layer): the rows are
+    /// `hidden` and `table` holds their RoPE table, both uploaded by [`Qwen35Vk::upload_rows`]; the output replaces
+    /// `hidden` in place. Runs through [`run_routed_layers`] with no next layer or head, so it waits once per batch.
     ///
     /// # Errors
     /// [`VkError`] for an empty/oversized chunk, a context overflow, a bad route, or a device failure.
+    #[cfg(test)]
     pub(crate) fn forward_chunk(
         &mut self,
         dev: &Dev,
@@ -2333,42 +2421,21 @@ impl<'a> Qwen35Layer<'a> {
                 dev.vk.free_recorder(rec);
                 res?;
             }
-            Ffn::Moe(m, _) => {
-                let mut rec = dev.vk.record()?;
-                let res = self
-                    .record_mixer_chunk(dev, &mut rec, t, hidden, table)
-                    .and_then(|()| self.record_post_norm_chunk(dev, &mut rec, t))
-                    .and_then(|()| self.record_moe_prep_chunk(dev, &mut rec, m, t))
-                    .and_then(|()| dev.vk.finish(&rec))
-                    .and_then(|()| dev.vk.submit(&rec));
-                dev.vk.free_recorder(rec);
-                res?;
-                let k = self.n_expert_used;
-                let raw = dev.vk.download(&self.chunk.route_ids, (4 * t * k) as u64)?;
-                let vals: Vec<usize> = raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| u32::from_le_bytes(*c) as usize)
-                    .collect();
-                let ids_rows: Vec<Vec<usize>> = vals.chunks(k).map(|row| row.to_vec()).collect();
+            Ffn::Moe(..) => {
                 let (experts, set, il) =
                     experts.ok_or_else(|| err("routed qwen35 layer has no experts"))?;
-                if ids_rows.iter().any(|row| row.len() != k) {
-                    return Err(err("route returned a short row"));
-                }
-                let routed = Routed::new(&ids_rows, k, experts.pool().n_expert())?;
-                dev.vk
-                    .upload(&self.chunk.expert_idx, &routed.index_bytes(k))?;
-                experts.run_batches(dev.vk, set, il, &routed, |held, last| {
-                    let mut rec = dev.vk.record()?;
-                    let res = self
-                        .record_moe_routed_chunk(dev, &mut rec, m, &routed, held, t, last, hidden)
-                        .and_then(|()| dev.vk.finish(&rec))
-                        .and_then(|()| dev.vk.submit(&rec));
-                    dev.vk.free_recorder(rec);
-                    res
-                })?;
+                run_routed_layers(
+                    dev,
+                    std::slice::from_ref(&*self),
+                    il,
+                    experts,
+                    set,
+                    hidden,
+                    table,
+                    t,
+                    true,
+                    None,
+                )?;
             }
         }
         self.pos += t;
@@ -2407,10 +2474,12 @@ impl<'a> Qwen35Layer<'a> {
         Ok(out)
     }
 
-    /// One token through the full layer (mixer + MoE or dense FFN), returning the CPU `l_out-{il}` value.
+    /// One token through the full layer (mixer + MoE or dense FFN), returning the CPU `l_out-{il}` value. The test
+    /// oracle of the layer: the model runs its routed layers through [`Qwen35Vk::run_routed`].
     ///
     /// # Errors
     /// [`VkError`] for a wrong input length, a full context, a bad route, or a device failure.
+    #[cfg(test)]
     pub(crate) fn forward(
         &mut self,
         dev: &Dev,
@@ -2431,44 +2500,115 @@ impl<'a> Qwen35Layer<'a> {
                 dev.vk.free_recorder(rec);
                 res?;
             }
-            Ffn::Moe(m, s) => {
-                let mut rec = dev.vk.record()?;
-                let res = self
-                    .record_mixer(dev, &mut rec, hidden, table)
-                    .and_then(|()| self.record_post_norm(dev, &mut rec))
-                    .and_then(|()| self.record_moe_router(dev, &mut rec, m, s))
-                    .and_then(|()| dev.vk.finish(&rec))
-                    .and_then(|()| dev.vk.submit(&rec));
-                dev.vk.free_recorder(rec);
-                res?;
-                let k = self.n_expert_used;
-                let raw = dev.vk.download(&s.ids, 4 * k as u64)?;
-                let ids: Vec<usize> = raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| u32::from_le_bytes(*c) as usize)
-                    .collect();
+            Ffn::Moe(..) => {
                 let (experts, set, il) =
                     experts.ok_or_else(|| err("routed qwen35 layer has no experts"))?;
-                // checks the ids, and counts the route
-                let routed = Routed::new(std::slice::from_ref(&ids), k, experts.pool().n_expert())?;
-                let mut first = true;
-                experts.run_batches(dev.vk, set, il, &routed, |held, last| {
-                    let mut rec = dev.vk.record()?;
-                    let res = self
-                        .record_moe_experts(dev, &mut rec, m, s, &ids, held, (first, last), hidden)
-                        .and_then(|()| dev.vk.finish(&rec))
-                        .and_then(|()| dev.vk.submit(&rec));
-                    dev.vk.free_recorder(rec);
-                    first = false;
-                    res
-                })?;
+                run_routed_layers(
+                    dev,
+                    std::slice::from_ref(&*self),
+                    il,
+                    experts,
+                    set,
+                    hidden,
+                    table,
+                    1,
+                    false,
+                    None,
+                )?;
             }
         }
         self.pos += 1;
         Ok(())
     }
+}
+
+/// What the last submission of a routed run records after the last layer (the head), as a closure over the device.
+type RecordTail<'a> = dyn Fn(&Dev, &mut Recorder) -> Result<(), VkError> + 'a;
+
+/// Runs the routed layers `layers` over the `t` rows of `hidden` (ADR 0064, step A), the first being pool layer `il0`,
+/// with one host wait per layer. The prefix of the first layer is submitted; then each layer's expert batches run on
+/// the route ids that its prefix copied to the host. The last batch of a layer is recorded with the prefix of the next
+/// layer, and the last layer's with `tail` (the head). Earlier batches are submitted on their own before the pool loads
+/// the next one. `batched` selects the chunk kernels. Positions are not touched: the caller advances them once this
+/// returns, so the recorders of a layer still see the position the rows were run at.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the device, the layers, the pool, the rows and the tail are all in scope"
+)]
+fn run_routed_layers(
+    dev: &Dev,
+    layers: &[Qwen35Layer<'_>],
+    il0: usize,
+    experts: &Experts,
+    set: &GgufSet,
+    hidden: &Buffer,
+    table: &Buffer,
+    t: usize,
+    batched: bool,
+    tail: Option<&RecordTail<'_>>,
+) -> Result<(), VkError> {
+    let Some(head_layer) = layers.first() else {
+        return Err(err("the model has no layers"));
+    };
+    let k = head_layer.n_expert_used;
+    if k == 0 {
+        return Err(err("a routed layer needs at least one expert used"));
+    }
+    let n_expert = experts.pool().n_expert();
+    submit_with(dev.vk, |rec| {
+        head_layer.record_routed_prefix(dev, rec, batched, t, hidden, table)
+    })?;
+    for (i, layer) in layers.iter().enumerate() {
+        let rows = layer.read_routes(batched, t)?;
+        let routed = Routed::new(&rows, k, n_expert)?;
+        if batched {
+            layer
+                .chunk
+                .expert_idx
+                .borrow_mut()
+                .write(0, &routed.index_bytes(k))?;
+        }
+        let ids = rows
+            .first()
+            .ok_or_else(|| err("the prefix returned no route row"))?;
+        let (m, s) = layer.moe_parts()?;
+        let next = layers.get(i + 1);
+        let mut first_batch = true;
+        let mut chained = false;
+        experts.run_batches(dev.vk, set, il0 + i, &routed, |held, last| {
+            chained |= last;
+            submit_with(dev.vk, |rec| {
+                if batched {
+                    layer.record_moe_routed_chunk(dev, rec, m, &routed, held, t, last, hidden)?;
+                } else {
+                    layer.record_moe_experts(
+                        dev,
+                        rec,
+                        m,
+                        s,
+                        ids,
+                        held,
+                        (first_batch, last),
+                        hidden,
+                    )?;
+                    first_batch = false;
+                }
+                if !last {
+                    Ok(())
+                } else if let Some(next) = next {
+                    next.record_routed_prefix(dev, rec, batched, t, hidden, table)
+                } else if let Some(tail) = tail {
+                    tail(dev, rec)
+                } else {
+                    Ok(())
+                }
+            })
+        })?;
+        if !chained {
+            return Err(err("no expert batch ran for a layer"));
+        }
+    }
+    Ok(())
 }
 
 /// A whole `qwen35moe` (or dense `qwen35`) model on one native Vulkan device (queue item 3, V3a).
@@ -2876,7 +3016,10 @@ impl<'a> Qwen35Vk<'a> {
         )
     }
 
-    /// Embeds `token`, uploads it, and runs every layer on it; the output stays in `hidden`.
+    /// Embeds `token`, uploads it, and runs every layer on it one submission at a time; the output stays in `hidden`.
+    /// The layer-by-layer oracle of the dense path, used by `step_layerwise` in the dense bit-equality test. The
+    /// model's own routed path is [`Self::run_routed`].
+    #[cfg(test)]
     fn run_layers(&mut self, token: u32) -> Result<(), VkError> {
         let x = self
             .model
@@ -2945,7 +3088,10 @@ impl<'a> Qwen35Vk<'a> {
             .collect())
     }
 
-    /// The logits of the row at byte `offset` of `hidden`, in their own submission (the routed path).
+    /// The logits of the row at byte `offset` of `hidden`, in their own submission. Used only by the layer-by-layer
+    /// oracle of the dense path (`step_layerwise`, `prefill_layerwise`); the routed path records the head with the
+    /// last layer instead.
+    #[cfg(test)]
     fn head(&self, dev: &Dev, offset: u64) -> Result<Vec<f32>, VkError> {
         let mut rec = dev.vk.record()?;
         let res = self
@@ -3002,27 +3148,68 @@ impl<'a> Qwen35Vk<'a> {
         Ok(())
     }
 
+    /// Runs every layer of a routed model over the `t` rows uploaded by [`Self::upload_rows`], one host wait per layer
+    /// (ADR 0064, step A; see [`run_routed_layers`]). `batched` selects the chunk kernels (prefill), otherwise the
+    /// single-token kernels (decode). `head` is the byte offset of the row the head reads: its logits are returned, and
+    /// the head rides the last layer's last submission. Positions advance once every submission has finished.
+    fn run_routed(
+        &mut self,
+        t: usize,
+        batched: bool,
+        head: Option<u64>,
+    ) -> Result<Option<Vec<f32>>, VkError> {
+        let experts = self
+            .experts
+            .as_ref()
+            .ok_or_else(|| err("the model has no routed experts"))?;
+        let dev = Dev {
+            vk: &self.vk,
+            pipes: &self.pipes,
+        };
+        let tail = |dev: &Dev, rec: &mut Recorder| match head {
+            Some(offset) => self.record_head(dev, rec, offset),
+            None => Ok(()),
+        };
+        let tail: &RecordTail<'_> = &tail;
+        run_routed_layers(
+            &dev,
+            &self.layers,
+            0,
+            experts,
+            self.set,
+            &self.hidden,
+            &self.rope,
+            t,
+            batched,
+            Some(tail),
+        )?;
+        for layer in &mut self.layers {
+            layer.pos += t;
+        }
+        self.pos += t;
+        match head {
+            Some(_) => self.read_logits().map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Feeds one token and returns its logits (`n_vocab` values).
     ///
     /// # Errors
     /// [`VkError`] for an out-of-vocabulary token, a full context, or a device failure.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(&[token])?;
+        let x = self
+            .model
+            .embed(token, None)
+            .map_err(|e| err(format!("embed: {e}")))?;
+        self.upload_rows(&x, 1)?;
         if self.experts.is_none() {
-            let x = self
-                .model
-                .embed(token, None)
-                .map_err(|e| err(format!("embed: {e}")))?;
-            self.upload_rows(&x, 1)?;
             self.run_dense(1, false, Some(0))?;
             return self.read_logits();
         }
-        self.run_layers(token)?;
-        let dev = Dev {
-            vk: &self.vk,
-            pipes: &self.pipes,
-        };
-        self.head(&dev, 0)
+        self.run_routed(1, false, Some(0))?
+            .ok_or_else(|| err("the head did not run"))
     }
 
     /// Feeds a prompt chunk and returns the logits after its last token.
@@ -3037,7 +3224,7 @@ impl<'a> Qwen35Vk<'a> {
         self.validate_tokens(tokens)?;
         let e = self.model.hp.n_embd;
         let dense = self.experts.is_none();
-        let mut last_t = 0;
+        let mut logits = None;
         let mut parts = tokens.chunks(CHUNK35).peekable();
         while let Some(part) = parts.next() {
             let t = part.len();
@@ -3050,39 +3237,18 @@ impl<'a> Qwen35Vk<'a> {
                 x.extend_from_slice(&row);
             }
             self.upload_rows(&x, t)?;
+            // the last row of the last chunk is the one the head reads; it rides that chunk's submission
+            let head_at = parts.peek().is_none().then(|| (4 * (t - 1) * e) as u64);
             if dense {
-                // the last row of the last chunk is the one the head reads; it rides that chunk's submission
-                let head_at = parts.peek().is_none().then(|| (4 * (t - 1) * e) as u64);
                 self.run_dense(t, true, head_at)?;
             } else {
-                {
-                    let dev = Dev {
-                        vk: &self.vk,
-                        pipes: &self.pipes,
-                    };
-                    for (il, layer) in self.layers.iter_mut().enumerate() {
-                        layer.forward_chunk(
-                            &dev,
-                            &self.hidden,
-                            &self.rope,
-                            t,
-                            self.experts.as_ref().map(|e| (e, self.set, il)),
-                        )?;
-                    }
-                }
-                self.pos += t;
+                logits = self.run_routed(t, true, head_at)?;
             }
-            last_t = t;
         }
         if dense {
             return self.read_logits();
         }
-        let dev = Dev {
-            vk: &self.vk,
-            pipes: &self.pipes,
-        };
-        // the last row of the last chunk is the one the head reads
-        self.head(&dev, (4 * last_t.saturating_sub(1) * e) as u64)
+        logits.ok_or_else(|| err("no tokens to run"))
     }
 }
 
@@ -3606,6 +3772,41 @@ mod tests {
             waits,
             3,
             "a dense step waited {waits} times over {} layers",
+            dev.n_layer()
+        );
+    }
+
+    #[test]
+    fn synthetic_qwen35_moe_step_has_one_wait_per_layer() {
+        let set = set_of(&config(true));
+        let mut dev = Qwen35Vk::open(&set, 16).unwrap();
+        assert!(dev.n_layer() >= 2, "the check needs more than one layer");
+        dev.step(7).unwrap();
+        let before = strata_testkit::faults::waits();
+        dev.step(19).unwrap();
+        let waits = strata_testkit::faults::waits() - before;
+        // the staged upload, the prefix of layer 0, one submission per layer (the last of each also carries the next
+        // prefix, or the head for the last layer), and the logits readback: none per routing step
+        assert_eq!(
+            waits,
+            dev.n_layer() + 3,
+            "a routed step waited {waits} times over {} layers",
+            dev.n_layer()
+        );
+    }
+
+    #[test]
+    fn synthetic_qwen35_moe_prefill_chunk_has_one_wait_per_layer() {
+        let set = set_of(&config(true));
+        let mut dev = Qwen35Vk::open(&set, 16).unwrap();
+        assert!(dev.n_layer() >= 2, "the check needs more than one layer");
+        let before = strata_testkit::faults::waits();
+        dev.prefill(&[7, 19, 3]).unwrap();
+        let waits = strata_testkit::faults::waits() - before;
+        assert_eq!(
+            waits,
+            dev.n_layer() + 3,
+            "a routed prefill chunk waited {waits} times over {} layers",
             dev.n_layer()
         );
     }
