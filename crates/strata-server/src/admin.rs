@@ -135,7 +135,7 @@ pub(crate) fn spawn_vram_governor(state: std::sync::Weak<AppState>) {
 
 /// `POST /v1/vram {reserve_mib}` (S08-R016, ADR 0018 slice 5a): resizes the expert cache to leave `reserve_mib` of VRAM
 /// free. The reply is the table of `docs/VRAM_ELASTIC.md`; an engine without an expert cache answers 400 with its reason
-/// and stays up. `null` is the reserve the engine started with (0 here: no reserve is kept).
+/// and stays up. An absent or `null` reserve is the one the engine started with (`device.vram_reserve_mib`).
 pub(crate) async fn vram(
     State(s): State<Shared>,
     headers: HeaderMap,
@@ -145,14 +145,14 @@ pub(crate) async fn vram(
     let body: Value = serde_json::from_slice(&body)
         .map_err(|e| ApiError::invalid(format!("invalid JSON: {e}")))?;
     let reserve_mib = match body.get("reserve_mib") {
-        None | Some(Value::Null) => 0u64,
+        None | Some(Value::Null) => None,
         Some(Value::Number(n)) => {
             let Some(v) = n.as_u64() else {
                 return Err(ApiError::invalid(
                     "reserve_mib must be a whole number of MiB, 0 or more",
                 ));
             };
-            v
+            Some(v)
         }
         Some(_) => {
             return Err(ApiError::invalid(

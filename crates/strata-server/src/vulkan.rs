@@ -1352,7 +1352,8 @@ impl Engine for VulkanBackedEngine {
             self.governor_resizes.fetch_add(1, Ordering::Relaxed);
         }
     }
-    fn resize_expert_cache(&self, reserve_mib: u64) -> Result<serde_json::Value, String> {
+    fn resize_expert_cache(&self, reserve_mib: Option<u64>) -> Result<serde_json::Value, String> {
+        let reserve_mib = reserve_mib.unwrap_or(self.options.vram_reserve_mib);
         if self.arch != Arch::Qwen4Exp && !has_expert_pool(self.arch) {
             return Err(
                 "VRAM needs a qwen4exp engine on Vulkan (it resizes the expert slot pool); this engine has no \

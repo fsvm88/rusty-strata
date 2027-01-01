@@ -410,12 +410,13 @@ pub trait Engine: Send + Sync + 'static {
     /// requests only. The default does nothing.
     fn governor_tick(&self) {}
 
-    /// Resizes the expert cache to leave `reserve_mib` free on the card (S08-R016, `POST /v1/vram`). The default engine
+    /// Resizes the expert cache to leave `reserve_mib` free on the card (S08-R016, `POST /v1/vram`; `None` is the
+    /// reserve the engine started with). The default engine
     /// has no expert cache and refuses with the upstream's message; a device engine with one overrides this.
     ///
     /// # Errors
     /// The refusal's sentence (the route answers 400 with it).
-    fn resize_expert_cache(&self, _reserve_mib: u64) -> Result<serde_json::Value, String> {
+    fn resize_expert_cache(&self, _reserve_mib: Option<u64>) -> Result<serde_json::Value, String> {
         Err(
             "VRAM needs an engine with an expert cache (a Vulkan mixture-of-experts engine); this engine has none"
                 .to_owned(),
@@ -534,6 +535,7 @@ pub struct MockEngine {
     steps: StepStats,
     /// How many times the weights were loaded.
     pub loads: std::sync::atomic::AtomicUsize,
+    vram_reserves: Mutex<Vec<Option<u64>>>,
 }
 
 /// Locks `m`, taking the data back from a poisoned lock: a request that panicked must not turn every later request into
@@ -591,6 +593,7 @@ impl MockEngine {
             slot: Mutex::new(None),
             steps: StepStats::default(),
             loads: std::sync::atomic::AtomicUsize::new(0),
+            vram_reserves: Mutex::default(),
         }
     }
 
@@ -663,7 +666,19 @@ impl MockEngine {
     }
 }
 
+impl MockEngine {
+    /// The reserves `POST /v1/vram` asked for, oldest first.
+    pub fn vram_reserves(&self) -> Vec<Option<u64>> {
+        lock_recover(&self.vram_reserves).clone()
+    }
+}
+
 impl Engine for MockEngine {
+    fn resize_expert_cache(&self, reserve_mib: Option<u64>) -> Result<serde_json::Value, String> {
+        lock_recover(&self.vram_reserves).push(reserve_mib);
+        Err("this engine has no expert cache".to_owned())
+    }
+
     fn model_name(&self) -> &str {
         "mock-model"
     }

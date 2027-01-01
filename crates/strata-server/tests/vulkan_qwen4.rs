@@ -148,13 +148,13 @@ fn qwen4exp_vulkan_expert_cache_resizes_and_keeps_the_text() {
     let before = vk.load_info().unwrap();
     assert_eq!(before.device, "vulkan");
     // a huge reserve shrinks the slot pool by whole segments, and generation still matches.
-    let shrunk = vk.resize_expert_cache(1_000_000).expect("shrink");
+    let shrunk = vk.resize_expert_cache(Some(1_000_000)).expect("shrink");
     eprintln!("shrink: {shrunk}");
     assert_eq!(shrunk["in_place"], true);
     assert!(shrunk.get("freed_mib").is_some());
     assert_eq!(run(&vk), want);
     // a zero reserve grows it back into the ceiling/total slots.
-    let grown = vk.resize_expert_cache(0).expect("grow");
+    let grown = vk.resize_expert_cache(Some(0)).expect("grow");
     eprintln!("grow: {grown}");
     assert_eq!(grown["in_place"], true);
     assert_eq!(run(&vk), want);
@@ -176,7 +176,7 @@ fn a_shrink_stages_the_demoted_experts_into_the_host_cache() {
     };
     let vk = VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap();
     // grow the pool to its ceiling, then route a request so the pool holds experts to demote
-    let grown = vk.resize_expert_cache(0).expect("grow");
+    let grown = vk.resize_expert_cache(Some(0)).expect("grow");
     assert_eq!(grown["in_place"], true);
     let req = request_greedy(PROMPT.to_vec(), 4);
     vk.generate(&req, &AtomicBool::new(false), &mut |_| {})
@@ -191,7 +191,7 @@ fn a_shrink_stages_the_demoted_experts_into_the_host_cache() {
         .collect();
     assert!(!demoted.is_empty(), "the request made experts resident");
     // a huge reserve shrinks the pool to its floor; the experts it lets go must be staged before the next request
-    let shrunk = vk.resize_expert_cache(1_000_000).expect("shrink");
+    let shrunk = vk.resize_expert_cache(Some(1_000_000)).expect("shrink");
     assert!(shrunk["freed_mib"].as_u64().is_some());
     let (device, host) = vk.expert_cache_residency().unwrap();
     let kept = device.iter().filter(|&&d| d).count();
@@ -224,7 +224,7 @@ fn a_governor_tick_shrinks_the_pool_below_the_reserve() {
     };
     let vk = VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap();
     assert!(vk.governs_vram());
-    vk.resize_expert_cache(0).expect("grow");
+    vk.resize_expert_cache(Some(0)).expect("grow");
     // generate once so the pool holds experts the governor can take back
     let req = request_greedy(PROMPT.to_vec(), 4);
     let mut out = Vec::new();

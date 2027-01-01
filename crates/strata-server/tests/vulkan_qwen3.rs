@@ -124,7 +124,7 @@ fn qwen3moe_with_no_room_for_experts_keeps_the_tokens() {
     let (device, _) = vk.expert_cache_residency().expect("a pool");
     assert_eq!(device.iter().filter(|&&r| r).count(), 1);
     // with no reserve to keep the pool may grow, but only as far as the byte limit leaves
-    let reply = vk.resize_expert_cache(0).expect("a resize");
+    let reply = vk.resize_expert_cache(Some(0)).expect("a resize");
     assert_eq!(reply["expert_cache_mib"], 0, "{reply}");
     assert_eq!(run(&vk).0, want, "after the resize");
 }

@@ -96,3 +96,15 @@ async fn the_route_reports_its_documented_shape() {
     });
     assert_eq!(ok.as_object().unwrap().len(), 8);
 }
+
+// covers S08-R016
+#[tokio::test(flavor = "multi_thread")]
+async fn no_reserve_means_the_configured_one_not_zero() {
+    let engine = Arc::new(MockEngine::new(&["ok"]));
+    let app = router(engine.clone(), ServerConfig::default());
+    for body in [r#"{}"#, r#"{"reserve_mib": null}"#, r#"{"reserve_mib": 0}"#] {
+        let req = common::http::post_request("/v1/vram", body, Some("application/json"), &[]);
+        common::http::send_json_value(&app, req).await;
+    }
+    assert_eq!(engine.vram_reserves(), [None, None, Some(0)]);
+}

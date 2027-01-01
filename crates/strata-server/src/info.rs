@@ -38,11 +38,15 @@ pub(crate) async fn models(
     let data: Vec<Value> = names
         .into_iter()
         .map(|id| {
-            json!({
+            let mut m = json!({
                 "id": id, "object": "model", "status": {"value": if loaded { "loaded" } else { "unloaded" }},
                 "meta": {"n_ctx": s.engine.max_context()},
                 "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}
-            })
+            });
+            if id != s.engine.model_name() {
+                m["alias_of"] = json!(s.engine.model_name());
+            }
+            m
         })
         .collect();
     Ok(axum::Json(json!({"object": "list", "data": data})).into_response())
@@ -77,7 +81,9 @@ pub(crate) async fn props(
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     authorized(&headers, &s)?;
-    if q.get("model").is_some_and(|m| m != s.engine.model_name()) {
+    if q.get("model")
+        .is_some_and(|m| m != s.engine.model_name() && !s.config.aliases.contains(m))
+    {
         return Err(ApiError {
             status: axum::http::StatusCode::NOT_FOUND,
             kind: "not_found_error",

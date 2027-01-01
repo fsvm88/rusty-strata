@@ -11,12 +11,21 @@ pub const INFERENCE_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// request waits for a permit instead of adding another 16 MiB body and its parse copies to the heap.
 pub const INFERENCE_CONCURRENCY: usize = 32;
 
+/// How long an inference request's body may take to arrive, when [`ServerConfig::body_read_timeout`] is unset
+/// (S12-R018). It bounds the time a slow or stalled upload holds an inference permit.
+pub const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::task::{Context, Poll};
 
 use axum::Router;
+use axum::body::HttpBody;
 use axum::extract::State;
 use axum::routing::{get, post};
+use http_body::{Frame, SizeHint};
 use tokio::sync::Mutex;
 
 use crate::engine::Engine;
@@ -167,8 +176,75 @@ fn is_inference_path(path: &str) -> bool {
     )
 }
 
-/// Waits for an inference permit before the body is extracted, and holds it until the response is finished (a streamed
-/// answer included). Non-inference routes pass straight through.
+/// A request body that fails once `deadline` passes before it has arrived.
+struct DeadlineBody {
+    body: axum::body::Body,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl DeadlineBody {
+    fn new(body: axum::body::Body, within: std::time::Duration) -> Self {
+        Self {
+            body,
+            deadline: Box::pin(tokio::time::sleep(within)),
+        }
+    }
+}
+
+impl HttpBody for DeadlineBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Some(Err("the request body did not arrive in time".into())));
+        }
+        Pin::new(&mut self.body)
+            .poll_frame(cx)
+            .map_err(axum::BoxError::from)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// A response body that keeps its request's inference permit until it is dropped.
+struct PermitBody {
+    body: axum::body::Body,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl HttpBody for PermitBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// Waits for an inference permit before the body is extracted, and holds it until the response body is finished or
+/// dropped (a streamed answer included). The request body must arrive within the read deadline. Non-inference routes
+/// pass straight through.
 async fn limit_inference(
     State(s): State<Arc<AppState>>,
     req: axum::extract::Request,
@@ -180,9 +256,14 @@ async fn limit_inference(
     }
     match s.inference.clone().acquire_owned().await {
         Ok(permit) => {
-            let res = next.run(req).await;
-            drop(permit);
-            res
+            let within = s.config.body_read_timeout.unwrap_or(BODY_READ_TIMEOUT);
+            let req = req.map(|body| axum::body::Body::new(DeadlineBody::new(body, within)));
+            next.run(req).await.map(|body| {
+                axum::body::Body::new(PermitBody {
+                    body,
+                    _permit: permit,
+                })
+            })
         }
         Err(_) => ApiError::server("the inference limiter is closed").into_response(),
     }

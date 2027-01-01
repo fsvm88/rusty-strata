@@ -25,6 +25,8 @@ pub struct ServerConfig {
     pub idle_unload: Option<std::time::Duration>,
     /// End a request when the engine makes no progress for this long (`None`: wait forever).
     pub engine_silence: Option<std::time::Duration>,
+    /// Drop an inference request whose body has not arrived after this long (`None`: the built-in 60 s).
+    pub body_read_timeout: Option<std::time::Duration>,
     /// Address the server listens on (decides which host names it answers to; empty = loopback).
     pub bind_host: String,
     /// Extra `Host` names to accept (spec S12h).
