@@ -130,7 +130,24 @@ pub(crate) fn load_checked(
         shape.base_row,
         shape.expert,
     )?;
-    upload_prepared(vk, name, shape.cols, shape.rows, p)
+    let mat = upload_prepared(vk, name, shape.cols, shape.rows, p)?;
+    if shape.expert.is_none() {
+        release_uploaded(set, name);
+    }
+    Ok(mat)
+}
+
+/// Drops the mapped pages of a whole tensor once its bytes are on the device, so a loaded engine does not keep the file
+/// resident (advisory: a set without a mapping or a refusing OS is not an error; a later read just re-faults).
+///
+/// Callers must only pass tensors the mapping is never read for again. Skipped by design: `token_embd.weight`, which
+/// the host `embed` reads per token (also when it is the tied output head); expert tensors, which a pool reloads from the
+/// mapping on a miss; and the host-side attention tensors of `deepseek2`, which the CPU reads each step.
+pub(crate) fn release_uploaded(set: &GgufSet, name: &str) {
+    if name == "token_embd.weight" {
+        return;
+    }
+    let _ = set.advise_tensor(name, strata_gguf::TensorAdvice::DontNeed);
 }
 
 /// The device kind of prepared rows, with the F32 size checked.

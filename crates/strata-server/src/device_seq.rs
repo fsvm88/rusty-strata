@@ -34,11 +34,12 @@ pub const SNAPSHOT_BYTES: usize = 1 << 30;
 /// The most memory the saved sessions may take by default (S19-R119).
 const SNAPSHOT_BYTES_MAX: usize = 8 << 30;
 
-/// The byte budget of a device engine's saved sessions (S19-R119): `env_mib` (`STRATA_SNAPSHOT_MIB`) when it is a number, else
-/// a quarter of the host's available memory, clamped to [`SNAPSHOT_BYTES`]..8 GiB (1 GiB when `/proc/meminfo` is unreadable).
+/// The byte budget of a device engine's saved sessions (S19-R119): `env_mib` (`STRATA_SNAPSHOT_MIB`, read by
+/// `strata_gguf::switch`) when it is set, else a quarter of the host's available memory, clamped to
+/// [`SNAPSHOT_BYTES`]..8 GiB (1 GiB when `/proc/meminfo` is unreadable).
 #[must_use]
-pub fn snapshot_budget_from(env_mib: Option<&str>, meminfo: Option<&str>) -> usize {
-    if let Some(mib) = env_mib.and_then(|v| v.trim().parse::<usize>().ok()) {
+pub fn snapshot_budget_from(env_mib: Option<usize>, meminfo: Option<&str>) -> usize {
+    if let Some(mib) = env_mib {
         return mib.saturating_mul(1 << 20);
     }
     let avail = meminfo
@@ -54,7 +55,7 @@ pub fn snapshot_budget_from(env_mib: Option<&str>, meminfo: Option<&str>) -> usi
 #[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 pub fn snapshot_budget() -> usize {
     snapshot_budget_from(
-        std::env::var("STRATA_SNAPSHOT_MIB").ok().as_deref(),
+        strata_gguf::switch::number::<usize>("STRATA_SNAPSHOT_MIB"),
         std::fs::read_to_string("/proc/meminfo").ok().as_deref(),
     )
 }
@@ -1953,14 +1954,14 @@ mod tests {
             )
         };
         // an explicit number of MiB wins
-        assert_eq!(snapshot_budget_from(Some("512"), Some(&gib(40))), 512 << 20);
+        assert_eq!(snapshot_budget_from(Some(512), Some(&gib(40))), 512 << 20);
         // a quarter of what is available, between 1 and 8 GiB
         assert_eq!(snapshot_budget_from(None, Some(&gib(24))), 6 << 30);
         assert_eq!(snapshot_budget_from(None, Some(&gib(53))), 8 << 30);
         assert_eq!(snapshot_budget_from(None, Some(&gib(2))), 1 << 30);
         // unreadable or unparsable: the 1 GiB floor
         assert_eq!(snapshot_budget_from(None, None), 1 << 30);
-        assert_eq!(snapshot_budget_from(Some("lots"), Some("junk")), 1 << 30);
+        assert_eq!(snapshot_budget_from(None, Some("junk")), 1 << 30);
     }
 
     const TURN: u32 = 9;

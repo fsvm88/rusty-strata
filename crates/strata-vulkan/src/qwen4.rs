@@ -44,9 +44,7 @@ fn cpu_miss_pool() -> &'static strata_engine::spin_pool::SpinPool {
     static POOL: std::sync::OnceLock<strata_engine::spin_pool::SpinPool> =
         std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let n = std::env::var("STRATA_Q4_SPIN_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+        let n = strata_gguf::switch::number::<usize>("STRATA_Q4_SPIN_THREADS")
             .unwrap_or_else(|| strata_engine::threads::workers().saturating_sub(1).min(7));
         strata_engine::spin_pool::SpinPool::new(n)
     })

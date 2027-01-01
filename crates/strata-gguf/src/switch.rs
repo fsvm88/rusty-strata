@@ -27,6 +27,12 @@ pub fn set_and_not_zero(v: Option<&str>) -> bool {
     text(v).is_some_and(|v| v != "0")
 }
 
+/// A value that names one choice: the text, once padded white space is dropped, is `want`.
+#[must_use]
+pub fn is_text(v: Option<&str>, want: &str) -> bool {
+    text(v) == Some(want)
+}
+
 /// A number, `None` when unset.
 ///
 /// # Errors
@@ -49,6 +55,12 @@ pub fn default_on(name: &str) -> bool {
 #[must_use]
 pub fn given(name: &str) -> bool {
     set_and_not_zero(var(name).as_deref())
+}
+
+/// [`is_text`] of the variable `name`.
+#[must_use]
+pub fn equals(name: &str, want: &str) -> bool {
+    is_text(var(name).as_deref(), want)
 }
 
 /// The number in the variable `name`. One that cannot be read counts as unset, and the log says so.
@@ -81,6 +93,17 @@ mod tests {
             let got = (on_unless_zero(v), off_unless_one(v), set_and_not_zero(v));
             assert_eq!(got, (on, off, any), "{v:?}");
         }
+    }
+
+    // covers S13-R007
+    #[test]
+    fn a_choice_matches_once_padded_and_an_empty_value_matches_nothing() {
+        assert!(is_text(Some("repack"), "repack"));
+        assert!(is_text(Some(" repack\n"), "repack"));
+        assert!(!is_text(Some("Repack"), "repack"));
+        assert!(!is_text(Some("repack2"), "repack"));
+        assert!(!is_text(Some(""), "repack"));
+        assert!(!is_text(None, "repack"));
     }
 
     // covers S13-R007

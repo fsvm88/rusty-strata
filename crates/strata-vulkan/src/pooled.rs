@@ -8,9 +8,8 @@ use strata_gguf::{GgmlType, GgufSet};
 
 use crate::expert_pool::ExpertPool;
 use crate::qwen35::Mat;
-use crate::seq::upload_prepared;
 use crate::weights::{PreparedMat, prep_rows};
-use crate::{VkError, Vulkan};
+use crate::{Buffer, VkError, Vulkan};
 
 /// One expert's matrices on the device, in the order of its layer's [`ExpertTensor`]s.
 pub(crate) struct ExpertW {
@@ -190,21 +189,41 @@ impl Experts {
     ) -> Result<ExpertW, VkError> {
         let mut old = old.map(|w| w.mats).unwrap_or_default().into_iter();
         let mut mats = Vec::with_capacity(self.layers[il].0.len());
+        let mut bytes = Vec::with_capacity(self.layers[il].0.len());
         for t in &self.layers[il].0 {
             let p = (self.prepare)(set, t, (id, self.n_expert))?;
             let reuse = old.next().filter(|o| {
                 o.rows == t.rows && o.cols == t.cols && o.buf.size == p.bytes.len() as u64
             });
-            mats.push(match reuse {
-                Some(mut o) => {
-                    let kind = crate::seq::device_kind(&t.name, t.rows, t.cols, &p)?;
-                    vk.upload(&o.buf, &p.bytes)?;
-                    o.kind = kind;
-                    o.round = p.round;
-                    o
-                }
-                None => upload_prepared(vk, &t.name, t.cols, t.rows, p)?,
+            let kind = crate::seq::device_kind(&t.name, t.rows, t.cols, &p)?;
+            if p.bytes.is_empty() {
+                return Err(VkError::new(format!("{}: prepared no bytes", t.name)));
+            }
+            let buf = match reuse {
+                Some(o) => o.buf,
+                None => vk.buffer(p.bytes.len() as u64)?,
+            };
+            mats.push(Mat {
+                buf,
+                rows: t.rows,
+                cols: t.cols,
+                kind,
+                round: p.round,
             });
+            bytes.push(p.bytes);
+        }
+        // one submission for the expert's matrices; an odd size goes by itself (the copy regions need whole words)
+        if bytes.iter().all(|b| b.len().is_multiple_of(4)) {
+            let parts: Vec<(&Buffer, u64, &[u8])> = mats
+                .iter()
+                .zip(&bytes)
+                .map(|(m, b)| (&m.buf, 0, b.as_slice()))
+                .collect();
+            vk.upload_many_separate(&parts)?;
+        } else {
+            for (m, b) in mats.iter().zip(&bytes) {
+                vk.upload(&m.buf, b)?;
+            }
         }
         Ok(ExpertW { mats })
     }

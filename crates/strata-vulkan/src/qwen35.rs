@@ -687,7 +687,11 @@ fn load_mat_ex(
     role: Q35Role,
 ) -> Result<Mat, VkError> {
     let p = q35_prep_rows(set, name, cols, rows, 0, expert, role)?;
-    upload_prepared(vk, name, cols, rows, p)
+    let mat = upload_prepared(vk, name, cols, rows, p)?;
+    if expert.is_none() {
+        crate::seq::release_uploaded(set, name);
+    }
+    Ok(mat)
 }
 
 fn load_mat(

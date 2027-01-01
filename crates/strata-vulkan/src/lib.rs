@@ -591,8 +591,7 @@ impl Vulkan {
             // the dedicated compute family (the hardware's async compute queues; monitors list it under the compute command processor) when
             // the device has one, so the desktop compositor on the graphics queue is not queued behind our dispatches; STRATA_VK_QUEUE=graphics
             // takes the first family with compute instead (on AMD the graphics ring)
-            let dedicated = std::env::var("STRATA_VK_QUEUE")
-                .map_or(true, |v| v != "graphics")
+            let dedicated = (!strata_gguf::switch::equals("STRATA_VK_QUEUE", "graphics"))
                 .then(|| {
                     qf.iter().position(|q| {
                         q.queue_flags.contains(vk::QueueFlags::COMPUTE)

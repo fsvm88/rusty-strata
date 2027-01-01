@@ -674,7 +674,7 @@ impl<'a> VkBonsai<'a> {
         let head_site = site(head_name, e)?;
         // a PTQ1_0 matrix keeps the file's 28-byte blocks (a fifth fewer bytes per decoded token than the 36-byte form);
         // STRATA_VK_PTQ1=repack runs it through the 2-bit kernels as before
-        let native_ptq1 = std::env::var("STRATA_VK_PTQ1").map_or(true, |v| v != "repack");
+        let native_ptq1 = !strata_gguf::switch::equals("STRATA_VK_PTQ1", "repack");
         let up = |name: &str, n: usize, k: usize| -> Result<Mat, VkError> {
             let ptq1 = native_ptq1
                 && set
