@@ -614,6 +614,19 @@ mod tests {
         assert!(!c.admit(7, expert(10), &[2, 3, 4, 5, 6]));
     }
 
+    // covers S19-R171
+    #[test]
+    fn admission_succeeds_after_a_shrink_that_freed_room() {
+        let mut c = HostCache::with_policy(HostExpertPolicy::test(1000, 2000, 100, 80), 10_000);
+        for id in 0..20u32 {
+            assert!(c.admit(id, expert(30), &[]));
+        }
+        // 50 short of the reserve, more than one expert: the shrink frees two, and the new one then fits
+        c.available_override = Some(50);
+        assert!(c.admit(100, expert(30), &[]));
+        assert!(c.contains(100));
+    }
+
     #[test]
     fn a_tight_memavailable_replaces_and_shrink_relieves_it() {
         // reserve 100; available 150 gives only 50 headroom; each entry 30
