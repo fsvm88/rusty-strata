@@ -29,7 +29,7 @@ Numbered because specs cite them. Measured on the retired HIP backend where mark
 1. **Taller prefill chunks.** 8,192 rows (smaller cache) against 4,096 at more free VRAM: time to first token 3-6% lower
    at 8k (4-12% at 14.8K), decode 3-4% lower **(HIP)**. A cache shrink only during long prompts would give both; not
    built.
-2. **Overlap hit compute with miss copies.** Covered on Vulkan by computing decode device-cache misses on the host beside the device.
+2. **Overlap hit compute with miss copies.** Covered on Vulkan by computing decode device-cache misses on the host beside the device (`qwen4exp`; off by default, `STRATA_CPU_EXPERTS`).
 3. **Short-row lane waste.** Built for two-block Q6_K rows **(HIP, S19-R174, retired)**, about +1-2%.
 4. **`MADV_DONTNEED` on copied expert pages.** Built on HIP (S19-R172/R173, retired): RSS fell 10 GB. On Vulkan
    only the tensor readers in `engine.rs` advise `DontNeed` after copying (`release_mapped`); `qwen4exp` does not use

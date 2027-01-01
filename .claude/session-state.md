@@ -80,6 +80,8 @@ Found by the 2027-01-01 docs audit (read in the code, none run):
   `reject_unsupported_tensors`, S17e-R003).
 - **A9.** The `DenseLlama` error's architecture list omits `bailingmoe3`, `granitehybrid`, `nemotron_h_moe`, `lfm2moe`,
   `gemma4` and `nemochonk` (`arch.rs:83`).
+- **A10.** Only the folded `qwen35` Vulkan engine advises `DontNeed` on tensors it has uploaded (`engine.rs`
+  `release_mapped`), so the other engines may keep the file's pages resident. Resident memory not measured.
 
 With item 4: there is also no body read deadline (S12-R018), so 32 stalled uploads hold every inference permit.
 
