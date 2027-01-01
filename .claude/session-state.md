@@ -45,11 +45,14 @@ Short resume file: where things stand and what is open. Durable facts belong in 
   and bounded fence waits (S19-R038) merged.
 - 2027-01-01: the VRAM governor acts between tokens (S19-R159), synthetic tests only. To check on a real file: another
   program taking VRAM during a long reply.
-- **GPU use:** the user lifted the hold after the 2027-01-01 crash, on condition that the desktop survives. Run every GPU
-  job (CI, tests, servers) through `scripts/gpu-guard.sh`; never load a large model through an uncapped test harness
-  (`moe_real`), use the server with `vram_budget_mib` so that desktop use plus budget stays under the guard's limit.
-- `perf/shared-experts` holds one unfinished change (`qwen35moe` decode experts share a quantised input): not run
-  through CI, not measured. Not merged.
+- **NO GPU WORK (2027-01-01, second desktop crash).** At 19:03:47 the compositor's submissions failed with ENOMEM while a
+  capped `qwen35moe` 35B server was loading, although `scripts/gpu-guard.sh` never saw VRAM use above its 15,200 MiB
+  limit (two identical loads just before had peaked at 11.6-12.0 GB). **The guard does not protect the desktop and the
+  mechanism is not known.** No GPU job, CI included, while the desktop is in use, until the user decides otherwise.
+- `qwen35moe` experts sharing one quantised input is merged (CI passed on it): 35B decode 42.4/45.1/45.2 against
+  39.6/41.6/41.3 tok/s on `main` (one server run each, same text).
+- `refactor/routed-gqa` (worktree `../rs-wt-gqa`, `ac854579`): cleanup 8 step 1, builds and passes clippy, **no test run**.
+  Not merged.
 - `main` is not pushed. `strata.service` still runs the binary installed before today's changes.
 
 ## Queue
@@ -74,9 +77,9 @@ in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries
 ### Large: new kernels or a structural change; spec first
 
 3. **P5** Not recommended: measured on `qwen3-4b`, host work between steps is about 100 us of 9.15 ms (greedy or sampled), so device top-K could gain about 1.5% at most. The user's call to drop it.
-4. **P6** Remainder: other needless barriers; batch `qwen35moe` decode experts. The shared-input part is done; the `qwen35moe` experts' gate/up is on `perf/shared-experts`, unchecked.
+4. **P6** Remainder: other needless barriers; batch `qwen35moe` decode experts. The shared-input part is done, `qwen35moe` experts included.
 5. **Resident KV window** (S07-R005). Candidate, not picked.
-6. **Cleanup 8** (ADR 0065) One routed GQA engine for `qwen2moe`, Mixtral, `qwen3`; design written in ADR 0065, no code.
+6. **Cleanup 8** (ADR 0065) One routed GQA engine for `qwen2moe`, Mixtral, `qwen3`; design in ADR 0065; step 1 on `refactor/routed-gqa`, untested.
 7. **Work item 6** Chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron`; needs shared scratch.
 8. **ADR 0064 step B** Route on the card; needs id-taking kernels. Deferral recommended, not decided.
 9. **Work item 7** Tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); needs shared scratch.
