@@ -36,7 +36,7 @@ and logs why Vulkan was skipped. Refused on `VulkanBackedEngine`: `device.kv_res
 are also accepted by the engines with an expert pool (`device.rs` `has_expert_pool`), where the governor is on by default.
 `nemochonk` differs: it accepts `device.expert_cache_mib` (store ceiling, 0 for no store), `vram_budget_mib`,
 `vram_governor` (its store guard) and `expert_profile`, and refuses `kv_resident`, `expert_adapt_every` and `--mtp`. Rope scaling stored
-in a file is refused by the `qwen2moe`, `qwen3`/`qwen3moe` and Mixtral engines.
+in a file is refused by the `qwen2moe`, `qwen3`/`qwen3moe`, Mixtral, `qwen35`/`qwen35moe` and `qwen4exp` engines.
 
 **Residency.** `qwen4exp` (expert slot pool), `nemochonk` (expert store) and the engines with an expert pool (below) can
 keep experts off the card. `nemochonk`, `deepseek4`/`deepseek41` and `bailingmoe3` keep part of the work on the host (table

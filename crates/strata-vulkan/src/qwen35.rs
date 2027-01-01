@@ -1,8 +1,7 @@
 //! `qwen35moe` on the native Vulkan layer (queue item 3, V1-V3a): a whole model on one shared device: each layer is RMS
 //! norm + gated delta-net (SiLU out-gate) or gated full attention (Q/K norm, IMRoPE, output gate), residual, post-norm,
 //! then a routed MoE FFN with a sigmoid-gated shared expert or the dense SwiGLU FFN; the engine adds CPU embedding-row
-//! lookup, output norm and head. `prefill` is a sequential token loop for now (V3b adds batched T-row paths); slots and
-//! MTP are later slices. Matrices are F32/F16/BF16 (dequantised, with activation rounding) or Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/
+//! lookup, output norm and head. `prefill` runs chunks of up to 64 tokens. Matrices are F32/F16/BF16 (dequantised, with activation rounding) or Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/
 //! IQ4_NL with the existing quantised activation + exact/k-quant matvec kernels.
 
 use std::cell::RefCell;
@@ -11,7 +10,7 @@ use std::marker::PhantomData;
 use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::deltanet::LinearState;
 use strata_engine::model::{LayerState, Qwen35Moe, SeqState};
-use strata_engine::rope::{Sections, pair_on_extra_track, theta_scale};
+use strata_engine::rope::{RopeScalingType, Sections, pair_on_extra_track, theta_scale};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
@@ -2536,9 +2535,8 @@ fn run_routed_layers(
 /// A whole `qwen35moe` (or dense `qwen35`) model on one native Vulkan device (queue item 3, V3a).
 ///
 /// Matrices are F32/F16/BF16 or Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL; the router is F32, `ssm_alpha`/`ssm_beta` are
-/// 16-bit, and all expert stacks are resident on the device for now (no expert cache/offload). The token embedding is
-/// dequantised a row at a time on the host as in `Qwen4Vk`; `prefill` is a sequential token loop (V3b adds batched
-/// T-row paths). The engine lets the buffers/pipelines drop before the device (declared last).
+/// 16-bit, and the routed experts sit in a resizable pool (ADR 0063). The token embedding is
+/// dequantised a row at a time on the host as in `Qwen4Vk`. The engine lets the buffers/pipelines drop before the device (declared last).
 pub struct Qwen35Vk<'a> {
     model: Qwen35Moe<'a>,
     id: String,
@@ -2587,6 +2585,11 @@ impl<'a> Qwen35Vk<'a> {
             return Err(err("context must be at least one cell"));
         }
         let model = Qwen35Moe::load(set).map_err(|e| err(format!("model: {e}")))?;
+        if model.rope_scaling().kind != RopeScalingType::None {
+            return Err(err(
+                "rope scaling is not implemented for qwen35/qwen35moe on Vulkan",
+            ));
+        }
         let hp = model.hp.clone();
         if hp.n_expert > 0 && (hp.n_expert > 256 || hp.n_expert_used == 0 || hp.n_expert_used > 8) {
             return Err(err(format!(

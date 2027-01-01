@@ -1,4 +1,4 @@
-//! The MTP block inside the Qwen4-35B-A3B main file (`blk.{n_layer}.*` plus `nextn.*`, S06-R030) binds as a draft head and runs
+//! The MTP block inside the Qwen4-35B-A3B main file (`blk.{n_layer}.*` plus `nextn.*`, S06-R031) binds as a draft head and runs
 //! a cell: finite logits over the vocabulary, and the same input twice gives the same output.
 #![allow(missing_docs)]
 
@@ -7,7 +7,7 @@ use strata_engine::mtp::{MtpDrafter, draft_head_report};
 use strata_gguf::GgufSet;
 use strata_testkit::tiny_qwen4_packed_file;
 
-// covers S06-R030
+// covers S06-R031
 #[test]
 fn the_in_file_mtp_block_is_a_draft_head() {
     let path = tiny_qwen4_packed_file("nextn", 21);

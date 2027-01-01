@@ -82,8 +82,8 @@ pub enum ArchError {
     /// (spec S17d-R001).
     #[error(
         "dense llama not supported yet: architecture \"llama\" with no llama.expert_count > 0 is a dense model, \
-         which this engine does not run; this engine runs: qwen35moe, qwen35, qwen4exp, qwen3moe, qwen3, qwen2moe, \
-         gpt-oss, deepseek2, deepseek32, deepseek4, deepseek41, llama (mixture of experts)"
+         which this engine does not run; this engine runs: {}",
+        SUPPORTED
     )]
     DenseLlama,
     /// The file declares Hadamard-folded weights (`prism.hadamard.*`), which only the dense `qwen35` family applies
@@ -174,6 +174,9 @@ impl Arch {
                 None => Err(ArchError::DenseLlama),
                 Some(_) if set.get_u64("llama.expert_count") == Some(0) => {
                     Err(ArchError::DenseLlama)
+                }
+                Some(_) if crate::hadamard::is_folded(set) => {
+                    Err(ArchError::HadamardFolded(name.to_owned()))
                 }
                 Some(_) => Ok(Self::Mixtral),
             };

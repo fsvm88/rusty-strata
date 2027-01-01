@@ -92,11 +92,11 @@ Sources (MIT, upstream Strata): `rope_scaling.hpp` (the math, "ggml's, transcrib
   engine choice (`strata_server::device::Refusal::RopeScaling`, checked before any adapter is probed):
   `--device vulkan` fails with that reason, `--device auto` falls back to the CPU engine and prints it. Untested: that
   the explicit rope flags and config keys reach that refusal. For scaling keys in the model file (no flag or config
-  key): `qwen2moe`, `qwen3`/`qwen3moe` and `mixtral` refuse the file; `gptoss`, `deepseek2`/`deepseek32`,
+  key): `qwen2moe`, `qwen3`/`qwen3moe` and `mixtral` refuse the file (as do `qwen35`/`qwen35moe` and `qwen4exp`, below); `gptoss`, `deepseek2`/`deepseek32`,
   `granitehybrid`, `lfm2moe`, `nemotron_h_moe` and `bailingmoe3` build their rope tables with the file's scaling, and
   `deepseek4`/`deepseek41` run attention in the CPU engine (all untested with scaled files).
-  **Not met:** `qwen4exp` and `qwen35`/`qwen35moe` (dense Hadamard-folded included) neither refuse nor apply the
-  file's scaling on Vulkan; their tables use the frequency base alone, while the CPU engine applies it.
+  `qwen4exp` and `qwen35`/`qwen35moe` (dense Hadamard-folded included) refuse the file on Vulkan
+  (`strata-vulkan/tests/rope_refused.rs`); the CPU engine applies the scaling.
   `gemma4` reads no scaling keys on either engine and refuses a non-default override on the CPU engine.
 
 ## Limits

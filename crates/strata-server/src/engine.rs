@@ -417,8 +417,7 @@ pub trait Engine: Send + Sync + 'static {
     /// The refusal's sentence (the route answers 400 with it).
     fn resize_expert_cache(&self, _reserve_mib: u64) -> Result<serde_json::Value, String> {
         Err(
-            "VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve); this engine has no \
-             expert cache"
+            "VRAM needs an engine with an expert cache (a Vulkan mixture-of-experts engine); this engine has none"
                 .to_owned(),
         )
     }

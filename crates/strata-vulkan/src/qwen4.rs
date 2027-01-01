@@ -1972,6 +1972,11 @@ impl<'a> Qwen4Vk<'a> {
         segment_bytes: Option<u64>,
     ) -> Result<Self, VkError> {
         let cpu = Qwen4Exp::load(set).map_err(|e| VkError::new(format!("qwen4exp load: {e}")))?;
+        if cpu.rope_scaling().kind != strata_engine::rope::RopeScalingType::None {
+            return Err(VkError::new(
+                "rope scaling is not implemented for qwen4exp on Vulkan".to_owned(),
+            ));
+        }
         let hp_chk = &cpu.hp;
         if matches!(kv, KvKind::Int8 | KvKind::Q4 | KvKind::K8V4)
             && (hp_chk.head_dim > 256 || !hp_chk.head_dim.is_multiple_of(8))
@@ -7346,7 +7351,7 @@ impl<'a> Qwen4Vk<'a> {
     /// Layer-major prefill of up to a macro-chunk of tokens (larger than [`Self::chunk`]): for each layer all token
     /// subchunks run before the next layer, so an expert selected anywhere in the macro-chunk is staged once (the LRU
     /// keeps the current layer's experts across its subchunks) instead of once per chunk. The residual stream for all
-    /// tokens lives in a temporary global buffer (up to 256 MiB), copied into and out of `csc.res` per subchunk.
+    /// tokens lives in a temporary global buffer (up to 384 MiB), copied into and out of `csc.res` per subchunk.
     fn prefill_layer_major(
         &mut self,
         tokens: &[u32],

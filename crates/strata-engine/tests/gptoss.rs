@@ -205,6 +205,10 @@ fn unsupported_features_are_refused_not_ignored() {
         "blk.0.attn_q_norm.weight",
         "blk.2.ffn_gate_up_exps.weight",
         "blk.0.ffn_gate_shexp.weight",
+        "blk.0.ffn_gate_inp_shexp.weight",
+        "blk.1.ffn_gate_shexp.bias",
+        "blk.2.ffn_up_shexp.bias",
+        "blk.3.ffn_down_shexp.bias",
         "blk.0.rope_freqs.weight",
         "blk.3.ffn_up_exps.scale",
     ] {

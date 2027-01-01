@@ -37,7 +37,7 @@ Plain grouped-query attention plus a routed MoE, like `qwen3moe` and Mixtral, wi
 - **S17e-R003 Refused, not ignored:** a per-layer array for `expert_feed_forward_length` or `attention.head_count_kv`, an array
   `attention.sliding_window_pattern`, a `rope.freq_base_swa` different from `rope.freq_base`, and the tensors `attn_qkv`, `attn_q_norm`,
   `attn_k_norm`, `ffn_gate_up_exps`, any shared-expert tensor, `rope_freqs.weight` and the `.scale` tensors are `ModelError::Unsupported` naming
-  the key or tensor. **Not met:** `ffn_gate_inp_shexp` and the shared-expert biases are not refused. (llama.cpp reads some of these; this engine does not run them, so it refuses the file.)
+  the key or tensor. (llama.cpp reads some of these; this engine does not run them, so it refuses the file.)
 - **S17e-R004 Attention:** Q and K get NEOX RoPE under the file's scaling; the score is `q.k / sqrt(head_dim)`; the softmax includes the head's
   sink (`ops::softmax_with_sink`, ggml's order: maximum over scores and sink, group sums, `expf(sink - max)` added to the double sum); the
   values are one f32 dot per output dimension. On a windowed layer only the last `n_swa` cells are scored. The KV cache holds every position

@@ -303,3 +303,21 @@ fn two_files_with_the_same_names_in_different_roles_do_not_share_a_table() {
         });
     });
 }
+
+// covers S17-R009 (a llama MoE file is resolved on its own path and must not skip the refusal)
+#[test]
+fn the_registry_refuses_a_folded_llama_moe() {
+    let mut meta: Vec<(String, Value)> = prism_meta(&weight_names())
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+    meta.push(("general.architecture".into(), Value::Str("llama".into())));
+    meta.push(("llama.expert_count".into(), Value::U32(8)));
+    meta.sort_by(|a, b| a.0.cmp(&b.0));
+    with_bytes(&write_gguf(&meta, &[], 32), |set| {
+        assert_eq!(
+            Arch::from_gguf(set).unwrap_err(),
+            ArchError::HadamardFolded("llama".into())
+        );
+    });
+}

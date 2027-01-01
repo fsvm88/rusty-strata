@@ -894,6 +894,23 @@ fn mtp_and_quantised_kv_are_refused_before_the_architecture() {
     assert!(r.to_string().contains("f32"), "{r}");
 }
 
+// covers S19-R073
+#[test]
+fn a_hybrid_engine_refusal_does_not_claim_quantised_kv_works_there() {
+    let d = tempfile::tempdir().unwrap();
+    let hook: Vec<String> = Vec::new();
+    for name in ["nemotron_h_moe", "lfm2moe", "granitehybrid", "bailingmoe3"] {
+        let p = header_only(d.path(), name);
+        let mut kv = request(DeviceKind::Vulkan, &p, &hook);
+        kv.kv = KvFormat::F16;
+        let r = reason(choose(&kv, Probe::Absent)).to_string();
+        assert!(
+            !r.contains("q4_0") && !r.contains("queue item"),
+            "{name}: {r}"
+        );
+    }
+}
+
 // covers S19-R073, S19-R095, S19-R116
 #[test]
 fn a_recurrent_lookup_draft_reaches_the_device() {

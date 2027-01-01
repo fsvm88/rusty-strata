@@ -91,7 +91,7 @@ fn gain(set: &GgufSet, name: &str, len: usize) -> Result<Vec<f32>, ModelError> {
 }
 
 /// The cell input projection: the draft file's two `[E, E]` matrices (`fc_embedding`, `fc_hidden`), or the main file's single
-/// `nextn.eh_proj` `[2E, E]` that reads `concat(enorm(e), hnorm(h_c))` (llama.cpp's `qwen4exp` MTP block, S06-R030).
+/// `nextn.eh_proj` `[2E, E]` that reads `concat(enorm(e), hnorm(h_c))` (llama.cpp's `qwen4exp` MTP block, S06-R031).
 enum Fc<'a> {
     Split {
         embedding: Matrix<'a>,
@@ -223,7 +223,7 @@ impl<'a> MtpWeights<'a> {
 }
 
 impl<'a> MtpWeights<'a> {
-    /// Binds the MTP block of the main file itself (`blk.{n_layer}.*`, llama.cpp's `qwen4exp` layout, S06-R030): one full
+    /// Binds the MTP block of the main file itself (`blk.{n_layer}.*`, llama.cpp's `qwen4exp` layout, S06-R031): one full
     /// attention layer plus MoE with hyper-connections, the `nextn.eh_proj` input projection over `concat(enorm(e), hnorm(h_c))`
     /// and the `nextn.hc_head_*` final mixer. Every norm gain is stored folded (no `+1`, unlike the HF draft file).
     fn bind_nextn(set: &'a GgufSet, hp: &Hp4) -> Result<Self, ModelError> {

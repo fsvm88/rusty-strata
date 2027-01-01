@@ -425,27 +425,8 @@ fn vulkan_attempt(
     let lfm2vk = arch == Arch::Lfm2Moe;
     let granitevk = arch == Arch::Granitehybrid;
     let bailingvk = arch == Arch::Bailingmoe3;
-    let engine_scope = if qwen4 {
-        "qwen4exp on Vulkan supports --kv f32, f16, int8, q4_0 or k8v4, ADR 0061"
-    } else if qwen35vk
-        || qwen3vk
-        || qwen2vk
-        || mixtralvk
-        || gptossvk
-        || deepseek2vk
-        || deepseek4vk
-        || gemma4vk
-    {
-        "qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, deepseek4/deepseek41 and gemma4 on Vulkan currently support an f32 KV cache only, queue items 3/4/5/6/7/9/10/11/12/17/18"
-    } else {
-        "it runs the whole dense model with an f32, f16, int8, q4_0 or k8v4 KV cache; no --mtp path (the head comes from the main file), ADR 0047"
-    };
-    let refuse = |key: &str, why: &str| {
-        Refusal::Option(format!(
-            "{key} on the Vulkan engine ({why}; {engine_scope})"
-        ))
-    };
-    if (qwen35vk
+    // the engines with an f32 KV cache only
+    let f32_only = qwen35vk
         || qwen3vk
         || qwen2vk
         || mixtralvk
@@ -456,13 +437,22 @@ fn vulkan_attempt(
         || nemotronvk
         || lfm2vk
         || granitevk
-        || bailingvk)
-        && req.kv != KvFormat::F32
-    {
-        return Err(refuse(
-            "--kv",
-            "qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, deepseek4/deepseek41, gemma4, nemotron_h_moe, lfm2moe, granitehybrid and bailingmoe3 currently have an f32 KV cache only on Vulkan",
-        ));
+        || bailingvk;
+    const F32_ONLY: &str = "qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, deepseek4/deepseek41, gemma4, nemotron_h_moe, lfm2moe, granitehybrid and bailingmoe3 currently have an f32 KV cache only on Vulkan";
+    let engine_scope = if qwen4 {
+        "qwen4exp on Vulkan supports --kv f32, f16, int8, q4_0 or k8v4, ADR 0061"
+    } else if f32_only {
+        F32_ONLY
+    } else {
+        "it runs the whole dense model with an f32, f16, int8, q4_0 or k8v4 KV cache; no --mtp path (the head comes from the main file), ADR 0047"
+    };
+    let refuse = |key: &str, why: &str| {
+        Refusal::Option(format!(
+            "{key} on the Vulkan engine ({why}; {engine_scope})"
+        ))
+    };
+    if f32_only && req.kv != KvFormat::F32 {
+        return Err(refuse("--kv", F32_ONLY));
     }
     if req.kv_resident.is_some() {
         return Err(refuse(

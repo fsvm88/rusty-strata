@@ -1,4 +1,4 @@
-//! The in-file MTP block of the real Qwen4-35B-A3B file against llama.cpp's own MTP context (S06-R030).
+//! The in-file MTP block of the real Qwen4-35B-A3B file against llama.cpp's own MTP context (S06-R031).
 //!
 //! Gated: `STRATA_QWEN4_MTP_ORACLE` names the output of `tools/oracle/oracle_mtp_qwen4.c` (lines `H k ...` = the target's h_nextn
 //! row of token k, `L k ...` = the MTP context's logits for the pair (x_k, h_{k-1}) at position k), `STRATA_QWEN4_TOKENS` the
@@ -15,7 +15,7 @@ use strata_engine::model4::Qwen4Exp;
 use strata_engine::mtp::MtpDrafter;
 use strata_gguf::GgufSet;
 
-// covers S06-R030
+// covers S06-R031
 #[test]
 fn the_in_file_mtp_head_matches_llama_cpp() {
     let (Some(oracle), Some(toks)) = (

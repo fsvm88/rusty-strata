@@ -82,6 +82,9 @@ fn a_dense_llama_is_a_typed_error_and_never_runs_as_mixtral() {
         e.contains("dense llama not supported yet") && e.contains("\"llama\""),
         "{e}"
     );
+    for a in Arch::ALL {
+        assert!(e.contains(a.name()), "{} is missing: {e}", a.name());
+    }
 }
 
 // covers S17d-R001

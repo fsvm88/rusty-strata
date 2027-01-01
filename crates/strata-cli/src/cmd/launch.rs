@@ -73,7 +73,7 @@ pub(crate) struct LaunchArgs {
     /// No screens (accepted; launch has none).
     #[arg(long)]
     no_tui: bool,
-    /// KV cache precision for the server: f32 (default), f16 or int8.
+    /// KV cache precision for the server: f32 (default), f16, int8, q4_0 or k8v4.
     #[arg(long)]
     kv: Option<String>,
     /// KV residency window in cells (S07-R005), forwarded to `serve`.

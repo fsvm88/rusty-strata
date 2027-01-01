@@ -47,7 +47,7 @@ pack named IQ2_XS has no IQ2_XS tensors; type 42 is Q2_0 (Strata's ggml).
   llama.cpp against itself (F16 KV, flash attention) gives 0.0007-0.111, so the engine is inside the reference's noise.
   Layer 0 `ffn_out` and `linear_attn_out` of layers 0-1 are bit-identical (`tools/oracle/oracle_trace_qwen4.c`).
 - **MTP head:** matches llama.cpp's own MTP context (first three pairs bit-identical, worst KL 0.0048 of seven pairs;
-  S06-R030, `tools/oracle/oracle_mtp_qwen4.c`, `tests/mtp_nextn_oracle.rs`).
+  S06-R031, `tools/oracle/oracle_mtp_qwen4.c`, `tests/mtp_nextn_oracle.rs`).
 - **Perplexity, CPU engine, 2,047 positions of the repo's own docs, one run each** (`tests/qwen4_real_ppl.rs`):
   Q5_K_XL 9.156, Q6_K 9.228. No sign Q6 is better; the text is small and domain-specific.
 

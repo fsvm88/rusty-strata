@@ -37,7 +37,7 @@ use crate::slots::vocab_rows;
 use crate::spec_support::SnapshotCache;
 
 /// Extra free device memory a governed `qwen4exp` load keeps above the configured reserve while layer-major prompt
-/// prefill is active (production width, 8k < context <= 16k): the macro-chunk residual buffer (cap 384 MiB) and the
+/// prefill is active (production width, 8k < context <= 64k): the macro-chunk residual buffer (cap 384 MiB) and the
 /// expert staging buffer (up to ~640 MiB for the widest Q6_K slot class on the 40 x 256 pack) are allocated for the
 /// prompt and would otherwise be placed in system memory (GTT) on a card filled to the reserve, which slows prefill.
 /// With the default 500 MiB reserve this leaves 1,268 MiB free at rest, so the prompt peak stays in VRAM even when
@@ -1659,7 +1659,7 @@ impl Engine for VulkanBackedEngine {
         {
             // A lost device (a GPU reset, a driver crash) leaves every buffer and the saved sessions unusable: unload, so the next
             // request builds a fresh device instead of failing on a dead one. The CPU engine's Bonsai speed (0.9-3 tok/s) makes a
-            // replay there pointless, so unlike the wgpu engine this does not fall back to it.
+            // replay there pointless, so this does not fall back to it.
             tracing::error!(target: "strata::engine", device = "vulkan",
                 "the Vulkan device was lost; the engine is unloaded and reloads on the next request");
             *guard = None;
