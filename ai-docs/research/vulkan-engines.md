@@ -119,7 +119,7 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
 
 ## Per-family notes and limits
 
-- **`qwen35` / `qwen35moe`.** One router-id readback per MoE layer and chunk; experts resident. K-quant prompt GEMMs use
+- **`qwen35` / `qwen35moe`.** One router-id readback per MoE layer and chunk; `qwen35moe` experts are pooled (ADR 0063). K-quant prompt GEMMs use
   the exact decode kernels. Cooperative-matrix GEMMs (Q8_0, F32/BF16; `n_embd >= 1024`) are f16-approximate. The `nextn`
   MTP block is not run (the CPU engine has no draft head for it either).
 - **Folded Bonsai.** Dense only (`n_expert == 0`), 2-bit packings PTQ1_0, PQ2_0 and Q2_0. The file's MTP head is armed

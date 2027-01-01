@@ -217,7 +217,7 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 - **U15** llama.cpp's default configuration (F16 KV, flash attention on) is not compared (as S17c-U11).
 
 ## Vulkan engine
-`MixtralVk` (`strata-vulkan/src/mixtral.rs`): the same graph with resident experts, f32 KV only, 64-token prompt
+`MixtralVk` (`strata-vulkan/src/mixtral.rs`): the same graph with the experts in a resizable pool (ADR 0063), f32 KV only, 64-token prompt
 chunks, the CPU engine's slot kind 5; a file with rope scaling is refused. Parity with the CPU engine is tested on
 synthetic files only: the real Q2_K file cannot load there (Q2_K/Q3_K weights are not supported). See
 [vulkan-engines.md](../research/vulkan-engines.md).

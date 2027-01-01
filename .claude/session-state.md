@@ -28,8 +28,8 @@ Short resume file: where things stand and what is open. Durable facts belong in 
   write the chunked prefill spec (item 6); spec and failing tests before code. The installed
   service binary predates all of it.
 - 2027-01-01: de-duplication queue in ADR 0065 (user set it; easiest first), before chunked prefill. Items 1-7 done and committed.
-  Next, in order: fixes 10 (slot estimate) and 11
-  (lfm2/granite logit gap), then 8 and 9 (design in the ADR first).
+  Next, in order: ADR 0065 fixes 10 (slot estimate) and 11
+  (lfm2/granite logit gap), then ADR 0065 items 8 and 9 (design in the ADR first).
 
 ## Open items
 
@@ -42,8 +42,8 @@ Short resume file: where things stand and what is open. Durable facts belong in 
   rel 7.6e-2. Same at `034da2c2`; found 2027-01-01, cause not looked for.
 - **`qwen35` 9B real-file parity fails past a few tokens** (70-token prompt, ctx 256: top-1 65 against 77, rel 3.8e-2).
   Same at `034da2c2`; the default 5-token check passes.
-Unverified by the audit: ADR 0039 points 2 and 3 (CPU chunk size and nested rayon), ADR 0025 (`gpt-oss`/`deepseek2`
-attention products from a device engine), S17 R011 "a batch is run token by token".
+Not checked by the audit: `research/lessons.md` lines 20 and 26, `research/qwen4-35b-a3b.md` line 107,
+`research/betelgeuse.md` line 32, and the crate count in `THIRD_PARTY_NOTICES.md` beyond a rough `cargo tree`.
 
 Unmet requirements are marked **Not met** in their specs; this list is only what is worth doing next.
 
@@ -64,22 +64,22 @@ Unmet requirements are marked **Not met** in their specs; this list is only what
 
 Found by the 2027-01-01 docs audit (read in the code, none run):
 
-8. `GET /props?model=<alias>` answers 404 (`strata-server/src/info.rs`, S15-R020).
-9. `GET /v1/models` lists aliases without `alias_of` (`info.rs`, S12).
-10. `STRATA_VK_PTQ1`, `STRATA_VK_QUEUE`, `STRATA_Q4_SPIN_THREADS`, `STRATA_SNAPSHOT_MIB` bypass `strata_gguf::switch`
-    (S13-R007).
-11. Stale text in code: `Engine::resize_expert_cache`'s default error (`strata-server/src/engine.rs:420`, user-facing)
-    names `--vram-elastic` and `--serve`, which do not exist; `launch --kv` help lists three of the five formats; a
-    comment in `strata-server/src/vulkan.rs` (near line 1662) compares with the removed wgpu engine.
-12. `POST /v1/vram` with no `reserve_mib` resizes with a reserve of 0 (`admin.rs`). Check that this is intended.
-13. Auth (`strata-server/src/auth.rs`): a wrong `Authorization: Bearer` with a right `x-api-key` gives 401; S12-R010
-    names both headers. Decide whether either should be enough.
-14. A Hadamard-folded `llama` MoE file loads unfolded: `Arch::from_gguf` returns `Mixtral` before the folded check
-    (`strata-engine/src/arch.rs:171-183`, S17-R009).
-15. `gpt-oss` does not refuse `ffn_gate_inp_shexp` or the shared-expert biases (`gptoss.rs`
-    `reject_unsupported_tensors`, S17e-R003).
-16. The `DenseLlama` error's architecture list omits `bailingmoe3`, `granitehybrid`, `nemotron_h_moe`, `lfm2moe`,
-    `gemma4` and `nemochonk` (`arch.rs:83`).
+- **A1.** `GET /props?model=<alias>` answers 404 (`strata-server/src/info.rs`, S15-R020).
+- **A2.** `GET /v1/models` lists aliases without `alias_of` (`info.rs`, S12).
+- **A3.** `STRATA_VK_PTQ1`, `STRATA_VK_QUEUE`, `STRATA_Q4_SPIN_THREADS`, `STRATA_SNAPSHOT_MIB` bypass `strata_gguf::switch`
+  (S13-R007).
+- **A4.** Stale text in code: `Engine::resize_expert_cache`'s default error (`strata-server/src/engine.rs:420`, user-facing)
+  names `--vram-elastic` and `--serve`, which do not exist; `launch --kv` help lists three of the five formats; a
+  comment in `strata-server/src/vulkan.rs` (near line 1662) compares with the removed wgpu engine.
+- **A5.** `POST /v1/vram` with no `reserve_mib` resizes with a reserve of 0 (`admin.rs`). Check that this is intended.
+- **A6.** Auth (`strata-server/src/auth.rs`): a wrong `Authorization: Bearer` with a right `x-api-key` gives 401; S12-R010
+  names both headers. Decide whether either should be enough.
+- **A7.** A Hadamard-folded `llama` MoE file loads unfolded: `Arch::from_gguf` returns `Mixtral` before the folded check
+  (`strata-engine/src/arch.rs:171-183`, S17-R009).
+- **A8.** `gpt-oss` does not refuse `ffn_gate_inp_shexp` or the shared-expert biases (`gptoss.rs`
+  `reject_unsupported_tensors`, S17e-R003).
+- **A9.** The `DenseLlama` error's architecture list omits `bailingmoe3`, `granitehybrid`, `nemotron_h_moe`, `lfm2moe`,
+  `gemma4` and `nemochonk` (`arch.rs:83`).
 
 With item 4: there is also no body read deadline (S12-R018), so 32 stalled uploads hold every inference permit.
 

@@ -58,8 +58,8 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
   Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, IQ2_XXS and IQ3_XXS. IQ2_S, IQ3_S, IQ1_M and Q2_0 have no Vulkan K-quant matvec (the folded `qwen35` engine runs Q2_0 through its 2-bit
   kernels).
 - **S19-R025 IQ2_S kernel.** The item is one 32-value sub-block, with the grid lookup and sign and scale handling of
-  `vecdot::iq2_s_bsum_scalar`. **Not met:** there is no Vulkan matvec for IQ2_S (nor IQ3_S, IQ1_M or Q2_0); such a
-  projection is refused.
+  `vecdot::iq2_s_bsum_scalar`. **Not met:** there is no Vulkan matvec for IQ2_S (nor IQ3_S or IQ1_M; Q2_0 only in the folded
+  `qwen35` engine); such a projection is refused.
 - **S19-R026 Q4_K kernel.** One item per 32-value half-group with the six-bit scale and min of `get_scale_min_k4`; matches
   the CPU dot.
 - **S19-R027 Q6_K kernel.** One item per 16-value group, six-bit values from nibbles and the two high bits, signed scale

@@ -16,7 +16,7 @@ a misreading.
 4. Fixtures carry their provenance (generator, oracle commit or tree digest, input SHA-256, as a `#` header in small text
    fixtures or a sidecar). No model weights are committed. Tests that need real files are `#[ignore]` and take paths from
    environment variables.
-5. Upstream's MIT notices are kept in `THIRD_PARTY_NOTICES.md`; upstream Python/C++ sources are not copied into the repo.
+5. Upstream's MIT notices are kept in `THIRD_PARTY_NOTICES.md`; upstream Python/C++ sources are not copied into the repo. (Ported and transcribed pieces are listed there.)
 6. When two oracles disagree, record the disagreement as a spec finding; do not trust one implementation.
 
 One llama.cpp behaviour found this way: for text, imrope pairs on the fourth track rotate by position 0 (S04-R021); the
