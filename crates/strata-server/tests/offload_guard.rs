@@ -809,7 +809,7 @@ mod device {
         let path = &file.0;
         for (kind, _) in BUILT.into_iter().filter(|(_, built)| *built) {
             let guard = |cache, governor| {
-                for_request(&asks(kind, path, 700, cache, governor)).map(|o| o.unwrap().guard)
+                for_request(&asks(kind, path, 2000, cache, governor)).map(|o| o.unwrap().guard)
             };
             // a store whose size nobody gave is there too
             let on = [None, Some(true)].map(|g| [(None, g), (Some(6000), g)]);
@@ -818,9 +818,22 @@ mod device {
                 let mut g = g.unwrap_or_else(|| panic!("no guard: {cache:?}, {governor:?}"));
                 // of the reserve that was asked for
                 let on = StoreState::On;
-                assert_eq!(g.observe(0.0, Some(700 * MIB), on), StoreAction::Hold);
-                assert_eq!(g.observe(1.0, Some(699 * MIB), on), StoreAction::Drop);
+                assert_eq!(g.observe(0.0, Some(2000 * MIB), on), StoreAction::Hold);
+                assert_eq!(g.observe(1.0, Some(1999 * MIB), on), StoreAction::Drop);
             }
+            // covers S19-R186: a reserve under the floor and its slack is raised to them
+            let low = for_request(&asks(kind, path, 100, None, None));
+            let mut g = low.unwrap().unwrap().guard.unwrap();
+            let kept =
+                strata_vulkan::vram_gate::kept_free(0, strata_vulkan::vram_gate::DEFAULT_FLOOR);
+            assert_eq!(
+                g.observe(0.0, Some(kept), StoreState::On),
+                StoreAction::Hold
+            );
+            assert_eq!(
+                g.observe(1.0, Some(kept - 1), StoreState::On),
+                StoreAction::Drop
+            );
             assert!(guard(Some(6000), Some(false)).unwrap().is_none());
             // no store: nothing to guard, and `true` cannot be done
             assert!(guard(Some(0), None).unwrap().is_none());
