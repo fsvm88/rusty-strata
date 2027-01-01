@@ -1,6 +1,6 @@
 # ADR 0064: fewer submissions for routed layers
 
-Status: **accepted** (user, 2027-01-01). Step A is being built; step B is not started.
+Status: **accepted** (user, 2027-01-01). Step A is built; step B is not started, and whether to build it is not decided.
 
 ## Context
 
@@ -40,3 +40,47 @@ building it:
 ## Invalidation
 
 A profile showing GPU time, not waits, dominates these engines after step A.
+
+## Step A results (2027-01-01)
+
+Decode tok/s before and after, same bench (256-token prompt, 64 generated), single machine:
+
+| Engine | Before | After |
+|---|---:|---:|
+| `qwen2moe` | 70 | 105 |
+| `qwen3moe` 30B | 25 | 29 |
+| `qwen35` 35B | 45 | 57 |
+| `lfm2` (13,824 MiB budget) | 85 | 133-139 |
+| `granite` (13,824 MiB budget) | 41-43 | 58 |
+| Mixtral, `nemotron`, `gemma4` | not measured | not measured (synthetic tests only) |
+
+Logits are bit-identical on the synthetic models and the real-file parity lines did not change. `scripts/ci.sh` passed
+at `df80ad9b`.
+
+A failure inside a token can leave recurrent or convolution state ahead of the position. The engines do not mark that
+themselves: the server's sequence wrapper marks the sequence failed on any step or prefill error and resets it before
+the next request. No fault test covers a partial token in the recurrent engines.
+
+## Profile after step A
+
+Temporary host clocks and one GPU timestamp pair per `submit_with` command buffer (not committed), 2 x 64 tokens, first
+tokens of each repetition dropped. Wall time is from a run without timestamps, GPU time from a second run with them.
+The upload and logits-read submissions are not in the GPU figure.
+
+| ms per token | `qwen2moe` | `lfm2` |
+|---|---:|---:|
+| wall | 11.11 | 7.93 |
+| inside submissions, on the card | 8.63 | 5.55 |
+| difference (card idle or outside those submissions) | 2.48 (22%) | 2.38 (30%) |
+| of which recording | 0.79 | 0.51 |
+| submissions | 25 | 23 |
+
+The `qwen2moe` rate in this run (90 tok/s, repetitions 81-99) is below the 105 above; the spread was not looked at.
+
+- **Step B:** its ceiling is the idle time less the one submit, upload and logits read that remain: about 2.2 ms on
+  `qwen2moe`, roughly 20% of a token (estimate). It applies only where every expert is resident.
+- **Alternative:** the next layer's prefix does not depend on the route ids, so it could be recorded while the card
+  works and submitted with `start_pair`. It would hide at most the recording time (6-7% of a token) but works at any
+  pool size. Not built or measured.
+- GPU time is most of the token. 8.6 ms on `qwen2moe` is well above the 2.6 ms weight floor
+  (`research/execution-plans.md` section 3); the cause is not identified.

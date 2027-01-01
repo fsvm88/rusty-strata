@@ -23,8 +23,10 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 - 2026-12-31: per-model execution analysis in `ai-docs/research/execution-plans.md` (baselines, pseudocode, work list
   cheapest first; user's order). Items 1-3 done and committed (`gpt-oss` logit readback, kept copy staging, `qwen4exp`
   layer-major prefill to a 64k context); CI passed after them. Item 4 (hidden row stays on the card) done for `qwen3`,
-  `qwen2moe`, Mixtral, `qwen35`; Item 5 done for dense `qwen3`/`qwen35`. Next: on-card routing for the routed
-  engines (needs a spec first), then chunked prefill (item 6). The installed service binary predates all of it.
+  `qwen2moe`, Mixtral, `qwen35`; Item 5 done for dense `qwen3`/`qwen35`. Routed engines: ADR 0064 step A (one wait per
+  routed layer) is done and reviewed, CI passed at `df80ad9b` (2027-01-01). Next, user's choice: step B (routing on the
+  card; profile in the ADR) or chunked prefill (item 6); either needs its spec and failing tests first. The installed
+  service binary predates all of it.
 
 ## Open items
 
