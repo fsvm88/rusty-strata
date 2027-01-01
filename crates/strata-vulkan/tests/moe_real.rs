@@ -242,3 +242,17 @@ real_test!(
     strata_engine::bailingmoe3::BailingMoe3,
     strata_vulkan::BailingVk
 );
+real_test!(
+    gemma4_real_matches_cpu,
+    "STRATA_REAL_GEMMA4",
+    "gemma4",
+    strata_engine::gemma4::Gemma4,
+    strata_vulkan::Gemma4Vk
+);
+real_test!(
+    nemotron_real_matches_cpu,
+    "STRATA_REAL_NEMOTRON",
+    "nemotron",
+    strata_engine::nemotron_h::NemotronH,
+    strata_vulkan::NemotronVk
+);

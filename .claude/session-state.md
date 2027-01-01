@@ -48,6 +48,10 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 
 ## Queue
 
+0a. **Real files refused at load** (found 2027-01-01): `gemma4` 26B head width 512 on Vulkan; Nemotron 3 Nano `Q5_1`
+    on Vulkan; the Mixtral 8x7B file's one-tensor-per-expert layout on both engines. Each needs a decision: support or
+    leave.
+
 0. **`gpt-oss` replies** carry raw `<|channel|>analysis<|message|>` markup in `/v1/chat/completions` (seen on the real
    file, not investigated).
 

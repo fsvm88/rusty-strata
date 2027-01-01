@@ -143,6 +143,10 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
   multiplied on the card. Quantised matrices stay on the CPU, so the real packs gain nothing that has been measured.
 - **`gemma4`, `nemotron_h_moe`, `lfm2moe`, `granitehybrid`.** Token-by-token prefill and one host route-id readback per
   MoE layer. LFM2's large rel comes from activation quantisation (~4e-3 per matrix) amplified by sigmoid routing.
+- **Three real files on disk are refused at load** (checked 2027-01-01 with `moe_real`): `gemma4` 26B on Vulkan (head
+  width 512, the attention kernel holds 256), Nemotron 3 Nano 30B on Vulkan (`Q5_1` shared-expert weights have no
+  device kernel), and the Mixtral 8x7B `Q2_K` file on both engines (the old llama.cpp layout with one tensor per expert,
+  `ffn_gate.0.weight`). Their Vulkan evidence stays synthetic.
 - **`bailingmoe3`.** One submit-and-wait per matrix product (804 a token on Ling), hence the speed. Sequence state is host memory.
 - **`nemochonk`.** `VkOffload` computes with the CPU engine's bits; the expert store (`experts.rs`, MXFP4 only) is sized
   to free memory with its own guard (ADR [0058](../decisions/0058-nemochonk-on-hip.md) for the decisions;
