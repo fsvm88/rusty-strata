@@ -136,6 +136,21 @@ reserve and the grow back to 500, with a short reply after each. A separate run 
 MiB, so the whole 768 MiB headroom comes off. The older pair (7,191 and 6,996) is not reproducible; a difference in
 free memory between those two loads would explain it (not checked).
 
+### M6 and P3, measured 2027-01-01
+
+Real `qwen3moe` 30B Q4_K_M, 13.5 GB VRAM cap, 3,582 of the experts resident (9,711 of 16,740 MiB), file in the page
+cache, temporary timers (not committed).
+
+| | P3 on (one submission a miss) | P3 off |
+|---|---:|---:|
+| Decode, 200 tokens, later two runs | 32.9-33.1 tok/s | 29.7-29.8 tok/s |
+| Upload per miss (mean over 8,000) | 231-240 us | 544 us |
+| Read and repack per miss | 330-717 us | 396 us |
+
+**M6.** One expert on the CPU engine (layer 0 to 47, a different expert each call): 680-790 us. A miss loaded to the card
+costs about 560 us warm plus a small share of card compute, so computing misses on the CPU (work item 8) would not be
+faster on this host. The read-and-repack figure varies too much between runs to split it further.
+
 ### Effect on items 6-10 and ADR 0064 step B
 
 | Item | Effect |
