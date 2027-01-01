@@ -15,8 +15,8 @@ use strata_gguf::{GgmlType, GgufSet};
 
 use crate::pooled::{ExpertW, Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
-    ActScratch, Dev, Mat, PAD_ROWS, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm,
-    rope_pairs, silu_mul_flat, vec_f32, zero,
+    ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_rows, pc, rmsnorm, rope_pairs,
+    silu_mul_flat, vec_f32, zero,
 };
 use crate::seq::{
     AttnKv, Head, MatShape, WeightRule, download_attn, install_attn, load_checked, validate_tokens,
@@ -83,7 +83,6 @@ fn load_mat(
 }
 
 struct Chunk2Scratch {
-    x: Buffer,
     norm: Buffer,
     qraw: Buffer,
     kraw: Buffer,
@@ -96,7 +95,6 @@ struct Chunk2Scratch {
     g: Buffer,
     u: Buffer,
     act: Buffer,
-    final_out: Buffer,
     router_logits: Buffer,
     route_probs: Buffer,
     route_ids: Buffer,
@@ -109,7 +107,6 @@ struct Chunk2Scratch {
     expert_idx: Buffer,
     kc: Buffer,
     vc: Buffer,
-    cs: Buffer,
 }
 
 impl Chunk2Scratch {
@@ -127,13 +124,11 @@ impl Chunk2Scratch {
         shff: usize,
         ne: usize,
         k: usize,
-        n_rot: usize,
     ) -> Result<Self, VkError> {
         let t = CHUNK2.max(PAD_ROWS);
         let max_ff = ff.max(shff);
         let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer(4 * n.max(1) as u64) };
         Ok(Self {
-            x: b(t * e)?,
             norm: b(t * e)?,
             qraw: b(t * qdim)?,
             kraw: b(t * kvdim)?,
@@ -146,7 +141,6 @@ impl Chunk2Scratch {
             g: b(t * max_ff)?,
             u: b(t * max_ff)?,
             act: b(t * max_ff)?,
-            final_out: b(t * e)?,
             router_logits: b(t * ne)?,
             route_probs: b(t * ne)?,
             route_ids: b(t * k)?,
@@ -159,7 +153,6 @@ impl Chunk2Scratch {
             expert_idx: b(2 * t * k)?,
             kc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
             vc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
-            cs: b(t * n_rot.max(1))?,
         })
     }
 }
@@ -190,8 +183,6 @@ struct Qwen2Layer<'a> {
     n_head: usize,
     n_head_kv: usize,
     head_dim: usize,
-    rope_base: f32,
-    max_ctx: usize,
     pos: usize,
     _set: PhantomData<&'a GgufSet>,
 }
@@ -280,18 +271,7 @@ impl<'a> Qwen2Layer<'a> {
         };
         let max_cols = e.max(qdim).max(kvdim).max(ff).max(shff);
         let scratch = ActScratch::new(vk, max_cols, PAD_ROWS)?;
-        let cs = Chunk2Scratch::new(
-            vk,
-            max_ctx,
-            e,
-            qdim,
-            kvdim,
-            ff,
-            shff,
-            ne,
-            hp.n_expert_used,
-            hd,
-        )?;
+        let cs = Chunk2Scratch::new(vk, max_ctx, e, qdim, kvdim, ff, shff, ne, hp.n_expert_used)?;
         Ok(Self {
             attn_norm,
             ffn_norm,
@@ -318,8 +298,6 @@ impl<'a> Qwen2Layer<'a> {
             n_head: nh,
             n_head_kv: nkv,
             head_dim: hd,
-            rope_base: hp.rope_base,
-            max_ctx,
             pos: 0,
             _set: PhantomData,
         })
@@ -348,7 +326,15 @@ impl<'a> Qwen2Layer<'a> {
         matvec_rows(dev, &self.scratch, rec, m, Bind::all(x), Bind::all(y), t)
     }
 
-    fn record_attn(&self, dev: &Dev, rec: &mut Recorder, t: usize) -> Result<(), VkError> {
+    /// The attention block of `t` rows of `hidden` (read) into `cs.residual`, and their FFN norm into `cs.norm2`.
+    fn record_attn(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
+        hidden: &Buffer,
+        table: &Buffer,
+    ) -> Result<(), VkError> {
         let cs = &self.cs;
         let (e, nh, nkv, hd) = (self.e, self.n_head, self.n_head_kv, self.head_dim);
         let (qdim, kvdim) = (nh * hd, nkv * hd);
@@ -357,7 +343,7 @@ impl<'a> Qwen2Layer<'a> {
             dev.vk,
             rec,
             &dev.pipes.rmsnorm,
-            &cs.x,
+            hidden,
             &self.attn_norm,
             &cs.norm,
             e,
@@ -385,7 +371,7 @@ impl<'a> Qwen2Layer<'a> {
             dev.vk,
             rec,
             rope,
-            &[Bind::all(&cs.qraw), Bind::all(&cs.cs), Bind::all(&cs.qrot)],
+            &[Bind::all(&cs.qraw), Bind::all(table), Bind::all(&cs.qrot)],
             &pc(&[nh as u32, hd as u32, hd as u32, qdim as u32, 0, tu]),
             [(t * qdim).div_ceil(64).max(1) as u32, 1, 1],
         )?;
@@ -393,7 +379,7 @@ impl<'a> Qwen2Layer<'a> {
             dev.vk,
             rec,
             rope,
-            &[Bind::all(&cs.kraw), Bind::all(&cs.cs), Bind::all(&cs.kc)],
+            &[Bind::all(&cs.kraw), Bind::all(table), Bind::all(&cs.kc)],
             &pc(&[
                 nkv as u32,
                 hd as u32,
@@ -450,7 +436,7 @@ impl<'a> Qwen2Layer<'a> {
             rec,
             &dev.pipes.add,
             &[
-                Bind::all(&cs.x),
+                Bind::all(hidden),
                 Bind::all(&cs.mixed),
                 Bind::all(&cs.residual),
             ],
@@ -526,7 +512,11 @@ impl<'a> Qwen2Layer<'a> {
         self.mv(dev, rec, &self.sh_gate_inp, &cs.norm2, &cs.sg, t)
     }
 
-    /// The experts of one batch of a routed chunk, and the combine step with the last one.
+    /// The experts of one batch of a routed chunk, and the combine step with the last one (which writes `hidden`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, routes, batch, row count, last flag and the hidden buffer are all in scope"
+    )]
     fn record_moe_routed(
         &self,
         dev: &Dev,
@@ -535,6 +525,7 @@ impl<'a> Qwen2Layer<'a> {
         held: &[(usize, &ExpertW)],
         t: usize,
         last: bool,
+        hidden: &Buffer,
     ) -> Result<(), VkError> {
         let cs = &self.cs;
         let (e, k, ff) = (self.e, self.n_expert_used, self.ff);
@@ -598,50 +589,26 @@ impl<'a> Qwen2Layer<'a> {
                 Bind::all(&cs.wts),
                 Bind::all(&cs.sh_out),
                 Bind::all(&cs.sg),
-                Bind::all(&cs.final_out),
+                Bind::all(hidden),
             ],
             &pc(&[e as u32, k as u32, 1, 1, t as u32, 0, 0, 0]),
             [(e as u32).div_ceil(64).max(1), t as u32, 1],
         )
     }
 
+    /// Runs one layer over the `t` rows of `hidden` (in place: the output replaces the input) with the RoPE table
+    /// `table`, both already uploaded by [`Qwen2Vk::upload_rows`]. Nothing of the hidden state is read back to the host.
     pub(crate) fn forward_chunk(
         &mut self,
         dev: &Dev,
-        x: &[f32],
+        hidden: &Buffer,
+        table: &Buffer,
         t: usize,
         experts: (&Experts, &GgufSet, usize),
-    ) -> Result<Vec<f32>, VkError> {
-        if t == 0 || t > CHUNK2 {
-            return Err(err(format!("a chunk holds 1..={CHUNK2} tokens, not {t}")));
-        }
-        if x.len() != t * self.e {
-            return Err(err(format!(
-                "input has {} values, expected {}",
-                x.len(),
-                t * self.e
-            )));
-        }
-        if self.pos + t > self.max_ctx {
-            return Err(err(format!(
-                "{} + {} tokens leave the context of {} cells",
-                self.pos, t, self.max_ctx
-            )));
-        }
-        dev.vk.upload(&self.cs.x, &f32s(x))?;
-        let mut table = Vec::with_capacity(t * self.head_dim);
-        for i in 0..t {
-            table.extend_from_slice(&rope_pairs(
-                self.head_dim,
-                (self.pos + i) as u32,
-                self.rope_base,
-                None,
-            ));
-        }
-        dev.vk.upload(&self.cs.cs, &f32s(&table))?;
+    ) -> Result<(), VkError> {
         let mut rec = dev.vk.record()?;
         let res = self
-            .record_attn(dev, &mut rec, t)
+            .record_attn(dev, &mut rec, t, hidden, table)
             .and_then(|()| self.record_moe_prep(dev, &mut rec, t))
             .and_then(|()| dev.vk.finish(&rec))
             .and_then(|()| dev.vk.submit(&rec));
@@ -662,18 +629,14 @@ impl<'a> Qwen2Layer<'a> {
         experts.run_batches(dev.vk, set, il, &routed, |held, last| {
             let mut rec = dev.vk.record()?;
             let res = self
-                .record_moe_routed(dev, &mut rec, &routed, held, t, last)
+                .record_moe_routed(dev, &mut rec, &routed, held, t, last, hidden)
                 .and_then(|()| dev.vk.finish(&rec))
                 .and_then(|()| dev.vk.submit(&rec));
             dev.vk.free_recorder(rec);
             res
         })?;
-        let raw = dev
-            .vk
-            .download(&self.cs.final_out, (4 * t * self.e) as u64)?;
-        let out = bytes_f32(&raw);
         self.pos += t;
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -688,6 +651,10 @@ pub struct Qwen2Vk<'a> {
     head: Head,
     max_ctx: usize,
     pos: usize,
+    /// The hidden rows of the chunk in flight: uploaded once per call, updated in place by every layer, read by the head.
+    hidden: Buffer,
+    /// The RoPE table of the chunk in flight (`head_dim` values per row), the same for every layer.
+    rope: Buffer,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
     vk: Vulkan,
 }
@@ -736,6 +703,9 @@ impl<'a> Qwen2Vk<'a> {
             layers.push(Qwen2Layer::load(&vk, set, &hp, il, max_ctx)?);
         }
         let head = Head::load(&vk, set, output, e)?;
+        let rows = CHUNK2.max(PAD_ROWS);
+        let hidden = vk.buffer(4 * (rows * e) as u64)?;
+        let rope = vk.buffer(4 * (rows * hp.head_dim) as u64)?;
         // the experts last: what they may take is what the rest has left
         let ff = hp.n_ff_exp;
         let tensors = (0..hp.n_layer)
@@ -762,6 +732,8 @@ impl<'a> Qwen2Vk<'a> {
             head,
             max_ctx,
             pos: 0,
+            hidden,
+            rope,
             vk,
         })
     }
@@ -836,24 +808,66 @@ impl<'a> Qwen2Vk<'a> {
         validate_tokens(tokens, self.model.hp.n_vocab, self.pos, self.max_ctx)
     }
 
-    fn run_layers(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
-        let mut x = self
-            .model
-            .embed(token)
-            .map_err(|e| err(format!("embed: {e}")))?;
+    /// Checks a chunk of `t` rows, then uploads its embedding rows `x` into `hidden` and the RoPE table of positions
+    /// `pos..pos + t` into `rope`, in one submission. Every layer has the same head size and RoPE base, so one table
+    /// serves them all.
+    fn upload_rows(&self, x: &[f32], t: usize) -> Result<(), VkError> {
+        let (e, hd) = (self.model.hp.n_embd, self.model.hp.head_dim);
+        if t == 0 || t > CHUNK2 {
+            return Err(err(format!("a chunk holds 1..={CHUNK2} tokens, not {t}")));
+        }
+        if x.len() != t * e {
+            return Err(err(format!(
+                "input has {} values, expected {}",
+                x.len(),
+                t * e
+            )));
+        }
+        if self.pos + t > self.max_ctx {
+            return Err(err(format!(
+                "{} + {} tokens leave the context of {} cells",
+                self.pos, t, self.max_ctx
+            )));
+        }
+        let mut table = Vec::with_capacity(t * hd);
+        for i in 0..t {
+            table.extend_from_slice(&rope_pairs(
+                hd,
+                (self.pos + i) as u32,
+                self.model.hp.rope_base,
+                None,
+            ));
+        }
+        let (x_bytes, table_bytes) = (f32s(x), f32s(&table));
+        self.vk.upload_many_separate(&[
+            (&self.hidden, 0, x_bytes.as_slice()),
+            (&self.rope, 0, table_bytes.as_slice()),
+        ])
+    }
+
+    /// Runs every layer over the rows uploaded by [`Self::upload_rows`]; the output stays in `hidden`.
+    fn run_layers(&mut self, t: usize) -> Result<(), VkError> {
         let dev = Dev {
             vk: &self.vk,
             pipes: &self.pipes,
         };
         for (il, layer) in self.layers.iter_mut().enumerate() {
-            x = layer.forward_chunk(&dev, &x, 1, (&self.experts, self.set, il))?;
+            layer.forward_chunk(
+                &dev,
+                &self.hidden,
+                &self.rope,
+                t,
+                (&self.experts, self.set, il),
+            )?;
         }
-        self.pos += 1;
-        Ok(x)
+        self.pos += t;
+        Ok(())
     }
 
-    fn head(&self, dev: &Dev, x: &[f32]) -> Result<Vec<f32>, VkError> {
-        self.head.run(dev, x, self.model.hp.eps)
+    /// The logits of row `offset / (4 * n_embd)` of `hidden` (the row is copied to the head on the device).
+    fn head(&self, dev: &Dev, offset: u64) -> Result<Vec<f32>, VkError> {
+        self.head
+            .run_rows(dev, &self.hidden, offset, self.model.hp.eps)
     }
 
     /// Feeds one token and returns its logits (`n_vocab` values).
@@ -862,12 +876,17 @@ impl<'a> Qwen2Vk<'a> {
     /// [`VkError`] for an out-of-vocabulary token, a full context, or a device failure.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(&[token])?;
-        let x = self.run_layers(token)?;
+        let x = self
+            .model
+            .embed(token)
+            .map_err(|e| err(format!("embed: {e}")))?;
+        self.upload_rows(&x, 1)?;
+        self.run_layers(1)?;
         let dev = Dev {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        self.head(&dev, &x)
+        self.head(&dev, 0)
     }
 
     /// Feeds a prompt chunk and returns the logits after its last token.
@@ -877,7 +896,7 @@ impl<'a> Qwen2Vk<'a> {
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
         let e = self.model.hp.n_embd;
-        let mut last = Vec::new();
+        let mut last = 0u64;
         for part in tokens.chunks(CHUNK2) {
             let t = part.len();
             let mut x = Vec::with_capacity(t * e);
@@ -888,23 +907,15 @@ impl<'a> Qwen2Vk<'a> {
                     .map_err(|e| err(format!("embed: {e}")))?;
                 x.extend_from_slice(&row);
             }
-            {
-                let dev = Dev {
-                    vk: &self.vk,
-                    pipes: &self.pipes,
-                };
-                for (il, layer) in self.layers.iter_mut().enumerate() {
-                    x = layer.forward_chunk(&dev, &x, t, (&self.experts, self.set, il))?;
-                }
-            }
-            last = x[(t - 1) * e..t * e].to_vec();
-            self.pos += t;
+            self.upload_rows(&x, t)?;
+            self.run_layers(t)?;
+            last = ((t - 1) * e * 4) as u64;
         }
         let dev = Dev {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        self.head(&dev, &last)
+        self.head(&dev, last)
     }
 
     /// The sequence as the CPU engine's state: one f32 KV cache per layer.
