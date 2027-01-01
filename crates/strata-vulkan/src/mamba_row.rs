@@ -1,5 +1,6 @@
-//! The `Mamba2` mixer and the gated-sink attention of one row, which `granite` and `nemotron` share (ADR 0065 item 7b):
-//! weights, their loading and their recording.
+//! The `Mamba2` mixer and the attention of one row, which `granite` and `nemotron` share (ADR 0065 item 7b): weights,
+//! their loading and their recording. The attention runs on the `gpt-oss` kernel with every sink at `-inf`, which is
+//! plain causal attention.
 
 use strata_engine::mamba2::Mamba2Shape;
 use strata_gguf::GgufSet;

@@ -17,10 +17,10 @@ use strata_gguf::GgufSet;
 
 use crate::hybrid::{RoutedRow, RowParts};
 use crate::pooled::{ExpertTensor, ExpertW, Experts, LayerExperts, prepare_checked};
-use crate::qwen35::{
-    ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, need, pc, rmsnorm, vec_f32, zero,
+use crate::qwen35::{ActScratch, Dev, Mat, Pipes, d, err, f32s, need, pc, rmsnorm, vec_f32, zero};
+use crate::seq::{
+    AttnKv, Head, MatShape, Role, download_attn, install_attn, load_role, validate_tokens,
 };
-use crate::seq::{AttnKv, MatShape, Role, download_attn, install_attn, load_role, validate_tokens};
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 fn load_mat_ex(
@@ -202,11 +202,7 @@ pub struct Gemma4Vk<'a> {
     cs_full: Buffer,
     ones: Buffer,
     neg_sinks: Buffer,
-    output_norm: Buffer,
-    output: Mat,
-    head_normed: Buffer,
-    head_scratch: ActScratch,
-    logits: Buffer,
+    head: Head,
     max_ctx: usize,
     pos: usize,
     /// Declared last: buffers and pipelines above free themselves on drop and need the device alive.
@@ -362,16 +358,13 @@ impl<'a> Gemma4Vk<'a> {
         let cs_full = zero(&vk, (4 * hp.n_rot.max(1)) as u64)?;
         let ones = upload_f32(&vk, &vec![1.0; hd_max.max(1)])?;
         let neg_sinks = upload_f32(&vk, &vec![f32::NEG_INFINITY; nh])?;
-        let output_norm = vec_f32(&vk, set, "output_norm.weight", e)?;
         let out_name = if set.tensor_info("output.weight").is_some() {
             "output.weight"
         } else {
             "token_embd.weight"
         };
         let output = load_mat(&vk, set, out_name, e, hp.n_vocab)?;
-        let head_normed = zero(&vk, (4 * e) as u64)?;
-        let head_scratch = ActScratch::new(&vk, e, 1)?;
-        let logits = zero(&vk, (4 * hp.n_vocab) as u64)?;
+        let head = Head::load(&vk, set, output, e)?;
         // the experts last: what they may take is what the rest has left
         let (e, ff) = (hp.n_embd, hp.n_ff_exp);
         let tensors = (0..hp.n_layer)
@@ -434,11 +427,7 @@ impl<'a> Gemma4Vk<'a> {
             cs_full,
             ones,
             neg_sinks,
-            output_norm,
-            output,
-            head_normed,
-            head_scratch,
-            logits,
+            head,
             max_ctx,
             pos: 0,
             vk,
@@ -581,7 +570,7 @@ impl<'a> Gemma4Vk<'a> {
         };
         self.run_layers(&dev, pos, want_logits)?;
         let mut logits = if want_logits {
-            bytes_f32(&self.vk.download(&self.logits, 4 * hp.n_vocab as u64)?)
+            self.head.read_logits(&dev)?
         } else {
             Vec::new()
         };
@@ -681,11 +670,10 @@ impl RoutedRow for Gemma4Vk<'_> {
             scratch: &self.scratch,
             route_host: &self.work.route_host,
             x: &self.work.x,
-            output_norm: &self.output_norm,
-            head_normed: &self.head_normed,
-            output: &self.output,
-            head_scratch: &self.head_scratch,
-            logits: &self.logits,
+            head: &self.head,
+            zero: &self.work.zero,
+            down_all: &self.work.down_all,
+            wts: &self.work.wts,
             width: hp.n_embd,
             eps: hp.eps,
             n_layer: self.layers.len(),
@@ -985,7 +973,7 @@ impl RoutedRow for Gemma4Vk<'_> {
         last: bool,
     ) -> Result<(), VkError> {
         let hp = &self.model.hp;
-        let (e, k, eps) = (hp.n_embd, hp.n_expert_used, hp.eps);
+        let (e, eps) = (hp.n_embd, hp.eps);
         let nff = hp.n_ff_exp;
         let layer = &self.layers[il];
         let Some(m) = &layer.moe else {
@@ -1044,22 +1032,7 @@ impl RoutedRow for Gemma4Vk<'_> {
             }
         }
         if last {
-            let combine = need(&dev.pipes.moe_combine, "moe_combine")?;
-            d(
-                dev.vk,
-                rec,
-                combine,
-                &[
-                    Bind::all(&self.work.zero),
-                    Bind::all(&self.work.down_all),
-                    Bind::all(&self.work.wts),
-                    Bind::all(&self.work.zero),
-                    Bind::all(&self.work.zero),
-                    Bind::all(&self.work.routed),
-                ],
-                &pc(&[e as u32, k as u32, 0, 0]),
-                [(e as u32).div_ceil(64).max(1), 1, 1],
-            )?;
+            self.combine(dev, rec, &self.work.routed, e)?;
             rmsnorm(
                 dev.vk,
                 rec,

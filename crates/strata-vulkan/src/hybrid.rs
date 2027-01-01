@@ -5,8 +5,8 @@
 use strata_gguf::GgufSet;
 
 use crate::pooled::{ExpertW, Experts, Routed};
-use crate::qwen35::{ActScratch, Dev, Mat, d, err, matvec_rows, pc, rmsnorm};
-use crate::seq::submit_with;
+use crate::qwen35::{ActScratch, Dev, Mat, d, err, matvec_rows, need, pc, silu_mul_flat};
+use crate::seq::{Head, submit_with};
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 /// The parts of an engine the shared recording reads.
@@ -19,11 +19,11 @@ pub(crate) struct RowParts<'a> {
     pub(crate) route_host: &'a HostBuffer,
     /// The hidden row between layers.
     pub(crate) x: &'a Buffer,
-    pub(crate) output_norm: &'a Buffer,
-    pub(crate) head_normed: &'a Buffer,
-    pub(crate) output: &'a Mat,
-    pub(crate) head_scratch: &'a ActScratch,
-    pub(crate) logits: &'a Buffer,
+    pub(crate) head: &'a Head,
+    /// A buffer of zeros, and the expert outputs and weights the combine reads.
+    pub(crate) zero: &'a Buffer,
+    pub(crate) down_all: &'a Buffer,
+    pub(crate) wts: &'a Buffer,
     /// The hidden size.
     pub(crate) width: usize,
     pub(crate) eps: f32,
@@ -97,28 +97,36 @@ pub(crate) trait RoutedRow {
         )
     }
 
-    /// The output norm and matrix over `x`, into `logits`.
+    /// The output norm and matrix over `x`, into the head's logits.
     fn record_head(&self, dev: &Dev, rec: &mut Recorder) -> Result<(), VkError> {
         let p = self.parts();
-        rmsnorm(
+        p.head.record_logits_of(dev, rec, p.x, p.eps)
+    }
+
+    /// `out` = the routed experts' outputs of `width` values, each times its weight.
+    fn combine(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        out: &Buffer,
+        width: usize,
+    ) -> Result<(), VkError> {
+        let p = self.parts();
+        let combine = need(&dev.pipes.moe_combine, "moe_combine")?;
+        d(
             dev.vk,
             rec,
-            &dev.pipes.rmsnorm,
-            p.x,
-            p.output_norm,
-            p.head_normed,
-            p.width,
-            1,
-            p.eps,
-        )?;
-        matvec_rows(
-            dev,
-            p.head_scratch,
-            rec,
-            p.output,
-            Bind::all(p.head_normed),
-            Bind::all(p.logits),
-            1,
+            combine,
+            &[
+                Bind::all(p.zero),
+                Bind::all(p.down_all),
+                Bind::all(p.wts),
+                Bind::all(p.zero),
+                Bind::all(p.zero),
+                Bind::all(out),
+            ],
+            &pc(&[width as u32, p.n_expert_used as u32, 0, 0]),
+            [(width as u32).div_ceil(64).max(1), 1, 1],
         )
     }
 
@@ -191,4 +199,43 @@ pub(crate) trait RoutedRow {
         }
         Ok(())
     }
+}
+
+/// The buffers of a gated (`SwiGLU`) expert: its normed input, the two products, their result and the outputs by slot.
+pub(crate) struct GatedBufs<'a> {
+    pub(crate) norm: &'a Buffer,
+    pub(crate) g: &'a Buffer,
+    pub(crate) u: &'a Buffer,
+    pub(crate) act: &'a Buffer,
+    pub(crate) down_all: &'a Buffer,
+}
+
+/// Records the gated experts `held` of width `ff`, each writing its slot of `down_all` (`granite`, `lfm2`).
+pub(crate) fn gated_experts(
+    row: &impl RoutedRow,
+    dev: &Dev,
+    rec: &mut Recorder,
+    ids: &[usize],
+    held: &[(usize, &ExpertW)],
+    b: &GatedBufs<'_>,
+    ff: usize,
+) -> Result<(), VkError> {
+    let e = row.parts().width;
+    for &(id, ex) in held {
+        let slot = ids
+            .iter()
+            .position(|&i| i == id)
+            .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
+        row.mv(dev, rec, &ex.mats[0], b.norm, Bind::all(b.g))?;
+        row.mv(dev, rec, &ex.mats[1], b.norm, Bind::all(b.u))?;
+        silu_mul_flat(dev, rec, b.g, b.u, b.act, ff)?;
+        row.mv(
+            dev,
+            rec,
+            &ex.mats[2],
+            b.act,
+            Bind::range(b.down_all, (slot * e * 4) as u64, (e * 4) as u64),
+        )?;
+    }
+    Ok(())
 }

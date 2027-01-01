@@ -32,6 +32,8 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 
 ## Open items
 
+- Prefill logits of the real `lfm2` (LFM2.5-8B) and `granite` (4.0-h-tiny) files differ from the CPU engine by rel 3.177e-1
+  and 1.239e-1 on the 5-token prompt; greedy tokens agree. Same before ADR 0065; cause not looked for.
 - `slot_bytes_estimate` of `granite`, `nemotron` and `lfm2` counts recurrent state at 8 bytes per byte of state, about
   8x too much (found by reading, 2027-01-01; kept by the ADR 0065 refactor; `row_state::slot_estimate`).
 

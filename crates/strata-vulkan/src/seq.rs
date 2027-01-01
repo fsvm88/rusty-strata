@@ -336,10 +336,21 @@ pub(crate) struct Head {
 impl Head {
     /// Loads `output_norm.weight` and takes the already loaded output matrix (`e` columns, one row per token).
     pub(crate) fn load(vk: &Vulkan, set: &GgufSet, output: Mat, e: usize) -> Result<Self, VkError> {
+        Self::load_with_norm(vk, set, "output_norm.weight", output, e)
+    }
+
+    /// As [`Self::load`] for a file that names its output norm `norm`.
+    pub(crate) fn load_with_norm(
+        vk: &Vulkan,
+        set: &GgufSet,
+        norm: &str,
+        output: Mat,
+        e: usize,
+    ) -> Result<Self, VkError> {
         let n_vocab = output.rows;
         Ok(Self {
             x: zero(vk, 4 * e as u64)?,
-            norm: vec_f32(vk, set, "output_norm.weight", e)?,
+            norm: vec_f32(vk, set, norm, e)?,
             normed: zero(vk, 4 * e as u64)?,
             scratch: ActScratch::new(vk, e, 1)?,
             logits: zero(vk, 4 * n_vocab as u64)?,
@@ -384,11 +395,22 @@ impl Head {
 
     /// Records the output norm and the output matrix over `self.x`.
     fn record_logits(&self, dev: &Dev, rec: &mut Recorder, eps: f32) -> Result<(), VkError> {
+        self.record_logits_of(dev, rec, &self.x, eps)
+    }
+
+    /// Records the output norm and the output matrix over the row in `x`.
+    pub(crate) fn record_logits_of(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        x: &Buffer,
+        eps: f32,
+    ) -> Result<(), VkError> {
         rmsnorm(
             dev.vk,
             rec,
             &dev.pipes.rmsnorm,
-            &self.x,
+            x,
             &self.norm,
             &self.normed,
             self.output.cols,

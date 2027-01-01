@@ -18,11 +18,9 @@ use strata_gguf::GgufSet;
 use crate::hybrid::{RoutedRow, RowParts};
 use crate::mamba_row::{AttnW, Mamba2Row, MambaParts, MambaW};
 use crate::pooled::{ExpertW, Experts, LayerExperts, prepare_checked};
-use crate::qwen35::{
-    ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, need, pc, rmsnorm, vec_f32, zero,
-};
+use crate::qwen35::{ActScratch, Dev, Mat, Pipes, d, err, f32s, need, pc, rmsnorm, vec_f32, zero};
 use crate::row_state::{self, LayerBufs};
-use crate::seq::{MatShape, Role, load_role, validate_tokens};
+use crate::seq::{Head, MatShape, Role, load_role, validate_tokens};
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 fn load_mat_ex(
@@ -169,11 +167,7 @@ pub struct NemotronVk<'a> {
     work: Work,
     cs: Buffer,
     neg_sinks: Buffer,
-    output_norm: Buffer,
-    output: Mat,
-    head_normed: Buffer,
-    head_scratch: ActScratch,
-    logits: Buffer,
+    head: Head,
     max_ctx: usize,
     pos: usize,
     /// Declared last: buffers and pipelines above free themselves on drop and need the device alive.
@@ -326,16 +320,13 @@ impl<'a> NemotronVk<'a> {
         } else {
             zero(&vk, 4)?
         };
-        let output_norm = vec_f32(&vk, set, "output_norm.weight", e)?;
         let out_name = if set.tensor_info("output.weight").is_some() {
             "output.weight"
         } else {
             "token_embd.weight"
         };
         let output = load_mat(&vk, set, out_name, e, hp.n_vocab)?;
-        let head_normed = zero(&vk, (4 * e) as u64)?;
-        let head_scratch = ActScratch::new(&vk, e, 1)?;
-        let logits = zero(&vk, (4 * hp.n_vocab) as u64)?;
+        let head = Head::load(&vk, set, output, e)?;
         // the experts last: what they may take is what the rest has left
         let (e, ff) = (
             if hp.moe_latent > 0 {
@@ -393,11 +384,7 @@ impl<'a> NemotronVk<'a> {
             work,
             cs,
             neg_sinks,
-            output_norm,
-            output,
-            head_normed,
-            head_scratch,
-            logits,
+            head,
             max_ctx,
             pos: 0,
             vk,
@@ -555,7 +542,7 @@ impl<'a> NemotronVk<'a> {
         };
         self.run_layers(&dev, pos, want_logits)?;
         let logits = if want_logits {
-            bytes_f32(&self.vk.download(&self.logits, 4 * hp.n_vocab as u64)?)
+            self.head.read_logits(&dev)?
         } else {
             Vec::new()
         };
@@ -646,11 +633,10 @@ impl RoutedRow for NemotronVk<'_> {
             scratch: &self.scratch,
             route_host: &self.work.route_host,
             x: &self.work.x,
-            output_norm: &self.output_norm,
-            head_normed: &self.head_normed,
-            output: &self.output,
-            head_scratch: &self.head_scratch,
-            logits: &self.logits,
+            head: &self.head,
+            zero: &self.work.zero,
+            down_all: &self.work.down_all,
+            wts: &self.work.wts,
             width: hp.n_embd,
             eps: hp.eps,
             n_layer: self.layers.len(),
@@ -758,7 +744,7 @@ impl RoutedRow for NemotronVk<'_> {
         last: bool,
     ) -> Result<(), VkError> {
         let hp = &self.model.hp;
-        let (e, k, nff) = (hp.n_embd, hp.n_expert_used, hp.n_ff_exp);
+        let (e, nff) = (hp.n_embd, hp.n_ff_exp);
         let moe_e = if hp.moe_latent > 0 { hp.moe_latent } else { e };
         let Block::Moe(m) = &self.layers[il].block else {
             return Err(err("a routed layer has no router"));
@@ -791,40 +777,11 @@ impl RoutedRow for NemotronVk<'_> {
             )?;
         }
         if last {
-            let combine = need(&dev.pipes.moe_combine, "moe_combine")?;
             if let Some(up) = &m.latent_up {
-                d(
-                    dev.vk,
-                    rec,
-                    combine,
-                    &[
-                        Bind::all(&self.work.zero),
-                        Bind::all(&self.work.down_all),
-                        Bind::all(&self.work.wts),
-                        Bind::all(&self.work.zero),
-                        Bind::all(&self.work.zero),
-                        Bind::all(&self.work.routed),
-                    ],
-                    &pc(&[moe_e as u32, k as u32, 0, 0]),
-                    [(moe_e as u32).div_ceil(64).max(1), 1, 1],
-                )?;
+                self.combine(dev, rec, &self.work.routed, moe_e)?;
                 self.mv(dev, rec, up, &self.work.routed, Bind::all(&self.work.out))?;
             } else {
-                d(
-                    dev.vk,
-                    rec,
-                    combine,
-                    &[
-                        Bind::all(&self.work.zero),
-                        Bind::all(&self.work.down_all),
-                        Bind::all(&self.work.wts),
-                        Bind::all(&self.work.zero),
-                        Bind::all(&self.work.zero),
-                        Bind::all(&self.work.out),
-                    ],
-                    &pc(&[e as u32, k as u32, 0, 0]),
-                    [(e as u32).div_ceil(64).max(1), 1, 1],
-                )?;
+                self.combine(dev, rec, &self.work.out, e)?;
             }
             self.relu_ffn(dev, rec, &m.shared, &self.work.norm, &self.work.tmp)?;
             self.add(
@@ -895,7 +852,8 @@ mod tests {
         let mut dev = NemotronVk::open(&set, 32).unwrap();
         dev.prefill(&[3, 10, 17]).unwrap();
         let good = dev.state().unwrap();
-        let (kv, recurrent) = (dev.kv_bytes(), dev.recurrent_bytes());
+        let kv = dev.kv_bytes();
+        let slot = dev.slot_bytes(&[3, 10, 17], &[]).unwrap();
         let linear = good
             .layers
             .iter()
@@ -906,6 +864,11 @@ mod tests {
             unreachable!()
         };
         l.conv.pop();
+        for other in &mut short.layers {
+            if let LayerState::Linear(l) = other {
+                l.conv.iter_mut().for_each(|v| *v += 1.0);
+            }
+        }
         let refusal = dev.install_state(&short).unwrap_err().to_string();
         assert!(refusal.contains("the Mamba2 state of layer"), "{refusal}");
         let attn = good
@@ -917,11 +880,12 @@ mod tests {
         swapped.layers.swap(linear, attn);
         let refusal = dev.install_state(&swapped).unwrap_err().to_string();
         assert!(refusal.contains("has the wrong state kind"), "{refusal}");
-        assert_eq!((dev.kv_bytes(), dev.recurrent_bytes()), (kv, recurrent));
+        assert_eq!(dev.slot_bytes(&[3, 10, 17], &[]).unwrap(), slot);
         dev.reset().unwrap();
         assert_eq!(dev.kv_bytes(), 0);
         dev.install_state(&good).unwrap();
         assert_eq!(dev.kv_bytes(), kv);
+        assert_eq!(dev.slot_bytes(&[3, 10, 17], &[]).unwrap(), slot);
     }
 
     #[test]
