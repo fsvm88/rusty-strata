@@ -25,18 +25,20 @@ pub(crate) fn settle(card: &impl Card, want: u64) {
     }
 }
 
-/// Builds within `budget`, and for less each time that is refused: lower by what was missing, `step` at least. Returns
+/// Builds within `budget` (no more than `most`, what there is to hold: a budget may be `u64::MAX`), and for less each time that is refused: lower by what was missing, `step` at least. Returns
 /// what was built and the budget it was built for. A build that fails has to free what it made.
 ///
 /// # Errors
 /// The refusal at a budget of nothing (the build's own minimum), or any other error.
 pub(crate) fn fit<T, E>(
     card: &impl Card,
-    mut budget: u64,
+    budget: u64,
+    most: u64,
     step: u64,
     short: impl Fn(&E) -> Option<u64>,
     mut build: impl FnMut(u64) -> Result<T, E>,
 ) -> Result<(T, u64), E> {
+    let mut budget = budget.min(most);
     loop {
         let before = card.free();
         let refused = match build(budget) {
@@ -126,6 +128,7 @@ mod tests {
         let got = fit(
             &card,
             100,
+            1000,
             20,
             |&short: &u64| Some(short),
             |budget| {
@@ -140,14 +143,36 @@ mod tests {
         let got = fit(
             &card,
             50,
+            1000,
             20,
             |&short: &u64| Some(short),
             |b| take(&card, b),
         );
         assert_eq!(got, Ok(((), 0)));
         let got: Result<((), u64), u64> =
-            fit(&card, 50, 20, |&short: &u64| Some(short), |_| Err(1));
+            fit(&card, 50, 1000, 20, |&short: &u64| Some(short), |_| Err(1));
         assert_eq!(got, Err(1));
+    }
+
+    // covers S19-R183, S19-R184
+    #[test]
+    fn an_unlimited_budget_starts_from_what_there_is_to_hold() {
+        let card = Scripted::default();
+        card.free.set(60);
+        let mut tries = 0;
+        let got = fit(
+            &card,
+            u64::MAX,
+            100,
+            20,
+            |&short: &u64| Some(short),
+            |budget| {
+                tries += 1;
+                assert!(tries < 5, "still asking for {budget}");
+                take(&card, budget)
+            },
+        );
+        assert_eq!(got, Ok(((), 60)));
     }
 
     // covers S19-R183

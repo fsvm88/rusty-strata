@@ -486,7 +486,11 @@ fn build_fitting(
     segment_bytes: Option<u64>,
 ) -> Result<(BuiltSegments, u64), VkError> {
     let step = segment_bytes.unwrap_or(512 << 20);
-    crate::make_room::fit(vk, budget, step, VkError::short_bytes, |budget| {
+    let most = layer_class
+        .iter()
+        .map(|&c| classes[c].bytes.saturating_mul(n_expert as u64))
+        .fold(0u64, u64::saturating_add);
+    crate::make_room::fit(vk, budget, most, step, VkError::short_bytes, |budget| {
         build_expert_segments(
             vk,
             budget,

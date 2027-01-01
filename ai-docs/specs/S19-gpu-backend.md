@@ -352,7 +352,7 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
 - **S19-R184 `gpt-oss` stacks give way.** A shrink that cannot hold both stacks of a layer frees the old one first. A
   refused size is retried with fewer slots; every layer always has a stack. Untested: on a card.
 - **S19-R185 A miss makes room.** A routed expert that cannot be allocated evicts experts the step does not read, whole
-  slabs first, and is loaded again. Untested: on a card.
+  slabs first, and is loaded again; a batch that does not fit beside itself runs in halves. Untested: on a card.
 - **S19-R186 Sizing keeps the floor.** What sizes a buffer or a pool against free memory keeps the floor, and 256 MiB of
   slack for what follows (the slack is not measured). A configured reserve below that is raised. Untested: on a card.
 - **S19-R187 A shrink starts from what is held.** The governor takes a shortfall off the memory the pool holds, not off

@@ -30,9 +30,11 @@ raised). On top of it, whoever can give memory back does so and tries again.
 
 ## Not done
 - What a pass allocates besides experts (per-token scratch in `deepseek2` and others) is not reserved at its start: it
-  relies on the 256 MiB above the floor, which is not measured. A refusal there fails the request cleanly.
+  relies on the 256 MiB above the floor, which is not measured. A refusal there fails the request; that the sequence is
+  usable afterwards is **not verified**.
 - Dense models and `deepseek4` have nothing to give back: one that does not fit is refused at load (before ADR 0066 it
   loaded with a warning).
+- A refused `gpt-oss` grow can leave its first layers larger than the rest until the next resize.
 - Dense weights are still one allocation each; `qwen4exp`'s and the `gpt-oss` stacks' pools react to refusals in resizes
   and loads only.
 

@@ -149,6 +149,7 @@ impl MxPool {
         crate::make_room::fit(
             vk,
             budget,
+            this.total_bytes(),
             this.layer_bytes(),
             VkError::short_bytes,
             |budget| this.allocate(vk, this.slots_for(budget)),
@@ -251,6 +252,7 @@ impl MxPool {
         };
         let (stack, budget) = crate::make_room::fit(
             vk,
+            slots as u64 * bytes,
             slots as u64 * bytes,
             bytes,
             VkError::short_bytes,

@@ -11,6 +11,18 @@ struct Held<W> {
     used: u64,
 }
 
+/// Puts the halves of a `batch` the card had no room for at the front of `queue` (S19-R185); `false` when it is a single
+/// expert, which cannot be split.
+pub(crate) fn halve(queue: &mut std::collections::VecDeque<Vec<usize>>, batch: &[usize]) -> bool {
+    if batch.len() < 2 {
+        return false;
+    }
+    let (first, second) = batch.split_at(batch.len().div_ceil(2));
+    queue.push_front(second.to_vec());
+    queue.push_front(first.to_vec());
+    true
+}
+
 /// Experts are addressed `(layer, id)`; flat indices are `layer * n_expert + id`.
 pub(crate) struct ExpertPool<W> {
     n_expert: usize,
@@ -218,6 +230,7 @@ impl<W> ExpertPool<W> {
                     return Err(refused);
                 }
                 tries += 1;
+                let held_before = self.used;
                 let same = self
                     .victim(&keep, size)
                     .filter(|&v| self.bytes[v / self.n_expert] == size);
@@ -233,8 +246,8 @@ impl<W> ExpertPool<W> {
                     }
                     freed(before - self.used);
                 }
-                // the pool holds what the card gave it
-                self.budget = self.used + size;
+                // the pool is as large as what the card let it hold, not the smaller after this eviction
+                self.budget = self.budget.min(held_before.max(self.used + size));
             };
             self.held[flat] = Some(Held {
                 weights,
@@ -562,6 +575,60 @@ mod tests {
         // and another error is not retried
         let got = p.ensure_making_room(0, &[2], load, |()| false, |&g| g, |_| {});
         assert_eq!((got, p.resident()), (Err(()), 1));
+    }
+
+    /// Card memory that its drop gives back.
+    struct Held<'a> {
+        free: &'a std::cell::Cell<u64>,
+        bytes: u64,
+        slab: u64,
+    }
+
+    impl Drop for Held<'_> {
+        fn drop(&mut self) {
+            self.free.set(self.free.get() + self.bytes);
+        }
+    }
+
+    // covers S19-R185
+    #[test]
+    fn alternating_shapes_do_not_shrink_the_pool_away() {
+        let free = std::cell::Cell::new(6u64);
+        let mut p: ExpertPool<Held<'_>> = ExpertPool::new(4, vec![1, 2], 100);
+        for round in 0..20 {
+            let il = round % 2;
+            let ids = [round % 4, (round + 1) % 4];
+            p.ensure_making_room(
+                il,
+                &ids,
+                |il, id, old| {
+                    if let Some(old) = old {
+                        return Ok(old);
+                    }
+                    let bytes = il as u64 + 1;
+                    free.set(free.get().checked_sub(bytes).ok_or(())?);
+                    Ok(Held {
+                        free: &free,
+                        bytes,
+                        slab: (il * 4 + id) as u64,
+                    })
+                },
+                |()| true,
+                |w| w.slab,
+                |_| {},
+            )
+            .unwrap();
+            assert!(round < 4 || p.capacity_bytes() >= 5, "round {round}");
+        }
+    }
+
+    // covers S19-R185
+    #[test]
+    fn a_batch_the_card_has_no_room_for_is_halved() {
+        let mut queue = std::collections::VecDeque::from([vec![9]]);
+        assert!(super::halve(&mut queue, &[1, 2, 3]));
+        assert_eq!(queue, [vec![1, 2], vec![3], vec![9]]);
+        assert!(!super::halve(&mut queue, &[4]));
     }
 
     // covers S19-R179

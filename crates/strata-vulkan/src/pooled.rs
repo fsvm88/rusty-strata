@@ -327,20 +327,36 @@ impl Experts {
                 pool.count_routes(il, &[*id]);
             }
         }
-        let batches = self.pool.borrow().batches(il, &routed.ids());
-        for (n, batch) in batches.iter().enumerate() {
-            self.pool.borrow_mut().ensure_making_room(
+        let mut queue: std::collections::VecDeque<_> =
+            self.pool.borrow().batches(il, &routed.ids()).into();
+        // the free figure when the last load was refused: what the eviction after it frees is waited for from there
+        let refused_at = std::cell::Cell::new(None);
+        while let Some(batch) = queue.pop_front() {
+            let made = self.pool.borrow_mut().ensure_making_room(
                 il,
-                batch,
-                |il, id, old| self.load(vk, set, il, id, old),
+                &batch,
+                |il, id, old| {
+                    self.load(vk, set, il, id, old)
+                        .inspect_err(|_| refused_at.set(vk.free_bytes_now()))
+                },
                 VkError::out_of_memory,
                 slab_of,
                 |freed| {
                     // the next slab is as small as a slab can be
                     self.slabs.set_budget(0);
-                    wait_freed(vk, vk.free_bytes_now(), freed);
+                    wait_freed(vk, refused_at.get(), freed);
                 },
-            )?;
+            );
+            // later slabs are full ones again
+            self.slabs.set_budget(self.pool.borrow().capacity_bytes());
+            match made {
+                Ok(()) => {}
+                // the batch does not fit beside itself: run it in pieces
+                Err(e) if e.out_of_memory() && crate::expert_pool::halve(&mut queue, &batch) => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
             let pool = self.pool.borrow();
             let held: Vec<(usize, &ExpertW)> = batch
                 .iter()
@@ -351,7 +367,7 @@ impl Experts {
                     "an expert of the batch is not resident".into(),
                 ));
             }
-            run(&held, n + 1 == batches.len())?;
+            run(&held, queue.is_empty())?;
         }
         Ok(())
     }

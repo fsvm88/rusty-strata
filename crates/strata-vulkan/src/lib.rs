@@ -1177,6 +1177,20 @@ impl Vulkan {
         let Some(ty) = select_memory_type(&self.mem, types, MemoryPolicy::DeviceLocal) else {
             return Err(VkError::new("no device-local memory type".into()));
         };
+        let mem = self.take_memory(ty, size)?;
+        use std::sync::atomic::Ordering::Relaxed;
+        let live = LIVE_BYTES.fetch_add(size, Relaxed) + size;
+        PEAK_BYTES.fetch_max(live, Relaxed);
+        Ok(SlabMemory {
+            mem,
+            size,
+            dev: self.device.clone(),
+        })
+    }
+
+    /// `size` bytes of memory type `ty`, asked for and taken under one lock, so that two processes do not take the same
+    /// room (S19-R178), and given back if the card then has less than the floor (S19-R188).
+    fn take_memory(&self, ty: u32, size: u64) -> Result<vk::DeviceMemory, VkError> {
         let _turn = self.admit(ty, size)?;
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
@@ -1189,27 +1203,28 @@ impl Vulkan {
         // SAFETY: a live device and a valid allocate info.
         let mem = unsafe { self.device.allocate_memory(&ai, None) }
             .map_err(|e| vk_err("allocate_memory", e))?;
-        use std::sync::atomic::Ordering::Relaxed;
-        let live = LIVE_BYTES.fetch_add(size, Relaxed) + size;
-        PEAK_BYTES.fetch_max(live, Relaxed);
-        let slab = SlabMemory {
-            mem,
-            size,
-            dev: self.device.clone(),
-        };
-        // a refusal drops the slab, which frees it
-        self.still_has_the_floor(size)?;
-        Ok(slab)
+        if self.on_card(ty)
+            && let Err(e) = self.still_has_the_floor(size)
+        {
+            // SAFETY: nothing is bound to it.
+            unsafe { self.device.free_memory(mem, None) };
+            return Err(e);
+        }
+        Ok(mem)
+    }
+
+    /// Whether memory type `ty` is in one of the card's heaps.
+    fn on_card(&self, ty: u32) -> bool {
+        let heap = self.mem.memory_types[ty as usize].heap_index as usize;
+        self.mem.memory_heaps[heap]
+            .flags
+            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
     }
 
     /// Asks whether `size` bytes of memory type `ty` may be taken (ADR 0066). A type outside the card's heaps is not
     /// video memory and is always admitted. The returned turn holds the lock that the allocation has to happen under.
     fn admit(&self, ty: u32, size: u64) -> Result<Option<Turn<'_>>, VkError> {
-        let heap = self.mem.memory_types[ty as usize].heap_index as usize;
-        if !self.mem.memory_heaps[heap]
-            .flags
-            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
-        {
+        if !self.on_card(ty) {
             return Ok(None);
         }
         // a lock that cannot be taken leaves only the processes unordered; the check itself still runs
@@ -1281,18 +1296,20 @@ impl Vulkan {
             };
             return Err(VkError::new(format!("no {kind} memory type")));
         };
-        // The card's memory is asked for and taken under one lock, so that two processes do not take the same room
-        // (S19-R178). Dropped at the end of this function.
-        let (ty, _turn) = match self.admit(ty, req.size) {
-            Ok(turn) => (ty, turn),
+        let mem = match self.take_memory(ty, req.size) {
+            Ok(m) => m,
             // memory the host can see does not have to be the card's (S19-R182)
             Err(e) => match matches!(policy, MemoryPolicy::HostVisible { .. })
                 .then(|| {
                     select_memory_type(&self.mem, req.memory_type_bits, MemoryPolicy::HostOnly)
                 })
                 .flatten()
+                .filter(|_| e.out_of_memory())
             {
-                Some(host) => (host, None),
+                Some(host) => self.take_memory(host, req.size).inspect_err(|_| {
+                    // SAFETY: the buffer is unused.
+                    unsafe { self.device.destroy_buffer(raw, None) };
+                })?,
                 None => {
                     // SAFETY: the buffer is unused.
                     unsafe { self.device.destroy_buffer(raw, None) };
@@ -1300,28 +1317,6 @@ impl Vulkan {
                 }
             },
         };
-        let ai = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(ty);
-        // SAFETY: a live device and a valid allocate info.
-        let mem = match unsafe { self.device.allocate_memory(&ai, None) } {
-            Ok(m) => m,
-            Err(e) => {
-                // SAFETY: the buffer is unused.
-                unsafe { self.device.destroy_buffer(raw, None) };
-                return Err(vk_err("allocate_memory", e));
-            }
-        };
-        if _turn.is_some()
-            && let Err(e) = self.still_has_the_floor(req.size)
-        {
-            // SAFETY: neither has been bound or used.
-            unsafe {
-                self.device.destroy_buffer(raw, None);
-                self.device.free_memory(mem, None);
-            }
-            return Err(e);
-        }
         let alloc = if matches!(policy, MemoryPolicy::DeviceLocal) {
             use std::sync::atomic::Ordering::Relaxed;
             let live = LIVE_BYTES.fetch_add(req.size, Relaxed) + req.size;
