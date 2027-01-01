@@ -199,17 +199,15 @@ against 10.07-10.20 ms a token, `qwen35` 9B 12.35-12.57 against 12.70-12.99. CPU
 
 ### M7, done 2027-01-01
 
-Layer-major prefill now runs up to a 131,072 context (the governor keeps its prompt headroom to match) and takes 24,576
-rows (768 MiB of residual) when that much memory is free, else 12,288. Real `qwen4exp`, service config and profile,
-13.5 GB VRAM cap, a 43,545-token prompt, time to first token:
+Layer-major prefill now runs up to a 131,072 context, the governor keeping its prompt headroom to match. Macro chunks
+stay at 12,288 rows. Real `qwen4exp`, service config and profile, 13.5 GB VRAM cap, a 43,545-token prompt at a 128k
+context, time to first token: 66.8 s with layer-major off against 33.4 s with it (one binary; `main` before the change
+gave 67.2 and once 97.2 s).
 
-| Context | Before | 12,288 rows | 24,576 rows |
-|---|---:|---:|---:|
-| 128k (exploratory, temporary limits) | 97.2 s (512-row chunks; no headroom kept) | 63.4 s | 33.7 s |
-| 128k (final build against `main`) | 67.2 s | | 33.5 s |
-| 64k | 34.3 s | | 32.7 s (no difference beyond noise) |
-
-The two 128k baselines differ (97 and 67 s, one run each); the cause was not looked for. Not measured above 128k.
+Tried and dropped: 24,576-row macro chunks (768 MiB of residual) took 32.0-32.1 s against 33.7-33.8 s at 12,288 (two
+alternations), about 5%; a first unalternated run had suggested 1.9x. At 64k nothing changed (34.3 against 32.7 s).
+Final prefill logits of 26,000 tokens are bit-identical at 512-row chunks, 12,288 and 24,576 (32k context); reply texts
+differ between the runs because decode follows expert placement. Not measured above 128k.
 
 ### Effect on items 6-10 and ADR 0064 step B
 
