@@ -34,6 +34,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Rows per catch-up call of the Ternary Bonsai MTP draft head on the Vulkan engine (1 to 64; 1 runs the single-row path throughout). A diagnostic for comparing block sizes: drafts are identical for 16 and 64 and differ from 1 only by rounding (ADR 0047).",
     },
     EnvVar {
+        name: "STRATA_VRAM_FLOOR_MIB",
+        default: "1024 MiB",
+        doc: "Video memory every allocation has to leave free (ADR 0066, S19-R178); never below 256 MiB. An allocation that would cross it is refused, and an expert pool stops filling there.",
+    },
+    EnvVar {
         name: "STRATA_VK_QUEUE",
         default: "unset: the device's dedicated compute-only queue family when it has one (AMD's async compute queues), else the first family with compute",
         doc: "Set to `graphics` to run the Vulkan engine on the first queue family with compute (on AMD the graphics + compute ring) instead of the dedicated compute family. The default keeps our long dispatches off the graphics ring that the desktop compositor uses. Measured the same speed on both on an RX 9070 XT (prefill 1,408 against 1,416 tok/s); the desktop measurements under load are in ADR 0047.",

@@ -36,6 +36,15 @@ use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFai
 use crate::slots::vocab_rows;
 use crate::spec_support::SnapshotCache;
 
+/// The reserve the governor keeps when `configured` is asked for: at least the allocator's floor and a little more, so
+/// that what an engine allocates after its pool is sized is still admitted (ADR 0066).
+fn kept_free(configured: u64) -> u64 {
+    const SLACK: u64 = 256 << 20;
+    let floor =
+        strata_vulkan::vram_gate::floor_of(strata_gguf::switch::number("STRATA_VRAM_FLOOR_MIB"));
+    configured.max(floor.saturating_add(SLACK))
+}
+
 /// Extra free device memory a governed `qwen4exp` load keeps above the configured reserve while layer-major prompt
 /// prefill is active (production width, 8k < context <= 128k): the macro-chunk residual buffer (cap 384 MiB) and the
 /// expert staging buffer (up to ~640 MiB for the widest Q6_K slot class on the 40 x 256 pack) are allocated for the
@@ -435,7 +444,7 @@ impl VulkanBackedEngine {
         let Some(free) = e.device_free_bytes() else {
             return;
         };
-        let reserve = self.governor_reserve.load(Ordering::Relaxed);
+        let reserve = kept_free(self.governor_reserve.load(Ordering::Relaxed));
         let short = reserve.saturating_sub(free);
         let current = e.expert_cache_capacity_bytes();
         if short == 0 || current == 0 {
@@ -510,8 +519,7 @@ impl VulkanBackedEngine {
     /// The reserve the governor and settles actually keep free: the configured reserve plus the Qwen4 prefill
     /// headroom (which is ours to reuse between prompts, not a margin for other programs).
     fn effective_reserve(&self) -> u64 {
-        self.governor_reserve
-            .load(Ordering::Relaxed)
+        kept_free(self.governor_reserve.load(Ordering::Relaxed))
             .saturating_add(self.prefill_headroom())
     }
 

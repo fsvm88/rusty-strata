@@ -287,6 +287,10 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   grows (growing stays with the between-request tick), and holds the configured reserve only: the prompt headroom of
   S19-R158's reserve is what the running request itself uses. It does not refill the host expert cache mid-request. A
   resize that fails is logged and the request goes on.
+- **S19-R178 Every device-local allocation is admitted** (ADR 0066). Before it allocates from a device-local heap the
+  engine reads the card's free memory and refuses, with the typed out-of-memory error, what would leave less than the
+  floor (1,024 MiB; `STRATA_VRAM_FLOOR_MIB`, at least 256). No free figure means refusal. A filling expert pool stops at
+  a refusal and keeps what it has. Untested: on a card.
 - **S19-R160 A governed load counts the KV cache of its context.** The load's fixed bytes include a KV estimate (attention
   layers x KV heads x (key + value) x element bytes, plus indexer keys), scaling with context and format. Untested: the
   recurrent-layer exclusion and the fixed allowance.

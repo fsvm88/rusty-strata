@@ -12,6 +12,7 @@ pub mod engine;
 pub use engine::{CHUNK, KvKind, SNAP_ROWS, VkBonsai, WINDOW_MAX};
 mod expert_pool;
 mod experts;
+pub mod vram_gate;
 pub use experts::{EXPERT_KINDS, act_q8_on_device, relu_sq_on_device};
 pub mod offload;
 #[cfg(test)]
@@ -126,6 +127,15 @@ impl std::fmt::Display for VkError {
 }
 
 impl std::error::Error for VkError {}
+
+/// The lock on the card's memory figure while one allocation is decided and made.
+struct Turn<'a>(&'a std::fs::File);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 /// How long a wait for a submission may take before the card is taken for hung (S19-R038).
 const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -254,6 +264,11 @@ pub struct Vulkan {
     float64: bool,
     /// The driver has `VK_EXT_memory_budget`.
     memory_budget: bool,
+    /// The card's `sysfs` directory, when the driver names its PCI address: the kernel's memory figures, and the file
+    /// whose lock orders allocations across processes (ADR 0066).
+    card: Option<(std::path::PathBuf, std::fs::File)>,
+    /// What every device-local allocation leaves free (S19-R178).
+    floor: std::cell::Cell<u64>,
     /// The device enables Vulkan 1.2 `bufferDeviceAddress` (needed by the slot-indexed expert kernels).
     bda: bool,
     /// `maxMemoryAllocationSize`: the largest buffer [`Vulkan::allocate`] asks the driver for.
@@ -658,7 +673,7 @@ impl Vulkan {
         // SAFETY: a live instance.
         let pdevs = unsafe { instance.enumerate_physical_devices() }
             .map_err(|e| vk_err("enumerate_physical_devices", e))?;
-        let mut pick: Option<(vk::PhysicalDevice, u32, bool, bool)> = None;
+        let mut pick: Option<(vk::PhysicalDevice, u32, bool, bool, bool)> = None;
         for pd in pdevs {
             // SAFETY: `pd` came from this instance.
             let exts =
@@ -689,12 +704,13 @@ impl Vulkan {
             // SAFETY: as above.
             let props = unsafe { instance.get_physical_device_properties(pd) };
             let discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
-            if pick.as_ref().is_none_or(|(_, _, d, _)| !*d && discrete) {
+            if pick.as_ref().is_none_or(|(_, _, d, _, _)| !*d && discrete) {
                 let budget = has(ash::ext::memory_budget::NAME);
-                pick = Some((pd, fam as u32, discrete, budget));
+                let pci = has(ash::ext::pci_bus_info::NAME);
+                pick = Some((pd, fam as u32, discrete, budget, pci));
             }
         }
-        let Some((pdev, fam, _, memory_budget)) = pick else {
+        let Some((pdev, fam, _, memory_budget, pci_info)) = pick else {
             // SAFETY: nothing was created from the instance.
             unsafe { instance.destroy_instance(None) };
             return Err(VkError::new(
@@ -772,6 +788,24 @@ impl Vulkan {
         unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
         let subgroup_range = (sg.min_subgroup_size, sg.max_subgroup_size);
         let max_allocation = m3.max_memory_allocation_size;
+        let card = pci_info
+            .then(|| {
+                let mut at = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut at);
+                // SAFETY: `pdev` has the extension whose structure is chained; both live through the call.
+                unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
+                std::path::PathBuf::from(format!(
+                    "/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.{:x}",
+                    at.pci_domain, at.pci_bus, at.pci_device, at.pci_function
+                ))
+            })
+            .and_then(|dir| {
+                let lock = std::fs::File::open(dir.join("mem_info_vram_used")).ok()?;
+                Some((dir, lock))
+            });
+        let floor = std::cell::Cell::new(vram_gate::floor_of(strata_gguf::switch::number(
+            "STRATA_VRAM_FLOOR_MIB",
+        )));
         Ok(Self {
             push_desc: khr::push_descriptor::Device::new(&instance, &device),
             coop: khr::cooperative_matrix::Instance::new(&entry, &instance),
@@ -792,6 +826,8 @@ impl Vulkan {
             fence_pool: std::cell::RefCell::new(Vec::new()),
             float64,
             memory_budget,
+            card,
+            floor,
             bda,
             max_allocation,
         })
@@ -908,6 +944,45 @@ impl Vulkan {
         )
     }
 
+    /// Asks whether `size` bytes of memory type `ty` may be taken (ADR 0066). A type outside the card's heaps is not
+    /// video memory and is always admitted. The returned turn holds the lock that the allocation has to happen under.
+    fn admit(&self, ty: u32, size: u64) -> Result<Option<Turn<'_>>, VkError> {
+        let heap = self.mem.memory_types[ty as usize].heap_index as usize;
+        if !self.mem.memory_heaps[heap]
+            .flags
+            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        {
+            return Ok(None);
+        }
+        // a lock that cannot be taken leaves only the processes unordered; the check itself still runs
+        let turn = self
+            .card
+            .as_ref()
+            .and_then(|(_, f)| f.lock().ok().map(|()| Turn(f)));
+        let kernel = self.card.as_ref().and_then(|(dir, _)| {
+            let number = |name: &str| -> Option<u64> {
+                std::fs::read_to_string(dir.join(name))
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()
+            };
+            Some(number("mem_info_vram_total")?.saturating_sub(number("mem_info_vram_used")?))
+        });
+        let free = vram_gate::free_of(self.free_bytes_now(), kernel);
+        vram_gate::admit(size, free, self.floor.get()).map_err(|what| VkError {
+            what,
+            no_memory: true,
+        })?;
+        Ok(turn)
+    }
+
+    /// What every device-local allocation leaves free (S19-R178).
+    #[must_use]
+    pub fn vram_floor(&self) -> u64 {
+        self.floor.get()
+    }
+
     /// A buffer of `size` bytes with memory chosen by `policy`. A failure frees whatever the call created before returning.
     fn allocate(&self, size: u64, policy: MemoryPolicy) -> Result<Buffer, VkError> {
         if size > self.max_allocation {
@@ -943,6 +1018,17 @@ impl Vulkan {
         let ai = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(ty);
+        // The card's memory is asked for and taken under one lock, so that two processes do not take the same room
+        // (S19-R178). Dropped at the end of this function.
+        let admitted = self.admit(ty, req.size);
+        let _turn = match admitted {
+            Ok(turn) => turn,
+            Err(e) => {
+                // SAFETY: the buffer is unused.
+                unsafe { self.device.destroy_buffer(raw, None) };
+                return Err(e);
+            }
+        };
         // SAFETY: a live device and a valid allocate info.
         let mem = match unsafe { self.device.allocate_memory(&ai, None) } {
             Ok(m) => m,
@@ -2681,7 +2767,7 @@ impl Drop for Vulkan {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bind, MemoryPolicy, Vulkan, select_memory_type};
+    use super::{Bind, MemoryPolicy, Vulkan, select_memory_type, vram_gate};
     use ash::vk::{MemoryPropertyFlags as F, PhysicalDeviceMemoryProperties as Props};
 
     #[test]
@@ -2736,6 +2822,17 @@ mod tests {
         let vk = Vulkan::new().unwrap();
         let b = vk.buffer(16).unwrap();
         vk.fill_zero(&b).unwrap();
+    }
+
+    // covers S19-R178
+    #[test]
+    fn an_allocation_that_would_cross_the_floor_is_refused_before_it_is_made() {
+        let Ok(vk) = Vulkan::new() else { return };
+        vk.floor.set(u64::MAX);
+        let e = vk.buffer(16).err().expect("refused");
+        assert!(e.out_of_memory(), "{e}");
+        vk.floor.set(vram_gate::MIN_FLOOR);
+        assert!(vk.buffer(16).is_ok());
     }
 
     #[test]

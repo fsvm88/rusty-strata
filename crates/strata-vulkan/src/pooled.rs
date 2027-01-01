@@ -11,6 +11,11 @@ use crate::qwen35::Mat;
 use crate::weights::{PreparedMat, prep_rows};
 use crate::{Buffer, VkError, Vulkan};
 
+/// This crate has no logger; the refusal goes to standard error so that a short pool is not silent.
+fn report_refusal(e: &VkError) {
+    eprintln!("strata: the expert pool stops here: {e}");
+}
+
 /// The largest expert (all its matrices) loaded with one submission: the staging buffer kept for it is this large at
 /// most (rounded up to a power of two).
 const BATCHED_LOAD_MAX: usize = 16 << 20;
@@ -249,9 +254,18 @@ impl Experts {
         order: impl IntoIterator<Item = usize>,
         max: usize,
     ) -> Result<usize, VkError> {
-        self.pool
-            .borrow_mut()
-            .fill(order, max, |il, id, old| self.load(vk, set, il, id, old))
+        let mut pool = self.pool.borrow_mut();
+        let before = pool.resident();
+        match pool.fill(order, max, |il, id, old| self.load(vk, set, il, id, old)) {
+            // the card takes no more (S19-R178): the pool is full at what it holds, and evicts from here on
+            Err(e) if e.out_of_memory() => {
+                let held = pool.used_bytes();
+                pool.set_budget(held);
+                report_refusal(&e);
+                Ok(pool.resident().saturating_sub(before))
+            }
+            other => other,
+        }
     }
 
     /// One adaptive pass over the pool.

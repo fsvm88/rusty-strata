@@ -39,6 +39,7 @@ Retired entries are stubs: code and specs still cite their numbers.
   [0063](decisions/0063-one-memory-budget-rule-for-vram-and-ram.md) one memory budget rule and resizable expert pools,
   [0064](decisions/0064-one-submission-per-moe-layer.md) fewer submissions for routed layers,
   [0065](decisions/0065-dry-queue.md) queue for removing duplicated code,
+  [0066](decisions/0066-every-vram-allocation-is-admitted.md) every VRAM allocation is admitted,
   [0047](decisions/0047-native-vulkan-backend.md) the backend, [0015](decisions/0015-device-selection-and-server-engine.md)
   device selection, [0018](decisions/0018-expert-cache-on-the-device.md) and
   [0021](decisions/0021-hip-per-expert-placement.md) expert cache and slot pool,

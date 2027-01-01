@@ -64,7 +64,6 @@ impl<W> ExpertPool<W> {
     }
 
     /// Device bytes the resident experts hold.
-    #[cfg(test)]
     pub(crate) fn used_bytes(&self) -> u64 {
         self.used
     }
