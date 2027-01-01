@@ -181,6 +181,9 @@ pub struct Vulkan {
     upload_stage: std::cell::RefCell<Option<HostBuffer>>,
     /// The staging buffer of [`Vulkan::upload_many_separate`], kept apart from the expert staging buffer.
     upload_many_stage: std::cell::RefCell<Option<HostBuffer>>,
+    /// The staging buffer of [`Vulkan::record_upload`]: written when the copy is recorded, read when that recording
+    /// runs, so it has its own cell that no submitting upload touches.
+    record_upload_stage: std::cell::RefCell<Option<HostBuffer>>,
     /// Command buffers of freed recorders, reused by [`Vulkan::record`].
     rec_pool: std::cell::RefCell<Vec<vk::CommandBuffer>>,
     /// Submission fences of waited submissions, reused by [`Vulkan::start`].
@@ -706,6 +709,7 @@ impl Vulkan {
             readback: std::cell::RefCell::new(None),
             upload_stage: std::cell::RefCell::new(None),
             upload_many_stage: std::cell::RefCell::new(None),
+            record_upload_stage: std::cell::RefCell::new(None),
             rec_pool: std::cell::RefCell::new(Vec::new()),
             fence_pool: std::cell::RefCell::new(Vec::new()),
             float64,
@@ -969,6 +973,30 @@ impl Vulkan {
         if parts.is_empty() {
             return Ok(());
         }
+        let mut rec = self.record()?;
+        let res = self
+            .record_upload_using(cell, &mut rec, parts)
+            .and_then(|()| self.finish(&rec))
+            .and_then(|()| self.submit(&rec));
+        self.free_recorder(rec);
+        res
+    }
+
+    /// Records, without submitting, the upload of `parts` into `rec`: the parts are checked and written into the staging
+    /// buffer in `cell` (grown as needed), then copied into their destinations, then a barrier. The staged bytes are read
+    /// when `rec` runs, so `cell` must not be written again until then. Empty `parts` record nothing.
+    ///
+    /// # Errors
+    /// [`VkError`] when a range is out of bounds or misaligned, or the staging buffer cannot be allocated.
+    fn record_upload_using(
+        &self,
+        cell: &std::cell::RefCell<Option<HostBuffer>>,
+        rec: &mut Recorder,
+        parts: &[(&Buffer, u64, &[u8])],
+    ) -> Result<(), VkError> {
+        if parts.is_empty() {
+            return Ok(());
+        }
         let mut layout = Vec::with_capacity(parts.len());
         let mut total = 0u64;
         for &(dst, dst_off, data) in parts {
@@ -1009,20 +1037,36 @@ impl Vulkan {
         for ((off, _), &(_, _, data)) in layout.iter().zip(parts) {
             stage.write(*off as usize, data)?;
         }
-        let mut rec = self.record()?;
+        drop(st);
+        let st = cell.borrow();
+        let stage = st
+            .as_ref()
+            .ok_or_else(|| VkError::new("upload staging buffer missing".into()))?;
         for ((off, len), &(dst, dst_off, _)) in layout.iter().zip(parts) {
             self.copy_range(
-                &mut rec,
+                rec,
                 Bind::range(stage.buffer(), *off, *len),
                 Bind::range(dst, dst_off, *len),
                 *len,
             );
         }
-        self.barrier(&mut rec);
-        self.finish(&rec)?;
-        self.submit(&rec)?;
-        self.free_recorder(rec);
+        self.barrier(rec);
         Ok(())
+    }
+
+    /// Records, into `rec` and without submitting, the upload of `parts` through the staging buffer of
+    /// [`Vulkan::record_upload`]'s own cell, then a barrier. The copies run when the caller submits `rec`, so the
+    /// caller's first recording of a chunk can carry its own input rows. Same checks as [`Vulkan::upload_many`]. Call
+    /// it at most once per recording, and never again before that recording has been submitted and waited for.
+    ///
+    /// # Errors
+    /// [`VkError`] when a range is out of bounds or misaligned, or the staging buffer cannot be allocated.
+    pub(crate) fn record_upload(
+        &self,
+        rec: &mut Recorder,
+        parts: &[(&Buffer, u64, &[u8])],
+    ) -> Result<(), VkError> {
+        self.record_upload_using(&self.record_upload_stage, rec, parts)
     }
 
     /// The current capacity of the shared upload staging buffer (0 when none was reserved yet).
@@ -2523,6 +2567,7 @@ impl Drop for Vulkan {
             self.readback.borrow_mut().take();
             self.upload_stage.borrow_mut().take();
             self.upload_many_stage.borrow_mut().take();
+            self.record_upload_stage.borrow_mut().take();
             self.rec_pool.borrow_mut().clear();
             for f in self.fence_pool.borrow_mut().drain(..) {
                 self.device.destroy_fence(f, None);
@@ -2536,7 +2581,7 @@ impl Drop for Vulkan {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryPolicy, Vulkan, select_memory_type};
+    use super::{Bind, MemoryPolicy, Vulkan, select_memory_type};
     use ash::vk::{MemoryPropertyFlags as F, PhysicalDeviceMemoryProperties as Props};
 
     #[test]
@@ -2565,6 +2610,36 @@ mod tests {
         );
         assert_eq!(vk.download(&b, 8).unwrap(), [4, 5, 6, 7, 8, 0, 0, 0]);
         assert_eq!(vk.download(&c, 16).unwrap(), [7u8; 16]);
+    }
+
+    #[test]
+    fn record_upload_runs_in_the_recording_it_joins() {
+        let Ok(vk) = Vulkan::new() else { return };
+        let dst = vk.buffer(16).unwrap();
+        let copy = vk.buffer(16).unwrap();
+        vk.fill_zero(&dst).unwrap();
+        let mut rec = vk.record().unwrap();
+        // Bad parts are refused while recording, before anything is submitted.
+        assert!(
+            vk.record_upload(&mut rec, &[(&dst, 2, &[1u8, 2, 3, 4])])
+                .is_err()
+        );
+        assert!(
+            vk.record_upload(&mut rec, &[(&dst, 12, &[1u8; 8])])
+                .is_err()
+        );
+        vk.free_recorder(rec);
+        let mut rec = vk.record().unwrap();
+        vk.record_upload(&mut rec, &[(&dst, 4, &[1u8, 2, 3, 4, 5, 6, 7, 8])])
+            .unwrap();
+        vk.copy_range(&mut rec, Bind::all(&dst), Bind::all(&copy), 16);
+        vk.finish(&rec).unwrap();
+        vk.submit(&rec).unwrap();
+        vk.free_recorder(rec);
+        assert_eq!(
+            vk.download(&copy, 16).unwrap(),
+            [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0]
+        );
     }
 
     #[test]

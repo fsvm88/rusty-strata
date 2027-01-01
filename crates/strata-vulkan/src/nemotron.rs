@@ -512,8 +512,8 @@ impl<'a> NemotronVk<'a> {
         self.mv(dev, rec, &f.down, &self.work.hid, Bind::all(out))
     }
 
-    /// Runs one token with one host wait per routed layer (ADR 0064, step A). The embedding and the rope table go up in one
-    /// submission, then the first span (blocks up to the first routed layer's prefix) in a second. Each routed layer's
+    /// Runs one token with one host wait per routed layer (ADR 0064, step A). The embedding and the rope table are copied in by
+    /// the first submission, which also runs the first span (blocks up to the first routed layer's prefix). Each routed layer's
     /// expert batches run on its host-read route ids: every batch but the last is a submission of its own, and the last
     /// also records the shared expert, the residual add and the next span, or the head after the last layer. Position
     /// advances only after the last submission has finished.
@@ -535,14 +535,13 @@ impl<'a> NemotronVk<'a> {
         if hp.rope {
             parts.push((&self.cs, 0, table_bytes.as_slice()));
         }
-        self.vk.upload_many_separate(&parts)?;
         let dev = Dev {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        self.run_layers(&dev, pos, want_logits)?;
+        self.run_layers(&dev, pos, want_logits, &parts)?;
         let logits = if want_logits {
-            self.head.read_logits(&dev)?
+            self.head.read_logits()?
         } else {
             Vec::new()
         };
@@ -1005,11 +1004,12 @@ mod tests {
         let before = testkit::faults::waits();
         dev.step(19).unwrap();
         let waits = testkit::faults::waits() - before;
-        // the embedding (and rope table) upload, the first span, one wait per routed layer (its last expert batch
-        // carries the next span, or the head after the last layer), and the logits readback: none per routing step
+        // the first submission (the embedding and rope table copied in, then the first span), one wait per routed layer
+        // (its last expert batch carries the next span, or the head after the last layer); the logits are read without
+        // a wait: none per routing step
         assert_eq!(
             waits,
-            routed + 3,
+            routed + 1,
             "a step waited {waits} times with {routed} routed layers"
         );
     }

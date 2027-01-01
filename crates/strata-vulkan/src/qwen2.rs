@@ -730,10 +730,10 @@ impl<'a> Qwen2Vk<'a> {
         validate_tokens(tokens, self.model.hp.n_vocab, self.pos, self.max_ctx)
     }
 
-    /// Checks a chunk of `t` rows, then uploads its embedding rows `x` into `hidden` and the RoPE table of positions
-    /// `pos..pos + t` into `rope`, in one submission. Every layer has the same head size and RoPE base, so one table
-    /// serves them all.
-    fn upload_rows(&self, x: &[f32], t: usize) -> Result<(), VkError> {
+    /// Checks a chunk of `t` rows and returns the bytes of its embedding rows `x` (for `hidden`) and of the RoPE table
+    /// of positions `pos..pos + t` (for `rope`). Nothing is uploaded here: [`Self::run_chunk`] records the copies in its
+    /// first submission. Every layer has the same head size and RoPE base, so one table serves them all.
+    fn row_bytes(&self, x: &[f32], t: usize) -> Result<(Vec<u8>, Vec<u8>), VkError> {
         let (e, hd) = (self.model.hp.n_embd, self.model.hp.head_dim);
         if t == 0 || t > CHUNK2 {
             return Err(err(format!("a chunk holds 1..={CHUNK2} tokens, not {t}")));
@@ -760,19 +760,21 @@ impl<'a> Qwen2Vk<'a> {
                 None,
             ));
         }
-        let (x_bytes, table_bytes) = (f32s(x), f32s(&table));
-        self.vk.upload_many_separate(&[
-            (&self.hidden, 0, x_bytes.as_slice()),
-            (&self.rope, 0, table_bytes.as_slice()),
-        ])
+        Ok((f32s(x), f32s(&table)))
     }
 
-    /// Runs every layer over the `t` rows uploaded by [`Self::upload_rows`] (the output stays in `hidden`), with one
-    /// host wait per layer (ADR 0064, step A). The prefix of layer 0 is submitted first. Each layer's expert batches
-    /// then run on the host-read route ids; the last batch of a layer also records the prefix of the next layer, and
-    /// after the last layer the head over row `head` (when given), so that submission is the layer's only wait.
-    /// Returns the logits when `head` is given. Positions advance only once every submission has finished.
-    fn run_chunk(&mut self, t: usize, head: Option<u64>) -> Result<Option<Vec<f32>>, VkError> {
+    /// Runs every layer over the `t` rows whose bytes `rows` came from [`Self::row_bytes`] (the output stays in
+    /// `hidden`), with one host wait per layer (ADR 0064, step A). The prefix of layer 0 is submitted first, and the
+    /// copy of `rows` is recorded ahead of it. Each layer's expert batches then run on the host-read route ids; the last
+    /// batch of a layer also records the prefix of the next layer, and after the last layer the head over row `head`
+    /// (when given), so that submission is the layer's only wait. Returns the logits when `head` is given. Positions
+    /// advance only once every submission has finished.
+    fn run_chunk(
+        &mut self,
+        t: usize,
+        head: Option<u64>,
+        rows: &(Vec<u8>, Vec<u8>),
+    ) -> Result<Option<Vec<f32>>, VkError> {
         let n = self.layers.len();
         if n == 0 {
             return Err(err("the model has no layers"));
@@ -785,7 +787,12 @@ impl<'a> Qwen2Vk<'a> {
             pipes: &self.pipes,
         };
         let (hidden, rope, head_unit) = (&self.hidden, &self.rope, &self.head);
+        let upload = [
+            (hidden, 0u64, rows.0.as_slice()),
+            (rope, 0u64, rows.1.as_slice()),
+        ];
         submit_with(&self.vk, |rec| {
+            self.vk.record_upload(rec, &upload)?;
             self.layers[0].record_prefix(&dev, rec, t, hidden, rope)
         })?;
         for il in 0..n {
@@ -818,7 +825,7 @@ impl<'a> Qwen2Vk<'a> {
             }
         }
         let logits = match head {
-            Some(_) => Some(self.head.read_logits(&dev)?),
+            Some(_) => Some(self.head.read_logits()?),
             None => None,
         };
         for layer in &mut self.layers {
@@ -838,8 +845,8 @@ impl<'a> Qwen2Vk<'a> {
             .model
             .embed(token)
             .map_err(|e| err(format!("embed: {e}")))?;
-        self.upload_rows(&x, 1)?;
-        self.run_chunk(1, Some(0))?
+        let rows = self.row_bytes(&x, 1)?;
+        self.run_chunk(1, Some(0), &rows)?
             .ok_or_else(|| err("the head did not run"))
     }
 
@@ -861,11 +868,11 @@ impl<'a> Qwen2Vk<'a> {
                     .map_err(|e| err(format!("embed: {e}")))?;
                 x.extend_from_slice(&row);
             }
-            self.upload_rows(&x, t)?;
+            let rows = self.row_bytes(&x, t)?;
             // only the last chunk feeds the head: its last row holds the logits' token
             let last_chunk = i * CHUNK2 + t == tokens.len();
             let head = last_chunk.then(|| ((t - 1) * e * 4) as u64);
-            logits = self.run_chunk(t, head)?;
+            logits = self.run_chunk(t, head, &rows)?;
         }
         logits.ok_or_else(|| err("no tokens to run"))
     }
@@ -1071,11 +1078,12 @@ mod tests {
         let before = testkit::faults::waits();
         dev.step(19).unwrap();
         let waits = testkit::faults::waits() - before;
-        // the staged upload, the prefix of layer 0, one submission per layer (the last of each also carries the next
-        // prefix, or the head for the last layer), and the logits readback: none per routing step
+        // the first submission (the rows copied in, then the prefix of layer 0), one submission per layer (the last of
+        // each also carries the next prefix, or the head for the last layer); the logits are read without a wait: none
+        // per routing step
         assert_eq!(
             waits,
-            dev.n_layer() + 3,
+            dev.n_layer() + 1,
             "a step waited {waits} times over {} layers",
             dev.n_layer()
         );

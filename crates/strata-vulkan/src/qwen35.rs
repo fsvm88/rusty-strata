@@ -78,18 +78,15 @@ enum ActFmt {
     Q8K,
 }
 
-/// Uploads `t` rows `x` (`[t][e]`) into the device buffer `hidden` and the RoPE table of positions `pos..pos + t` into
-/// `table`, in one submission. The table is shared by every attention layer: `n_rot`, the base and the sections are
-/// per model, so one table serves all of them.
-pub(crate) fn upload_hidden_rows(
-    vk: &Vulkan,
+/// The bytes of `t` rows `x` (`[t][e]`) and of the RoPE table of positions `pos..pos + t`, checked against `x`'s length.
+/// The table is shared by every attention layer: `n_rot`, the base and the sections are per
+/// model, so one table serves all of them.
+pub(crate) fn hidden_row_bytes(
     model: &Qwen35Moe<'_>,
-    hidden: &Buffer,
-    table: &Buffer,
     x: &[f32],
     t: usize,
     pos: usize,
-) -> Result<(), VkError> {
+) -> Result<(Vec<u8>, Vec<u8>), VkError> {
     let hp = &model.hp;
     if x.len() != t * hp.n_embd {
         return Err(err(format!(
@@ -108,7 +105,22 @@ pub(crate) fn upload_hidden_rows(
             sections.as_ref(),
         ));
     }
-    let (x_bytes, rope_bytes) = (f32s(x), f32s(&rope));
+    Ok((f32s(x), f32s(&rope)))
+}
+
+/// [`hidden_row_bytes`] uploaded now, in its own submission, into `hidden` and `table`. Only the layer-by-layer test
+/// oracles upload this way; the model's paths record the copy in their first submission instead.
+#[cfg(test)]
+pub(crate) fn upload_hidden_rows(
+    vk: &Vulkan,
+    model: &Qwen35Moe<'_>,
+    hidden: &Buffer,
+    table: &Buffer,
+    x: &[f32],
+    t: usize,
+    pos: usize,
+) -> Result<(), VkError> {
+    let (x_bytes, rope_bytes) = hidden_row_bytes(model, x, t, pos)?;
     vk.upload_many_separate(&[
         (hidden, 0, x_bytes.as_slice()),
         (table, 0, rope_bytes.as_slice()),
@@ -2313,7 +2325,7 @@ impl<'a> Qwen35Layer<'a> {
     }
 
     /// One batched prefill chunk of `t` rows through this layer on its own (the test oracle of the layer): the rows are
-    /// `hidden` and `table` holds their RoPE table, both uploaded by [`Qwen35Vk::upload_rows`]; the output replaces
+    /// `hidden` and `table` holds their RoPE table, both already on the device; the output replaces
     /// `hidden` in place. Runs through [`run_routed_layers`] with no next layer or head, so it waits once per batch.
     ///
     /// # Errors
@@ -2360,6 +2372,7 @@ impl<'a> Qwen35Layer<'a> {
                     t,
                     true,
                     None,
+                    &[],
                 )?;
             }
         }
@@ -2439,6 +2452,7 @@ impl<'a> Qwen35Layer<'a> {
                     1,
                     false,
                     None,
+                    &[],
                 )?;
             }
         }
@@ -2471,6 +2485,7 @@ fn run_routed_layers(
     t: usize,
     batched: bool,
     tail: Option<&RecordTail<'_>>,
+    upload: &[(&Buffer, u64, &[u8])],
 ) -> Result<(), VkError> {
     let Some(head_layer) = layers.first() else {
         return Err(err("the model has no layers"));
@@ -2481,6 +2496,7 @@ fn run_routed_layers(
     }
     let n_expert = experts.pool().n_expert();
     submit_with(dev.vk, |rec| {
+        dev.vk.record_upload(rec, upload)?;
         head_layer.record_routed_prefix(dev, rec, batched, t, hidden, table)
     })?;
     for (i, layer) in layers.iter().enumerate() {
@@ -2926,9 +2942,9 @@ impl<'a> Qwen35Vk<'a> {
         validate_tokens(tokens, self.model.hp.n_vocab, self.pos, self.max_ctx)
     }
 
-    /// Checks `t` rows of embeddings `x` against the position and uploads them with their RoPE table
-    /// (see [`upload_hidden_rows`]).
-    fn upload_rows(&self, x: &[f32], t: usize) -> Result<(), VkError> {
+    /// Checks `t` rows of embeddings `x` against the position and returns their bytes and RoPE table
+    /// (see [`hidden_row_bytes`]). Nothing is uploaded: the runners record the copy in their first submission.
+    fn row_bytes(&self, x: &[f32], t: usize) -> Result<(Vec<u8>, Vec<u8>), VkError> {
         if t == 0 || t > CHUNK35 {
             return Err(err(format!("a chunk holds 1..={CHUNK35} tokens, not {t}")));
         }
@@ -2938,15 +2954,18 @@ impl<'a> Qwen35Vk<'a> {
                 self.pos, t, self.max_ctx
             )));
         }
-        upload_hidden_rows(
-            &self.vk,
-            &self.model,
-            &self.hidden,
-            &self.rope,
-            x,
-            t,
-            self.pos,
-        )
+        hidden_row_bytes(&self.model, x, t, self.pos)
+    }
+
+    /// [`Self::row_bytes`] uploaded now, in its own submission (see [`upload_hidden_rows`]). Only the test oracles use
+    /// it: they run each layer on its own submission and need the rows already on the device.
+    #[cfg(test)]
+    fn upload_rows(&self, x: &[f32], t: usize) -> Result<(), VkError> {
+        let (x_bytes, rope_bytes) = self.row_bytes(x, t)?;
+        self.vk.upload_many_separate(&[
+            (&self.hidden, 0, x_bytes.as_slice()),
+            (&self.rope, 0, rope_bytes.as_slice()),
+        ])
     }
 
     /// Embeds `token`, uploads it, and runs every layer on it one submission at a time; the output stays in `hidden`.
@@ -3042,7 +3061,7 @@ impl<'a> Qwen35Vk<'a> {
         self.read_logits()
     }
 
-    /// Records every layer of a dense model over the `t` rows uploaded by [`Self::upload_rows`], then the head over the
+    /// Records every layer of a dense model over the `t` rows on the device, then the head over the
     /// row at byte `head_at`, if any. `batched` selects the chunk kernels (prefill); otherwise the single-token kernels.
     fn record_dense(
         &self,
@@ -3065,17 +3084,30 @@ impl<'a> Qwen35Vk<'a> {
         }
     }
 
-    /// Runs a dense model's layers (and the head, if `head_at` is given) over the `t` uploaded rows in ONE submission.
-    /// Nothing is read back or written on the host between layers. Every layer's `pos` is the same here and is only
-    /// advanced after the submission has finished, so a failed submission leaves the sequence where it was.
-    fn run_dense(&mut self, t: usize, batched: bool, head_at: Option<u64>) -> Result<(), VkError> {
+    /// Runs a dense model's layers (and the head, if `head_at` is given) over the `t` rows whose bytes `rows` came from
+    /// [`Self::row_bytes`], in ONE submission that first copies them in. Nothing is read back or written on the host
+    /// between layers. Every layer's `pos` is the same here and is only advanced after the submission has finished, so
+    /// a failed submission leaves the sequence where it was.
+    fn run_dense(
+        &mut self,
+        t: usize,
+        batched: bool,
+        head_at: Option<u64>,
+        rows: &(Vec<u8>, Vec<u8>),
+    ) -> Result<(), VkError> {
         let dev = Dev {
             vk: &self.vk,
             pipes: &self.pipes,
         };
+        let upload = [
+            (&self.hidden, 0u64, rows.0.as_slice()),
+            (&self.rope, 0u64, rows.1.as_slice()),
+        ];
         let mut rec = self.vk.record()?;
         let res = self
-            .record_dense(&dev, &mut rec, t, batched, head_at)
+            .vk
+            .record_upload(&mut rec, &upload)
+            .and_then(|()| self.record_dense(&dev, &mut rec, t, batched, head_at))
             .and_then(|()| self.vk.finish(&rec))
             .and_then(|()| self.vk.submit(&rec));
         self.vk.free_recorder(rec);
@@ -3087,15 +3119,17 @@ impl<'a> Qwen35Vk<'a> {
         Ok(())
     }
 
-    /// Runs every layer of a routed model over the `t` rows uploaded by [`Self::upload_rows`], one host wait per layer
-    /// (ADR 0064, step A; see [`run_routed_layers`]). `batched` selects the chunk kernels (prefill), otherwise the
-    /// single-token kernels (decode). `head` is the byte offset of the row the head reads: its logits are returned, and
-    /// the head rides the last layer's last submission. Positions advance once every submission has finished.
+    /// Runs every layer of a routed model over the `t` rows whose bytes `rows` came from [`Self::row_bytes`], one host
+    /// wait per layer (ADR 0064, step A; see [`run_routed_layers`]), the copy of `rows` going in the first submission.
+    /// `batched` selects the chunk kernels (prefill), otherwise the single-token kernels (decode). `head` is the byte
+    /// offset of the row the head reads: its logits are returned, and the head rides the last layer's last submission.
+    /// Positions advance once every submission has finished.
     fn run_routed(
         &mut self,
         t: usize,
         batched: bool,
         head: Option<u64>,
+        rows: &(Vec<u8>, Vec<u8>),
     ) -> Result<Option<Vec<f32>>, VkError> {
         let experts = self
             .experts
@@ -3105,6 +3139,10 @@ impl<'a> Qwen35Vk<'a> {
             vk: &self.vk,
             pipes: &self.pipes,
         };
+        let upload = [
+            (&self.hidden, 0u64, rows.0.as_slice()),
+            (&self.rope, 0u64, rows.1.as_slice()),
+        ];
         let tail = |dev: &Dev, rec: &mut Recorder| match head {
             Some(offset) => self.record_head(dev, rec, offset),
             None => Ok(()),
@@ -3121,6 +3159,7 @@ impl<'a> Qwen35Vk<'a> {
             t,
             batched,
             Some(tail),
+            &upload,
         )?;
         for layer in &mut self.layers {
             layer.pos += t;
@@ -3142,12 +3181,12 @@ impl<'a> Qwen35Vk<'a> {
             .model
             .embed(token, None)
             .map_err(|e| err(format!("embed: {e}")))?;
-        self.upload_rows(&x, 1)?;
+        let rows = self.row_bytes(&x, 1)?;
         if self.experts.is_none() {
-            self.run_dense(1, false, Some(0))?;
+            self.run_dense(1, false, Some(0), &rows)?;
             return self.read_logits();
         }
-        self.run_routed(1, false, Some(0))?
+        self.run_routed(1, false, Some(0), &rows)?
             .ok_or_else(|| err("the head did not run"))
     }
 
@@ -3175,13 +3214,13 @@ impl<'a> Qwen35Vk<'a> {
                     .map_err(|e| err(format!("embed: {e}")))?;
                 x.extend_from_slice(&row);
             }
-            self.upload_rows(&x, t)?;
+            let rows = self.row_bytes(&x, t)?;
             // the last row of the last chunk is the one the head reads; it rides that chunk's submission
             let head_at = parts.peek().is_none().then(|| (4 * (t - 1) * e) as u64);
             if dense {
-                self.run_dense(t, true, head_at)?;
+                self.run_dense(t, true, head_at, &rows)?;
             } else {
-                logits = self.run_routed(t, true, head_at)?;
+                logits = self.run_routed(t, true, head_at, &rows)?;
             }
         }
         if dense {
@@ -3701,9 +3740,10 @@ mod tests {
         let before = strata_testkit::faults::waits();
         dev.step(19).unwrap();
         let waits = strata_testkit::faults::waits() - before;
+        // the one forward submission, which also copies the rows in; the logits are read without a wait
         assert_eq!(
             waits,
-            3,
+            1,
             "a dense step waited {waits} times over {} layers",
             dev.n_layer()
         );
@@ -3718,11 +3758,11 @@ mod tests {
         let before = strata_testkit::faults::waits();
         dev.step(19).unwrap();
         let waits = strata_testkit::faults::waits() - before;
-        // the staged upload, the prefix of layer 0, one submission per layer (the last of each also carries the next
-        // prefix, or the head for the last layer), and the logits readback: none per routing step
+        // the first submission (the rows copied in, then the prefix of layer 0), one submission per layer (the last of
+        // each also carries the next prefix, or the head for the last layer); the logits are read without a wait
         assert_eq!(
             waits,
-            dev.n_layer() + 3,
+            dev.n_layer() + 1,
             "a routed step waited {waits} times over {} layers",
             dev.n_layer()
         );
@@ -3736,9 +3776,10 @@ mod tests {
         let before = strata_testkit::faults::waits();
         dev.prefill(&[7, 19, 3]).unwrap();
         let waits = strata_testkit::faults::waits() - before;
+        // the first submission (the rows copied in, then the prefix of layer 0), then one per layer
         assert_eq!(
             waits,
-            dev.n_layer() + 3,
+            dev.n_layer() + 1,
             "a routed prefill chunk waited {waits} times over {} layers",
             dev.n_layer()
         );
@@ -3753,10 +3794,10 @@ mod tests {
         let before = strata_testkit::faults::waits();
         dev.prefill(&tokens).unwrap();
         let waits = strata_testkit::faults::waits() - before;
-        // per chunk: the staged upload and the one forward submission; then the logits readback
+        // per chunk: the one forward submission, which copies the chunk's rows in; the logits are read without a wait
         assert_eq!(
             waits,
-            5,
+            2,
             "a dense prefill of two chunks waited {waits} times over {} layers",
             dev.n_layer()
         );
@@ -3771,8 +3812,8 @@ mod tests {
         let mut dev = Qwen35Vk::open(&set, 16).unwrap();
         dev.step(7).unwrap();
         let guard = strata_testkit::faults::lock();
-        // a step records two submissions: the staged upload (passes) and the forward (fails)
-        strata_testkit::faults::arm(strata_testkit::faults::Fault::Record, 1, 1);
+        // a dense step records one submission, the forward that also copies the rows in; it is the one that fails
+        strata_testkit::faults::arm(strata_testkit::faults::Fault::Record, 0, 1);
         let failed = dev.step(19);
         let fired = strata_testkit::faults::disarm();
         drop(guard);

@@ -389,7 +389,7 @@ impl Head {
             .and_then(|()| dev.vk.submit(&rec));
         dev.vk.free_recorder(rec);
         res?;
-        self.read_logits(dev)
+        self.read_logits()
     }
 
     /// Records the copy of the row at byte `offset` of `hidden` into the head, then the norm and output matrix over it.
@@ -452,7 +452,7 @@ impl Head {
     }
 
     /// The logits last written by [`Self::record_rows`] or [`Self::run`] once their submission has finished.
-    pub(crate) fn read_logits(&self, dev: &Dev) -> Result<Vec<f32>, VkError> {
+    pub(crate) fn read_logits(&self) -> Result<Vec<f32>, VkError> {
         Ok(bytes_f32(&self.host.read(0, 4 * self.output.rows)?))
     }
 }

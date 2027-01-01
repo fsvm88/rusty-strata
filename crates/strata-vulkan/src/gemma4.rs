@@ -545,8 +545,8 @@ impl<'a> Gemma4Vk<'a> {
         )
     }
 
-    /// Runs one token with one host wait per routed layer (ADR 0064, step A). The embedding and both rope tables go up in
-    /// one submission, then the first span in a second. Each routed layer's expert batches run on its host-read route ids:
+    /// Runs one token with one host wait per routed layer (ADR 0064, step A). The embedding and both rope tables are copied in
+    /// by the first submission, which also runs the first span. Each routed layer's expert batches run on its host-read route ids:
     /// every batch but the last is a submission of its own, and the last also records the combine, the residual add and the
     /// next span, or the head after the last layer. Position advances only after the last submission has finished.
     fn run_token(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, VkError> {
@@ -559,18 +559,18 @@ impl<'a> Gemma4Vk<'a> {
         let swa = rope_table(pos, hp.n_rot_swa, hp.rope_base_swa, None);
         let full = rope_table(pos, hp.n_rot, hp.rope_base, self.model.rope_freqs());
         let (xb, swab, fullb) = (f32s(&x), f32s(&swa), f32s(&full));
-        self.vk.upload_many_separate(&[
+        let parts: [(&Buffer, u64, &[u8]); 3] = [
             (&self.work.x, 0, xb.as_slice()),
             (&self.cs_swa, 0, swab.as_slice()),
             (&self.cs_full, 0, fullb.as_slice()),
-        ])?;
+        ];
         let dev = Dev {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        self.run_layers(&dev, pos, want_logits)?;
+        self.run_layers(&dev, pos, want_logits, &parts)?;
         let mut logits = if want_logits {
-            self.head.read_logits(&dev)?
+            self.head.read_logits()?
         } else {
             Vec::new()
         };
@@ -1192,11 +1192,12 @@ mod tests {
         let before = testkit::faults::waits();
         dev.step(19).unwrap();
         let waits = testkit::faults::waits() - before;
-        // the embedding and both rope tables upload, the first span, one wait per routed layer (its last expert batch
-        // carries the next span, or the head after the last layer), and the logits readback: none per routing step
+        // the first submission (the embedding and both rope tables copied in, then the first span), one wait per routed
+        // layer (its last expert batch carries the next span, or the head after the last layer); the logits are read
+        // without a wait: none per routing step
         assert_eq!(
             waits,
-            routed + 3,
+            routed + 1,
             "a step waited {waits} times with {routed} routed layers"
         );
     }

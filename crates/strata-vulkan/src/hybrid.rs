@@ -152,12 +152,20 @@ pub(crate) trait RoutedRow {
     }
 
     /// Runs every layer over the row in `x` at `pos`: one submission up to the first routed layer, then one per expert
-    /// batch, the last of which records on to the next routed layer (ADR 0064 step A).
-    fn run_layers(&self, dev: &Dev, pos: usize, head: bool) -> Result<(), VkError> {
+    /// batch, the last of which records on to the next routed layer (ADR 0064 step A). `upload` (the token's embedding
+    /// and rope table, possibly empty) is copied in the first submission, before the first span reads it.
+    fn run_layers(
+        &self,
+        dev: &Dev,
+        pos: usize,
+        head: bool,
+        upload: &[(&Buffer, u64, &[u8])],
+    ) -> Result<(), VkError> {
         let p = self.parts();
         let (k, n_expert) = (p.n_expert_used, p.n_expert);
         let mut next = None;
         submit_with(p.vk, |rec| {
+            p.vk.record_upload(rec, upload)?;
             next = self.record_span(dev, rec, 0, pos, head)?;
             Ok(())
         })?;
