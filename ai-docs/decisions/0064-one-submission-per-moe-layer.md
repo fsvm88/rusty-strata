@@ -1,6 +1,6 @@
 # ADR 0064: fewer submissions for routed layers
 
-Status: **accepted** (user, 2027-01-01). Step A is built; step B is not started, and whether to build it is not decided.
+Status: **accepted** (user, 2027-01-01). Step A is built. Step B is not started; deferring it is recommended (see the profile), the user has not decided.
 
 ## Context
 
@@ -77,10 +77,23 @@ The upload and logits-read submissions are not in the GPU figure.
 
 The `qwen2moe` rate in this run (90 tok/s, repetitions 81-99) is below the 105 above; the spread was not looked at.
 
-- **Step B:** its ceiling is the idle time less the one submit, upload and logits read that remain: about 2.2 ms on
-  `qwen2moe`, roughly 20% of a token (estimate). It applies only where every expert is resident.
+- **Step B, rough estimate.** The ceiling is the idle time less the one submit, upload and logits read that remain
+  (~0.3 ms). A command buffer recorded once and reused is a requirement: re-recording per token gives back the
+  recording time.
+
+  | | `qwen2moe` | `lfm2` |
+  |---|---:|---:|
+  | reused recording | ~2.2 ms (~20%) | ~2.1 ms (~26%) |
+  | recorded per token | ~1.4 ms (~12%) | ~1.6 ms (~20%) |
+
+  Treat these as rough: on `qwen2moe` the idle time is 2.5 ms across the two runs and 3.4 ms within the timestamp run,
+  and the run-to-run spread is as large as the gain. Rerun before building. Step B applies only where every expert is
+  resident.
 - **Alternative:** the next layer's prefix does not depend on the route ids, so it could be recorded while the card
   works and submitted with `start_pair`. It would hide at most the recording time (6-7% of a token) but works at any
   pool size. Not built or measured.
-- GPU time is most of the token. 8.6 ms on `qwen2moe` is well above the 2.6 ms weight floor
+- The Invalidation clause below is met: the card is busy for 78% (`qwen2moe`) and 70% (`lfm2`) of a token. 8.6 ms on `qwen2moe` is well above the 2.6 ms weight floor
   (`research/execution-plans.md` section 3); the cause is not identified.
+
+**Recommendation (not decided):** defer step B and write the chunked prefill spec next (`execution-plans.md` item 6,
+estimated 10x or more on prompt speed for `lfm2`, `granite`, `gemma4`, `nemotron`).
