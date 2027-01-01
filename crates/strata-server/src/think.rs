@@ -5,6 +5,11 @@ const CLOSE: &str = "</think>";
 const OPEN: &str = "<think>";
 const BRACKET_OPEN: &str = "[THINK]";
 const BRACKET_CLOSE: &str = "[/THINK]";
+const START: &str = "<|start|>";
+const CHANNEL: &str = "<|channel|>";
+const MESSAGE: &str = "<|message|>";
+/// What ends a Harmony message body. The last two open the next header and stay in the buffer for it.
+const ENDS: [&str; 5] = ["<|end|>", "<|return|>", "<|call|>", START, CHANNEL];
 
 /// What a chunk of text is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +38,19 @@ pub struct ThinkSplitter {
     start: bool,
     /// The reply began with `[THINK]`: `[/THINK]` ends its one reasoning part.
     bracket: bool,
+    /// Set for a reply in the Harmony format (S12a-R013).
+    harmony: Option<Harmony>,
+}
+
+/// Where a Harmony reply is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Harmony {
+    /// Before a message: its role and channel up to `<|message|>`.
+    Header,
+    /// Inside the body of a message.
+    Body,
+    /// Inside the body of a tool call, which is shown with its markup, the closing marker included.
+    Call,
 }
 
 impl ThinkSplitter {
@@ -45,6 +63,7 @@ impl ThinkSplitter {
             lead: false,
             start: !thinking,
             bracket: false,
+            harmony: None,
         }
     }
 
@@ -64,10 +83,20 @@ impl ThinkSplitter {
                 self.buf = rest.to_owned();
                 self.bracket = true;
                 self.reasoning = true;
-            } else if BRACKET_OPEN.starts_with(head) {
+            } else if head.starts_with(CHANNEL) || head.starts_with(START) {
+                self.harmony = Some(Harmony::Header);
+                self.reasoning = true;
+            } else if [BRACKET_OPEN, CHANNEL, START]
+                .iter()
+                .any(|tag| tag.starts_with(head))
+            {
                 return out;
             }
             self.start = false;
+        }
+        if self.harmony.is_some() {
+            self.harmony_messages(&mut out);
+            return out;
         }
         let close = if self.bracket { BRACKET_CLOSE } else { CLOSE };
         loop {
@@ -124,8 +153,71 @@ impl ThinkSplitter {
         out
     }
 
+    /// Takes whole Harmony headers and as much body as is certainly not the start of a marker.
+    fn harmony_messages(&mut self, out: &mut Vec<(Kind, String)>) {
+        loop {
+            if self.harmony == Some(Harmony::Header) {
+                let Some(at) = self.buf.find(MESSAGE) else {
+                    return;
+                };
+                let header = &self.buf[..at];
+                let name = header.rfind(CHANNEL).map_or("", |i| {
+                    let rest = &header[i + CHANNEL.len()..];
+                    let end = rest.find(|c: char| c.is_whitespace() || c == '<');
+                    &rest[..end.unwrap_or(rest.len())]
+                });
+                self.reasoning = name == "analysis";
+                // a tool call is not parsed: it is shown with its markup
+                let call = header.contains(" to=");
+                if call {
+                    let from = header.rfind(CHANNEL).unwrap_or(0);
+                    let shown = self.buf[from..at + MESSAGE.len()].to_owned();
+                    out.push((Kind::Content, shown));
+                }
+                self.buf.drain(..at + MESSAGE.len());
+                self.harmony = Some(if call { Harmony::Call } else { Harmony::Body });
+                continue;
+            }
+            let kind = if self.reasoning {
+                Kind::Reasoning
+            } else {
+                Kind::Content
+            };
+            let end = ENDS
+                .iter()
+                .filter_map(|tag| Some((self.buf.find(tag)?, *tag)))
+                .min_by_key(|&(at, _)| at);
+            if let Some((at, tag)) = end {
+                let opens = tag == START || tag == CHANNEL;
+                let taken = if opens { at } else { at + tag.len() };
+                let shown = if self.harmony == Some(Harmony::Call) {
+                    taken
+                } else {
+                    at
+                };
+                if shown > 0 {
+                    out.push((kind, self.buf[..shown].to_owned()));
+                }
+                self.buf.drain(..taken);
+                self.harmony = Some(Harmony::Header);
+                continue;
+            }
+            let keep = ENDS.iter().map(|tag| holdback(&self.buf, tag)).max();
+            let emit = self.buf.len() - keep.unwrap_or(0);
+            if emit > 0 {
+                out.push((kind, self.buf[..emit].to_owned()));
+                self.buf.drain(..emit);
+            }
+            return;
+        }
+    }
+
     /// Releases whatever was held at the end of the stream.
     pub fn finish(&mut self) -> Vec<(Kind, String)> {
+        // a Harmony header the reply never finished is markup only
+        if self.harmony == Some(Harmony::Header) {
+            self.buf.clear();
+        }
         if self.buf.is_empty() {
             return Vec::new();
         }
@@ -234,5 +326,57 @@ mod tests {
                 (Kind::Content, "rest")
             ]
         );
+    }
+
+    /// The reasoning and content text of `reply`, fed whole and then one character at a time (which must agree).
+    fn split(reply: &str) -> (String, String) {
+        let join = |chunks: Vec<String>| {
+            let mut t = ThinkSplitter::new(false);
+            let mut got: Vec<(Kind, String)> = chunks.iter().flat_map(|c| t.push(c)).collect();
+            got.extend(t.finish());
+            let of = |k: Kind| -> String {
+                let it = got.iter().filter(|(x, _)| *x == k);
+                it.map(|(_, s)| s.as_str()).collect()
+            };
+            (of(Kind::Reasoning), of(Kind::Content))
+        };
+        let whole = join(vec![reply.to_owned()]);
+        let by_char = join(reply.chars().map(String::from).collect());
+        assert_eq!(whole, by_char, "{reply:?}");
+        whole
+    }
+
+    // covers S12a-R013
+    #[test]
+    fn harmony_channels_become_reasoning_and_content() {
+        let reply = "<|channel|>analysis<|message|>Think <b>.<|end|>\
+                     <|start|>assistant<|channel|>final<|message|>The answer.<|return|>";
+        assert_eq!(split(reply), ("Think <b>.".into(), "The answer.".into()));
+        // a reply cut by the token limit keeps what arrived, without markup
+        assert_eq!(
+            split("<|channel|>analysis<|message|>half"),
+            ("half".into(), String::new())
+        );
+        let cut = "<|channel|>analysis<|message|>done<|end|><|start|>assistant<|chan";
+        assert_eq!(split(cut), ("done".into(), String::new()));
+        // the prompt may already hold the start of the turn, or the model may write it
+        let reply = "<|start|>assistant<|channel|>final<|message|>Hi<|end|>";
+        assert_eq!(split(reply), (String::new(), "Hi".into()));
+    }
+
+    // covers S12a-R013
+    #[test]
+    fn a_harmony_tool_call_stays_visible() {
+        let call = "<|channel|>commentary to=functions.f <|constrain|>json<|message|>{}<|call|>";
+        let reply = format!("<|channel|>analysis<|message|>need f<|end|><|start|>assistant{call}");
+        assert_eq!(split(&reply), ("need f".into(), call.into()));
+    }
+
+    // covers S12a-R013
+    #[test]
+    fn markup_later_in_an_ordinary_reply_is_plain_text() {
+        let reply = "The marker <|channel|> is used by gpt-oss.";
+        assert_eq!(split(reply), (String::new(), reply.into()));
+        assert_eq!(split("<p>hi</p>"), (String::new(), "<p>hi</p>".into()));
     }
 }
