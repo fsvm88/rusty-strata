@@ -35,6 +35,9 @@ Short resume file: where things stand and what is open. Durable facts belong in 
   `gpt-oss` pool resize (same text before and after), NemoChonk (card text matches the CPU engine, 32 tokens).
   Observed and not investigated: `/v1/chat/completions` on the real `gpt-oss` returns the raw
   `<|channel|>analysis<|message|>` markup in the reply.
+- Small engine batch merged: env switches (A3), one submission per missed pooled expert (P3, not timed), `DontNeed`
+  after upload (A10: resident memory after load and one reply, `qwen35` 9B 5.46 to 0.43 GB, `granite` 4.45 to 3.67 GB,
+  same text).
 
 ## Queue
 
@@ -45,43 +48,40 @@ in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries
 
 ### Small: a few functions or one probe, with a test
 
-1. **A3** `STRATA_VK_PTQ1`, `STRATA_VK_QUEUE`, `STRATA_Q4_SPIN_THREADS`, `STRATA_SNAPSHOT_MIB` bypass `strata_gguf::switch` (S13-R007).
-2. **M3** Count `qwen4exp` fast-path fallbacks with a partly empty pool.
-3. **M4** Reconcile the `qwen4exp` prefill headroom: recorded budgets differ by 195 MiB, not 768.
-4. **P3** A missed pooled expert costs three submit-and-waits (`pooled.rs:183-210`).
-5. **P4** Dense and hybrid decode wait separately for the row upload and the logits copy.
-6. **A10** Only the folded `qwen35` engine advises `DontNeed` after upload: add to the others and measure resident memory.
+1. **M3** Count `qwen4exp` fast-path fallbacks with a partly empty pool.
+2. **M4** Reconcile the `qwen4exp` prefill headroom: recorded budgets differ by 195 MiB, not 768.
+3. **P4** Dense and hybrid decode wait separately for the row upload and the logits copy.
 
 ### Medium: several files, or a cause not yet known
 
-7. **P2** Share `gpt-oss` scratch across layers (about 1.1 GiB); may not be enough alone (M5). Prerequisite for larger chunks.
-8. **Fix 11** (ADR 0065) Real `lfm2` and `granite` prefill logits differ from the CPU engine (rel 3.177e-1, 1.239e-1; greedy tokens agree).
-9. **qwen35moe failure** `moe_real` on Qwen3.6-35B: greedy step 1 differs (11 against 13), prefill rel 7.6e-2.
-10. **qwen35 9B failure** 70-token prompt: top-1 65 against 77, rel 3.8e-2.
-11. **Bonsai zero logits** on a synthetic 2-bit file (ADR 0062).
-12. **Fence waits** have no bound (S19-R038).
-13. **M6** CPU compute against upload for a missed `qwen3moe` expert; decides work item 8.
-14. **M8** Is the 1 GiB device-MLA cap needed? Measure V2-Lite at 16k and 32k.
-15. **M7** Layer-major prefill above 64k context and 12,288 rows.
-16. **M1** Find where the `qwen4exp` 32k prefill time goes (about 11 of 17 s unexplained); daily driver.
-17. **M2** Per-dispatch timestamps for the one-submit engines that run near 2x their floor.
-18. **Memory plan** Whole-model plan before upload (S19-R053). Candidate, not picked by the user.
+4. **P2** Share `gpt-oss` scratch across layers (about 1.1 GiB); may not be enough alone (M5). Prerequisite for larger chunks.
+5. **Fix 11** (ADR 0065) Real `lfm2` and `granite` prefill logits differ from the CPU engine (rel 3.177e-1, 1.239e-1; greedy tokens agree).
+6. **qwen35moe failure** `moe_real` on Qwen3.6-35B: greedy step 1 differs (11 against 13), prefill rel 7.6e-2.
+7. **qwen35 9B failure** 70-token prompt: top-1 65 against 77, rel 3.8e-2.
+8. **Bonsai zero logits** on a synthetic 2-bit file (ADR 0062).
+9. **Fence waits** have no bound (S19-R038).
+10. **M6** CPU compute against upload for a missed `qwen3moe` expert; decides work item 8.
+11. **M8** Is the 1 GiB device-MLA cap needed? Measure V2-Lite at 16k and 32k.
+12. **M7** Layer-major prefill above 64k context and 12,288 rows.
+13. **M1** Find where the `qwen4exp` 32k prefill time goes (about 11 of 17 s unexplained); daily driver.
+14. **M2** Per-dispatch timestamps for the one-submit engines that run near 2x their floor.
+15. **Memory plan** Whole-model plan before upload (S19-R053). Candidate, not picked by the user.
 
 ### Large: new kernels or a structural change; spec first
 
-19. **P5** Device top-K outside `qwen4exp`.
-20. **P6** Drop needless barriers; batch `qwen35moe` decode experts. After M2.
-21. **VRAM governor between tokens** (S19-R159), queued by the user: act at decode steps and prompt pieces without changing replies.
-22. **Resident KV window** (S07-R005). Candidate, not picked.
-23. **Cleanup 8** (ADR 0065) One routed GQA engine for `qwen2moe`, Mixtral, `qwen3`; design in the ADR first.
-24. **Work item 6** Chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron`; needs shared scratch.
-25. **ADR 0064 step B** Route on the card; needs id-taking kernels. Deferral recommended, not decided.
-26. **Work item 7** Tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); needs shared scratch.
-27. **Work item 8** CPU computes missed `qwen3moe` experts. After P3 and M6.
+16. **P5** Device top-K outside `qwen4exp`.
+17. **P6** Drop needless barriers; batch `qwen35moe` decode experts. After M2.
+18. **VRAM governor between tokens** (S19-R159), queued by the user: act at decode steps and prompt pieces without changing replies.
+19. **Resident KV window** (S07-R005). Candidate, not picked.
+20. **Cleanup 8** (ADR 0065) One routed GQA engine for `qwen2moe`, Mixtral, `qwen3`; design in the ADR first.
+21. **Work item 6** Chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron`; needs shared scratch.
+22. **ADR 0064 step B** Route on the card; needs id-taking kernels. Deferral recommended, not decided.
+23. **Work item 7** Tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); needs shared scratch.
+24. **Work item 8** CPU computes missed `qwen3moe` experts. After P3 and M6.
 
 ### Very large: engine rewrites and high-risk restructuring
 
-28. **Cleanup 9** (ADR 0065) Remove the repetition inside `qwen4.rs`; high risk.
-29. **Device/CPU layer split** (S19-R071, R094). Candidate, not picked.
-30. **Work item 9** `bailingmoe3` device graph.
-31. **Work item 10** `nemochonk` native device graph.
+25. **Cleanup 9** (ADR 0065) Remove the repetition inside `qwen4.rs`; high risk.
+26. **Device/CPU layer split** (S19-R071, R094). Candidate, not picked.
+27. **Work item 9** `bailingmoe3` device graph.
+28. **Work item 10** `nemochonk` native device graph.
