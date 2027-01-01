@@ -181,6 +181,6 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
 - **U6** Performance: the per-token path is the reference (same style as `qwen35moe`); no speed claim.
 
 ## Vulkan engine
-`Qwen3Vk` (`strata-vulkan/src/qwen3.rs`): the same graph with resident experts, f32 KV only, 64-token prompt chunks,
-the CPU engine's slot kind 3; a file with rope scaling is refused. Parity with the CPU engine is tested on synthetic files
-only (the real 30B file exceeds the 16 GB card). See [vulkan-engines.md](../research/vulkan-engines.md).
+`Qwen3Vk` (`strata-vulkan/src/qwen3.rs`): the same graph with the experts in a resizable pool (ADR 0063), f32 KV only, 64-token prompt chunks,
+the CPU engine's slot kind 3; a file with rope scaling is refused. Parity with the CPU engine is measured on synthetic files only
+(`strata-vulkan/tests/moe_real.rs` has an ignored real-file test; no result is recorded). See [vulkan-engines.md](../research/vulkan-engines.md).

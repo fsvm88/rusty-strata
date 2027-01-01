@@ -212,7 +212,7 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
   cases.
 
 ## Vulkan engine
-`Qwen2Vk` (`strata-vulkan/src/qwen2.rs`): the same graph with resident experts, f32 KV only, 64-token prompt chunks,
+`Qwen2Vk` (`strata-vulkan/src/qwen2.rs`): the same graph with the experts in a resizable pool (ADR 0063), f32 KV only, 64-token prompt chunks,
 the CPU engine's slot kind 4; a file with rope scaling is refused; Q2_K and Q3_K weights are not supported. Parity with
 the CPU engine is tested on synthetic files, with a hand-run real-file check in `strata-vulkan/tests/moe_real.rs`
 (`qwen2moe_real_matches_cpu`, approximate parity, not bit identity). See

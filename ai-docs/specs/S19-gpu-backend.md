@@ -55,7 +55,8 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
 - **S19-R022 Device Q8_K quantiser.** Quants equal `strata_engine::quant::quantize_q8_k` bit for bit (a zero block
   included), `d` within 1e-5.
 - **S19-R023 Integer form of the K-quant kernels.** Exact integer sums per sub-block; rows within 1e-5 of `vec_dot` for
-  Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, IQ2_XXS and IQ3_XXS. IQ2_S, IQ3_S, IQ1_M and Q2_0 have no Vulkan matvec.
+  Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL, IQ2_XXS and IQ3_XXS. IQ2_S, IQ3_S, IQ1_M and Q2_0 have no Vulkan K-quant matvec (the folded `qwen35` engine runs Q2_0 through its 2-bit
+  kernels).
 - **S19-R025 IQ2_S kernel.** The item is one 32-value sub-block, with the grid lookup and sign and scale handling of
   `vecdot::iq2_s_bsum_scalar`. **Not met:** there is no Vulkan matvec for IQ2_S (nor IQ3_S, IQ1_M or Q2_0); such a
   projection is refused.
@@ -150,8 +151,8 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
 - **S19-R097 PLE block on the device.** The per-layer-embedding block runs on the device at whichever layer the file names;
   its rows are bit-identical between chunk and single-token runs.
 - **S19-R098 One qwen35moe layer from a GGUF.** Each MoE, delta and attention layer is within 2e-4 of the CPU.
-- **S19-R099 qwen35moe in the server.** `VulkanBackedEngine` serves `qwen35moe` with the CPU engine's greedy tokens, the whole
-  model on the device.
+- **S19-R099 qwen35moe in the server.** `VulkanBackedEngine` serves `qwen35moe` with the CPU engine's greedy tokens (its experts
+  sit in a resizable pool, S19-R172; the rest is on the device).
 
 ## Device selection
 
@@ -172,7 +173,8 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
   engines without a pool upload the whole model and fail if the allocation does.
 - **S19-R073 Refused on the device.** An option the device engine does not implement is refused naming it, never
   approximated: a KV format other than f32 (`qwen4exp` and folded `qwen35` also take f16, int8, q4_0 and k8v4),
-  `device.kv_resident`, `--mtp` outside `qwen4exp`, rope scaling, and the governor outside `qwen4exp`.
+  `device.kv_resident`, `--mtp` outside `qwen4exp`, rope scaling, and the governor on an engine with neither the
+  `qwen4exp` expert cache nor an expert pool.
 - **S19-R117 `auto` order (ADR 0026, ADR 0061).** `--device auto` tries the Vulkan engine, then the CPU engine. Each backend
   tried and skipped is listed in order with its own reason; the CPU choice's reason is the last refusal. `--device vulkan`
   never falls through to the CPU.
@@ -251,9 +253,9 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
 
 For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-hip.md).
 
-- **S19-R149 The VRAM governor's switch and sizing (ADR 0056).** `device.vram_governor` (unset: on whenever a per-expert
-  placement is set, `device.expert_profile` or `device.expert_adapt_every`; `true` without one, or outside `qwen4exp`, is
-  refused; `false` opts out) sizes the expert cache from `device.vram_reserve_mib`: free minus reserve minus the non-expert
+- **S19-R149 The VRAM governor's switch and sizing (ADR 0056).** `device.vram_governor` (for `qwen4exp`, unset: on whenever a
+  per-expert placement is set, `device.expert_profile` or `device.expert_adapt_every`, and `true` without one is refused;
+  the engines with an expert pool are on when unset (S19-R174); `true` on any other engine is refused; `false` opts out) sizes the expert cache from `device.vram_reserve_mib`: free minus reserve minus the non-expert
   bytes, capped by `device.expert_cache_mib` (then a ceiling) and the experts' total, never negative. Untested: the
   on-by-default rule and the refusal of `true` without a placement.
 - **S19-R150 The settle after a load.** With the governor on, a load ends by measuring free memory and resizing: below the

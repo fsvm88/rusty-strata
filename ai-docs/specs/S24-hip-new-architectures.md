@@ -10,8 +10,9 @@ to the HIP engines and are retired. `deepseek4` / `deepseek41` have a matvec off
 - **S24-R001 Legacy-quant and MXFP4 matvecs.** Matrices of `Q4_0`, `Q5_0` and `MXFP4` weights with `Q8_0` activations run on
   the device with the CPU engine's bits (`strata_gguf::vecdot`). `Q5_0` is repacked to the `Q8_0` layout and takes the `Q8_0`
   kernel; `MXFP4` has its own expert kernels.
-  **Not met:** `Q4_0` as a general weight kind (projections are refused; only the Qwen4 MTP head has a `Q4_0` kernel,
-  `matvec_q4_q8`). There is also no matvec for `IQ2_S`, `IQ3_S`, `IQ1_M` or `Q2_0`. Untested: a bit comparison of `Q5_0` alone. `IQ1_S` has no kernel.
+  **Not met:** `Q4_0` as a general weight kind (projections are refused; only the folded `qwen35` MTP head has a `Q4_0`
+  kernel, `matvec_q4_q8`). There is also no matvec for `IQ2_S`, `IQ3_S` or `IQ1_M`, and `Q2_0` runs only in the folded
+  `qwen35` engine. Untested: a bit comparison of `Q5_0` alone. `IQ1_S` has no kernel.
 - **S24-R007 gpt-oss in the server.** `VulkanBackedEngine` serves `gpt-oss` with the CPU engine's greedy tokens, prefix reuse and
   slots (synthetic MXFP4 file).
 - **S24-R011 gpt-oss chunked prefill.** Prompt tokens run in chunks of 64; a prompt over one chunk matches the CPU within 2e-4.
@@ -34,12 +35,14 @@ to the HIP engines and are retired. `deepseek4` / `deepseek41` have a matvec off
 - **S24-R023 Split-KV attention.** Decode and chunk attention over long f32 caches run as partials plus a merge, within 2e-4 of
   an f64 CPU softmax.
 - **S24-R026 deepseek32 indexer on the device.** The device key cache, scoring and top-k select the cells the CPU engine
-  attends; slots round-trip.
+  attends; slots round-trip. **Not met:** on Vulkan the indexer normalisation, rotation and top-k run on the host
+  (`deepseek2.rs`), and indexer models take no device attention path.
 - **S24-R029 CPU batched forward for nemotron_h_moe and gemma4.** `forward_batch` over a 150-token prompt gives the logits and
   state of the one-token path bit for bit. Untested: the chunk size of 64.
 - **S24-R030 CPU batched forward for granitehybrid and lfm2moe.** As R029.
 
 ## Limits
 
-- There is no device/CPU layer split: these engines hold the whole model on the device.
+- There is no device/CPU layer split: apart from the expert pools (ADR 0063) and what `bailingmoe3` keeps on the host,
+  these engines hold the model on the device.
 - The evidence for the requirements above is synthetic files.
