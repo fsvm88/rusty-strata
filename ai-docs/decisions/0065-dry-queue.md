@@ -32,7 +32,7 @@ gets its failing test or check first.
 | # | Item | Effort | Evidence | Status |
 | --- | --- | --- | --- | --- |
 | 10 | Session slot estimate of `granite`, `nemotron`, `lfm2` counts recurrent state at 8 bytes per byte (`row_state::slot_estimate`) | small | found by reading | done 2027-01-01 (`bailingmoe3` counted it twice over, fixed too; `tests/engine_contract.rs`) |
-| 11 | Prefill logits of the real `lfm2` and `granite` files differ from the CPU engine (rel 3.177e-1 and 1.239e-1, 5-token prompt; greedy tokens agree) | unknown until the cause is found | measured, same before the refactor | closed 2027-01-01, not a defect: the CPU engine drifts as far from itself under a 2e-7 input perturbation ([lessons](../research/lessons.md)) |
+| 11 | Prefill logits of the real `lfm2` and `granite` files differ from the CPU engine (rel 3.177e-1 and 1.239e-1, 5-token prompt; greedy tokens agree) | unknown until the cause is found | measured, same before the refactor | closed 2027-01-01, no defect found: the gaps match the CPU engine's own drift under a 2e-7 perturbation, `granite`'s 5-token figure just above its sampled maximum ([lessons](../research/lessons.md)) |
 
 **Run order**, by ascending effort: 10, 11, then 8 and 9. Item 11's place is a guess: its cause has not been looked for.
 

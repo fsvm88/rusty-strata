@@ -11,6 +11,10 @@ use crate::qwen35::Mat;
 use crate::weights::{PreparedMat, prep_rows};
 use crate::{Buffer, VkError, Vulkan};
 
+/// The largest expert (all its matrices) loaded with one submission: the staging buffer kept for it is this large at
+/// most (rounded up to a power of two).
+const BATCHED_LOAD_MAX: usize = 16 << 20;
+
 /// One expert's matrices on the device, in the order of its layer's [`ExpertTensor`]s.
 pub(crate) struct ExpertW {
     pub(crate) mats: Vec<Mat>,
@@ -212,8 +216,11 @@ impl Experts {
             });
             bytes.push(p.bytes);
         }
-        // one submission for the expert's matrices; an odd size goes by itself (the copy regions need whole words)
-        if bytes.iter().all(|b| b.len().is_multiple_of(4)) {
+        // one submission for the expert's matrices. The staging buffer it goes through is kept, and on the card, so only
+        // a small expert takes this path; a large one, or an odd size (copy regions need whole words), goes matrix by matrix
+        if bytes.iter().map(Vec::len).sum::<usize>() <= BATCHED_LOAD_MAX
+            && bytes.iter().all(|b| b.len().is_multiple_of(4))
+        {
             let parts: Vec<(&Buffer, u64, &[u8])> = mats
                 .iter()
                 .zip(&bytes)

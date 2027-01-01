@@ -26,8 +26,15 @@ measured on the retired HIP backend; the rule carries over, the number does not.
 - Before chasing a device-against-CPU logit gap on a quantised file, run the CPU engine against itself with the input
   embeddings scaled by 1 +- 2e-7. Activation quantisation turns one rounding flip into the next layer's error, so the
   drift is large without any defect. Measured 2027-01-01 (real files; device gap against CPU self-drift):
-  `granitehybrid` 4 layers 2.8e-3 against 2.8e-3; `lfm2` logits 3.18e-1 against 2.9e-1 to 3.4e-1; `qwen35moe` 35B
-  7.6e-2 against 7.3e-2 to 8.3e-2; `qwen35` 9B (70 tokens) 3.8e-2 reported against 3.4e-2 to 4.1e-2.
+  - `lfm2`, 5-token logits: 3.18e-1 against 2.9e-1 to 3.4e-1.
+  - `qwen35moe` 35B, 5 tokens: 7.6e-2 against 7.3e-2 to 8.3e-2.
+  - `qwen35` 9B, one 70-token prompt (not the one first reported, which is lost): `prefill` and 70 `step`s both
+    3.16e-2 against 3.4e-2 to 4.1e-2, same top-1.
+  - `granite`, 2-token logits: 5.8e-2 against 4.4e-2 to 8.9e-2; its top-1 flip (75 for 70, margin 1.6e-2) also
+    happens on the CPU under perturbation.
+  - `granite`, 5-token logits: 1.24e-1, **just above** the 40-sample CPU maximum of 1.13e-1 (inputs perturbed) and
+    1.16e-1 (every layer's output perturbed). Per layer, the device's recurrent state stays within the CPU's envelope
+    except for three layers of 35 by under 20%, with no layer where it breaks away.
 - Top-1 can differ at a near tie: the 35B's greedy step 1 has tokens 11 and 13 within 8.9e-4 of the logit scale, against
   3.2e-2 of drift. `moe_real` asserts equality, so it can fail there with nothing wrong.
 

@@ -11,6 +11,7 @@ use strata_engine::deltanet::LinearState;
 use strata_engine::hadamard::Hadamard;
 use strata_engine::le_bytes;
 use strata_engine::model::{LayerState, Qwen35Moe, SeqState};
+use strata_engine::rope::RopeScalingType;
 use strata_engine::rope::{Sections, pair_on_extra_track};
 use strata_engine::slotfile::Slot;
 use strata_gguf::pq2x::{PQ2X_BYTES, pack_block};
@@ -491,6 +492,11 @@ impl<'a> VkBonsai<'a> {
     pub fn load_kv(set: &'a GgufSet, max_ctx: usize, kv: KvKind) -> Result<Self, VkError> {
         let b0 = crate::device_bytes().0;
         let model = Qwen35Moe::load(set).map_err(|e| err(format!("model: {e}")))?;
+        if model.rope_scaling().kind != RopeScalingType::None {
+            return Err(err(
+                "rope scaling is not implemented for folded qwen35 on Vulkan",
+            ));
+        }
         let hp = model.hp.clone();
         if hp.n_expert != 0 {
             return Err(err("the Vulkan engine runs dense qwen35 only"));

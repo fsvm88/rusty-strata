@@ -301,6 +301,10 @@ fn folded_bytes() -> Vec<u8> {
 }
 
 fn folded_with_block(block: u32) -> Vec<u8> {
+    write(&folded_config(block))
+}
+
+fn folded_config(block: u32) -> Cfg35 {
     let text = |s: &str| Value::Str(s.into());
     let mut c = qwen35_config();
     c.dense = true;
@@ -341,7 +345,7 @@ fn folded_with_block(block: u32) -> Vec<u8> {
     .into_iter()
     .map(|(k, v)| (format!("prism.hadamard.{k}"), v))
     .collect();
-    write(&c)
+    c
 }
 
 type OpenPooled = for<'a> fn(&'a GgufSet, usize, u64) -> Result<Box<dyn VkEngine + 'a>, VkError>;
@@ -636,4 +640,19 @@ fn a_hadamard_block_below_a_quantisation_unit_is_refused() {
     let set = GgufSet::from_bytes(folded_with_block(16)).unwrap();
     let e = message(VkBonsai::load(&set, 64).map(|_| ()));
     assert!(e.contains("block size"), "{e}");
+}
+
+// covers S20-R009
+#[test]
+fn a_folded_file_with_rope_scaling_is_refused() {
+    let mut c = folded_config(32);
+    c.extra_meta.push((
+        "qwen35.rope.scaling.type".into(),
+        Value::Str("linear".into()),
+    ));
+    c.extra_meta
+        .push(("qwen35.rope.scaling.factor".into(), Value::F32(2.0)));
+    let set = GgufSet::from_bytes(write(&c)).unwrap();
+    let e = message(VkBonsai::load(&set, 64).map(|_| ()));
+    assert!(e.contains("rope scaling"), "{e}");
 }

@@ -71,7 +71,7 @@ Smaller costs the analysis does not carry:
 
 ## Queue
 
-**Done 2027-01-01:** P1, P7 and M5. M5 on the real `gpt-oss` 20B MXFP4 (4k context, 1,024 MiB reserve): experts 11,390 MiB,
+**Done 2027-01-01:** P1, P7 and M5. M5 on the real `gpt-oss` 20B MXFP4 (4k context, 1,024 MiB reserve, 13.5 GB VRAM cap: `vram_budget_mib = 13824`): experts 11,390 MiB,
 free 10,559 MiB before sizing, 355 MiB already in the pool. Before P1 the pool took 9,254 MiB (624 experts, 51.7 tok/s
 decode), after it 9,610 MiB (648 experts, 54.4 tok/s), one run each. Still short by about 1,500 MiB (arithmetic:
 11,390 - (355 + 10,559 - 1,024)), so **P2's 1.1 GiB alone does not restore the one-submit path at this reserve**; at a

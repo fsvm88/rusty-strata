@@ -36,8 +36,8 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 - Small engine batch merged: env switches (A3), one submission per missed pooled expert (P3, not timed), `DontNeed`
   after upload (A10: resident memory after load and one reply, `qwen35` 9B 5.46 to 0.43 GB, `granite` 4.45 to 3.67 GB,
   same text).
-- 2027-01-01: the four wrong-logit items are closed. Fix 11 and both `qwen35` gaps are activation-quantisation
-  sensitivity, not defects (control in `ai-docs/research/lessons.md`); Bonsai's zeros were a Hadamard block of 16,
+- 2027-01-01: the four wrong-logit items are closed. Fix 11 and both `qwen35` gaps show no defect beyond activation-quantisation
+  sensitivity (control and figures, one of them borderline, in `ai-docs/research/lessons.md`); Bonsai's zeros were a Hadamard block of 16,
   now refused.
 
 ## Queue

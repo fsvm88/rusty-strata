@@ -96,7 +96,7 @@ Sources (MIT, upstream Strata): `rope_scaling.hpp` (the math, "ggml's, transcrib
   `granitehybrid`, `lfm2moe`, `nemotron_h_moe` and `bailingmoe3` build their rope tables with the file's scaling, and
   `deepseek4`/`deepseek41` run attention in the CPU engine (all untested with scaled files).
   `qwen4exp` and `qwen35`/`qwen35moe` (dense Hadamard-folded included) refuse the file on Vulkan
-  (`strata-vulkan/tests/rope_refused.rs`); the CPU engine applies the scaling.
+  (`strata-vulkan/tests/rope_refused.rs`, and `engine_contract.rs` for the folded engine); the CPU engine applies the scaling.
   `gemma4` reads no scaling keys on either engine and refuses a non-default override on the CPU engine.
 
 ## Limits
