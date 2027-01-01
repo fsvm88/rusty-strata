@@ -4,6 +4,7 @@
 //! single-token decode share the layer path. Slots use the CPU engine's `gpt-oss` kind (`Slot::encode_gptoss`).
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use strata_engine::gptoss::{GptOss, GptOssHparams};
 use strata_engine::model::SeqState;
@@ -267,8 +268,38 @@ struct ChunkGptScratch {
     grp_starts: Buffer,
     grp_cursor: Buffer,
     grp_perm: Buffer,
-    kc: Buffer,
-    vc: Buffer,
+}
+
+/// The working buffers of one layer. Layers run one after another, so an engine has one set for all of them.
+struct Shared {
+    act: Arc<ActScratch>,
+    chunk: Arc<ChunkGptScratch>,
+}
+
+impl Shared {
+    fn new(vk: &Vulkan, hp: &GptOssHparams) -> Result<Self, VkError> {
+        let e = hp.n_embd;
+        let qdim = hp.n_head * hp.head_dim;
+        let kvdim = hp.n_head_kv * hp.head_dim;
+        let ff = hp.n_ff_exp;
+        let max_cols = e.max(qdim).max(kvdim).max(ff);
+        Ok(Self {
+            act: Arc::new(ActScratch::new(
+                vk,
+                max_cols,
+                PAD_ROWS.max(CHUNKG * hp.n_expert_used),
+            )?),
+            chunk: Arc::new(ChunkGptScratch::new(
+                vk,
+                e,
+                qdim,
+                kvdim,
+                ff,
+                hp.n_expert,
+                hp.n_expert_used,
+            )?),
+        })
+    }
 }
 
 impl ChunkGptScratch {
@@ -278,7 +309,6 @@ impl ChunkGptScratch {
     )]
     fn new(
         vk: &Vulkan,
-        max_ctx: usize,
         e: usize,
         qdim: usize,
         kvdim: usize,
@@ -318,8 +348,6 @@ impl ChunkGptScratch {
             grp_starts: b(ne + 1)?,
             grp_cursor: b(ne + 1)?,
             grp_perm: b(t * k)?,
-            kc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
-            vc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
         })
     }
 }
@@ -346,8 +374,11 @@ struct GptOssLayer<'a> {
     down_b: Buffer,
     /// Sliding window in cells (0: full attention layer).
     window: usize,
-    scratch: ActScratch,
-    cs: ChunkGptScratch,
+    scratch: Arc<ActScratch>,
+    cs: Arc<ChunkGptScratch>,
+    /// The KV cache, `[max_ctx][kv heads * head_dim]` f32 each.
+    kc: Buffer,
+    vc: Buffer,
     e: usize,
     n_expert: usize,
     n_expert_used: usize,
@@ -442,6 +473,7 @@ impl<'a> GptOssLayer<'a> {
         hp: &GptOssHparams,
         il: usize,
         max_ctx: usize,
+        shared: &Shared,
     ) -> Result<Self, VkError> {
         let e = hp.n_embd;
         let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
@@ -471,9 +503,10 @@ impl<'a> GptOssLayer<'a> {
             .ok_or_else(|| err(format!("missing tensor {}", t("ffn_gate_exps.weight"))))?
             .ty;
         let is_mx = gate_ty == GgmlType::Mxfp4;
-        let max_cols = e.max(qdim).max(kvdim).max(ff);
-        let scratch = ActScratch::new(vk, max_cols, PAD_ROWS.max(CHUNKG * hp.n_expert_used))?;
-        let cs = ChunkGptScratch::new(vk, max_ctx, e, qdim, kvdim, ff, ne, hp.n_expert_used)?;
+        let scratch = Arc::clone(&shared.act);
+        let cs = Arc::clone(&shared.chunk);
+        let kc = zero(vk, (4 * max_ctx * kvdim) as u64)?;
+        let vc = zero(vk, (4 * max_ctx * kvdim) as u64)?;
         let window = if hp.swa[il] { hp.n_swa } else { 0 };
         Ok(Self {
             attn_norm,
@@ -497,6 +530,8 @@ impl<'a> GptOssLayer<'a> {
             window,
             scratch,
             cs,
+            kc,
+            vc,
             e,
             n_expert: ne,
             n_expert_used: hp.n_expert_used,
@@ -511,8 +546,8 @@ impl<'a> GptOssLayer<'a> {
     }
 
     fn reset(&mut self, vk: &Vulkan) -> Result<(), VkError> {
-        vk.fill_zero(&self.cs.kc)?;
-        vk.fill_zero(&self.cs.vc)?;
+        vk.fill_zero(&self.kc)?;
+        vk.fill_zero(&self.vc)?;
         self.pos = 0;
         Ok(())
     }
@@ -580,7 +615,7 @@ impl<'a> GptOssLayer<'a> {
             dev.vk,
             rec,
             rope,
-            &[Bind::all(&cs.kraw), Bind::all(cs_buf), Bind::all(&cs.kc)],
+            &[Bind::all(&cs.kraw), Bind::all(cs_buf), Bind::all(&self.kc)],
             &pc(&[
                 nkv as u32,
                 hd as u32,
@@ -596,7 +631,7 @@ impl<'a> GptOssLayer<'a> {
             dev.vk,
             rec,
             copy,
-            &[Bind::all(&cs.vraw), Bind::all(&cs.vc)],
+            &[Bind::all(&cs.vraw), Bind::all(&self.vc)],
             &pc(&[(t * kvdim) as u32, kvdim as u32, self.pos as u32]),
             [((t * kvdim) as u32).div_ceil(256).max(1), 1, 1],
         )?;
@@ -624,8 +659,8 @@ impl<'a> GptOssLayer<'a> {
             attn,
             &[
                 Bind::all(&cs.qrot),
-                Bind::all(&cs.kc),
-                Bind::all(&cs.vc),
+                Bind::all(&self.kc),
+                Bind::all(&self.vc),
                 Bind::all(&cs.att),
                 Bind::all(&self.sinks),
             ],
@@ -1424,8 +1459,9 @@ impl<'a> GptOssVk<'a> {
         let pipes = Pipes::load(&vk, false, true, true, e)?;
         let output = load_mat(&vk, set, "output.weight", e, hp.n_vocab, Role::Matrix)?;
         let mut layers = Vec::with_capacity(hp.n_layer);
+        let shared = Shared::new(&vk, &hp)?;
         for il in 0..hp.n_layer {
-            layers.push(GptOssLayer::load(&vk, set, &hp, il, max_ctx)?);
+            layers.push(GptOssLayer::load(&vk, set, &hp, il, max_ctx, &shared)?);
         }
         let head = Head::load(&vk, set, output, e)?;
         let embed_host = vk.host_buffer_mapped(4 * e as u64)?;
@@ -1960,8 +1996,8 @@ impl<'a> GptOssVk<'a> {
         self.layers
             .iter()
             .map(|l| AttnKv {
-                kc: &l.cs.kc,
-                vc: &l.cs.vc,
+                kc: &l.kc,
+                vc: &l.vc,
                 width,
             })
             .collect()
@@ -2008,6 +2044,19 @@ mod tests {
             .iter()
             .map(|&t| model.forward(&mut st, t).unwrap())
             .collect()
+    }
+
+    // The layers run one after another, so they share one scratch; only the KV cache is per layer.
+    #[test]
+    fn the_layers_share_one_scratch() {
+        let bytes = model_bytes();
+        let set = set_of(&bytes);
+        let dev = GptOssVk::open(&set, 16).unwrap();
+        let first = &dev.layers[0];
+        for l in &dev.layers[1..] {
+            assert!(Arc::ptr_eq(&l.cs, &first.cs));
+            assert!(Arc::ptr_eq(&l.scratch, &first.scratch));
+        }
     }
 
     #[test]
