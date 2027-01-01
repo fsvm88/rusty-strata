@@ -108,6 +108,33 @@ observed residency says about 0.5 GiB would still be missing even with P1. Eithe
 | M7 | Layer-major above 64k context, and macro chunks above 12,288 rows (both limits have no reason beyond "largest measured" and a chosen 384 MiB cap) | real `qwen4exp` run | 5.3 "at any context" |
 | M8 | Is device MLA's 1 GiB cap needed? No reason is recorded | real V2-Lite at 16k and 32k context | long-context decode |
 
+### M1, M3 and M4, measured 2027-01-01
+
+Real `qwen4exp` Q5_K_XL, the service's config and profile, 13.5 GB VRAM cap (`vram_budget_mib = 13824`), temporary host
+timers (not committed), one run.
+
+**M1.** A 36,350-token prompt: 26.0 s to the first token, 23.2 s of it in the layer-major loop (macro chunks of 12,288,
+12,288 and 11,769 rows, 512-row subchunks).
+
+| Macro chunk | Loop | Host staging experts | Waiting for the card after staging | Other synchronous submits | Recording the experts |
+|---|---:|---:|---:|---:|---:|
+| 1 (first, colder) | 8.71 s | 5.27 s | 1.78 s | 1.07 s | 0.39 s |
+| 2 | 7.79 s | 1.69 s | 4.49 s | 1.10 s | 0.34 s |
+| 3 | 6.68 s | 1.22 s | 3.87 s | 1.10 s | 0.33 s |
+
+Uploads of per-chunk inputs and route readbacks are under 0.1 s a chunk. So in a warm chunk about 70% of the time is the
+host waiting for the card (waits after staging plus synchronous submits, both including the fence overhead), and the
+unexplained part of the old figure is card time, not host work. **Not measured:** which kernels take it; that needs
+per-dispatch timestamps (M2's probe applied here).
+
+**M3.** No fallback from the fast path for a partly empty pool: 0 across the load, that prompt, a shrink to a 4,000 MiB
+reserve and the grow back to 500, with a short reply after each. A separate run confirmed the fast path was taken (64 of
+64 decode tokens). Not tried: other programs taking VRAM while decoding.
+
+**M4.** The load's log line is `budget = free - reserve - prefill reserve - fixed`: 13,689 - 500 - 768 - 6,190 = 6,231
+MiB, so the whole 768 MiB headroom comes off. The older pair (7,191 and 6,996) is not reproducible; a difference in
+free memory between those two loads would explain it (not checked).
+
 ### Effect on items 6-10 and ADR 0064 step B
 
 | Item | Effect |
