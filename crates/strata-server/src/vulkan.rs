@@ -910,10 +910,22 @@ impl VulkanBackedEngine {
             return Ok(());
         };
         let total = tier.expert_total_bytes();
-        let mut budget = self.expert_ceiling(total, 0);
+        let held = tier.expert_cache_capacity_bytes();
+        let mut budget = self.expert_ceiling(total, held);
         if self.options.vram_governor {
             match tier.device_free_bytes() {
-                Some(free) => budget = budget.min(free.saturating_sub(self.effective_reserve())),
+                Some(free) => {
+                    let reserve = self.effective_reserve();
+                    tracing::info!(
+                        target: "strata::device",
+                        free_mib = free >> 20,
+                        held_mib = held >> 20,
+                        reserve_mib = reserve >> 20,
+                        all_mib = total >> 20,
+                        "sizing the expert pool"
+                    );
+                    budget = crate::vram_governor::pool_budget(free, reserve, held, budget, total);
+                }
                 None => tracing::warn!(target: "strata::device",
                     "the Vulkan driver does not report a memory budget: the expert pool is not sized from the card"),
             }

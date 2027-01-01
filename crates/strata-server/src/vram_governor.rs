@@ -22,6 +22,16 @@ pub fn load_shortfall(estimate: u64, free: u64, reserve: u64) -> Option<u64> {
     }
 }
 
+/// The budget of a pool that already holds `held` bytes on a card with `free` bytes left: what it holds plus the room
+/// above the reserve (or less the shortfall below it), within the ceiling and the experts' total.
+#[must_use]
+pub fn pool_budget(free: u64, reserve: u64, held: u64, ceiling: u64, experts_total: u64) -> u64 {
+    held.saturating_add(free)
+        .saturating_sub(reserve)
+        .min(ceiling)
+        .min(experts_total)
+}
+
 /// The smallest grow worth a resize pass after a load (S19-R150): below it the settle holds.
 pub const MIN_GROW_BYTES: u64 = 64 << 20;
 
@@ -1040,5 +1050,23 @@ mod tests {
             ),
             Verdict::Hold
         );
+    }
+}
+
+#[cfg(test)]
+mod pool_budget_tests {
+    use super::pool_budget;
+
+    // covers S19-R149
+    #[test]
+    fn what_the_pool_holds_is_not_counted_against_it() {
+        // 100 free with 30 reserved, 20 already in the pool: 90 for experts, not 70
+        assert_eq!(pool_budget(100, 30, 20, 1000, 1000), 90);
+        // under the reserve the pool gives back the shortfall
+        assert_eq!(pool_budget(10, 30, 50, 1000, 1000), 30);
+        assert_eq!(pool_budget(0, 30, 20, 1000, 1000), 0);
+        // the ceiling and the experts' total cap it
+        assert_eq!(pool_budget(100, 30, 20, 40, 1000), 40);
+        assert_eq!(pool_budget(100, 30, 20, 1000, 60), 60);
     }
 }
