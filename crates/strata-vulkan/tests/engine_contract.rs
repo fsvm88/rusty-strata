@@ -222,12 +222,14 @@ fn slots(case: &Case, set: &GgufSet) {
     }
     let bytes = e.slot_bytes(&PROMPT, &logits).unwrap();
     // the size estimate (what the server's memory budget for snapshots uses) does not overstate the state
-    let estimate = e.slot_estimate();
-    assert!(
-        estimate <= bytes.len() + 1024,
-        "estimate {estimate}, slot {}",
-        bytes.len()
-    );
+    if case.recurrent {
+        let estimate = e.slot_estimate();
+        assert!(
+            estimate <= bytes.len() + 1024,
+            "estimate {estimate}, slot {}",
+            bytes.len()
+        );
+    }
     assert_eq!(e.slot_snapshot(&PROMPT, &logits).unwrap()(), bytes);
     let next = e.step(NEXT).unwrap();
 

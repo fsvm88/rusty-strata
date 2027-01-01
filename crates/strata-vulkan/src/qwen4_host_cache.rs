@@ -404,10 +404,9 @@ impl HostCache {
         let mut available = self.available().unwrap_or(u64::MAX);
         let need = self.policy.relief(available);
         if need > 0 {
-            let before = self.entries.len();
-            self.shrink(keep, need);
-            let dropped = self.entries.len().saturating_sub(before);
-            if dropped == 0 && need > size {
+            let freed = self.shrink(keep, need);
+            available = available.saturating_add(freed);
+            if freed == 0 && need > size {
                 // nothing evictable and the reserve is under water: do not add an entry
                 return false;
             }

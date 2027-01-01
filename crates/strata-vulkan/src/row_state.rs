@@ -54,8 +54,7 @@ pub(crate) fn recurrent_bytes(layers: &[LayerBufs<'_>]) -> usize {
 
 /// An upper estimate of a session slot's size.
 pub(crate) fn slot_estimate(layers: &[LayerBufs<'_>], pos: usize, width: usize) -> usize {
-    let recurrent = 8 * recurrent_bytes(layers);
-    1024 + pos * 4 + kv_bytes(layers, pos, width) + recurrent
+    1024 + pos * 4 + kv_bytes(layers, pos, width) + recurrent_bytes(layers)
 }
 
 /// Zeroes every layer's state.

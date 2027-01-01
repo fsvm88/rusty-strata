@@ -565,7 +565,7 @@ impl<'a> BailingVk<'a> {
         let mut total = 1024 + self.pos * 4;
         for ls in &self.state.layers {
             match ls {
-                LayerState::Linear(s) => total += 8 * (s.conv.len() + s.s.len()),
+                LayerState::Linear(s) => total += 4 * (s.conv.len() + s.s.len()),
                 LayerState::Attn(_) => total += 8 * self.pos * width,
                 _ => {}
             }
