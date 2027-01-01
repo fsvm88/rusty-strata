@@ -25,6 +25,7 @@ use strata_testkit as testkit;
 use strata_testkit::device::qwen4::Kinds4;
 use strata_testkit::device::qwen35::{Cfg35, write};
 use strata_testkit::moe_trio::argmax;
+use strata_testkit::parity::worst_per_value as worst;
 use strata_vulkan::{
     BailingVk, Deepseek2Vk, Deepseek4Vk, Deepseek41Vk, Gemma4Vk, GptOssVk, GraniteVk, Lfm2Vk,
     MixtralVk, NemotronVk, Qwen2Vk, Qwen3Vk, Qwen4Vk, Qwen35Vk, VkBonsai, VkEngine, VkError,
@@ -94,17 +95,6 @@ fn layered(bytes: Vec<u8>, open: Open, cpu: Option<Cpu>, kv: Kv) -> Case {
 }
 
 /// The largest per-element error, relative to `max(|y|, 1)`.
-fn worst(a: &[f32], b: &[f32]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    assert!(
-        a.iter().chain(b).all(|x| x.is_finite()),
-        "non-finite logits"
-    );
-    a.iter().zip(b).fold(0f64, |m, (x, y)| {
-        m.max((f64::from(*x) - f64::from(*y)).abs() / f64::from(y.abs()).max(1.0))
-    })
-}
-
 fn close(got: &[f32], want: &[f32], what: &str) {
     assert_eq!(argmax(got), argmax(want), "{what}: greedy token");
     let err = worst(got, want);

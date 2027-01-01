@@ -3181,6 +3181,7 @@ mod tests {
     use strata_testkit::device::qwen4::Kinds4;
     use strata_testkit::device::qwen35::{Cfg35, set_of};
     use strata_testkit::moe_trio::argmax;
+    use strata_testkit::parity::worst_per_value as worst;
 
     fn config(attn_sections: bool) -> Cfg35 {
         let f32_kinds = Kinds4 {
@@ -3226,13 +3227,6 @@ mod tests {
             model.advance(&mut st);
         }
         out
-    }
-
-    fn worst(a: &[f32], b: &[f32]) -> f64 {
-        assert_eq!(a.len(), b.len());
-        a.iter().zip(b).fold(0f64, |m, (x, y)| {
-            m.max((f64::from(*x) - f64::from(*y)).abs() / f64::from(y.abs()).max(1.0))
-        })
     }
 
     /// One token's device rows at `pos` for the layer checks: the hidden row and its RoPE table.

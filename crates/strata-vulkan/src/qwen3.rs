@@ -1009,11 +1009,8 @@ impl<'a> Qwen3Vk<'a> {
 mod tests {
     use super::*;
     use strata_testkit as testkit;
+    use strata_testkit::parity::{set_of, worst_per_value as worst};
     use testkit::moe_trio::argmax;
-
-    fn set_of(bytes: &[u8]) -> GgufSet {
-        GgufSet::from_bytes(bytes.to_vec()).unwrap()
-    }
 
     fn model_bytes(quantised: bool) -> Vec<u8> {
         testkit::tiny_qwen3moe_opts(
@@ -1041,13 +1038,6 @@ mod tests {
             .iter()
             .map(|&t| model.forward(&mut st, t).unwrap())
             .collect()
-    }
-
-    fn worst(a: &[f32], b: &[f32]) -> f64 {
-        assert_eq!(a.len(), b.len());
-        a.iter().zip(b).fold(0f64, |m, (x, y)| {
-            m.max((f64::from(*x) - f64::from(*y)).abs() / f64::from(y.abs()).max(1.0))
-        })
     }
 
     // covers S19-R049, S19-R052

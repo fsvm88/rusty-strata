@@ -1206,10 +1206,7 @@ mod tests {
     use super::*;
     use strata_testkit as testkit;
     use strata_testkit::moe_trio::argmax;
-
-    fn set_of(bytes: &[u8]) -> GgufSet {
-        GgufSet::from_bytes(bytes.to_vec()).unwrap()
-    }
+    use strata_testkit::parity::{set_of, worst_of_row as worst};
 
     fn model_bytes() -> Vec<u8> {
         testkit::tiny_gemma4_with(11, &[])
@@ -1221,14 +1218,6 @@ mod tests {
             .iter()
             .map(|&t| model.forward(&mut st, t).unwrap())
             .collect()
-    }
-
-    fn worst(a: &[f32], b: &[f32]) -> f64 {
-        assert_eq!(a.len(), b.len());
-        let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
-        a.iter().zip(b).fold(0f64, |m, (x, y)| {
-            m.max((f64::from(*x) - f64::from(*y)).abs() / f64::from(scale))
-        })
     }
 
     #[test]

@@ -12,6 +12,7 @@ use strata_engine::qwen3moe::Qwen3Moe;
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 use strata_testkit as testkit;
 use strata_testkit::device::fixture::{Cfg, Family, write};
+use strata_testkit::parity::worst_per_value as worst;
 use strata_vulkan::{Deepseek2Vk, MixtralVk, Qwen2Vk, Qwen3Vk};
 
 const VOCAB: u32 = 96;
@@ -56,18 +57,6 @@ fn argmax(v: &[f32]) -> usize {
 }
 
 /// The largest per-element error, relative to `max(|y|, 1)` (the metric of the neighbouring parity tests).
-fn worst(a: &[f32], b: &[f32]) -> f64 {
-    assert_eq!(a.len(), b.len());
-    // NaN never raises the fold's maximum, so a NaN logit would read as an exact match: refuse it here.
-    assert!(
-        a.iter().chain(b).all(|x| x.is_finite()),
-        "non-finite logits"
-    );
-    a.iter().zip(b).fold(0f64, |m, (x, y)| {
-        m.max((f64::from(*x) - f64::from(*y)).abs() / f64::from(y.abs()).max(1.0))
-    })
-}
-
 /// The norm-wise relative error `|a - b| / |b|` (S19-R010).
 fn norm_rel(a: &[f32], b: &[f32]) -> f64 {
     assert!(
