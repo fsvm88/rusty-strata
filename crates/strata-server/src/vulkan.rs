@@ -784,7 +784,7 @@ impl VulkanBackedEngine {
                     tracing::info!(
                         target: "strata::device",
                         free_mib = free >> 20,
-                        reserve_mib = self.governor_reserve.load(Ordering::Relaxed) >> 20,
+                        reserve_mib = kept_free(self.governor_reserve.load(Ordering::Relaxed)) >> 20,
                         prefill_reserve_mib = self.prefill_headroom() >> 20,
                         fixed_mib = fixed >> 20,
                         experts_mib = expert >> 20,
