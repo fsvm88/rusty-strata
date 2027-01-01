@@ -26,6 +26,17 @@ allocation from a device-local heap, host-visible ones included.
 - The governor keeps at least the floor plus 256 MiB free, so that what an engine allocates after its pool is sized is
   still admitted.
 
+## Slabs for pooled experts (2027-01-01)
+
+The user asked for upstream Strata's way of holding experts, to cut fragmentation. Upstream (MIT) can hold its expert
+cache as independent slabs and give VRAM back by releasing tail slabs; that is the mode it uses on AMD
+(`BankedSlabs` in `expert_cache.cpp`). Here: one slot layout per slab (so a freed slot fits the next expert of its shape
+exactly), one `VkBuffer` per matrix bound at an offset (engines and shaders unchanged), whole-slab eviction on a shrink,
+and admission per slab. The 35B's pool goes from about 28,000 allocations to about 70 (computed, not run).
+
+Not covered: the dense weights (still one allocation each, a few thousand), `gpt-oss`'s MXFP4 stacks and `qwen4exp`'s
+segments (both already allocate in large pieces).
+
 ## Alternatives
 
 - A watchdog that kills the process: rejected by the user; it acts after the fact and polls.
@@ -38,8 +49,7 @@ allocation from a device-local heap, host-visible ones included.
 - The second crash was a lack of video memory as the kernel saw it (`Not enough memory for command submission`,
   `Failed to pin framebuffer: -ENOMEM`), yet a watchdog sampling `mem_info_vram_used` ten times a second saw it stay
   under 15,200 of 16,304 MiB, and this gate reads the same counter. Whether 1,024 MiB is margin enough is **not known**;
-  fragmentation is a suspect, unproven: the 35B's pool makes about 28,000 separate allocations (`qwen4exp` uses large
-  segments), and this gate does not bound their number.
+  fragmentation is a suspect, unproven: the 35B's pool made about 28,000 separate allocations when it crashed.
 - Only expert pools react to a refusal. The `gpt-oss` MXFP4 stacks, `qwen4exp`'s segments and scratch or staging
   buffers fail their load or request instead.
 - What the driver allocates for itself (command buffers, shaders) is covered by the floor only.

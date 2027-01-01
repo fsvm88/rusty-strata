@@ -291,6 +291,9 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   engine reads the card's free memory and refuses, with the typed out-of-memory error, what would leave less than the
   floor (1,024 MiB; `STRATA_VRAM_FLOOR_MIB`, at least 256). No free figure means refusal. A filling expert pool stops at
   a refusal and keeps what it has. Untested: on a card.
+- **S19-R179 Pooled experts live in slabs** (ADR 0066). The shared expert pool puts an expert's matrices in one slot of a
+  slab (128 MiB, one expert shape a slab, each matrix its own buffer at an offset) and evicts whole slabs, coldest first,
+  when it shrinks, so the memory returns to the card. Untested: on a card.
 - **S19-R160 A governed load counts the KV cache of its context.** The load's fixed bytes include a KV estimate (attention
   layers x KV heads x (key + value) x element bytes, plus indexer keys), scaling with context and format. Untested: the
   recurrent-layer exclusion and the fixed allowance.

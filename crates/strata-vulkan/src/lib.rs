@@ -12,6 +12,7 @@ pub mod engine;
 pub use engine::{CHUNK, KvKind, SNAP_ROWS, VkBonsai, WINDOW_MAX};
 mod expert_pool;
 mod experts;
+pub mod slab_plan;
 pub mod vram_gate;
 pub use experts::{EXPERT_KINDS, act_q8_on_device, relu_sq_on_device};
 pub mod offload;
@@ -127,6 +128,21 @@ impl std::fmt::Display for VkError {
 }
 
 impl std::error::Error for VkError {}
+
+/// Buffers created and not yet bound: destroyed if the slot they were meant for is not had.
+struct Unbound<'a> {
+    dev: &'a ash::Device,
+    raw: Vec<vk::Buffer>,
+}
+
+impl Drop for Unbound<'_> {
+    fn drop(&mut self) {
+        for &raw in &self.raw {
+            // SAFETY: never bound and never used.
+            unsafe { self.dev.destroy_buffer(raw, None) };
+        }
+    }
+}
 
 /// The lock on the card's memory figure while one allocation is decided and made.
 struct Turn<'a>(&'a std::fs::File);
@@ -294,6 +310,67 @@ pub struct Buffer {
     /// The device address when `bufferDeviceAddress` is enabled, else 0.
     addr: u64,
     dev: ash::Device,
+    /// Set for a buffer bound inside a slab: `mem` is the slab's and is not this buffer's to free. Last field, so the
+    /// slot is given back after the buffer is destroyed.
+    lease: Option<std::sync::Arc<Lease>>,
+}
+
+/// The memory of one slab (ADR 0066).
+struct SlabMemory {
+    mem: vk::DeviceMemory,
+    size: u64,
+    dev: ash::Device,
+}
+
+impl Drop for SlabMemory {
+    fn drop(&mut self) {
+        if hung(&self.dev) {
+            return;
+        }
+        LIVE_BYTES.fetch_sub(self.size, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: a slab goes only when every buffer bound in it is destroyed, and those waited for their work.
+        unsafe { self.dev.free_memory(self.mem, None) };
+    }
+}
+
+#[derive(Default)]
+struct HeapState {
+    plan: slab_plan::SlabPlan,
+    memory: std::collections::BTreeMap<u64, SlabMemory>,
+    /// The bytes the owner means to hold; a new slab is no larger than what is left of it.
+    budget: u64,
+}
+
+/// The slabs of one owner's experts.
+#[derive(Clone, Default)]
+pub(crate) struct SlabHeap(std::sync::Arc<std::sync::Mutex<HeapState>>);
+
+impl SlabHeap {
+    fn state(&self) -> std::sync::MutexGuard<'_, HeapState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_budget(&self, budget: u64) {
+        self.state().budget = budget;
+    }
+}
+
+/// One slot in use; the buffers of an expert share it.
+struct Lease {
+    heap: SlabHeap,
+    slab: u64,
+    slot: usize,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut state = self.heap.state();
+        if state.plan.give(self.slab, self.slot) {
+            state.memory.remove(&self.slab);
+        }
+    }
 }
 
 /// Device-local bytes held by live [`Buffer`]s (the driver's allocation sizes) and the most there has been at once; see [`device_bytes`].
@@ -315,6 +392,12 @@ pub fn device_bytes() -> (u64, u64) {
 }
 
 impl Buffer {
+    /// The slab the buffer is bound in (0 for one with memory of its own).
+    #[must_use]
+    pub(crate) fn slab(&self) -> u64 {
+        self.lease.as_ref().map_or(0, |l| l.slab)
+    }
+
     /// The device address of the buffer (`0` without `bufferDeviceAddress`), for `buffer_reference` shaders.
     #[must_use]
     pub fn device_address(&self) -> u64 {
@@ -331,7 +414,9 @@ impl Drop for Buffer {
         // SAFETY: every submission is waited for, so no GPU work uses the buffer; the device outlives it (see the type's documentation).
         unsafe {
             self.dev.destroy_buffer(self.raw, None);
-            self.dev.free_memory(self.mem, None);
+            if self.lease.is_none() {
+                self.dev.free_memory(self.mem, None);
+            }
         }
     }
 }
@@ -944,6 +1029,126 @@ impl Vulkan {
         )
     }
 
+    /// The buffers of one expert (`sizes`, one per matrix) bound side by side in a slot of `heap`'s slabs (ADR 0066,
+    /// S19-R179): one allocation serves many experts, so the driver tracks far fewer and freed room is reused whole. A
+    /// new slab is admitted like any allocation (S19-R178).
+    pub(crate) fn slot_buffers(
+        &self,
+        heap: &SlabHeap,
+        sizes: &[u64],
+    ) -> Result<Vec<Buffer>, VkError> {
+        let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        if self.bda {
+            usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        }
+        // until bound they own nothing but the handle, and a failure destroys them through this guard
+        let mut made = Unbound {
+            dev: &self.device,
+            raw: Vec::with_capacity(sizes.len()),
+        };
+        let mut needed = Vec::with_capacity(sizes.len());
+        let (mut align, mut types) = (256u64, u32::MAX);
+        for &size in sizes {
+            let bci = vk::BufferCreateInfo::default()
+                .size(size.max(4))
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            // SAFETY: a live device and a valid create info.
+            let raw = unsafe { self.device.create_buffer(&bci, None) }
+                .map_err(|e| vk_err("create_buffer", e))?;
+            made.raw.push(raw);
+            // SAFETY: `raw` was just created on this device.
+            let req = unsafe { self.device.get_buffer_memory_requirements(raw) };
+            needed.push(req.size);
+            align = align.max(req.alignment);
+            types &= req.memory_type_bits;
+        }
+        let (starts, slot_bytes) = slab_plan::offsets(&needed, align);
+        let mut state = heap.state();
+        let (slab, slot) = match state.plan.take(&needed) {
+            Some(at) => at,
+            None => {
+                let held: u64 = state.memory.values().map(|m| m.size).sum();
+                let wanted = state
+                    .budget
+                    .saturating_sub(held)
+                    .div_ceil(slot_bytes.max(1));
+                let slots =
+                    slab_plan::slots_of(slot_bytes, usize::try_from(wanted).unwrap_or(usize::MAX));
+                let size = slot_bytes.saturating_mul(slots as u64).max(4);
+                let memory = self.slab_memory(types, size)?;
+                let at = state.plan.add(&needed, slots);
+                state.memory.insert(at.0, memory);
+                at
+            }
+        };
+        let base = slot_bytes.saturating_mul(slot as u64);
+        let Some(mem) = state.memory.get(&slab).map(|m| m.mem) else {
+            return Err(VkError::new("a slab without memory".into()));
+        };
+        drop(state);
+        let lease = std::sync::Arc::new(Lease {
+            heap: heap.clone(),
+            slab,
+            slot,
+        });
+        let mut out = Vec::with_capacity(sizes.len());
+        for (&size, start) in sizes.iter().zip(starts) {
+            let Some(&raw) = made.raw.first() else {
+                return Err(VkError::new("a slot buffer is missing".into()));
+            };
+            // SAFETY: the buffer is unbound, its range lies inside the slab and its offset meets its alignment.
+            unsafe { self.device.bind_buffer_memory(raw, mem, base + start) }
+                .map_err(|e| vk_err("bind_buffer_memory", e))?;
+            made.raw.remove(0);
+            let mut b = Buffer {
+                raw,
+                mem,
+                size: size.max(4),
+                alloc: 0,
+                addr: 0,
+                dev: self.device.clone(),
+                lease: Some(std::sync::Arc::clone(&lease)),
+            };
+            if self.bda {
+                let info = vk::BufferDeviceAddressInfo::default().buffer(b.raw);
+                // SAFETY: created with the address usage on a device with the feature, and bound.
+                b.addr = unsafe { self.device.get_buffer_device_address(&info) };
+            }
+            out.push(b);
+        }
+        Ok(out)
+    }
+
+    /// Device-local memory for a slab.
+    fn slab_memory(&self, types: u32, size: u64) -> Result<SlabMemory, VkError> {
+        let Some(ty) = select_memory_type(&self.mem, types, MemoryPolicy::DeviceLocal) else {
+            return Err(VkError::new("no device-local memory type".into()));
+        };
+        let _turn = self.admit(ty, size)?;
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut ai = vk::MemoryAllocateInfo::default()
+            .allocation_size(size)
+            .memory_type_index(ty);
+        if self.bda {
+            ai = ai.push_next(&mut flags);
+        }
+        // SAFETY: a live device and a valid allocate info.
+        let mem = unsafe { self.device.allocate_memory(&ai, None) }
+            .map_err(|e| vk_err("allocate_memory", e))?;
+        use std::sync::atomic::Ordering::Relaxed;
+        let live = LIVE_BYTES.fetch_add(size, Relaxed) + size;
+        PEAK_BYTES.fetch_max(live, Relaxed);
+        Ok(SlabMemory {
+            mem,
+            size,
+            dev: self.device.clone(),
+        })
+    }
+
     /// Asks whether `size` bytes of memory type `ty` may be taken (ADR 0066). A type outside the card's heaps is not
     /// video memory and is always admitted. The returned turn holds the lock that the allocation has to happen under.
     fn admit(&self, ty: u32, size: u64) -> Result<Option<Turn<'_>>, VkError> {
@@ -1053,6 +1258,7 @@ impl Vulkan {
             alloc,
             addr: 0,
             dev: self.device.clone(),
+            lease: None,
         })?;
         if self.bda {
             let info = vk::BufferDeviceAddressInfo::default().buffer(b.raw);
@@ -2767,7 +2973,7 @@ impl Drop for Vulkan {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bind, MemoryPolicy, Vulkan, select_memory_type, vram_gate};
+    use super::{Bind, MemoryPolicy, SlabHeap, Vulkan, select_memory_type, vram_gate};
     use ash::vk::{MemoryPropertyFlags as F, PhysicalDeviceMemoryProperties as Props};
 
     #[test]
@@ -2833,6 +3039,28 @@ mod tests {
         assert!(e.out_of_memory(), "{e}");
         vk.floor.set(vram_gate::MIN_FLOOR);
         assert!(vk.buffer(16).is_ok());
+    }
+
+    // covers S19-R179
+    #[test]
+    fn experts_of_one_shape_share_a_slab_and_the_last_one_out_frees_it() {
+        let Ok(vk) = Vulkan::new() else { return };
+        let heap = SlabHeap::default();
+        heap.set_budget(3 * 1024);
+        let slots: Vec<_> = (0..3u8)
+            .map(|n| {
+                let b = vk.slot_buffers(&heap, &[512, 512]).unwrap();
+                vk.upload(&b[1], &[n; 512]).unwrap();
+                b
+            })
+            .collect();
+        assert_eq!(heap.state().plan.slabs(), 1);
+        for (n, b) in slots.iter().enumerate() {
+            assert_eq!(vk.download(&b[1], 512).unwrap(), [n as u8; 512]);
+        }
+        drop(slots);
+        assert_eq!(heap.state().plan.slabs(), 0);
+        assert!(heap.state().memory.is_empty());
     }
 
     #[test]

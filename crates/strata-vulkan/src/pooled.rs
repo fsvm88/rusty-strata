@@ -9,7 +9,7 @@ use strata_gguf::{GgmlType, GgufSet};
 use crate::expert_pool::ExpertPool;
 use crate::qwen35::Mat;
 use crate::weights::{PreparedMat, prep_rows};
-use crate::{Buffer, VkError, Vulkan};
+use crate::{Buffer, SlabHeap, VkError, Vulkan};
 
 /// This crate has no logger; the refusal goes to standard error so that a short pool is not silent.
 fn report_refusal(e: &VkError) {
@@ -83,6 +83,8 @@ pub(crate) struct Experts {
     prepare: Prepare,
     n_expert: usize,
     layers: Vec<LayerExperts>,
+    /// The slabs the resident experts live in (ADR 0066).
+    slabs: SlabHeap,
     pool: RefCell<ExpertPool<ExpertW>>,
 }
 
@@ -173,6 +175,7 @@ impl Experts {
             prepare,
             n_expert,
             layers,
+            slabs: SlabHeap::default(),
             pool: RefCell::new(ExpertPool::new(n_expert, Vec::new(), budget)),
         };
         let mut bytes = Vec::with_capacity(this.layers.len());
@@ -184,6 +187,7 @@ impl Experts {
             bytes.push(size);
         }
         this.pool = RefCell::new(ExpertPool::new(n_expert, bytes, budget));
+        this.slabs.set_budget(budget);
         Ok(this)
     }
 
@@ -196,22 +200,36 @@ impl Experts {
         id: usize,
         old: Option<ExpertW>,
     ) -> Result<ExpertW, VkError> {
-        let mut old = old.map(|w| w.mats).unwrap_or_default().into_iter();
-        let mut mats = Vec::with_capacity(self.layers[il].0.len());
-        let mut bytes = Vec::with_capacity(self.layers[il].0.len());
+        let mut prepared = Vec::with_capacity(self.layers[il].0.len());
         for t in &self.layers[il].0 {
             let p = (self.prepare)(set, t, (id, self.n_expert))?;
-            let reuse = old.next().filter(|o| {
-                o.rows == t.rows && o.cols == t.cols && o.buf.size == p.bytes.len() as u64
-            });
-            let kind = crate::seq::device_kind(&t.name, t.rows, t.cols, &p)?;
             if p.bytes.is_empty() {
                 return Err(VkError::new(format!("{}: prepared no bytes", t.name)));
             }
-            let buf = match reuse {
-                Some(o) => o.buf,
-                None => vk.buffer(p.bytes.len() as u64)?,
-            };
+            prepared.push(p);
+        }
+        // an evicted expert of the same shape is overwritten in place; any other gives its slot back before a new one
+        // is taken (ADR 0066)
+        let old = old.map(|w| w.mats).unwrap_or_default();
+        let same = old.len() == prepared.len()
+            && old
+                .iter()
+                .zip(&prepared)
+                .zip(&self.layers[il].0)
+                .all(|((o, p), t)| {
+                    o.rows == t.rows && o.cols == t.cols && o.buf.size == p.bytes.len() as u64
+                });
+        let buffers: Vec<Buffer> = if same {
+            old.into_iter().map(|o| o.buf).collect()
+        } else {
+            drop(old);
+            let sizes: Vec<u64> = prepared.iter().map(|p| p.bytes.len() as u64).collect();
+            vk.slot_buffers(&self.slabs, &sizes)?
+        };
+        let mut mats = Vec::with_capacity(prepared.len());
+        let mut bytes = Vec::with_capacity(prepared.len());
+        for ((p, t), buf) in prepared.into_iter().zip(&self.layers[il].0).zip(buffers) {
+            let kind = crate::seq::device_kind(&t.name, t.rows, t.cols, &p)?;
             mats.push(Mat {
                 buf,
                 rows: t.rows,
@@ -261,6 +279,7 @@ impl Experts {
             Err(e) if e.out_of_memory() => {
                 let held = pool.used_bytes();
                 pool.set_budget(held);
+                self.slabs.set_budget(held);
                 report_refusal(&e);
                 Ok(pool.resident().saturating_sub(before))
             }
@@ -399,7 +418,11 @@ impl TierPool for Experts {
         let free = vk.free_bytes_now();
         let mut pool = self.pool_mut();
         let before = pool.capacity_bytes();
-        let freed = pool.set_budget(budget);
+        let held = crate::device_bytes().0;
+        self.slabs.set_budget(budget);
+        // memory comes back slab by slab, so that is how experts go, and what was freed is what the slabs gave up
+        pool.set_budget_by_group(budget, |w| w.mats.first().map_or(0, |m| m.buf.slab()));
+        let freed = held.saturating_sub(crate::device_bytes().0);
         wait_freed(vk, free, freed);
         Ok((freed, pool.capacity_bytes().saturating_sub(before)))
     }

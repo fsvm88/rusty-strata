@@ -195,6 +195,30 @@ impl<W> ExpertPool<W> {
         before - self.used
     }
 
+    /// As [`Self::set_budget`] for weights that share allocations: `group` says which, and a group goes as a whole, the
+    /// one whose most recently used expert is oldest first, since only then does its memory come back.
+    pub(crate) fn set_budget_by_group(&mut self, budget: u64, group: impl Fn(&W) -> u64) {
+        self.budget = budget;
+        while self.used > self.budget {
+            let mut newest = std::collections::BTreeMap::new();
+            for h in self.held.iter().flatten() {
+                let n = newest.entry(group(&h.weights)).or_insert(0);
+                *n = h.used.max(*n);
+            }
+            let Some((&cold, _)) = newest.iter().min_by_key(|&(&id, &used)| (used, id)) else {
+                break;
+            };
+            for flat in 0..self.held.len() {
+                if self.held[flat]
+                    .as_ref()
+                    .is_some_and(|h| group(&h.weights) == cold)
+                {
+                    drop(self.evict(flat));
+                }
+            }
+        }
+    }
+
     /// Every resident expert's flat index and weights, to move the weights elsewhere.
     pub(crate) fn weights_mut(&mut self) -> impl Iterator<Item = (usize, &mut W)> {
         self.generation += 1;
@@ -414,5 +438,19 @@ mod tests {
         assert_eq!((p.used_bytes(), p.resident()), (0, 0));
         p.ensure(0, &[1], load).unwrap();
         assert!(p.is_resident(0, 1));
+    }
+
+    // covers S19-R179
+    #[test]
+    fn a_shrink_of_shared_allocations_drops_whole_groups_coldest_first() {
+        // two layers of four experts of one byte; the weight is the slab it sits in
+        let mut p: ExpertPool<u64> = ExpertPool::new(4, vec![1, 1], 8);
+        p.fill(0..8, 8, |il, id, _| Ok::<_, ()>(((il * 4 + id) / 4) as u64))
+            .unwrap();
+        // the first slab was used last, so the second goes, whole, though one expert would have done
+        p.ensure(0, &[0], |_, _, _| Ok::<_, ()>(0)).unwrap();
+        p.set_budget_by_group(7, |&slab| slab);
+        assert_eq!(p.resident(), 4);
+        assert!((0..4).all(|id| p.is_resident(0, id)));
     }
 }
