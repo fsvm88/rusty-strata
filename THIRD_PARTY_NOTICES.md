@@ -15,8 +15,11 @@ documentation. Material taken from it:
   (from `src/kernels/sampler_parity.cpp`); the `spec_verify_row`/`spec_pick` decision and its test vectors in
   `crates/strata-engine/src/speculate.rs` and `crates/strata-engine/tests/coupled_draft.rs` (from
   `include/strata/core/spec_prob.hpp`, `src/core/coupled_draft_test.cpp`); the cell, counter and penalty-ring arithmetic
-  in `crates/strata-engine/src/coupled.rs` (from `include/strata/core/coupled_draft.hpp`). No other Strata source code is
-  copied into the Rust crates.
+  in `crates/strata-engine/src/coupled.rs` (from `include/strata/core/coupled_draft.hpp`); the adaptive draft length in
+  `crates/strata-engine/src/spec_controller.rs` (from `include/strata/spec/controller.hpp`,
+  `src/spec/controller.cpp`). No other Strata source code is copied into the Rust crates.
+- **Fixture generator,** not built into the program: `tools/oracle/gen_sampler_fixtures.c` is a host-C transcription of
+  upstream's sampler chain (`src/kernels/cuda/sampler.cu`); it wrote `testdata/sampler/`.
 - **The built-in web app** (`crates/strata-server/web/`: HTML, CSS, JavaScript, SVG), copied unchanged from
   `serve/web/`. Its own notice is `crates/strata-server/web/NOTICE.md`. The bundled Outfit font is under the SIL Open
   Font License 1.1 (Copyright 2021 The Outfit Project Authors), text in `crates/strata-server/web/fonts/OFL.txt`.

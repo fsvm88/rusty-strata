@@ -14,7 +14,8 @@ stored in a blockwise Hadamard basis (`prism.hadamard.*`), in three packings: `Q
    activation while the other matrices read `H(Dx)`.
 3. Device activations are int8 per 32 values (not the CPU engine's Q8_K), so device and CPU agree to quantisation noise.
 4. The file's `blk.{n_layer}.nextn.*` MTP head drafts by default: 3 tokens, 1 to 7 with `STRATA_QWEN35_MTP`, 0 = off, and
-   not started unasked past a 32,768-cell context (`spec_support::mtp_depth`). It costs about 1.7 GB of video memory.
+   not started unasked past a 32,768-cell context (that was the HIP engine; the Vulkan engine arms it at every context,
+   `vulkan.rs`, and the limit was not examined for it). It costs about 1.7 GB of video memory.
    Which rows the head has seen is `strata_engine::draft_rows::DraftRows`: rows waiting for the next proposal are only
    dropped by a rollback.
 

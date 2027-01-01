@@ -23,7 +23,7 @@ item says what exists.
 - **D6** hit-rate adaptation and a learned profile. *Built: frequency-gated store, warm profile.*
 - **D7** host tiers (pinned LRU). *Not built: misses read the mapped file.*
 - **D8** prefill on the device with long passes. *Not built; prompts go in 32-token chunks.*
-- **D9** decode speed pass. **D10** `auto` takes the device only if at least 1.5x the CPU's decode (it is 3-4x).
+- **D9** decode speed pass. **D10** `auto` takes the device only if at least 1.5x the CPU's decode (it is 3-4x). *The speed gate is not built: `auto` takes the device when it loads (S27-R011).*
 - **D11** order: N0 routing curve; N1 exact kernels; N2 whole-model forward; N3 cache; N4 overlap; N5 host tiers and
   governor; N6 prefill and adaptation; N7 selection and docs.
 
