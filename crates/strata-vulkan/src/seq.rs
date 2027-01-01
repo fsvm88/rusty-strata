@@ -5,6 +5,7 @@ use strata_engine::attention::{KvCache, KvFormat, KvStore};
 use strata_engine::model::{LayerState, SeqState};
 use strata_gguf::{GgmlType, GgufSet};
 
+use crate::HostBuffer;
 use crate::qwen35::{
     ActScratch, Dev, Mat, bytes_f32, err, f32s, matvec_rows, rmsnorm, vec_f32, zero,
 };
@@ -348,6 +349,8 @@ pub(crate) struct Head {
     pub(crate) output: Mat,
     pub(crate) scratch: ActScratch,
     pub(crate) logits: Buffer,
+    /// `logits` as the host reads them: the head's recording copies the row here, so reading needs no submission.
+    host: HostBuffer,
 }
 
 impl Head {
@@ -371,6 +374,7 @@ impl Head {
             normed: zero(vk, 4 * e as u64)?,
             scratch: ActScratch::new(vk, e, 1)?,
             logits: zero(vk, 4 * n_vocab as u64)?,
+            host: vk.host_readback_mapped(4 * n_vocab as u64)?,
             output,
         })
     }
@@ -442,14 +446,34 @@ impl Head {
             Bind::all(&self.normed),
             Bind::all(&self.logits),
             1,
-        )
+        )?;
+        record_logits_readback(dev.vk, rec, &self.logits, &self.host, self.output.rows);
+        Ok(())
     }
 
     /// The logits last written by [`Self::record_rows`] or [`Self::run`] once their submission has finished.
     pub(crate) fn read_logits(&self, dev: &Dev) -> Result<Vec<f32>, VkError> {
-        let raw = dev.vk.download(&self.logits, 4 * self.output.rows as u64)?;
-        Ok(bytes_f32(&raw))
+        Ok(bytes_f32(&self.host.read(0, 4 * self.output.rows)?))
     }
+}
+
+/// Records the copy of `n` logits to the mapped `host` buffer, after the dispatches that write them.
+pub(crate) fn record_logits_readback(
+    vk: &Vulkan,
+    rec: &mut Recorder,
+    logits: &Buffer,
+    host: &HostBuffer,
+    n: usize,
+) {
+    let bytes = 4 * n as u64;
+    vk.barrier(rec);
+    vk.copy_range(
+        rec,
+        Bind::range(logits, 0, bytes),
+        Bind::range(host.buffer(), 0, bytes),
+        bytes,
+    );
+    vk.barrier(rec);
 }
 
 #[cfg(test)]

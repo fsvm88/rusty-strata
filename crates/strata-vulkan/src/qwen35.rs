@@ -2555,6 +2555,8 @@ pub struct Qwen35Vk<'a> {
     head_normed: Buffer,
     head_scratch: ActScratch,
     logits: Buffer,
+    /// `logits` as the host reads them, copied by the head's own recording.
+    logits_host: HostBuffer,
     /// The hidden rows of the step or chunk in flight: uploaded once per call, updated in place by every layer and read
     /// by the head.
     hidden: Buffer,
@@ -2617,6 +2619,7 @@ impl<'a> Qwen35Vk<'a> {
         let head_normed = zero(&vk, 4 * e as u64)?;
         let head_scratch = ActScratch::new(&vk, e, 1)?;
         let logits = zero(&vk, 4 * hp.n_vocab as u64)?;
+        let logits_host = vk.host_readback_mapped(4 * hp.n_vocab as u64)?;
         let rows = CHUNK35.max(PAD_ROWS);
         let hidden = vk.buffer(4 * (rows * e) as u64)?;
         let rope = vk.buffer(4 * (rows * hp.n_rot).max(1) as u64)?;
@@ -2642,6 +2645,7 @@ impl<'a> Qwen35Vk<'a> {
             head_normed,
             head_scratch,
             logits,
+            logits_host,
             hidden,
             rope,
             max_ctx,
@@ -3001,14 +3005,20 @@ impl<'a> Qwen35Vk<'a> {
             &self.output,
             &self.head_normed,
             &self.logits,
-        )
+        )?;
+        crate::seq::record_logits_readback(
+            dev.vk,
+            rec,
+            &self.logits,
+            &self.logits_host,
+            hp.n_vocab,
+        );
+        Ok(())
     }
 
     /// The logits the head last wrote to `logits`.
     fn read_logits(&self) -> Result<Vec<f32>, VkError> {
-        let raw = self
-            .vk
-            .download(&self.logits, 4 * self.model.hp.n_vocab as u64)?;
+        let raw = self.logits_host.read(0, 4 * self.model.hp.n_vocab)?;
         Ok(raw
             .as_chunks::<4>()
             .0
