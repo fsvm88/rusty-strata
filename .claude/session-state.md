@@ -12,57 +12,61 @@ driver's budget seems to exclude other programs, so the grow margin cannot see i
 lowering the `gpt-oss` reserve from 1,500 to 768 made its pool smaller (perhaps `MxPool::resize` acts on a figure that
 does not yet show the old stacks as freed).
 
-## Branches
+## Branches and install
 
-| Branch | State | To merge |
-|---|---|---|
-| `main` | Holds `feat/vram-gate` (ADR 0066, ADR 0067, floor 768 MiB), not pushed past `4a6da106`. Full CI and real files (Qwen3.6-35B, Qwen4 35B, `gpt-oss` 20B, LFM2, `qwen3` 4B) passed on the card | push when the user asks |
-| `feat/vram-gate` | Merged into `main` | can be deleted |
-| `fix/harmony-channels` | Merged into `main` (S12a-R016); one real `gpt-oss` reply split correctly | can be deleted |
-| `refactor/routed-gqa` | Merged into `main` (cleanup 8 step 1; no real-file run, speed unmeasured) | can be deleted with worktree `../rs-wt-gqa` |
-| `refactor/shared-vk-engine` | Already merged | can be deleted |
+`main` is pushed and matched `origin/main` on 2027-01-01, before this queue was written. It holds the governor (ADR 0066,
+0067), the Harmony split (S12a-R016) and cleanup 8 step 1; all passed full CI on the card.
+`feat/vram-gate`, `fix/harmony-channels`, `refactor/routed-gqa` (worktree `../rs-wt-gqa`) and `refactor/shared-vk-engine`
+are merged. The `hip60-*` opencode worktrees hold commits found nowhere else (retired backend): do not remove them
+without asking.
 
-`strata.service` runs `main` at `ba8eccd9`, installed 2027-01-01 (previous binary: `/usr/local/bin/strata.bak-2027-01-01`). The two later merges are not installed.
-Checked after install: it loads and answers, 14,499 MiB of the card in use, warm decode 62-73 tok/s on a 42-token prompt
-with 318 tokens out (4 requests, first one cold at 37.9; no old-binary figure for the same request).
-
-## What `main` gained on 2027-01-01
-
-Refusals and stale text; server API limits; memory budgeting (pool sizing, slot estimates); wrong-logit items closed (no
-defect beyond quantisation sensitivity, `ai-docs/research/lessons.md`); bounded fence waits; P2, P3, P4, most of P6;
-in-request VRAM governor (synthetic tests only); layer-major prefill to 128k; bounded `deepseek2` submissions.
-Measurements M1-M7: `ai-docs/research/execution-audit-2027-01-01.md`.
+`strata.service` runs `ba8eccd9`, installed 2027-01-01 (previous binary: `/usr/local/bin/strata.bak-2027-01-01`): the
+two later merges and the load-log fix are not installed.
+Checked after that install: it loads and answers, 14,499 MiB of the card in use, warm decode 62-73 tok/s on a 42-token
+prompt with 318 tokens out (first request cold at 37.9; no old-binary figure for the same request).
 
 ## Queue
 
-Ranked by effort, lowest first (the user's order). IDs: P and M in the execution audit, cleanups in ADR 0065, work items
-in `ai-docs/research/execution-plans.md`. Delete entries when done.
+Ranked by effort, lowest first (the user's order; effort is a judgement). Re-ranked 2027-01-01. IDs: P and M in the
+execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
-### Before anything else
+1. **Housekeeping:** delete the merged branches and `../rs-wt-gqa`.
+2. **Install** current `main` into `strata.service`.
+3. **Decode cost of the larger reserve:** same requests on the old binary (`/usr/local/bin/strata.bak-2027-01-01`) and on the
+   new one.
+4. **Lavapipe** (user: may be installed, `vulkan-swrast`): run the device code without the card. First check that the
+   engine still picks the real card with both drivers present.
+5. **`deepseek2` device-attention cap** (user: raise it, by estimate). First guess 2.5 GiB, which covers V2-Lite at 32k
+   (2,425 MiB). The last raised-cap run at 16k reset the compute ring; submissions have since been bounded by chunk size,
+   untested past 7.5k. Run rising lengths on the card, and check what happens when the governor refuses the buffers.
+6. **P5** device top-K outside `qwen4exp`: build and measure.
+7. **Governor oddities:** `others_mib=18` while the desktop holds about 2,200 MiB; a lower `gpt-oss` reserve once gave a
+   smaller pool; a refused `gpt-oss` grow leaves uneven layers.
+8. **Governor on a real file:** a shortage inside a request (evict and retry), and the give-back of S19-R188.
+9. **P6** remainder: other needless barriers.
+10. **Governor margin:** measure a pass's own scratch against the 256 MiB above the floor, and reserve it if it does not
+    fit.
+11. **`gpt-oss` tool calls** in Harmony form are not parsed.
+12. **Refused files:** `gemma4` 26B head width 512 on Vulkan; Nemotron 3 Nano `Q5_1` on Vulkan; the Mixtral 8x7B file's
+    one-tensor-per-expert layout on both engines.
+13. **Dense weights** are one allocation each: pool them as the experts are.
+14. **Cleanup 8** steps 2-3: one routed GQA engine for `qwen2moe`, Mixtral, `qwen3` (design in ADR 0065).
+15. **ADR 0064 step B** (user: queued): route on the card when every expert is resident. Rerun its profile first.
+16. **Whole-model memory plan** (S19-R053; user: added). Spec first.
+17. **Work item 6** chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron` (start with `gemma4`).
+18. **KV cache window kept on the card** (`--kv-resident`, S07-R005; user: added). Spec first.
+19. **Work item 7** tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); after cleanup 8.
+20. **Work item 8** (user: do it, in this order) the CPU computes missed experts. M6 found a CPU expert (680-790 us)
+    slower than loading it (about 560 us): measure again before and after.
+21. **Work item 9** `bailingmoe3` device graph.
+22. **Cleanup 9** remove the repetition inside `qwen4.rs`; high risk.
+23. **Work item 10** `nemochonk` native device graph; very large.
 
-1. Left open on the governor: a pass's own scratch relies on the 256 MiB above the floor (unmeasured); dense weights are
-   one allocation each; the floor is not proven to be enough. The service asks for a 500 MiB reserve and gets 1,024 MiB
-   (about 1,792 with `qwen4exp`'s prompt headroom, against 1,268 before): expert cache is lost; the decode cost is not
-   measured against the old binary.
-   Offered, not decided: a `dmem` cgroup limit (the controller is present); lavapipe (`vulkan-swrast`) to run the device
-   code without the card.
+### Later, if needed
 
-### Open work
+- Device/CPU layer split (S19-R071, R094).
 
-2. **P6** remainder: other needless barriers.
-3. **Cleanup 8** one routed GQA engine for `qwen2moe`, Mixtral, `qwen3` (step 1 done; steps 2-3: design in ADR 0065).
-4. **Work item 6** chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron` (start with `gemma4`).
-5. **Work item 7** tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); after cleanup 8.
-6. **Work item 9** `bailingmoe3` device graph. **Work item 10** `nemochonk` native device graph.
-7. **Cleanup 9** remove the repetition inside `qwen4.rs`; high risk.
-8. `gpt-oss` tool calls in Harmony form are not parsed.
-9. Real files refused at load: `gemma4` 26B head width 512 on Vulkan; Nemotron 3 Nano `Q5_1` on Vulkan; the Mixtral
-    8x7B file's one-tensor-per-expert layout on both engines.
+### Not queued
 
-### Waiting on the user
-
-- Not picked: whole-model memory plan (S19-R053), resident KV window (S07-R005), device/CPU layer split (S19-R071, R094).
-- ADR 0064 step B: deferral recommended, not decided.
-- Drop P5 (at most about 1.5% to gain) and work item 8 (the CPU is no faster than loading)?
-- M8: raising the `deepseek2` device-attention cap needs a long-context run on the card.
-- To check on a real file when the card is free: the governor shrinking during a reply.
+- A `dmem` cgroup limit (user: left out for now).
+- The two desktop crashes are unexplained; nothing to do unless one recurs.

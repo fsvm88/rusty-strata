@@ -1,6 +1,6 @@
 # ADR 0064: fewer submissions for routed layers
 
-Status: **accepted** (user, 2027-01-01). Step A is built. Step B is not started; deferring it is recommended (see the profile), the user has not decided.
+Status: **accepted** (user, 2027-01-01). Step A is built. Step B is not started; the user queued it (2027-01-01).
 
 ## Context
 
@@ -95,5 +95,5 @@ The `qwen2moe` rate in this run (90 tok/s, repetitions 81-99) is below the 105 a
 - The Invalidation clause below is met: the card is busy for 78% (`qwen2moe`) and 70% (`lfm2`) of a token. 8.6 ms on `qwen2moe` is well above the 2.6 ms weight floor
   (`research/execution-plans.md` section 3); the cause is not identified.
 
-**Recommendation (not decided):** defer step B and write the chunked prefill spec next (`execution-plans.md` item 6,
+**Recommendation then** (the user has since queued step B): defer step B and write the chunked prefill spec next (`execution-plans.md` item 6,
 estimated 10x or more on prompt speed for `lfm2`, `granite`, `gemma4`, `nemotron`).
