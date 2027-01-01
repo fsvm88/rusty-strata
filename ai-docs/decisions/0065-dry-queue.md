@@ -69,3 +69,24 @@ layer is routed. Each caller keeps its own expert handling.
   per-layer view (attention, recurrent, or stateless). `gemma4`'s state differs and stays.
 
 Not a single engine: the block layouts differ. `lfm2`'s attention (QK norm, NEOX RoPE) and `gemma4`'s stay their own.
+
+**Item 8** (design, 2027-01-01, from diffs of `qwen3.rs`, `qwen2.rs` and `mixtral.rs`; no code yet). The three have the
+same method set and differ in six places. One engine, `RoutedGqaVk`, holds the shared code; each architecture keeps its
+public type as a thin constructor that builds a description of the differences.
+
+| Difference | `qwen3`/`qwen3moe` | `qwen2moe` | Mixtral |
+|---|---|---|---|
+| Q/K/V after projection | RMS QK-norm | optional biases | optional biases |
+| RoPE kernel | `rope_neox` | `rope_neox` | `rope_norm` |
+| Router renormalises | yes | no | yes |
+| Shared expert (sigmoid gate) | none | yes | none |
+| Dense FFN variant | yes (`qwen3`) | no | no |
+| Tied output | allowed | refused | allowed |
+
+- The description is data and two enums (`QkStep::{Norm, Bias}`, `Ffn::{Dense, Routed { shared }}`), not a trait: the
+  differences are tensor names, one optional block and push constants.
+- The expert width key and the slot-file kind stay per architecture, so slot files and fingerprints do not change.
+- Order: (1) move the scratch struct and `record_attn`, (2) the routed path, (3) the engine struct and `run_chunk`. Each
+  step keeps all three public types and is committed alone.
+- Check: same bits as before on each engine's synthetic parity, slot and wait-count tests, and the real `qwen3-4b`,
+  `qwen3moe` and `qwen2moe` files. The Mixtral file on disk is refused at load, so Mixtral stays synthetic.

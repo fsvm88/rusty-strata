@@ -45,6 +45,13 @@ Short resume file: where things stand and what is open. Durable facts belong in 
   and bounded fence waits (S19-R038) merged.
 - 2027-01-01: the VRAM governor acts between tokens (S19-R159), synthetic tests only. To check on a real file: another
   program taking VRAM during a long reply.
+- **2027-01-01, GPU work is on hold until the user lifts it.** A loop of uncapped `moe_real` loads of the Qwen3.6-35B
+  file filled the card and crashed the desktop session (about 18:49-18:51). Before any real-file run: ask, check
+  `mem_info_vram_used`, and keep model plus KV within the 13.5 GB cap (the test harnesses apply no cap). `scripts/ci.sh`
+  uses the card too.
+- `perf/shared-experts` holds one unfinished change (`qwen35moe` decode experts share a quantised input): not run
+  through CI, not measured. Not merged.
+- `main` is not pushed. `strata.service` still runs the binary installed before today's changes.
 
 ## Queue
 
@@ -68,9 +75,9 @@ in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries
 ### Large: new kernels or a structural change; spec first
 
 3. **P5** Not recommended: measured on `qwen3-4b`, host work between steps is about 100 us of 9.15 ms (greedy or sampled), so device top-K could gain about 1.5% at most. The user's call to drop it.
-4. **P6** Remainder: other needless barriers; batch `qwen35moe` decode experts. The shared-input part is done.
+4. **P6** Remainder: other needless barriers; batch `qwen35moe` decode experts. The shared-input part is done; the `qwen35moe` experts' gate/up is on `perf/shared-experts`, unchecked.
 5. **Resident KV window** (S07-R005). Candidate, not picked.
-6. **Cleanup 8** (ADR 0065) One routed GQA engine for `qwen2moe`, Mixtral, `qwen3`; design in the ADR first.
+6. **Cleanup 8** (ADR 0065) One routed GQA engine for `qwen2moe`, Mixtral, `qwen3`; design written in ADR 0065, no code.
 7. **Work item 6** Chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron`; needs shared scratch.
 8. **ADR 0064 step B** Route on the card; needs id-taking kernels. Deferral recommended, not decided.
 9. **Work item 7** Tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); needs shared scratch.
