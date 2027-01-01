@@ -38,11 +38,11 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 **Execution audit queue** (2027-01-01, details and evidence in `ai-docs/research/execution-audit-2027-01-01.md`; not
 ordered by the user yet). Nothing run or measured.
 
-- Code: **P1** pool sizing ignores the pool's current bytes; **P2** per-layer `gpt-oss` scratch keeps its experts off the
-  card (suggested ahead of item 6, with P1); **P3** three waits per missed pooled expert; **P4** extra upload and logits
+- Code: **P1** pool sizing ignores the pool's current bytes; **P2** per-layer `gpt-oss` scratch takes
+  about 1.1 GiB from its expert pool (may not be enough alone: M5 first); **P3** three waits per missed pooled expert; **P4** extra upload and logits
   waits; **P5** no device top-K outside `qwen4exp`; **P6** barrier after every dispatch; **P7** stale comments.
 - Measure: **M1** unexplained `qwen4exp` 32k prefill time (daily driver); **M2** one-submit engines near 2x their floor;
-  **M3** `qwen4exp` fast-path fallbacks; **M4** prefill headroom figure; **M5** `gpt-oss` room after P2; **M6**
+  **M3** `qwen4exp` fast-path fallbacks; **M4** prefill headroom figure; **M5** how short `gpt-oss` is (before P1/P2); **M6**
   `qwen3moe` CPU misses against upload; **M7** layer-major limits; **M8** 1 GiB device-MLA cap.
 
 - Prefill logits of the real `lfm2` (LFM2.5-8B) and `granite` (4.0-h-tiny) files differ from the CPU engine by rel 3.177e-1

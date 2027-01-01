@@ -139,7 +139,7 @@ expert on the card: no state, no sync, no compute.
 | DeepSeek V3.2 | 8.08 | 4.77 | 153 | 21 | 150 | 71.4 | not computed |
 
 Byte columns are file bytes; GFLOP leaves out the output head. What is loaded can be larger: `gpt-oss` experts take 20
-bytes per 32 values on the card against 17 in the file, 11.4 GiB instead of 9.5.
+bytes per 32 values on the card against 17 in the file, 11.1 GiB instead of 9.5.
 
 **f32 KV is a bandwidth problem of its own.** At 8k cells, `qwen3-4b` reads 2.4 GB of KV per token beside 2.5 GB of
 weights, `qwen2moe` 3.2 GB beside 1.6, Mixtral 2.1 beside 4.5. Every device engine except `qwen4exp` and Bonsai stores
@@ -182,7 +182,7 @@ Why decode differs between them was not looked at.
 Checked afterwards: `strata bench` ran `gpt-oss` on the **host-routed** path (2L + 3 waits), because the governor leaves
 the expert pool short on this card. With every expert resident the same build decodes at 84-85 tok/s (engine test) and
 the one-submit path applies. So the default configuration costs `gpt-oss` nearly half its decode speed on this card.
-Whether DeepSeek V2-Lite's run took its one-submit path was not checked.
+DeepSeek V2-Lite's run took its one-submit path (inferred from the code and its 8.7 ms, not logged).
 
 What this says:
 
@@ -467,4 +467,6 @@ the 1 GiB device-MLA cap and others.
 - Kernel efficiency (bytes per second reached by each quantised matvec and GEMM) was not measured per kind.
 - A second compute queue, overlap of copies, and CPU-miss against upload for `qwen3moe` are unmeasured.
 - The engine descriptions come from code reads (partly by sub-agents); spot checks confirmed the chunk-size and
-  layer-major limits and the logit buffer, not every submit count. The counts agree with measured times (section 4).
+  layer-major limits and the logit buffer, not every submit count. The counts mostly explain the measured times of the
+  dense engines (section 4); they under-predict the MoE engines and over-predict Ling. The
+  [audit](execution-audit-2027-01-01.md) recounted them from the code as it is now.

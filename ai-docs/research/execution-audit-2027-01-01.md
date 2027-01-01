@@ -8,18 +8,59 @@ needs code or a measurement is queued below. Paths are under `crates/strata-vulk
 
 ## What holds
 
+Only what is listed here was verified; "Not checked" below is the rest.
+
 - The byte columns of section 3 (dense and head, routed, all experts, floor) match the headers within a few percent.
 - The crate list, crate dependencies (one omission, fixed), kernel counts and module list of `architecture.md` match.
 - `qwen4exp` decode has the target shape (one command buffer per layer, flag, misses overlapped), and the chunk table of
   `vulkan-engines.md` matches `chunk_rows_for`.
 - The dense and GQA MoE wait counts of section 4 agree with the code as it was before items 4, 5 and ADR 0064.
 
+## Not checked
+
+- The per-layer MiB figures of section 6.1.
+- The `gemma4` head-width refusal (6.8).
+- `nemochonk`'s 141-149 submits a token and 4.8 MB readback (6.9).
+- Section 3's KV column was checked by hand from the header keys for `qwen3`, `qwen35` 9B and 35B, `qwen2moe`,
+  `qwen3moe`, `qwen4`, Mixtral, `gpt-oss`, DeepSeek V2-Lite and `granite`; not for Bonsai, `lfm2`, Ling, `gemma4`,
+  `nemotron` or `nemochonk`.
+- The wait counts and most `file:line` references below come from sub-agent code reads; only those marked "checked" were
+  read again.
+
+## The engines as they are now
+
+Waits are submit-and-waits, every expert resident, L = layers. Read from the code, not measured.
+
+| Engine | Decode waits a token | Prompt waits | Chunk | Routing | One-submit or fast path needs |
+|---|---|---|---:|---|---|
+| `qwen3`, `qwen35` dense | 3 | 2 a chunk, +1 a call for logits | 64 | none | - |
+| Bonsai | 1 (drafting adds some) | 1 a chunk | 256 | none | - |
+| `qwen3moe`, `qwen2moe`, Mixtral, `qwen35moe` | L+3 | L+2 a chunk, +1 | 64 | card, host reads ids | short pool adds waits per extra batch and three per missed expert |
+| `gpt-oss` | 1 | 1 a chunk, +3 for the head | 64 | card | every expert resident, all MXFP4; else 2L+3 (51) plus batches |
+| `deepseek2` | 1 | 1 a chunk with device MLA, else 1+L | 128 | card | device MLA, every expert resident; else L+1 (28), pool short 54+ |
+| `deepseek32` | per token | per token | 1 | host selection and attention | - |
+| `lfm2`, `granite`, `nemotron`, `gemma4` | 3 + expert batches of all routed layers | 2 + batches a token | 1 | card, host reads ids | - |
+| `bailingmoe3` | 804 on Ling | as decode | 1 | host | - |
+| `deepseek4`, `deepseek41` | 3 per offloaded product | as decode | 1 | host (CPU graph) | - |
+| `qwen4exp` | 1 submit a layer, no fence wait between | 3 a layer and 512-row subchunk (layer-major) | 512-4096 | card, host reads ids | full slot pool, no CPU expert pool, shape conditions (`qwen4.rs:4212`) |
+| `nemochonk` | CPU engine with device matvecs | same | 32 | CPU | - |
+
+Smaller costs the analysis does not carry:
+
+- Ling's MLA runs on the host and copies and rescans the whole key cache of each MLA layer every token, so it grows with
+  context (`bailing.rs`).
+- V2-Lite's device MLA reads `kv_b` as dequantised f32, about 227 MB a token against about 32 MB in the file.
+- `gpt-oss` with a short pool re-uploads at least about 2.2 GB per 64-token prompt chunk (derived), so the shortfall
+  costs prompt speed as well as decode.
+- `gpt-oss` and `deepseek2` record their one-submit command buffer again every token.
+- `gpt-oss` allocates KV at full context for all 24 layers, about 98 MB per 1k cells; section 3's 49 is bytes read.
+
 ## Constraints the analysis did not model
 
 | Constraint | Where | Effect on the plan |
 |---|---|---|
 | Prompt scratch is allocated **per layer** (`ChunkGptScratch`/`ActScratch`, `qwen3` and `qwen35` chunk scratch) | `gptoss.rs:349,475`, `qwen3.rs:89`, `qwen35.rs:389` (checked: `gptoss`, `qwen3`) | 5.3 chunks of 512+ and items 6, 7 need shared scratch first, else VRAM grows as layers x chunk |
-| `gpt-oss` experts take 20 bytes per 32 values on the card, 17 in the file | `mx_pool.rs:88` | 11.4 GiB of experts loaded, not 9.5 GiB; the pool does not fit today |
+| `gpt-oss` experts take 20 bytes per 32 values on the card, 17 in the file | `mx_pool.rs:88` | 11.1 GiB of experts loaded (11,391 MiB), not 9.5 GiB; the pool does not fit today |
 | Pooled experts are bound as descriptors, so a layer cannot be recorded before its ids are known | `pooled.rs`, `hybrid.rs:174` | ADR 0064 step B and "record once" need id-taking kernels with buffer device addresses |
 | `pos` is a push constant in rope, KV copy and attention | `qwen3.rs`, `qwen35.rs` | "record once per model" (5.1, section 7) needs it in a buffer |
 | Device MLA only when cache, weights and scratch fit 1 GiB | `deepseek2.rs:1022` (checked) | above roughly 11.9k context (computed) V2-Lite decodes on the 28-wait host-attention path |
@@ -36,13 +77,17 @@ Effects are estimates. "Order" says whether the item moves anything in the work 
 
 | ID | Finding | Where | Expected effect | Order |
 |---|---|---|---|---|
-| P1 | `size_pool` budgets `free - reserve` without adding what the pool already holds; `MxPool` opens with one slot per layer (about 373 MB on `gpt-oss`). The other two sizing paths pass `current` to `settle`. With `vram_budget_mib`, `expert_ceiling(total, 0)` errs the same way. Whether a later resize recovers it was not checked. Checked by reading. | `strata-server/src/vulkan.rs:908-922`, `mx_pool.rs:146` | more `gpt-oss` experts resident | first, with P2 |
-| P2 | `gpt-oss` allocates chunk and activation scratch once per layer (about 1.1 GB over 24; layers run one after another). Shared scratch would, by arithmetic, let all experts fit beside the 1 GiB reserve, with about 0.6 GiB to spare | `gptoss.rs:349,475` | one-submit path in the default config: about 71 to 130 tok/s decode, and no expert re-uploads in prefill | **ahead of item 6** |
+| P1 | `size_pool` budgets `free - reserve` without adding what the pool already holds; `MxPool` opens with one slot per layer (about 373 MB on `gpt-oss`). The other two sizing paths pass `current` to `settle`. With `vram_budget_mib`, `expert_ceiling(total, 0)` errs the same way. Whether a later resize recovers it was not checked. Checked by reading. | `strata-server/src/vulkan.rs:908-922`, `mx_pool.rs:146` | up to about one slot a layer more of `gpt-oss` experts | M5 first |
+| P2 | `gpt-oss` allocates chunk and activation scratch once per layer (about 1.1 GiB over 24, computed; layers run one after another) | `gptoss.rs:349,475` | frees about 1.1 GiB, and is a prerequisite for larger chunks. **Whether it restores the one-submit path (about 71 to 130 tok/s decode) is open**, see below | ahead of item 6 only if M5 shows it is enough |
 | P3 | A missed expert is loaded with one submit-and-wait per matrix (three), plus a read and repack from the file | `pooled.rs:183-210` | fewer waits when the pool is short (`qwen3moe` 30B) | ahead of item 8 |
 | P4 | Dense decode is three waits (row upload, layers and head, logits copy); the hybrids have the same two extra waits. Bonsai already uses mapped input and output | `qwen3.rs:800`, `seq.rs:432`, `hybrid.rs:160` | about 0.2 ms a token | small, any time |
 | P5 | No device top-K outside `qwen4exp`; the whole logit row is copied back and sampled on the host | `vk_engine.rs` | unmeasured | none |
 | P6 | A barrier follows every dispatch, independent q/k/v and gate/up products included (they also share one activation scratch). `qwen35moe` decode runs experts one by one with a copy and barrier each | `qwen35.rs:705`, `qwen35.rs:1611-1690` | candidate for the one-submit engines running near 2x their floor (M2) | do M2 first |
 | P7 | Stale comments and text: "prefill is a sequential token loop" and "all expert stacks are resident" (`qwen35.rs:4,2539`); "up to 256 MiB" (`qwen4.rs:7349`, the cap is 384); "context <= 16k" (`strata-server/src/vulkan.rs:40`, now 64k). Outside this repo: local-setup's `strata.toml` says auto means 3 CPU experts a layer; on Vulkan it is 0 (`qwen4.rs:2730`, checked) | as listed | none | none |
+
+P2's open question: the computed table says shared scratch fits every expert with about 0.6 GiB to spare; ADR 0063's
+observed residency says about 0.5 GiB would still be missing even with P1. Either way the spare is for a context of about
+1.1k cells: at 98 MB of KV per 1k cells it would be gone at roughly 7k.
 
 ### Measurements needed
 
@@ -52,7 +97,7 @@ Effects are estimates. "Order" says whether the item moves anything in the work 
 | M2 | One-submit engines run well above their floor (`qwen3-4b` 10 ms against about 4.7, `qwen35` 9B 12.8 against 8.5, `qwen2moe` 8.6 ms of card time against 2.6); is 600 GB/s reached by each quantised kernel? | per-dispatch timestamps (only Bonsai has them), bytes per second per kernel kind | the floor column of section 3 assumes one rate for all kinds |
 | M3 | How often does `qwen4exp` leave the fast path with a partly empty pool? | counter or log line on the fallback | silent speed loss |
 | M4 | What did the `qwen4exp` expert budget drop by for the layer-major headroom? The recorded 7,191 to 6,996 MiB is 195, not 768 | compare the "governed expert budget" and "settled" log lines of both builds | governor headroom claim |
-| M5 | After P1/P2, what does `gpt-oss` still lack, if anything? ADR 0063's 9.3 GB resident is not fully explained by the tables plus reserve | log free bytes in `size_pool` | confirms P2 |
+| M5 | **Before P1/P2:** how much does `gpt-oss` lack? ADR 0063 saw 9.3 of 11.4 "GB" resident (apparently thousands of MiB, inferred), so about 2 GiB short, while P1 and P2 together free about 1.5 GiB. The allocation table computed from the code would leave 0.6 GiB spare and does not reproduce the 9.3 | log free bytes in `size_pool` | decides P2's rank |
 | M6 | CPU compute against upload for a missed `qwen3moe` expert (2.7 MiB) | real 30B file | decides item 8 |
 | M7 | Layer-major above 64k context, and macro chunks above 12,288 rows (both limits have no reason beyond "largest measured" and a chosen 384 MiB cap) | real `qwen4exp` run | 5.3 "at any context" |
 | M8 | Is device MLA's 1 GiB cap needed? No reason is recorded | real V2-Lite at 16k and 32k context | long-context decode |
