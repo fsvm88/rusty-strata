@@ -32,13 +32,16 @@ CPU computes it.
 
 **Device selection** (`device.rs`): `--device cpu|auto|vulkan` (default `cpu`). `auto` tries Vulkan, then the CPU engine,
 and logs why Vulkan was skipped. Refused on `VulkanBackedEngine`: `device.kv_resident`, rope-scaling flags, and, outside `qwen4exp`,
-`--mtp`, the expert cache/profile/segment/adapt keys, `vram_budget_mib` and `vram_governor = true`.
+`--mtp` and the expert profile/segment/adapt keys. `device.expert_cache_mib`, `vram_budget_mib` and `vram_governor = true`
+are also accepted by the engines with an expert pool (`device.rs` `has_expert_pool`), where the governor is on by default.
 `nemochonk` differs: it accepts `device.expert_cache_mib` (store ceiling, 0 for no store), `vram_budget_mib`,
 `vram_governor` (its store guard) and `expert_profile`, and refuses `kv_resident`, `expert_adapt_every` and `--mtp`. Rope scaling stored
 in a file is refused by the `qwen2moe`, `qwen3`/`qwen3moe` and Mixtral engines.
 
-**Residency.** Only `qwen4exp` (expert slot pool) and `nemochonk` (expert store) keep experts off the card. Every other
-engine holds the whole model in device memory, so a file larger than the card does not load.
+**Residency.** `qwen4exp` (expert slot pool), `nemochonk` (expert store) and the engines with an expert pool (below) can
+keep experts off the card. `nemochonk`, `deepseek4`/`deepseek41` and `bailingmoe3` keep part of the work on the host (table
+below). The other engines hold the whole model in device memory, and those with a pool the non-expert weights, so a file
+without a pool that is larger than the card does not load on them.
 
 ## Coverage and evidence
 
@@ -51,7 +54,7 @@ engine holds the whole model in device memory, so a file larger than the card do
 | `nemochonk` | `offload.rs`, `experts.rs` | CPU engine; Q8_0 matvecs and MXFP4 experts on device | CPU engine's | real |
 | `qwen35`, Hadamard-folded (Bonsai) | `engine.rs` (`VkBonsai`) | device | 256 | real |
 | `qwen35` dense, `qwen35moe` | `qwen35.rs` | device (chunk residual passes through the host) | 64 | real |
-| `qwen3` dense, `qwen3moe` | `qwen3.rs` | device | 64 | `qwen3` real; `qwen3moe` synthetic |
+| `qwen3` dense, `qwen3moe` | `qwen3.rs` | device | 64 | `qwen3` real; `qwen3moe` synthetic parity (real file: chat and speed only) |
 | `qwen2moe` | `qwen2.rs` | device | 64 | real |
 | `mixtral` | `mixtral.rs` | device | 64 | synthetic |
 | `gpt-oss` | `gptoss.rs` | device | 64 | real |

@@ -153,7 +153,7 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z` (`W
   full-precision KV and no flash attention (`tests/qwen2moe_oracle.rs`, fixture `testdata/oracle/qwen2moe_synth_f32.txt`).
 
 ## Test plan
-- Synthetic tiny model (`tests/common/mod.rs::tiny_qwen2moe_*`, F32; Q8_0 variant for R008): 3 layers, `n_embd = 64`,
+- Synthetic tiny model (`strata-testkit` `tiny_qwen2moe_*`, F32; Q8_0 variant for R008): 3 layers, `n_embd = 64`,
   `n_head = 4`, `n_head_kv = 2`, `head_dim = 16` (so `n_head * head_dim = n_embd`), 8 experts with 2 used, routed width 32, shared
   width 48, `feed_forward_length = 96` (used only by the fallback test), vocabulary 96, QKV biases present, output untied.
 - R001-R003: `tests/qwen2moe.rs` (hparams and fallbacks, errors, missing/shape errors, unsupported features).

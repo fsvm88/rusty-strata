@@ -53,9 +53,26 @@ Unmet requirements are marked **Not met** in their specs; this list is only what
    expert can be refused after a successful shrink.
 4. `limit_inference` (`strata-server/src/router.rs`) releases its permit when the response head returns, so open streams
    do not count against the request cap, against its own comment.
-5. `engine_scope` in `strata-server/src/device.rs`: the refusal text omits four families and cites queue items.
+5. `engine_scope` in `strata-server/src/device.rs:428`: `nemotron_h_moe`, `lfm2moe`, `granitehybrid` and `bailingmoe3`
+   are missing from its list, so their refusals say f16/int8/q4_0/k8v4 KV work there (they are f32 only). The other
+   branch cites stale queue item numbers.
 6. Vulkan fence waits have no bound (S19-R038).
 7. S06-R030 is defined twice (prompt lookup, in-file MTP block), so the coverage count hides one requirement.
+
+Found by the 2027-01-01 docs audit (read in the code, none run):
+
+8. `GET /props?model=<alias>` answers 404 (`strata-server/src/info.rs`, S15-R020).
+9. `GET /v1/models` lists aliases without `alias_of` (`info.rs`, S12).
+10. `STRATA_VK_PTQ1`, `STRATA_VK_QUEUE`, `STRATA_Q4_SPIN_THREADS`, `STRATA_SNAPSHOT_MIB` bypass `strata_gguf::switch`
+    (S13-R007).
+11. Stale text in code: `Engine::resize_expert_cache`'s default error (`strata-server/src/engine.rs:420`, user-facing)
+    names `--vram-elastic` and `--serve`, which do not exist; `launch --kv` help lists three of the five formats; a
+    comment in `strata-server/src/vulkan.rs` (near line 1662) compares with the removed wgpu engine.
+12. `POST /v1/vram` with no `reserve_mib` resizes with a reserve of 0 (`admin.rs`). Check that this is intended.
+13. Auth (`strata-server/src/auth.rs`): a wrong `Authorization: Bearer` with a right `x-api-key` gives 401; S12-R010
+    names both headers. Decide whether either should be enough.
+
+With item 4: there is also no body read deadline (S12-R018), so 32 stalled uploads hold every inference permit.
 
 Candidates the user has not picked: device/CPU layer split (S19-R071, R094), resident KV window (S07-R005), whole-model
 memory plan before upload (S19-R053).

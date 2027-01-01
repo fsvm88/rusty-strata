@@ -23,7 +23,7 @@ the rest from host memory.
   layer's experts do not fit.
 - **Slice 5a, `POST /v1/vram {reserve_mib}`:** resizes the pool between requests to leave that much video memory free.
   Only `qwen4exp` has a pool to resize; other engines answer with an error, and an unloaded engine records the reserve
-  for the next load.
+  for the next load. (Later: the engines with an expert pool resize too, ADR 0063.)
 - **Adaptive tier (5b, 5c):** `device.expert_adapt_every` (device tokens) enables a swap pass with at most
   `device.expert_adapt_max_swaps` swaps per layer (default 64). It runs at the start of a request once the interval has
   passed; a request whose tier was not adapted at its start runs one pass when it has decoded that many tokens.

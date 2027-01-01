@@ -33,7 +33,7 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
   such a model can be larger than the card. Rarely used `qwen4exp` experts can stay in the model file
   on the SSD behind a host RAM cache, so a model larger than the RAM can run. Tensors uploaded to the GPU are dropped
   from the process's resident memory.
-- **Specified claim by claim.** Each behaviour has a numbered requirement in `ai-docs/specs/`; 673 of the 690
+- **Specified claim by claim.** Each behaviour has a numbered requirement in `ai-docs/specs/`; 677 of the 694
   requirements have a test (`cargo run -q -p xtask -- spec-coverage`).
 
 ## State of things

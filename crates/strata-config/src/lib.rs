@@ -337,13 +337,15 @@ pub struct DeviceCfg {
     /// Free device memory kept free by the device engine, in MiB (default 1,024 since ADR 0056, 700 before; spec S19-R071).
     pub vram_reserve_mib: Option<u64>,
     /// Hard cap on the bytes the device engine may place on the device, in MiB (unset: only the free memory minus the
-    /// reserve limits it; spec S19-R071). On Vulkan it is honoured for the `qwen4exp` expert cache only.
+    /// reserve limits it; spec S19-R071). On Vulkan it is honoured for the `qwen4exp` expert cache, the expert pools
+    /// (ADR 0063) and the `nemochonk` store.
     pub vram_budget_mib: Option<u64>,
     /// The VRAM governor (ADR 0056 and 0063, S19-R149/R174; Vulkan `qwen4exp` and the engines with an expert pool): the
     /// experts on the card are sized from `vram_reserve_mib`
     /// (the card's free memory minus the reserve and the non-expert bytes) and settled to the reserve after each load,
-    /// with `expert_cache_mib` as a ceiling when set. Unset (the default) is on whenever `expert_profile`
-    /// or `expert_adapt_every` gives a per-expert placement, off otherwise; `true` requires one; `false` opts out.
+    /// with `expert_cache_mib` as a ceiling when set. Unset (the default): for `qwen4exp` on whenever `expert_profile`
+    /// or `expert_adapt_every` gives a per-expert placement (`true` requires one), for the pooled engines on. `false`
+    /// opts out.
     /// For `nemochonk` (Vulkan, S27-R025): between requests and inside one, give the expert store's memory back while
     /// less than `vram_reserve_mib` is free. On by default; `true` is refused with `expert_cache_mib = 0`. `false` opts out,
     /// and is then no expert store unless `expert_cache_mib` gives its size.

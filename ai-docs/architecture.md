@@ -41,8 +41,8 @@ skipped Vulkan (S19-R117). The Vulkan engines share one request path (`device_se
 `nemochonk` is different: the CPU engine runs it and the card takes the dense `Q8_0` matvecs and an expert store
 (`offload_device.rs`). The device is tried again at every load (S27-R011).
 
-VRAM policy (ADR 0056): the governor (`vram_governor.rs`) sizes the `qwen4exp` expert cache and the `nemochonk` expert
-store around `device.vram_reserve_mib`. For `qwen4exp` it acts between requests only; the `nemochonk` store is also
+VRAM policy (ADR 0056, 0063): the governor (`vram_governor.rs`) sizes the `qwen4exp` expert cache, the `nemochonk` expert
+store and the other engines' expert pools around `device.vram_reserve_mib`. For `qwen4exp` it acts between requests only; the `nemochonk` store is also
 dropped between passes inside a request.
 
 ## Loading a model (ADR 0059)
@@ -62,7 +62,10 @@ Extend these instead of adding inline conditions:
   n-gram table extent, byte reads, shared model arithmetic.
 - `strata-vulkan/src/{offload,qwen4,qwen4_host_cache}.rs`: per-engine helpers.
 - `strata-engine/src/{budget,meminfo}.rs`: what to give back or take to keep a memory reserve free (card or host), and
-  the one `/proc/meminfo` reader (ADR 0063).
+  the one `/proc/meminfo` parser (ADR 0063).
+- `strata-vulkan/src/expert_pool.rs` (bookkeeping, no device code), `pooled.rs` and `mx_pool.rs` (`gpt-oss` MXFP4): the
+  resizable routed-expert pools (ADR 0063); `weights.rs`: device-free weight preparation of the `qwen4exp` and `qwen35`
+  engines; `topk.rs`: host side of the device top-K.
 - `strata-vulkan/src/seq.rs`: the token checks, matrix loading, attention-KV state and dense output head that several
   engines share, with the weight roles and their types (`Role`). An engine keeps only what differs (its recurrent
   state; `qwen35`'s wider types).
@@ -84,8 +87,9 @@ evidence: `research/vulkan-engines.md`.
 
 ## Observability (ADR 0020, S23)
 
-- `strata-server/src/logging.rs` is the only `tracing-subscriber` user; `strata-engine`, `strata-gguf` and `strata-tok`
-  have no tracing and no timers.
+- `strata-server/src/logging.rs` installs the only `tracing-subscriber` outside tests; `strata-engine` and `strata-gguf`
+  emit `tracing` events (device notices, route trace, bad env values), and the engine takes some timings of its own
+  (`prof.rs`, `speculate.rs` and others).
 - Step stats travel in `GenStats.steps` (`engine.rs`); the CPU engine is timed only as a whole call.
 - `metrics.rs` renders `/metrics` by hand; `request_log.rs` writes per-request records off the request path.
 

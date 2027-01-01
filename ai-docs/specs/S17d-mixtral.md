@@ -19,7 +19,7 @@ Compared with `qwen2moe` and `qwen3moe` it differs in these ways (all from the r
 
 It shares with `qwen3moe` and `qwen2moe` the attention cache and kernel, the state and checkpoint types, the routed MoE arithmetic
 (`moe::RoutedMoe`, `moe_forward_routed_with(norm = true)` and the batched path), the bias add (`qwen2moe::add_bias`) and the feature
-checks (`qwen3moe::reject_unsupported_keys`, `opt_u`). Their results are unchanged: `qwen2moe` and `qwen3moe` tests and oracles pass without edits.
+checks (`qwen3moe`'s unsupported-key refusals, `opt_u`). Their results are unchanged: `qwen2moe` and `qwen3moe` tests and oracles pass without edits.
 
 ## Sources studied
 Reference (read-only, MIT, the llama.cpp fork vendored by upstream Strata, `third_party/llama.cpp/src`). Line numbers are approximate
@@ -168,7 +168,7 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
   `n_rot` pass through. The NEOX path is unchanged (the existing bit tests pass).
 
 ## Test plan
-- Synthetic tiny model (`tests/common/mod.rs::tiny_mixtral_opts`, F32; Q8_0 variant for R008): 3 layers, `n_embd = 64`, `n_head = 4`,
+- Synthetic tiny model (`strata-testkit` `tiny_mixtral_opts`, F32; Q8_0 variant for R008): 3 layers, `n_embd = 64`, `n_head = 4`,
   `n_head_kv = 2`, `head_dim = 16` (so `n_head * head_dim = n_embd`), 8 experts with 2 used, expert width 32 (`feed_forward_length`),
   vocabulary 96, QKV biases present, output untied, rope base 10000 over the full head.
 - R001-R003, R005-R009: `crates/strata-engine/tests/mixtral.rs`.
@@ -188,7 +188,7 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 - **U3** `expert_weights_scale` and `expert_gating_func`: the reference never reads them for `llama` (the router scale is 0, the gate is the
   softmax passed by the graph). This engine refuses a non-zero scale and a gating other than softmax, deliberately.
 - **U4** `expert_feed_forward_length`: the reference reads the expert width from `feed_forward_length` for `llama` and ignores this key. This
-  engine does the same; it refuses only the array form (`reject_unsupported_keys`, a conservative extra refusal).
+  engine does the same; it refuses only the array form (`Keys::refuse_arrays`, a conservative extra refusal).
 - **U5** `.scale` tensors (NVFP4-style per-tensor scales): loaded by the reference's generic pass; the graph multiplies by them (by reading of the
   `build_lora_mm` and `build_moe_ffn` scale arguments, not run). This engine refuses them. Not tested with a real file.
 - **U6** The Q8_0 activation rule is part of the function: ggml (and this engine, `quantize_q8_0`) quantises the

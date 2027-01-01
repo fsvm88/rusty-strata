@@ -12,7 +12,8 @@ so the risk is other processes growing after the load.
 Invert the knob: the operator says what must stay **free** for others (`device.vram_reserve_mib`, default 1,024), and the
 engine sizes the expert cache around it. `device.expert_cache_mib` is a ceiling.
 `device.vram_governor`: unset is on wherever a per-expert placement exists (`expert_profile` or `expert_adapt_every`),
-`true` requires one, `false` opts out.
+`true` requires one, `false` opts out. (Later, ADR 0063: this is `qwen4exp`'s rule; in the engines with an expert pool the
+governor is on when unset.)
 
 - **G1, load sizing and settle.** Budget = free - reserve - (non-expert device bytes estimated from the file + KV estimate
   for the context and format, S19-R160 + a 2,560 MiB allowance), capped by the ceiling and the experts' total

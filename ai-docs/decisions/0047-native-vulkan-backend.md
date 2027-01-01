@@ -63,4 +63,4 @@ Raw Vulkan GEMMs recorded into wgpu's encoder (two runtimes sharing one command 
 ## Consequences and invalidation
 Needs `VK_KHR_cooperative_matrix`. Summation orders differ between kernel forms (cooperative, split, scalar), so changes
 there are checked by tolerance against the CPU engine and by bit equality between window and single-step rows. `/v1/vram`
-applies to `qwen4exp` only (ADR 0056).
+applies to `qwen4exp` only (ADR 0056; since ADR 0063 also to the engines with an expert pool).

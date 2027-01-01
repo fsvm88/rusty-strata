@@ -146,7 +146,7 @@ by the opt-in rope scaling of [S20](S20-rope-scaling.md) (`none` by default, whi
   difference 1.5e-6. Agreement at 1e-4 does not hold with llama.cpp's default configuration (U5).
 
 ## Test plan
-- Synthetic tiny model (`tests/common/mod.rs::tiny_qwen3moe_*`, F32; Q8_0 variant for R008): 3 layers, `n_embd=64`,
+- Synthetic tiny model (`strata-testkit` `tiny_qwen3moe_*`, F32; Q8_0 variant for R008): 3 layers, `n_embd=64`,
   `n_head=4`, `n_head_kv=2`, `head_dim=16`, 8 experts, 2 used, `n_ff_exp=32`, vocab 96, tied and untied variants.
 - R001-R003: `tests/qwen3moe.rs` (hparams errors, missing/shape errors, unsupported-feature errors).
 - R004: `tests/qwen3moe_reference.rs`, f64 code with its own RMS, RoPE, attention, router and SwiGLU; shares only the

@@ -10,7 +10,7 @@ Upstream `docs/DETAILS.md` (conversation cache), `docs/{MESSAGE_BOUNDARY_CACHE,P
 
 ## Behaviour
 - The snapshots are independent per conversation (whole sequence states keyed by their token ids), so parking a conversation is the snapshot cache itself. A snapshot is reused only if the new prompt starts with exactly its tokens; the request then processes only the remaining suffix.
-- The count is `model.prompt_cache` (`--prompt-cache`, default 6, 0 = off) and the byte budget `model.prompt_cache_mib` (default 4,096).
+- The count is `model.prompt_cache` (`--set model.prompt_cache=N`, default 6, 0 = off) and the byte budget `model.prompt_cache_mib` (default 4,096).
 - Device sessions (Vulkan): at most 6 entries, within a byte budget of a quarter of available host RAM clamped to 1-8 GiB, or `STRATA_SNAPSHOT_MIB`. A session larger than the budget is not read back.
 
 ## Requirements

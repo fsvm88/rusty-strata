@@ -1,6 +1,6 @@
 # S16: Model files, catalog, downloads, data assets
 
-Status: implemented: model id, completeness checks, downloads, catalog, data assets. Upstream's repacked "pack" input format is out of scope (S01-O4).
+Status: implemented: model id, completeness checks, downloads, catalog, data assets. Upstream's repacked "pack" input format is out of scope.
 
 ## Upstream's pack format (why it is not needed)
 Upstream converts the GGUF into a pack: `dense.bin` (every non-expert weight except the embedding/PLE tables, converted, e.g. F32 routers → BF16, 64-byte aligned, indexed by `index.txt`), a `tokenizer/` directory, `conversions.json` (provenance), and `native_experts.txt` with absolute offsets into the original GGUF shards. **Experts are never copied: they are read from the GGUF at those offsets.** Sources: a real `swift-iq2_xs` pack, `tools/strata_tokenizer.py`, upstream `docs/MODELS.md`.

@@ -100,7 +100,7 @@ Input `cur [E,T]` (the HC-mixed vector).
 ### Rope: IMRoPE (**S04-R021**)
 `n_rot = 64` of the 256 head dims are rotated; the other 192 pass through unchanged. NEOX-style pairing: pair `i` (0..32) rotates elements `(i, i+32)` of the rotated slice. Angle of pair `i`: `theta_i = P_track(i) * freq_base^(-2i/64)` with `freq_scale=1, ext_factor=0, attn_factor=1` `[UNVERIFIED: yarn params not read from GGUF; no rope scaling keys exist in the Swift file]`.
 `track(i)`: `sector = i % 32` (sect_dims = 11+11+10+0 = 32); if `sector%3==1 && sector < 3*11` -> **h**; elif `sector%3==2 && sector < 3*10` -> **w**; elif `sector%3==0 && sector < 3*11` -> **t**; else the 4th ("extra") position. For pairs 0..31 this reduces to `i % 3` (t,h,w repeating) as stated in `mrope.hpp`. Text has `P_t=P_h=P_w=pos` and `P_e=0` on the fourth ("extra") track (llama.cpp feeds 0 there for text); a pair whose sector maps to the fourth track therefore has angle 0 (not rotated). The sections come from `rope.dimension_sections`. Image tokens: `t=p, h=p+y, w=p+x`; text after an image continues at `p+max(nx,ny)` (vision is out of scope, S18).
-`cos/sin` computed in f32 (`rope_yarn` with ext_factor 0 reduces to `cos(theta*freq_scale)`). Strata's CUDA path may use a float64-built table instead (`STRATA_ROPE_TABLE`); S11.
+`cos/sin` computed in f32 (`rope_yarn` with ext_factor 0 reduces to `cos(theta*freq_scale)`). Upstream Strata's CUDA path may use a float64-built table instead (`STRATA_ROPE_TABLE`, not read here); S11.
 
 > Verified on synthetic models against llama.cpp. The engine reads
 > `rope.dimension_sections` (`model::read_rope_sections`) and, for text, gives a pair on the fourth track angle 0

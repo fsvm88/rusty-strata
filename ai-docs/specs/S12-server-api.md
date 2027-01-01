@@ -14,7 +14,7 @@ A server that existing clients (OpenAI SDKs, Anthropic SDK, Claude Code, Codex C
 | POST `/v1/messages` (query ignored) | Anthropic Messages; stream and non-stream | S12b |
 | POST `/v1/messages/count_tokens` | Anthropic token count | S12b |
 | POST `/v1/responses` | OpenAI Responses, **stateless** | S12c |
-| GET `/v1/models`, `/models` | model list; status `loaded`/`unloaded`; `meta.n_ctx`; aliases listed each with `alias_of` | |
+| GET `/v1/models`, `/models` | model list; `status.value` `loaded`/`unloaded`; `meta.n_ctx`; aliases listed each as a model of its own. **Not met:** aliases carry no `alias_of` | |
 | GET `/health`, `/api/health` | `{status:"ok", max_context, model, images:false, api_key, loaded, service:"strata", device, offload}`; `device` null while unloaded, `offload` `"matvec"` or null (S27-R009); unauthenticated | |
 | GET `/props` (`?model=`) | llama.cpp-style props | S15-R020 |
 | GET `/slots` | llama.cpp-style slots | S15-R021 |
@@ -22,7 +22,7 @@ A server that existing clients (OpenAI SDKs, Anthropic SDK, Claude Code, Codex C
 | GET `/status`, `/v1/status` | busy/queued/tokens-per-s snapshot | S15 |
 | GET `/metrics` | JSON snapshot; Prometheus text if asked | S15 |
 | POST `/load`, `/unload`, `/v1/load`, `/v1/unload` | lifecycle control | S13 |
-| POST `/v1/vram` `{reserve_mib}` | resize the expert cache; an engine without one answers 400 (Vulkan `qwen4exp` has one) | S08-R016 |
+| POST `/v1/vram` `{reserve_mib}` | resize the expert cache; an engine without one answers 400 (Vulkan `qwen4exp` and the engines with an expert pool have one, ADR 0063) | S08-R016 |
 | GET/POST `/config`, `/settings` | config view/edit; shared sampling defaults (S21-R007..R010) | S13-R004 |
 | GET `/mcp` | MCP hub status | S12g-R019 |
 | GET `/`, `/web/*`, `/fonts/*`, `/api-monitor`, `/api/requests` | web UI and API monitor | S21, S15-R007 |

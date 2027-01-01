@@ -12,9 +12,9 @@ Design order: the spec (and its ADR) before the tests and the code.
 | [S03](S03-chat-template.md) | Chat templates | Built (`strata-template`, minijinja) |
 | [S04](S04-qwen4exp-forward.md) | `qwen4exp` forward pass | CPU and Vulkan, CPU checked on real files; single text sequence only (no 2-D positions) |
 | [S05](S05-sampling.md) | Sampling | Built |
-| [S06](S06-speculative-decoding.md) | Speculative decoding | Prompt lookup and MTP built; MTP for `qwen4exp` only |
+| [S06](S06-speculative-decoding.md) | Speculative decoding | Prompt lookup and MTP built; `--mtp` for `qwen4exp` only (Vulkan Bonsai uses its file's own head) |
 | [S07](S07-kv-and-state.md) | KV cache and state | KV formats, rollback, slots built; the resident KV window (R005) is not built |
-| [S08](S08-expert-placement.md) | Expert placement and cache | Vulkan expert cache, profile and governor for `qwen4exp`; no in-request guard |
+| [S08](S08-expert-placement.md) | Expert placement and cache | Vulkan expert cache and profile for `qwen4exp`; pools and governor also for the other MoE engines (ADR 0063); no in-request guard |
 | [S09](S09-prefill.md) | Prefill | Chunked prefill built |
 | [S10](S10-conversation-cache.md) | Conversation and prompt cache | In-memory cache built; no disk form (slot files are S12f) |
 | [S11](S11-backend-and-numerics.md) | Numerics and CPU kernels | AVX2 kernels and the scalar reference; no AVX-512 or NEON |
@@ -28,7 +28,7 @@ Design order: the spec (and its ADR) before the tests and the code.
 | [S12g](S12g-mcp-client.md) | MCP client hub | Built, opt-in, chat completions only |
 | [S12h](S12h-security.md) | Host, Origin, auth | Built; one rule in R007 not met |
 | [S13](S13-config-and-lifecycle.md) | Config and lifecycle | Built |
-| [S14](S14-cli.md) | CLI | No `plan`, `status`, `stop` or `show-key` commands |
+| [S14](S14-cli.md) | CLI | `plan`, `status`, `stop` and `show-key` are `launch` flags, not commands |
 | [S15](S15-observability.md) | Metrics, status, request records, monitor | Built; the request-record drop count is not exported to `/metrics` |
 | [S16](S16-packs-and-catalog.md) | Downloads, catalog, data assets | Built |
 | [S17](S17-multi-architecture.md) | Architecture registry | CPU and Vulkan; `LayerPlan` does not drive the forward pass; no extra-tensor warning |

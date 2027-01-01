@@ -21,7 +21,7 @@ oracle (the repo's clean-room habit for new arches).
   widths decide whether a block has an FFN: one that lacks its tensors is refused by the tensor's name, and so is an `ffn_norm` the widths do
   not call for (`tests/nemochonk_load.rs`).
 - **S26-R003 Tensor shapes.** The real file pads its matrices to `[cols, rows, 1, 1]`; `matrix` and `experts` compare dims with
-  trailing 1s dropped (`model::dims_match`, unit-tested; every other arch inherits the relaxation, which cannot change layout).
+  trailing 1s dropped (`Dims::Padded`, ADR 0059; every other arch that loads through them inherits the relaxation, which cannot change layout).
 - **S26-R004 Residual streams.** `n_stream` (3) streams. Block read `RMSNorm(sum_s w[s] * stream[s]) * norm`; write
   `stream[o] = sum_i mix[o*3+i] * stream[i] + write[o] * update`. The MoE shortcut read (`hc_moe_read`, `ffn_pre_exp_norm`) is taken
   from the streams **before** the mixer's update and feeds the router and `latent_down`; the FFN read feeds the shared expert only.
