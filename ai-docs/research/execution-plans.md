@@ -61,12 +61,12 @@ prefill, 65 against 77, rel 3.8e-2) and `qwen35moe` 35B (greedy step 1).
 **Item 3 results** (UD-Q5_K_XL, int8 KV, context 65,536, 2026-12-31):
 
 - Engine test, fixed 6,144 MiB cache: 8,192-token prompt 411-497 to 1,930 tok/s (expert reads 176 to 23 GB); 32,768
-  tokens 456 to 1,893 tok/s (747 to 69 GB; most of the remaining 17 s is unexplained, audit M1). At 8,192 the final logits differ from the CPU engine's by the same 9.16e-2
+  tokens 456 to 1,893 tok/s (747 to 69 GB; the remaining time is mostly card time: audit M1). At 8,192 the final logits differ from the CPU engine's by the same 9.16e-2
   before and after, with the same top token.
 - Server with the service's config (governor, profile), old and new alternating: 27,862-token prompt, time to first
   token 61 s to 16-18 s; 7,148 tokens, 16.8 s to 7-12 s (varies between runs, not explained). Decode 76-89 before,
   83-93 after. The governor keeps 768 MiB more free. The expert budgets recorded for it, 7,191 and 6,996 MiB, differ by only
-  195 MiB; not reconciled (audit M4).
+  195 MiB; the load log applies the whole 768 MiB (audit M4).
 - Contexts above 65,536 still use 512-row chunks; not measured there.
 
 ## 1. Machine constants

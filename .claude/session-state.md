@@ -39,6 +39,8 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 - 2027-01-01: the four wrong-logit items are closed. Fix 11 and both `qwen35` gaps show no defect beyond activation-quantisation
   sensitivity (control and figures, one of them borderline, in `ai-docs/research/lessons.md`); Bonsai's zeros were a Hadamard block of 16,
   now refused.
+- 2027-01-01: M1, M3 and M4 measured on the real Qwen4 (audit document): long-prefill time is mostly card time, no
+  fast-path fallback from a partly empty pool, the 768 MiB headroom is applied in full.
 
 ## Queue
 
@@ -49,36 +51,33 @@ in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries
 
 ### Small: a few functions or one probe, with a test
 
-1. **M3** Count `qwen4exp` fast-path fallbacks with a partly empty pool.
-2. **M4** Reconcile the `qwen4exp` prefill headroom: recorded budgets differ by 195 MiB, not 768.
-3. **P4** Dense and hybrid decode wait separately for the row upload and the logits copy.
+1. **P4** Dense and hybrid decode wait separately for the row upload and the logits copy.
 
 ### Medium: several files, or a cause not yet known
 
-4. **P2** Share `gpt-oss` scratch across layers (about 1.1 GiB); may not be enough alone (M5). Prerequisite for larger chunks.
-5. **Fence waits** have no bound (S19-R038).
-6. **M6** CPU compute against upload for a missed `qwen3moe` expert; decides work item 8.
-7. **M8** Is the 1 GiB device-MLA cap needed? Measure V2-Lite at 16k and 32k.
-8. **M7** Layer-major prefill above 64k context and 12,288 rows.
-9. **M1** Find where the `qwen4exp` 32k prefill time goes (about 11 of 17 s unexplained); daily driver.
-10. **M2** Per-dispatch timestamps for the one-submit engines that run near 2x their floor.
-11. **Memory plan** Whole-model plan before upload (S19-R053). Candidate, not picked by the user.
+2. **P2** Share `gpt-oss` scratch across layers (about 1.1 GiB); may not be enough alone (M5). Prerequisite for larger chunks.
+3. **Fence waits** have no bound (S19-R038).
+4. **M6** CPU compute against upload for a missed `qwen3moe` expert; decides work item 8.
+5. **M8** Is the 1 GiB device-MLA cap needed? Measure V2-Lite at 16k and 32k.
+6. **M7** Layer-major prefill above 64k context and 12,288 rows.
+7. **M2** Per-dispatch timestamps for the one-submit engines that run near 2x their floor.
+8. **Memory plan** Whole-model plan before upload (S19-R053). Candidate, not picked by the user.
 
 ### Large: new kernels or a structural change; spec first
 
-12. **P5** Device top-K outside `qwen4exp`.
-13. **P6** Drop needless barriers; batch `qwen35moe` decode experts. After M2.
-14. **VRAM governor between tokens** (S19-R159), queued by the user: act at decode steps and prompt pieces without changing replies.
-15. **Resident KV window** (S07-R005). Candidate, not picked.
-16. **Cleanup 8** (ADR 0065) One routed GQA engine for `qwen2moe`, Mixtral, `qwen3`; design in the ADR first.
-17. **Work item 6** Chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron`; needs shared scratch.
-18. **ADR 0064 step B** Route on the card; needs id-taking kernels. Deferral recommended, not decided.
-19. **Work item 7** Tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); needs shared scratch.
-20. **Work item 8** CPU computes missed `qwen3moe` experts. After P3 and M6.
+9. **P5** Device top-K outside `qwen4exp`.
+10. **P6** Drop needless barriers; batch `qwen35moe` decode experts. After M2.
+11. **VRAM governor between tokens** (S19-R159), queued by the user: act at decode steps and prompt pieces without changing replies.
+12. **Resident KV window** (S07-R005). Candidate, not picked.
+13. **Cleanup 8** (ADR 0065) One routed GQA engine for `qwen2moe`, Mixtral, `qwen3`; design in the ADR first.
+14. **Work item 6** Chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron`; needs shared scratch.
+15. **ADR 0064 step B** Route on the card; needs id-taking kernels. Deferral recommended, not decided.
+16. **Work item 7** Tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); needs shared scratch.
+17. **Work item 8** CPU computes missed `qwen3moe` experts. After P3 and M6.
 
 ### Very large: engine rewrites and high-risk restructuring
 
-21. **Cleanup 9** (ADR 0065) Remove the repetition inside `qwen4.rs`; high risk.
-22. **Device/CPU layer split** (S19-R071, R094). Candidate, not picked.
-23. **Work item 9** `bailingmoe3` device graph.
-24. **Work item 10** `nemochonk` native device graph.
+18. **Cleanup 9** (ADR 0065) Remove the repetition inside `qwen4.rs`; high risk.
+19. **Device/CPU layer split** (S19-R071, R094). Candidate, not picked.
+20. **Work item 9** `bailingmoe3` device graph.
+21. **Work item 10** `nemochonk` native device graph.
