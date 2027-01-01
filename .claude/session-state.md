@@ -4,8 +4,8 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 
 ## Where things stand
 
-- `retire-hip-wgpu` is merged into `main`. Current work: branch `refactor/shared-vk-engine`, **not pushed**. Push only
-  when asked.
+- `retire-hip-wgpu` and `refactor/shared-vk-engine` are merged into `main` (2027-01-01, full CI passed before the
+  merge), **not pushed**. Push only when asked.
 - Shared-structure refactor done: `seq.rs` helpers and ADR 0062 (`VkEngine` trait, capabilities, `EngineMetrics`, one
   contract test, every engine figure on `/metrics`). One visible change: recurrent state left `kv_bytes` for
   `recurrent_state_bytes`. CI passes; real-file
