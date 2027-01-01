@@ -19,7 +19,8 @@ use crate::qwen35::{
     silu_mul_flat, vec_f32, zero,
 };
 use crate::seq::{
-    AttnKv, Head, MatShape, WeightRule, download_attn, install_attn, load_checked, validate_tokens,
+    AttnKv, Head, MatShape, WeightRule, download_attn, install_attn, load_checked, submit_with,
+    validate_tokens,
 };
 use crate::weights::WKind;
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
@@ -640,19 +641,6 @@ impl<'a> Qwen2Layer<'a> {
             [(e as u32).div_ceil(64).max(1), t as u32, 1],
         )
     }
-}
-
-/// Records with `f`, then ends and submits the recording and waits for it; the recorder is freed on every path.
-fn submit_with(
-    vk: &Vulkan,
-    f: impl FnOnce(&mut Recorder) -> Result<(), VkError>,
-) -> Result<(), VkError> {
-    let mut rec = vk.record()?;
-    let res = f(&mut rec)
-        .and_then(|()| vk.finish(&rec))
-        .and_then(|()| vk.submit(&rec));
-    vk.free_recorder(rec);
-    res
 }
 
 /// A `qwen2moe` model on one native Vulkan device (queue item 5).

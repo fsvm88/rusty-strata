@@ -19,9 +19,10 @@ use crate::qwen35::{
     silu_mul_flat, vec_f32, zero,
 };
 use crate::seq::{
-    AttnKv, Head, MatShape, WeightRule, download_attn, install_attn, load_checked, validate_tokens,
+    AttnKv, Head, MatShape, WeightRule, download_attn, install_attn, load_checked, submit_with,
+    validate_tokens,
 };
-use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
+use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 const CHUNK3: usize = 64;
 
@@ -111,7 +112,10 @@ struct Chunk3Scratch {
     zero: Buffer,
     expert_x: Buffer,
     expert_out: Buffer,
-    expert_idx: Buffer,
+    /// Written by the host (the row indices of each expert batch), never read back.
+    expert_idx: HostBuffer,
+    /// The route ids of the chunk, copied here by the prefix; the host reads them after that submission.
+    route_host: HostBuffer,
     kc: Buffer,
     vc: Buffer,
 }
@@ -156,7 +160,9 @@ impl Chunk3Scratch {
             zero: zero(vk, 4 * e as u64)?,
             expert_x: b(t * e)?,
             expert_out: b(t * e)?,
-            expert_idx: b(2 * t * k)?,
+            // sized for at least one row: a dense layer has no routed experts, so `k` is 0 there
+            expert_idx: vk.device_buffer_mapped((8 * t * k).max(8) as u64)?,
+            route_host: vk.host_readback_mapped((4 * t * k).max(4) as u64)?,
             kc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
             vc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
         })
@@ -555,7 +561,11 @@ impl<'a> Qwen3Layer<'a> {
                 rows,
                 &[
                     Bind::all(&cs.norm2),
-                    Bind::range(&cs.expert_idx, (cursor * 4) as u64, (n_rows * 4) as u64),
+                    Bind::range(
+                        cs.expert_idx.buffer(),
+                        (cursor * 4) as u64,
+                        (n_rows * 4) as u64,
+                    ),
                     Bind::all(&cs.expert_x),
                 ],
                 &pc(&[e as u32, n_rows as u32, 0, 0]),
@@ -572,7 +582,7 @@ impl<'a> Qwen3Layer<'a> {
                 &[
                     Bind::all(&cs.expert_out),
                     Bind::range(
-                        &cs.expert_idx,
+                        cs.expert_idx.buffer(),
                         ((total_uses + cursor) * 4) as u64,
                         (n_rows * 4) as u64,
                     ),
@@ -607,49 +617,40 @@ impl<'a> Qwen3Layer<'a> {
         )
     }
 
-    /// Runs one layer over the `t` rows of `hidden` (in place: the output replaces the input) with the RoPE table
-    /// `rope`, both already uploaded by [`Qwen3Vk::upload_rows`]. Nothing of the hidden state is read back to the host.
-    pub(crate) fn forward_chunk(
-        &mut self,
+    /// The prefix of a routed layer over `t` rows: the attention block, then the router and the route ids, which are
+    /// copied to `route_host`. Nothing is submitted here; the caller ends and submits the recording.
+    fn record_prefix(
+        &self,
         dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
         hidden: &Buffer,
         table: &Buffer,
-        t: usize,
-        experts: Option<(&Experts, &GgufSet, usize)>,
     ) -> Result<(), VkError> {
-        let mut rec = dev.vk.record()?;
-        let res = self
-            .record_layer(dev, &mut rec, t, hidden, table)
-            .and_then(|()| dev.vk.finish(&rec))
-            .and_then(|()| dev.vk.submit(&rec));
-        dev.vk.free_recorder(rec);
-        res?;
-        if self.dense.is_none() {
-            let k = self.n_expert_used;
-            let raw = dev.vk.download(&self.cs.route_ids, (4 * t * k) as u64)?;
-            let vals: Vec<usize> = raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_le_bytes(*c) as usize)
-                .collect();
-            let ids_rows: Vec<Vec<usize>> = vals.chunks(k).map(<[usize]>::to_vec).collect();
-            let (experts, set, il) =
-                experts.ok_or_else(|| err("routed qwen3 layer has no experts"))?;
-            let routed = Routed::new(&ids_rows, k, self.n_expert)?;
-            dev.vk.upload(&self.cs.expert_idx, &routed.index_bytes(k))?;
-            experts.run_batches(dev.vk, set, il, &routed, |held, last| {
-                let mut rec = dev.vk.record()?;
-                let res = self
-                    .record_moe_routed(dev, &mut rec, &routed, held, t, last, hidden)
-                    .and_then(|()| dev.vk.finish(&rec))
-                    .and_then(|()| dev.vk.submit(&rec));
-                dev.vk.free_recorder(rec);
-                res
-            })?;
-        }
-        self.pos += t;
+        self.record_layer(dev, rec, t, hidden, table)?;
+        let cs = &self.cs;
+        let bytes = (4 * t * self.n_expert_used) as u64;
+        dev.vk.copy_range(
+            rec,
+            Bind::range(&cs.route_ids, 0, bytes),
+            Bind::range(cs.route_host.buffer(), 0, bytes),
+            bytes,
+        );
+        dev.vk.barrier(rec);
         Ok(())
+    }
+
+    /// The route ids of the `t` rows of the last prefix, from `route_host`: valid once that submission has finished.
+    fn read_route_ids(&self, t: usize) -> Result<Vec<Vec<usize>>, VkError> {
+        let k = self.n_expert_used;
+        let raw = self.cs.route_host.read(0, 4 * t * k)?;
+        let ids: Vec<usize> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c) as usize)
+            .collect();
+        Ok(ids.chunks(k).map(<[usize]>::to_vec).collect())
     }
 }
 
@@ -873,8 +874,10 @@ impl<'a> Qwen3Vk<'a> {
     /// `want_logits`, the head then runs over the last row and its logits are returned.
     ///
     /// A dense model's layers and head go into one submission: nothing is read back between them, and the scratch
-    /// buffers are per layer. A routed model submits per layer, since each layer's route ids are read back before its
-    /// experts are recorded. Either way `pos` advances only after the submission it depends on has finished.
+    /// buffers are per layer. A routed model takes one host wait per layer (ADR 0064, step A): the prefix of layer 0
+    /// is submitted first; each layer's expert batches then run on its host-read route ids, and the last batch of a
+    /// layer also records the next layer's prefix, or the head after the last layer. Either way `pos` advances only
+    /// after the submission it depends on has finished.
     fn run_chunk(&mut self, t: usize, want_logits: bool) -> Result<Option<Vec<f32>>, VkError> {
         let last_row = ((t - 1) * self.model.hp.n_embd * 4) as u64;
         let dev = Dev {
@@ -896,22 +899,59 @@ impl<'a> Qwen3Vk<'a> {
             self.pos += t;
             return want_logits.then(|| self.head.read_logits(&dev)).transpose();
         }
-        for (il, layer) in self.layers.iter_mut().enumerate() {
-            layer.forward_chunk(
-                &dev,
-                &self.hidden,
-                &self.rope,
-                t,
-                self.experts.as_ref().map(|e| (e, self.set, il)),
-            )?;
+        let n = self.layers.len();
+        if n == 0 {
+            return Err(err("the model has no layers"));
+        }
+        let Some(experts) = self.experts.as_ref() else {
+            return Err(err("routed qwen3 layer has no experts"));
+        };
+        let k = self.model.hp.n_expert_used;
+        let n_expert = self.model.hp.n_expert;
+        let eps = self.model.hp.eps;
+        let (hidden, rope, head_unit) = (&self.hidden, &self.rope, &self.head);
+        submit_with(&self.vk, |rec| {
+            self.layers[0].record_prefix(&dev, rec, t, hidden, rope)
+        })?;
+        for il in 0..n {
+            let ids = self.layers[il].read_route_ids(t)?;
+            let routed = Routed::new(&ids, k, n_expert)?;
+            self.layers[il]
+                .cs
+                .expert_idx
+                .write(0, &routed.index_bytes(k))?;
+            let next = il + 1;
+            let mut chained = false;
+            let layers = &self.layers;
+            experts.run_batches(&self.vk, self.set, il, &routed, |held, last| {
+                chained |= last;
+                submit_with(&self.vk, |rec| {
+                    layers[il].record_moe_routed(&dev, rec, &routed, held, t, last, hidden)?;
+                    if !last {
+                        Ok(())
+                    } else if next < n {
+                        layers[next].record_prefix(&dev, rec, t, hidden, rope)
+                    } else if want_logits {
+                        head_unit.record_rows(&dev, rec, hidden, last_row, eps)
+                    } else {
+                        Ok(())
+                    }
+                })
+            })?;
+            if !chained {
+                return Err(err("no expert batch ran for a layer"));
+            }
+        }
+        let logits = if want_logits {
+            Some(self.head.read_logits(&dev)?)
+        } else {
+            None
+        };
+        for layer in &mut self.layers {
+            layer.pos += t;
         }
         self.pos += t;
-        want_logits
-            .then(|| {
-                self.head
-                    .run_rows(&dev, &self.hidden, last_row, self.model.hp.eps)
-            })
-            .transpose()
+        Ok(logits)
     }
 
     /// Records every layer of a dense model over `t` rows, then the head over the row at byte offset `head_at`, if any.
@@ -1310,6 +1350,25 @@ mod tests {
             waits,
             3,
             "a dense step waited {waits} times over {} layers",
+            dev.n_layer()
+        );
+    }
+
+    #[test]
+    fn synthetic_qwen3moe_step_has_one_wait_per_layer() {
+        let set = set_of(&model_bytes(true));
+        let mut dev = Qwen3Vk::open(&set, 16).unwrap();
+        assert!(dev.n_layer() >= 2, "the check needs more than one layer");
+        dev.step(7).unwrap();
+        let before = testkit::faults::waits();
+        dev.step(19).unwrap();
+        let waits = testkit::faults::waits() - before;
+        // the staged upload, the prefix of layer 0, one submission per layer (the last of each also carries the next
+        // prefix, or the head for the last layer), and the logits readback: none per routing step
+        assert_eq!(
+            waits,
+            dev.n_layer() + 3,
+            "a routed step waited {waits} times over {} layers",
             dev.n_layer()
         );
     }

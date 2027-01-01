@@ -258,6 +258,19 @@ pub(crate) fn install_attn(
     Ok(pos)
 }
 
+/// Records with `f`, then ends and submits the recording and waits for it; the recorder is freed on every path.
+pub(crate) fn submit_with(
+    vk: &Vulkan,
+    f: impl FnOnce(&mut Recorder) -> Result<(), VkError>,
+) -> Result<(), VkError> {
+    let mut rec = vk.record()?;
+    let res = f(&mut rec)
+        .and_then(|()| vk.finish(&rec))
+        .and_then(|()| vk.submit(&rec));
+    vk.free_recorder(rec);
+    res
+}
+
 /// The output norm and head of a dense engine, for one position.
 pub(crate) struct Head {
     pub(crate) x: Buffer,
@@ -288,25 +301,6 @@ impl Head {
         let mut rec = dev.vk.record()?;
         let res = self
             .record_logits(dev, &mut rec, eps)
-            .and_then(|()| dev.vk.finish(&rec))
-            .and_then(|()| dev.vk.submit(&rec));
-        dev.vk.free_recorder(rec);
-        res?;
-        self.read_logits(dev)
-    }
-
-    /// The logits of the row at byte `offset` of the device buffer `hidden`: the row is copied into the head first, so
-    /// no host round trip is taken for the hidden state.
-    pub(crate) fn run_rows(
-        &self,
-        dev: &Dev,
-        hidden: &Buffer,
-        offset: u64,
-        eps: f32,
-    ) -> Result<Vec<f32>, VkError> {
-        let mut rec = dev.vk.record()?;
-        let res = self
-            .record_rows(dev, &mut rec, hidden, offset, eps)
             .and_then(|()| dev.vk.finish(&rec))
             .and_then(|()| dev.vk.submit(&rec));
         dev.vk.free_recorder(rec);
