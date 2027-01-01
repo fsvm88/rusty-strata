@@ -43,3 +43,17 @@ little to gain.
 that difference stays. Both record the same block after attention (`wo`, residual add, norm, then a dense FFN with the
 layer's tail, or the router product). That block becomes one method, `record_post_attention`, which says whether the
 layer is routed. Each caller keeps its own expert handling.
+
+**Item 7.** New module `strata-vulkan/src/hybrid.rs`. The four engines decode one row at a time and keep their own
+`record_block`; what surrounds it is shared. Three steps, each committed:
+
+- **7a, all four:** trait `RoutedRow`. The engine gives `record_block`, `record_head` and `record_routed` (the experts of
+  one batch, and the combine with the last). The trait's `run_layers` does the submissions: the first span, then for each
+  routed layer the route read-back, the expert batches and the next span (ADR 0064 step A, unchanged). Also one residual
+  add and one output head.
+- **7b, `granite` and `nemotron`:** the Mamba2 and attention weights, their loading and their recording (the two bodies
+  are identical apart from names).
+- **7c, `granite`, `nemotron`, `lfm2`:** reset, state read-back and install, and the KV and recurrent byte counts, over a
+  per-layer view (attention, recurrent, or stateless). `gemma4`'s state differs and stays.
+
+Not a single engine: the block layouts differ. `lfm2`'s attention (QK norm, NEOX RoPE) and `gemma4`'s stay their own.

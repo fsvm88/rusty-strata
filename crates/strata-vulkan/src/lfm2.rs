@@ -14,14 +14,14 @@ use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
-use crate::pooled::{Experts, LayerExperts, Routed, prepare_checked};
+use crate::hybrid::{RoutedRow, RowParts};
+use crate::pooled::{ExpertW, Experts, LayerExperts, prepare_checked};
 use crate::qwen35::{
-    ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, need, pc, rmsnorm,
-    silu_mul_flat, vec_f32, zero,
+    ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, need, pc, rmsnorm, silu_mul_flat,
+    vec_f32, zero,
 };
 use crate::seq::{
-    MatShape, Role, check_attn_layer, check_state_shape, load_role, submit_with, upload_kv,
-    validate_tokens,
+    MatShape, Role, check_attn_layer, check_state_shape, load_role, upload_kv, validate_tokens,
 };
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
@@ -472,36 +472,6 @@ impl<'a> Lfm2Vk<'a> {
         validate_tokens(tokens, self.model.hp.n_vocab, self.pos, self.max_ctx)
     }
 
-    fn mv(
-        &self,
-        dev: &Dev,
-        rec: &mut Recorder,
-        m: &Mat,
-        x: &Buffer,
-        y: Bind<'_>,
-    ) -> Result<(), VkError> {
-        matvec_rows(dev, &self.scratch, rec, m, Bind::all(x), y, 1)
-    }
-
-    fn add(
-        &self,
-        dev: &Dev,
-        rec: &mut Recorder,
-        a: &Buffer,
-        b: &Buffer,
-        out: &Buffer,
-    ) -> Result<(), VkError> {
-        let e = self.model.hp.n_embd;
-        d(
-            dev.vk,
-            rec,
-            &dev.pipes.add,
-            &[Bind::all(a), Bind::all(b), Bind::all(out)],
-            &pc(&[e as u32]),
-            [(e as u32).div_ceil(64).max(1), 1, 1],
-        )
-    }
-
     fn mixer_step(
         &self,
         dev: &Dev,
@@ -642,154 +612,6 @@ impl<'a> Lfm2Vk<'a> {
         }
     }
 
-    /// Records layer `il` at `pos` over the row in `x`: the mixer and the FFN norm, then a dense FFN in full (its residual
-    /// add writes `x`), or a routed layer's router and route ids, copied to `route_host` for the host to read once this
-    /// submission has finished. Returns whether the layer is routed. Nothing is submitted here.
-    fn record_block(
-        &self,
-        dev: &Dev,
-        rec: &mut Recorder,
-        il: usize,
-        pos: usize,
-    ) -> Result<bool, VkError> {
-        let hp = &self.model.hp;
-        let (e, eps) = (hp.n_embd, hp.eps);
-        let layer = &self.layers[il];
-        rmsnorm(
-            dev.vk,
-            rec,
-            &dev.pipes.rmsnorm,
-            &self.work.x,
-            &layer.attn_norm,
-            &self.work.norm,
-            e,
-            1,
-            eps,
-        )?;
-        self.mixer_step(dev, rec, layer, pos, eps)?;
-        self.add(
-            dev,
-            rec,
-            &self.work.mixed,
-            &self.work.x,
-            &self.work.residual,
-        )?;
-        rmsnorm(
-            dev.vk,
-            rec,
-            &dev.pipes.rmsnorm,
-            &self.work.residual,
-            &layer.ffn_norm,
-            &self.work.norm,
-            e,
-            1,
-            eps,
-        )?;
-        match &layer.ffn {
-            LfmFfn::Dense(d) => {
-                self.mv(dev, rec, &d.gate, &self.work.norm, Bind::all(&self.work.g))?;
-                self.mv(dev, rec, &d.up, &self.work.norm, Bind::all(&self.work.u))?;
-                silu_mul_flat(
-                    dev,
-                    rec,
-                    &self.work.g,
-                    &self.work.u,
-                    &self.work.act,
-                    hp.n_ff,
-                )?;
-                self.mv(dev, rec, &d.down, &self.work.act, Bind::all(&self.work.ffn))?;
-                self.add(dev, rec, &self.work.residual, &self.work.ffn, &self.work.x)?;
-                Ok(false)
-            }
-            LfmFfn::Moe(m) => {
-                self.mv(
-                    dev,
-                    rec,
-                    &m.router,
-                    &self.work.norm,
-                    Bind::all(&self.work.router_logits),
-                )?;
-                let route = need(&dev.pipes.route_lfm2, "route_lfm2")?;
-                d(
-                    dev.vk,
-                    rec,
-                    route,
-                    &[
-                        Bind::all(&self.work.router_logits),
-                        Bind::all(&m.bias),
-                        Bind::all(&self.work.probs),
-                        Bind::all(&self.work.route_ids),
-                        Bind::all(&self.work.wts),
-                    ],
-                    &pc(&[
-                        hp.n_expert as u32,
-                        hp.n_expert_used as u32,
-                        1,
-                        hp.weights_scale.to_bits(),
-                        u32::from(hp.sigmoid_gating),
-                    ]),
-                    [1, 1, 1],
-                )?;
-                let bytes = (4 * hp.n_expert_used) as u64;
-                dev.vk.copy_range(
-                    rec,
-                    Bind::range(&self.work.route_ids, 0, bytes),
-                    Bind::range(self.work.route_host.buffer(), 0, bytes),
-                    bytes,
-                );
-                dev.vk.barrier(rec);
-                Ok(true)
-            }
-        }
-    }
-
-    /// Records layers `from..` at `pos` into `rec`: the dense ones in full, up to and including the first routed layer's
-    /// block. Returns that layer; its expert batches are the caller's to submit. After the last layer, returns `None`,
-    /// with the head over `x` recorded when `head` is set.
-    fn record_span(
-        &self,
-        dev: &Dev,
-        rec: &mut Recorder,
-        from: usize,
-        pos: usize,
-        head: bool,
-    ) -> Result<Option<usize>, VkError> {
-        for il in from..self.layers.len() {
-            if self.record_block(dev, rec, il, pos)? {
-                return Ok(Some(il));
-            }
-        }
-        if head {
-            self.record_head(dev, rec)?;
-        }
-        Ok(None)
-    }
-
-    /// Records the output norm and the head over the row in `x` into `logits`.
-    fn record_head(&self, dev: &Dev, rec: &mut Recorder) -> Result<(), VkError> {
-        let hp = &self.model.hp;
-        rmsnorm(
-            dev.vk,
-            rec,
-            &dev.pipes.rmsnorm,
-            &self.work.x,
-            &self.output_norm,
-            &self.head_normed,
-            hp.n_embd,
-            1,
-            hp.eps,
-        )?;
-        matvec_rows(
-            dev,
-            &self.head_scratch,
-            rec,
-            &self.output,
-            Bind::all(&self.head_normed),
-            Bind::all(&self.logits),
-            1,
-        )
-    }
-
     /// Runs one token with one host wait per routed layer (ADR 0064, step A). The embedding and the rope table go up in one
     /// submission, then the first span (dense layers, and the prefix of the first routed layer) in a second. Each routed
     /// layer's expert batches run on its host-read route ids: every batch but the last is a submission of its own, and the
@@ -809,100 +631,11 @@ impl<'a> Lfm2Vk<'a> {
             (&self.work.x, 0, xb.as_slice()),
             (&self.cs, 0, tb.as_slice()),
         ])?;
-        let (e, k, n_expert) = (hp.n_embd, hp.n_expert_used, hp.n_expert);
         let dev = Dev {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        let mut next = None;
-        submit_with(&self.vk, |rec| {
-            next = self.record_span(&dev, rec, 0, pos, want_logits)?;
-            Ok(())
-        })?;
-        while let Some(il) = next {
-            let raw = self.work.route_host.read(0, 4 * k)?;
-            let ids: Vec<usize> = raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_le_bytes(*c) as usize)
-                .collect();
-            for &id in &ids {
-                if id >= n_expert {
-                    return Err(err(format!(
-                        "lfm2moe router selected expert {id} outside {n_expert} experts"
-                    )));
-                }
-            }
-            let experts = self
-                .experts
-                .as_ref()
-                .ok_or_else(|| err("a routed layer has no experts"))?;
-            // checks the ids, and counts the route
-            let routed = Routed::new(std::slice::from_ref(&ids), k, n_expert)?;
-            let mut chained = None;
-            experts.run_batches(&self.vk, self.set, il, &routed, |held, last| {
-                submit_with(&self.vk, |rec| {
-                    for &(id, ex) in held {
-                        let slot = ids
-                            .iter()
-                            .position(|&i| i == id)
-                            .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
-                        self.mv(
-                            &dev,
-                            rec,
-                            &ex.mats[0],
-                            &self.work.norm,
-                            Bind::all(&self.work.g),
-                        )?;
-                        self.mv(
-                            &dev,
-                            rec,
-                            &ex.mats[1],
-                            &self.work.norm,
-                            Bind::all(&self.work.u),
-                        )?;
-                        silu_mul_flat(
-                            &dev,
-                            rec,
-                            &self.work.g,
-                            &self.work.u,
-                            &self.work.act,
-                            hp.n_ff_exp,
-                        )?;
-                        self.mv(
-                            &dev,
-                            rec,
-                            &ex.mats[2],
-                            &self.work.act,
-                            Bind::range(&self.work.down_all, (slot * e * 4) as u64, (e * 4) as u64),
-                        )?;
-                    }
-                    if last {
-                        let combine = need(&dev.pipes.moe_combine, "moe_combine")?;
-                        d(
-                            dev.vk,
-                            rec,
-                            combine,
-                            &[
-                                Bind::all(&self.work.zero),
-                                Bind::all(&self.work.down_all),
-                                Bind::all(&self.work.wts),
-                                Bind::all(&self.work.zero),
-                                Bind::all(&self.work.zero),
-                                Bind::all(&self.work.ffn),
-                            ],
-                            &pc(&[e as u32, k as u32, 0, 0]),
-                            [(e as u32).div_ceil(64).max(1), 1, 1],
-                        )?;
-                        self.add(&dev, rec, &self.work.residual, &self.work.ffn, &self.work.x)?;
-                        chained = Some(self.record_span(&dev, rec, il + 1, pos, want_logits)?);
-                    }
-                    Ok(())
-                })
-            })?;
-            next = chained.ok_or_else(|| err("no expert batch ran for a routed layer"))?;
-        }
+        self.run_layers(&dev, pos, want_logits)?;
         let logits = if want_logits {
             bytes_f32(&self.vk.download(&self.logits, 4 * hp.n_vocab as u64)?)
         } else {
@@ -1038,6 +771,202 @@ impl<'a> Lfm2Vk<'a> {
             .map_err(|e| err(e.to_string()))?;
         self.install_state(&st)?;
         Ok((ids, logits))
+    }
+}
+
+impl RoutedRow for Lfm2Vk<'_> {
+    const ARCH: &'static str = "lfm2moe";
+
+    fn parts(&self) -> RowParts<'_> {
+        let hp = &self.model.hp;
+        RowParts {
+            vk: &self.vk,
+            set: self.set,
+            experts: self.experts.as_ref(),
+            scratch: &self.scratch,
+            route_host: &self.work.route_host,
+            x: &self.work.x,
+            output_norm: &self.output_norm,
+            head_normed: &self.head_normed,
+            output: &self.output,
+            head_scratch: &self.head_scratch,
+            logits: &self.logits,
+            width: hp.n_embd,
+            eps: hp.eps,
+            n_layer: self.layers.len(),
+            n_expert: hp.n_expert,
+            n_expert_used: hp.n_expert_used,
+        }
+    }
+
+    /// Records layer `il` at `pos` over the row in `x`: the mixer and the FFN norm, then a dense FFN in full (its residual
+    /// add writes `x`), or a routed layer's router and route ids, copied to `route_host` for the host to read once this
+    /// submission has finished. Returns whether the layer is routed. Nothing is submitted here.
+    fn record_block(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        il: usize,
+        pos: usize,
+    ) -> Result<bool, VkError> {
+        let hp = &self.model.hp;
+        let (e, eps) = (hp.n_embd, hp.eps);
+        let layer = &self.layers[il];
+        rmsnorm(
+            dev.vk,
+            rec,
+            &dev.pipes.rmsnorm,
+            &self.work.x,
+            &layer.attn_norm,
+            &self.work.norm,
+            e,
+            1,
+            eps,
+        )?;
+        self.mixer_step(dev, rec, layer, pos, eps)?;
+        self.add(
+            dev,
+            rec,
+            &self.work.mixed,
+            &self.work.x,
+            &self.work.residual,
+        )?;
+        rmsnorm(
+            dev.vk,
+            rec,
+            &dev.pipes.rmsnorm,
+            &self.work.residual,
+            &layer.ffn_norm,
+            &self.work.norm,
+            e,
+            1,
+            eps,
+        )?;
+        match &layer.ffn {
+            LfmFfn::Dense(d) => {
+                self.mv(dev, rec, &d.gate, &self.work.norm, Bind::all(&self.work.g))?;
+                self.mv(dev, rec, &d.up, &self.work.norm, Bind::all(&self.work.u))?;
+                silu_mul_flat(
+                    dev,
+                    rec,
+                    &self.work.g,
+                    &self.work.u,
+                    &self.work.act,
+                    hp.n_ff,
+                )?;
+                self.mv(dev, rec, &d.down, &self.work.act, Bind::all(&self.work.ffn))?;
+                self.add(dev, rec, &self.work.residual, &self.work.ffn, &self.work.x)?;
+                Ok(false)
+            }
+            LfmFfn::Moe(m) => {
+                self.mv(
+                    dev,
+                    rec,
+                    &m.router,
+                    &self.work.norm,
+                    Bind::all(&self.work.router_logits),
+                )?;
+                let route = need(&dev.pipes.route_lfm2, "route_lfm2")?;
+                d(
+                    dev.vk,
+                    rec,
+                    route,
+                    &[
+                        Bind::all(&self.work.router_logits),
+                        Bind::all(&m.bias),
+                        Bind::all(&self.work.probs),
+                        Bind::all(&self.work.route_ids),
+                        Bind::all(&self.work.wts),
+                    ],
+                    &pc(&[
+                        hp.n_expert as u32,
+                        hp.n_expert_used as u32,
+                        1,
+                        hp.weights_scale.to_bits(),
+                        u32::from(hp.sigmoid_gating),
+                    ]),
+                    [1, 1, 1],
+                )?;
+                let bytes = (4 * hp.n_expert_used) as u64;
+                dev.vk.copy_range(
+                    rec,
+                    Bind::range(&self.work.route_ids, 0, bytes),
+                    Bind::range(self.work.route_host.buffer(), 0, bytes),
+                    bytes,
+                );
+                dev.vk.barrier(rec);
+                Ok(true)
+            }
+        }
+    }
+
+    fn record_routed(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        _il: usize,
+        ids: &[usize],
+        held: &[(usize, &ExpertW)],
+        _first: bool,
+        last: bool,
+    ) -> Result<(), VkError> {
+        let hp = &self.model.hp;
+        let (e, k) = (hp.n_embd, hp.n_expert_used);
+        for &(id, ex) in held {
+            let slot = ids
+                .iter()
+                .position(|&i| i == id)
+                .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
+            self.mv(
+                dev,
+                rec,
+                &ex.mats[0],
+                &self.work.norm,
+                Bind::all(&self.work.g),
+            )?;
+            self.mv(
+                dev,
+                rec,
+                &ex.mats[1],
+                &self.work.norm,
+                Bind::all(&self.work.u),
+            )?;
+            silu_mul_flat(
+                dev,
+                rec,
+                &self.work.g,
+                &self.work.u,
+                &self.work.act,
+                hp.n_ff_exp,
+            )?;
+            self.mv(
+                dev,
+                rec,
+                &ex.mats[2],
+                &self.work.act,
+                Bind::range(&self.work.down_all, (slot * e * 4) as u64, (e * 4) as u64),
+            )?;
+        }
+        if last {
+            let combine = need(&dev.pipes.moe_combine, "moe_combine")?;
+            d(
+                dev.vk,
+                rec,
+                combine,
+                &[
+                    Bind::all(&self.work.zero),
+                    Bind::all(&self.work.down_all),
+                    Bind::all(&self.work.wts),
+                    Bind::all(&self.work.zero),
+                    Bind::all(&self.work.zero),
+                    Bind::all(&self.work.ffn),
+                ],
+                &pc(&[e as u32, k as u32, 0, 0]),
+                [(e as u32).div_ceil(64).max(1), 1, 1],
+            )?;
+            self.add(dev, rec, &self.work.residual, &self.work.ffn, &self.work.x)?;
+        }
+        Ok(())
     }
 }
 

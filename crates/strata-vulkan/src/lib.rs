@@ -23,6 +23,7 @@ pub mod deepseek4_offload;
 mod gemma4;
 mod gptoss;
 mod granite;
+mod hybrid;
 mod lfm2;
 mod mixtral;
 mod mx_pool;
