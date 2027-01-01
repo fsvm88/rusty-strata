@@ -175,6 +175,20 @@ from 648-672 to 744 experts (11,034 of 11,390 MiB), with the same reply text. De
 (three alternations: 40.0-54.5 tok/s before, 53.2-54.9 after). Still 356 MiB short of every expert at this reserve, so
 the one-submit path is not back; at 500 MiB it would be (computed, not run).
 
+### M2, measured 2027-01-01
+
+Per-dispatch timestamps (temporary, not committed) over whole submissions, 13.5 GB card, one run each; prefill
+submissions are mixed into the averages, and timestamps add overhead.
+
+| Model | GPU time a submission | `kquant_matvec_t` | activation quantise | norms | attention |
+|---|---:|---:|---:|---:|---:|
+| `qwen3-4b` Q4_K_M | 12.67 ms | 7.89 ms, 253 dispatches | 1.51 ms, 253 | 1.24 ms | 1.27 ms |
+| `qwen35` 9B Q4_K_M | 18.03 ms | 13.22 ms, 201 | 1.20 ms, 201 | 1.16 ms | 0.38 ms |
+
+The matvec kernel dominates. Against the file sizes (2.5 and 5.7 GB, as a rough count of the bytes read a token) it moves
+about 300 to 400 GB/s, under the 600 the floor column assumes. There is one quantise dispatch per matrix product, so an
+input shared by q/k/v or gate/up is quantised again for each. `qwen2moe` submits per layer and was not comparable.
+
 ### Effect on items 6-10 and ADR 0064 step B
 
 | Item | Effect |
