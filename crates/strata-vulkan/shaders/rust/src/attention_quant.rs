@@ -12,9 +12,8 @@
 //! per `(cell, kv_head)` row, matching the store kernels and CPU `KvStore`.
 #![allow(clippy::missing_docs, reason = "kernel crate, documented in the module header")]
 
+use crate::ggml::{exp_ggml, sync_all};
 use spirv_std::glam::UVec3;
-use spirv_std::memory::{Scope, Semantics};
-use spirv_std::num_traits::Float;
 use spirv_std::spirv;
 
 /// `attention_quant_decode` parameters, 64 bytes.
@@ -75,33 +74,6 @@ pub struct CellsPc {
     pub k_kind: u32,
     /// Value cell kind: 0 = int8, 1 = 4-bit.
     pub v_kind: u32,
-}
-
-fn sync_all() {
-    spirv_std::arch::control_barrier::<
-        { Scope::Workgroup as u32 },
-        { Scope::Workgroup as u32 },
-        {
-            Semantics::WORKGROUP_MEMORY.bits()
-                | Semantics::UNIFORM_MEMORY.bits()
-                | Semantics::CROSS_WORKGROUP_MEMORY.bits()
-                | Semantics::ACQUIRE_RELEASE.bits()
-        },
-    >();
-}
-
-fn exp_ggml(x: f32) -> f32 {
-    let n = (x * 1.442_695_0).round();
-    let b = (-n).mul_add(1.428_606_8e-6, (-n).mul_add(0.693_145_75, x));
-    if n.abs() > 126.0 {
-        return x.exp();
-    }
-    let k = f32::from_bits((((n as i32) + 127) as u32) << 23);
-    let u = b * b;
-    let t1 = 0.008_247_39f32.mul_add(b, 0.041_899_767);
-    let t2 = 0.166_683_96f32.mul_add(b, 0.499_991_27);
-    let j = t1.mul_add(u, t2).mul_add(u, 0.999_999_4 * b);
-    j.mul_add(k, k)
 }
 
 /// Dequantised element `idx` of a quantised KV side.

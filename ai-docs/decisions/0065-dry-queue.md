@@ -13,7 +13,7 @@ no trial refactor was made.
 | # | Item | Effort | Evidence | Status |
 | --- | --- | --- | --- | --- |
 | 1 | `nemotron` `attn_step` takes an `eps` it discards | trivial | read | done |
-| 2 | One copy of the Rust kernels' `exp_ggml` and `sync_all` | small | `attention*.rs` bodies identical; `route.rs`, `q8k.rs` not compared | open |
+| 2 | One copy of the Rust kernels' `exp_ggml` and `sync_all` (`shaders/rust/src/ggml.rs`) | small | stripped disassembly of the 14 affected modules is the same, ignoring ids and order; `q8k.rs` rounds differently and keeps its own | done |
 | 3 | One weight role and type list for the engines' `load_mat` | small | same list in 10 engine files; `qwen35`, `qwen4` not compared | open |
 | 4 | One helper for `dev.pipes.x.as_ref().ok_or_else(..)` | small, many sites | read | open |
 | 5 | Shared test helpers (`set_of`, `worst`, `cpu_logits`, `model_bytes`) in `strata-testkit` | medium-small | names only | open |
