@@ -1705,7 +1705,7 @@ impl<'a> GptOssVk<'a> {
                         );
                         dev.vk.barrier(&mut rec);
                     }
-                    layer.forward_token_dev(&dev, &mut rec, &self.fast_cs, &stacks.stack(i))?;
+                    layer.forward_token_dev(&dev, &mut rec, &self.fast_cs, &*stacks.stack(i)?)?;
                 }
                 let last = self
                     .layers
@@ -1847,7 +1847,7 @@ impl<'a> GptOssVk<'a> {
                 }
                 layer.record_attn(&dev, &mut rec, t, &self.chunk_cs_dev)?;
                 layer.record_moe_prep(&dev, &mut rec, t)?;
-                layer.record_moe_routed_mx_rows_dev(&dev, &mut rec, t, &stacks.stack(il))?;
+                layer.record_moe_routed_mx_rows_dev(&dev, &mut rec, t, &*stacks.stack(il)?)?;
                 self.vk.barrier(&mut rec);
                 self.vk.copy_range(
                     &mut rec,

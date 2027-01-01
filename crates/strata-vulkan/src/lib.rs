@@ -12,7 +12,6 @@ pub mod engine;
 pub use engine::{CHUNK, KvKind, SNAP_ROWS, VkBonsai, WINDOW_MAX};
 mod expert_pool;
 mod experts;
-#[allow(dead_code, reason = "its first users are the resizes, next commit")]
 mod make_room;
 pub mod slab_plan;
 pub mod vram_gate;
@@ -746,6 +745,16 @@ fn select_memory_type(
                 && flags.contains(host)
                 && !flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
         }),
+    }
+}
+
+impl make_room::Card for Vulkan {
+    fn free(&self) -> Option<u64> {
+        self.free_bytes_now()
+    }
+
+    fn sleep(&self, d: std::time::Duration) {
+        std::thread::sleep(d);
     }
 }
 

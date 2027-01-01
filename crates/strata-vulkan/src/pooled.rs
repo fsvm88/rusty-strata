@@ -329,9 +329,18 @@ impl Experts {
         }
         let batches = self.pool.borrow().batches(il, &routed.ids());
         for (n, batch) in batches.iter().enumerate() {
-            self.pool
-                .borrow_mut()
-                .ensure(il, batch, |il, id, old| self.load(vk, set, il, id, old))?;
+            self.pool.borrow_mut().ensure_making_room(
+                il,
+                batch,
+                |il, id, old| self.load(vk, set, il, id, old),
+                VkError::out_of_memory,
+                slab_of,
+                |freed| {
+                    // the next slab is as small as a slab can be
+                    self.slabs.set_budget(0);
+                    wait_freed(vk, vk.free_bytes_now(), freed);
+                },
+            )?;
             let pool = self.pool.borrow();
             let held: Vec<(usize, &ExpertW)> = batch
                 .iter()
@@ -355,13 +364,7 @@ pub(crate) fn wait_freed(vk: &Vulkan, before: Option<u64>, freed: u64) {
     let Some(before) = before.filter(|_| freed > 0) else {
         return;
     };
-    let want = before.saturating_add(freed);
-    let started = std::time::Instant::now();
-    while started.elapsed() < std::time::Duration::from_secs(2)
-        && vk.free_bytes_now().is_some_and(|free| free < want)
-    {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    crate::make_room::settle(vk, before.saturating_add(freed));
 }
 
 /// What [`crate::ExpertTier`] needs from an engine's pool, whatever its layout on the card.
@@ -395,6 +398,11 @@ pub(crate) trait TierPool {
     fn route_counts(&self) -> Vec<u64>;
 }
 
+/// The slab an expert lives in.
+fn slab_of(w: &ExpertW) -> u64 {
+    w.mats.first().map_or(0, |m| m.buf.slab())
+}
+
 impl TierPool for Experts {
     fn n_expert(&self) -> usize {
         self.pool().n_expert()
@@ -421,7 +429,7 @@ impl TierPool for Experts {
         let held = crate::device_bytes().0;
         self.slabs.set_budget(budget);
         // memory comes back slab by slab, so that is how experts go, and what was freed is what the slabs gave up
-        pool.set_budget_by_group(budget, |w| w.mats.first().map_or(0, |m| m.buf.slab()));
+        pool.set_budget_by_group(budget, slab_of);
         let freed = held.saturating_sub(crate::device_bytes().0);
         wait_freed(vk, free, freed);
         Ok((freed, pool.capacity_bytes().saturating_sub(before)))

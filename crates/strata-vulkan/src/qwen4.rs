@@ -423,6 +423,9 @@ fn plan_class_slots(
     caps
 }
 
+/// `(segments, capacity, slots of a segment, slots per class)`.
+type BuiltSegments = (Vec<Segment>, usize, usize, Vec<usize>);
+
 fn build_expert_segments(
     vk: &Vulkan,
     budget: u64,
@@ -431,7 +434,7 @@ fn build_expert_segments(
     classes: &[SlotLayout],
     layer_class: &[usize],
     segment_bytes: Option<u64>,
-) -> Result<(Vec<Segment>, usize, usize, Vec<usize>), VkError> {
+) -> Result<BuiltSegments, VkError> {
     let caps = plan_class_slots(budget, n_expert, min_slots, classes, layer_class);
     let mut segments = Vec::new();
     let mut base = 0usize;
@@ -472,6 +475,30 @@ fn build_expert_segments(
     Ok((segments, base, per_segment, caps))
 }
 
+/// [`build_expert_segments`] within `budget`, or within as much of it as the card admits (S19-R183).
+fn build_fitting(
+    vk: &Vulkan,
+    budget: u64,
+    n_expert: usize,
+    min_slots: usize,
+    classes: &[SlotLayout],
+    layer_class: &[usize],
+    segment_bytes: Option<u64>,
+) -> Result<(BuiltSegments, u64), VkError> {
+    let step = segment_bytes.unwrap_or(512 << 20);
+    crate::make_room::fit(vk, budget, step, VkError::short_bytes, |budget| {
+        build_expert_segments(
+            vk,
+            budget,
+            n_expert,
+            min_slots,
+            classes,
+            layer_class,
+            segment_bytes,
+        )
+    })
+}
+
 impl ExpertCache {
     #[allow(
         clippy::too_many_arguments,
@@ -495,7 +522,7 @@ impl ExpertCache {
             });
             layer_class.push(class);
         }
-        let (segments, capacity, per_segment, class_slots) = build_expert_segments(
+        let ((segments, capacity, per_segment, class_slots), budget) = build_fitting(
             vk,
             budget,
             n_expert,
@@ -623,19 +650,10 @@ impl ExpertCache {
             // pressure (RADV then migrates buffers to system memory, which slows every later dispatch). The card's
             // freed VRAM comes back asynchronously (~0.2 s on RADV), so wait for the driver's free figure to recover
             // before asking for the new segments; otherwise the new ones are themselves placed in system memory.
-            let old_budget = self.budget;
             let free_before = vk.free_bytes_now();
             drop(std::mem::take(&mut self.segments));
-            if let Some(before) = free_before {
-                let want = before.saturating_add(old_alloc);
-                let started = std::time::Instant::now();
-                while started.elapsed() < std::time::Duration::from_secs(2)
-                    && vk.free_bytes_now().is_some_and(|free| free < want)
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            }
-            let planned = build_expert_segments(
+            crate::pooled::wait_freed(vk, free_before, old_alloc);
+            let built = build_fitting(
                 vk,
                 budget,
                 self.n_expert,
@@ -644,37 +662,12 @@ impl ExpertCache {
                 &self.layer_class,
                 self.segment_bytes,
             );
-            let (segments, capacity, per_segment, class_slots) = match planned {
+            let ((segments, capacity, per_segment, class_slots), budget) = match built {
                 Ok(v) => v,
                 Err(err) => {
-                    // Best effort: rebuild the old-sized pool so the engine keeps a usable (empty) cache.
-                    if let Ok((segments, capacity, per_segment, class_slots)) =
-                        build_expert_segments(
-                            vk,
-                            old_budget,
-                            self.n_expert,
-                            self.min_slots,
-                            &self.classes,
-                            &self.layer_class,
-                            self.segment_bytes,
-                        )
-                    {
-                        self.slot_class.clear();
-                        for seg in &segments {
-                            self.slot_class
-                                .extend(std::iter::repeat_n(seg.class, seg.slots));
-                        }
-                        self.segments = segments;
-                        self.capacity = capacity;
-                        self.per_segment = per_segment;
-                        self.class_slots = class_slots;
-                        self.budget = old_budget;
-                    } else {
-                        self.segments.clear();
-                        self.slot_class.clear();
-                        self.class_slots.clear();
-                        self.capacity = 0;
-                    }
+                    self.slot_class.clear();
+                    self.class_slots.clear();
+                    self.capacity = 0;
                     self.clear_mappings();
                     return Err(err);
                 }
@@ -707,14 +700,10 @@ impl ExpertCache {
             .clamp(self.min_slots.min(self.total_experts), self.total_experts);
         let mut freed = 0u64;
         let mut added = 0u64;
-        while self.capacity > target && !self.segments.is_empty() {
-            let Some(last) = self.segments.last() else {
-                break;
-            };
-            // Keep at least the slots a single layer's routed selection needs: whole trailing segments go.
-            if self.capacity - last.slots < target {
-                break;
-            }
+        // whole trailing segments go, one more rather than one less than asked, never below a layer's needs
+        let sizes: Vec<usize> = self.segments.iter().map(|s| s.slots).collect();
+        let kept = crate::make_room::segments_kept(&sizes, target, self.min_slots);
+        while self.segments.len() > kept {
             let Some(seg) = self.segments.pop() else {
                 break;
             };
@@ -734,14 +723,24 @@ impl ExpertCache {
             freed += seg.slots as u64 * seg.layout.bytes;
             self.capacity = seg.base;
         }
-        while self.capacity < target {
+        while freed == 0 && self.capacity < target {
             let n = (target - self.capacity).min(self.per_segment);
             let size = (n as u64)
                 .checked_mul(self.slot_bytes)
                 .ok_or_else(|| VkError::new("expert segment size overflows".into()))?;
             let base = self.capacity;
+            let buf = match vk.buffer(size) {
+                Ok(buf) => buf,
+                // the card takes no more: the pool is what it has (S19-R183)
+                Err(e) if e.out_of_memory() => {
+                    self.bytes = self.resident_bytes();
+                    self.budget = self.capacity as u64 * self.slot_bytes;
+                    return Ok((freed, added));
+                }
+                Err(e) => return Err(e),
+            };
             self.segments.push(Segment {
-                buf: vk.buffer(size)?,
+                buf,
                 base,
                 slots: n,
                 layout: self.classes[0],

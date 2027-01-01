@@ -341,8 +341,8 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
 
 - **S19-R180 A refusal carries the missing bytes.** The typed out-of-memory error says how many bytes would have had to be
   free beyond what was. Untested: on a card.
-- **S19-R181 Refuse, give back, wait, retry.** One device-free loop: a refused request frees memory, waits until the free
-  figure shows it (bounded), and asks again, at most a fixed number of times; it stops when nothing can be freed.
+- **S19-R181 Freed memory is waited for.** Before it asks again after freeing, the engine waits until the free figure shows
+  it, 2 s at most.
 - **S19-R182 Card memory for staging falls back.** A refused host-visible allocation on the card's heap is made in host
   memory instead. Untested: on a card.
 - **S19-R183 `qwen4exp` resizes stay usable.** A shrink frees whole segments until the target is met, never below the

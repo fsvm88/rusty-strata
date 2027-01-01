@@ -1,9 +1,9 @@
-//! Give memory back and ask again (ADR 0067, S19-R181). Device-free: the caller supplies the card's free figure, the
-//! way to wait, the request and what can be freed.
+//! Waiting for freed memory, and asking for less when refused (ADR 0067). Device-free: the caller supplies the card's
+//! free figure, the way to wait and the request.
 
 use std::time::Duration;
 
-/// How often one request is asked again.
+/// How often one refused load is tried (`ExpertPool::ensure_making_room`).
 pub(crate) const ATTEMPTS: usize = 4;
 /// The longest wait for freed memory to show, and the step it is looked for in.
 pub(crate) const SETTLE_LIMIT: Duration = Duration::from_secs(2);
@@ -25,37 +25,45 @@ pub(crate) fn settle(card: &impl Card, want: u64) {
     }
 }
 
-/// `ask`s; when refused (`short` gives the missing bytes), `give_back` frees at least that much and returns what it
-/// freed, the card is waited for, and `ask` runs again. The refusal is returned when it is no refusal for lack of memory,
-/// when nothing more can be freed, or after [`ATTEMPTS`] tries.
+/// Builds within `budget`, and for less each time that is refused: lower by what was missing, `step` at least. Returns
+/// what was built and the budget it was built for. A build that fails has to free what it made.
 ///
 /// # Errors
-/// The last error of `ask`, or one of `give_back`.
-pub(crate) fn retry<T, E>(
+/// The refusal at a budget of nothing (the build's own minimum), or any other error.
+pub(crate) fn fit<T, E>(
     card: &impl Card,
+    mut budget: u64,
+    step: u64,
     short: impl Fn(&E) -> Option<u64>,
-    mut ask: impl FnMut() -> Result<T, E>,
-    mut give_back: impl FnMut(u64) -> Result<u64, E>,
-) -> Result<T, E> {
-    let mut tries = 1;
+    mut build: impl FnMut(u64) -> Result<T, E>,
+) -> Result<(T, u64), E> {
     loop {
-        let refused = match ask() {
-            Ok(t) => return Ok(t),
+        let before = card.free();
+        let refused = match build(budget) {
+            Ok(t) => return Ok((t, budget)),
             Err(e) => e,
         };
-        let Some(missing) = short(&refused).filter(|_| tries < ATTEMPTS) else {
+        let Some(missing) = short(&refused).filter(|_| budget > 0) else {
             return Err(refused);
         };
-        let before = card.free();
-        let freed = give_back(missing)?;
-        if freed == 0 {
-            return Err(refused);
-        }
+        budget = budget.saturating_sub(missing.max(step).max(1));
+        // what the failed build made has to be free again before the next
         if let Some(before) = before {
-            settle(card, before.saturating_add(freed));
+            settle(card, before);
         }
-        tries += 1;
     }
+}
+
+/// How many of the allocations `sizes` (in slots, the last dropped first) stay for a pool of `target` slots: as few as
+/// hold no more than `target`, and never fewer than hold `min` (S19-R183).
+pub(crate) fn segments_kept(sizes: &[usize], target: usize, min: usize) -> usize {
+    let mut kept = sizes.len();
+    let mut capacity: usize = sizes.iter().sum();
+    while kept > 0 && capacity > target && capacity - sizes[kept - 1] >= min {
+        capacity -= sizes[kept - 1];
+        kept -= 1;
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -96,77 +104,61 @@ mod tests {
 
     // covers S19-R181
     #[test]
-    fn freed_memory_is_waited_for_before_asking_again() {
+    fn freed_memory_is_waited_for_and_the_wait_is_bounded() {
         let card = Scripted::default();
         card.late.set(3);
-        let mut asked = 0;
-        let got = retry(
-            &card,
-            |&short: &u64| Some(short),
-            || {
-                asked += 1;
-                take(&card, 100)
-            },
-            |short| {
-                card.pending.set(short);
-                Ok(short)
-            },
-        );
-        assert_eq!((got, asked, card.slept.get()), (Ok(()), 2, 3));
-    }
-
-    // covers S19-R181
-    #[test]
-    fn it_gives_up_when_nothing_is_left_to_free() {
-        let card = Scripted::default();
-        let mut asked = 0;
-        let got = retry(
-            &card,
-            |&short: &u64| Some(short),
-            || {
-                asked += 1;
-                take(&card, 100)
-            },
-            |_| Ok(0),
-        );
-        assert_eq!((got, asked), (Err(100), 1));
-    }
-
-    // covers S19-R181
-    #[test]
-    fn another_program_taking_the_room_ends_after_the_attempts() {
-        let card = Scripted::default();
-        let mut asked = 0;
-        // what is freed never shows: someone else has it
-        let got = retry(
-            &card,
-            |&short: &u64| Some(short),
-            || {
-                asked += 1;
-                take(&card, 100)
-            },
-            Ok,
-        );
-        assert_eq!((got, asked), (Err(100), ATTEMPTS));
-        // each wait is bounded
+        card.pending.set(100);
+        settle(&card, 100);
+        assert_eq!((card.free.get(), card.slept.get()), (100, 3));
+        // what never shows: someone else has it
+        card.slept.set(0);
+        settle(&card, 200);
         let steps = (SETTLE_LIMIT.as_millis() / SETTLE_STEP.as_millis()) as u32;
-        assert_eq!(card.slept.get(), steps * (ATTEMPTS as u32 - 1));
+        assert_eq!(card.slept.get(), steps);
     }
 
-    // covers S19-R181
+    // covers S19-R183, S19-R184
     #[test]
-    fn another_error_is_not_retried() {
+    fn a_refused_size_is_built_smaller_until_it_fits() {
         let card = Scripted::default();
-        let mut freed = false;
-        let got: Result<(), u64> = retry(
+        card.free.set(70);
+        let mut tried = Vec::new();
+        let got = fit(
             &card,
-            |_| None,
-            || Err(7),
-            |_| {
-                freed = true;
-                Ok(1)
+            100,
+            20,
+            |&short: &u64| Some(short),
+            |budget| {
+                tried.push(budget);
+                take(&card, budget)
             },
         );
-        assert_eq!((got, freed), (Err(7), false));
+        // 30 were missing; one step of 20 at least would have been taken for less
+        assert_eq!((got, tried), (Ok(((), 70)), vec![100, 70]));
+
+        card.free.set(0);
+        let got = fit(
+            &card,
+            50,
+            20,
+            |&short: &u64| Some(short),
+            |b| take(&card, b),
+        );
+        assert_eq!(got, Ok(((), 0)));
+        let got: Result<((), u64), u64> =
+            fit(&card, 50, 20, |&short: &u64| Some(short), |_| Err(1));
+        assert_eq!(got, Err(1));
+    }
+
+    // covers S19-R183
+    #[test]
+    fn a_shrink_drops_a_whole_segment_more_rather_than_one_less() {
+        // 4 segments of 8 slots, one slot to free: a whole segment goes
+        assert_eq!(segments_kept(&[8, 8, 8, 8], 31, 1), 3);
+        assert_eq!(segments_kept(&[8, 8, 8, 8], 32, 1), 4);
+        assert_eq!(segments_kept(&[8, 8, 8, 8], 16, 1), 2);
+        // never below the slots a layer needs
+        assert_eq!(segments_kept(&[8, 8, 8, 8], 0, 10), 2);
+        assert_eq!(segments_kept(&[8, 8, 3], 0, 1), 1);
     }
 }

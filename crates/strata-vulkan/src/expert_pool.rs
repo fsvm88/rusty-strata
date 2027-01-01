@@ -4,6 +4,8 @@
 
 use strata_engine::expert_plan::ExpertStats;
 
+use crate::make_room::ATTEMPTS;
+
 struct Held<W> {
     weights: W,
     used: u64,
@@ -136,6 +138,25 @@ impl<W> ExpertPool<W> {
         Some(held.weights)
     }
 
+    /// The group outside `keep` whose most recently used expert is oldest, as its experts' flat indices. A group with an
+    /// expert of `keep` in it cannot go.
+    fn coldest_group(&self, keep: &[usize], group: &impl Fn(&W) -> u64) -> Option<Vec<usize>> {
+        let mut groups: std::collections::BTreeMap<u64, (u64, Vec<usize>, bool)> =
+            std::collections::BTreeMap::new();
+        for (flat, h) in self.held.iter().enumerate() {
+            let Some(h) = h else { continue };
+            let g = groups.entry(group(&h.weights)).or_default();
+            g.0 = g.0.max(h.used);
+            g.1.push(flat);
+            g.2 |= keep.contains(&flat);
+        }
+        groups
+            .into_iter()
+            .filter(|(_, g)| !g.2)
+            .min_by_key(|&(id, (used, _, _))| (used, id))
+            .map(|(_, g)| g.1)
+    }
+
     /// Makes the experts `ids` of layer `il` resident, evicting others as the budget requires. `load` gets the weights of
     /// an evicted expert of the same size to overwrite, when there is one. `ids` is one of [`Self::batches`].
     ///
@@ -145,7 +166,25 @@ impl<W> ExpertPool<W> {
         &mut self,
         il: usize,
         ids: &[usize],
+        load: impl FnMut(usize, usize, Option<W>) -> Result<W, E>,
+    ) -> Result<(), E> {
+        self.ensure_making_room(il, ids, load, |_| false, |_| 0, |_| {})
+    }
+
+    /// [`Self::ensure`] that takes a load refused for lack of memory (`no_room`) as the pool being full (S19-R185): the
+    /// next try gets an expert of the same size to overwrite, or the coldest `group` that `ids` do not read is dropped
+    /// and `freed` is told its bytes, to wait for them. [`ATTEMPTS`] tries an expert.
+    ///
+    /// # Errors
+    /// As [`Self::ensure`]; the refusal when nothing is left to give.
+    pub(crate) fn ensure_making_room<E>(
+        &mut self,
+        il: usize,
+        ids: &[usize],
         mut load: impl FnMut(usize, usize, Option<W>) -> Result<W, E>,
+        no_room: impl Fn(&E) -> bool,
+        group: impl Fn(&W) -> u64,
+        mut freed: impl FnMut(u64),
     ) -> Result<(), E> {
         let size = self.bytes[il];
         let keep: Vec<usize> = ids.iter().map(|&id| il * self.n_expert + id).collect();
@@ -169,7 +208,34 @@ impl<W> ExpertPool<W> {
                     recycle = weights;
                 }
             }
-            let weights = load(il, id, recycle)?;
+            let mut tries = 1;
+            let weights = loop {
+                let refused = match load(il, id, recycle.take()) {
+                    Ok(w) => break w,
+                    Err(e) => e,
+                };
+                if !no_room(&refused) || tries == ATTEMPTS {
+                    return Err(refused);
+                }
+                tries += 1;
+                let same = self
+                    .victim(&keep, size)
+                    .filter(|&v| self.bytes[v / self.n_expert] == size);
+                if let Some(victim) = same {
+                    recycle = self.evict(victim);
+                } else {
+                    let Some(cold) = self.coldest_group(&keep, &group) else {
+                        return Err(refused);
+                    };
+                    let before = self.used;
+                    for flat in cold {
+                        drop(self.evict(flat));
+                    }
+                    freed(before - self.used);
+                }
+                // the pool holds what the card gave it
+                self.budget = self.used + size;
+            };
             self.held[flat] = Some(Held {
                 weights,
                 used: self.tick,
@@ -200,21 +266,11 @@ impl<W> ExpertPool<W> {
     pub(crate) fn set_budget_by_group(&mut self, budget: u64, group: impl Fn(&W) -> u64) {
         self.budget = budget;
         while self.used > self.budget {
-            let mut newest = std::collections::BTreeMap::new();
-            for h in self.held.iter().flatten() {
-                let n = newest.entry(group(&h.weights)).or_insert(0);
-                *n = h.used.max(*n);
-            }
-            let Some((&cold, _)) = newest.iter().min_by_key(|&(&id, &used)| (used, id)) else {
+            let Some(cold) = self.coldest_group(&[], &group) else {
                 break;
             };
-            for flat in 0..self.held.len() {
-                if self.held[flat]
-                    .as_ref()
-                    .is_some_and(|h| group(&h.weights) == cold)
-                {
-                    drop(self.evict(flat));
-                }
+            for flat in cold {
+                drop(self.evict(flat));
             }
         }
     }
@@ -438,6 +494,74 @@ mod tests {
         assert_eq!((p.used_bytes(), p.resident()), (0, 0));
         p.ensure(0, &[1], load).unwrap();
         assert!(p.is_resident(0, 1));
+    }
+
+    /// Loads while `room` buffers are left; a recycled one needs none. The weight is the slab: two experts each.
+    fn bounded(
+        room: &std::cell::Cell<usize>,
+        il: usize,
+        id: usize,
+        old: Option<u64>,
+    ) -> Result<u64, ()> {
+        if old.is_none() {
+            room.set(room.get().checked_sub(1).ok_or(())?);
+        }
+        Ok(old.unwrap_or(((il * 4 + id) / 2) as u64))
+    }
+
+    // covers S19-R185
+    #[test]
+    fn a_refused_miss_overwrites_an_expert_of_its_size() {
+        let room = std::cell::Cell::new(2);
+        let load = |il, id, old| bounded(&room, il, id, old);
+        let mut p: ExpertPool<u64> = ExpertPool::new(4, vec![1], 4);
+        p.ensure(0, &[0, 1], load).unwrap();
+        p.ensure_making_room(0, &[2], load, |()| true, |&g| g, |_| {})
+            .unwrap();
+        assert!(p.is_resident(0, 2));
+        // the pool is as large as what the card gave it
+        assert_eq!(
+            (p.resident(), p.used_bytes(), p.capacity_bytes()),
+            (2, 2, 2)
+        );
+    }
+
+    // covers S19-R185
+    #[test]
+    fn a_refused_miss_of_another_size_drops_a_group_the_step_does_not_read() {
+        let room = std::cell::Cell::new(2);
+        let load = |il, id, old| bounded(&room, il, id, old);
+        let mut p: ExpertPool<u64> = ExpertPool::new(2, vec![1, 2], 100);
+        p.ensure(0, &[0, 1], load).unwrap();
+        let mut freed = Vec::new();
+        // layer 1 is another size: nothing to overwrite, so the group goes and its room comes back
+        p.ensure_making_room(
+            1,
+            &[0],
+            load,
+            |()| true,
+            |&g| g,
+            |bytes| {
+                freed.push(bytes);
+                room.set(room.get() + 1);
+            },
+        )
+        .unwrap();
+        assert_eq!((freed, p.resident()), (vec![2], 1));
+    }
+
+    // covers S19-R185
+    #[test]
+    fn a_refusal_with_nothing_to_give_is_returned() {
+        let room = std::cell::Cell::new(1);
+        let load = |il, id, old| bounded(&room, il, id, old);
+        let mut p: ExpertPool<u64> = ExpertPool::new(4, vec![1], 4);
+        // the only resident expert is one the step reads
+        let got = p.ensure_making_room(0, &[0, 1], load, |()| true, |&g| g, |_| {});
+        assert_eq!((got, p.resident()), (Err(()), 1));
+        // and another error is not retried
+        let got = p.ensure_making_room(0, &[2], load, |()| false, |&g| g, |_| {});
+        assert_eq!((got, p.resident()), (Err(()), 1));
     }
 
     // covers S19-R179
