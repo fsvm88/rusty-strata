@@ -948,6 +948,57 @@ pub(crate) fn matvec_rows(
     }
 }
 
+/// [`matvec_rows`] of several matrices over one input. When they are all k-quants that read the same activation format,
+/// `x` is quantised once and the products overlap (they write separate outputs and only read the scratch); otherwise
+/// they run one at a time. The same bits either way.
+pub(crate) fn matvec_rows_shared(
+    dev: &Dev,
+    scratch: &ActScratch,
+    rec: &mut Recorder,
+    ms: &[(&Mat, &Buffer)],
+    x: &Buffer,
+    rows: usize,
+) -> Result<(), VkError> {
+    let shared = ms.first().and_then(|(first, _)| {
+        let fmt = act_fmt(first.kind)?;
+        ms.iter()
+            .all(|(m, _)| {
+                matches!(m.kind, WKind::Quant(_))
+                    && act_fmt(m.kind) == Some(fmt)
+                    && m.cols == first.cols
+            })
+            .then_some((fmt, first.cols))
+    });
+    let Some((fmt, cols)) = shared else {
+        for (m, y) in ms {
+            matvec_rows(dev, scratch, rec, m, Bind::all(x), Bind::all(y), rows)?;
+        }
+        return Ok(());
+    };
+    quantize_act_rows(dev, scratch, rec, Bind::all(x), cols, rows, fmt)?;
+    let t = rows as u32;
+    for (m, y) in ms {
+        let WKind::Quant(kind) = m.kind else {
+            return Err(err("a matrix changed its kind"));
+        };
+        dev.vk.dispatch(
+            rec,
+            &dev.pipes.kquant,
+            &[
+                Bind::all(&m.buf),
+                Bind::all(&scratch.q),
+                Bind::all(&scratch.d),
+                Bind::all(y),
+                Bind::all(&dev.pipes.kvt),
+            ],
+            &pc(&[m.rows as u32, m.cols as u32, kind, t]),
+            [(m.rows as u32).div_ceil(8).max(1), t, 1],
+        )?;
+    }
+    dev.vk.barrier(rec);
+    Ok(())
+}
+
 /// The quantised activation format a matrix's matvec consumes (`0` = Q8_0, `1` = Q8K), or `None` for F32 matrices.
 pub(crate) fn act_fmt_code(m: &Mat) -> Option<u8> {
     act_fmt(m.kind).map(|f| match f {
@@ -1402,9 +1453,14 @@ impl<'a> Qwen35Layer<'a> {
             Mixer::Attn(w, s) => {
                 let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
                 let (qdim, kvdim) = (nh * hd, nkv * hd);
-                matvec(dev, &self.scratch, rec, &w.q, &self.cur, &s.qfull)?;
-                matvec(dev, &self.scratch, rec, &w.k, &self.cur, &s.kraw)?;
-                matvec(dev, &self.scratch, rec, &w.v, &self.cur, &s.vraw)?;
+                matvec_rows_shared(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &[(&w.q, &s.qfull), (&w.k, &s.kraw), (&w.v, &s.vraw)],
+                    &self.cur,
+                    1,
+                )?;
                 let split = need(&dev.pipes.attn_split, "attn_split")?;
                 d(
                     dev.vk,
@@ -1543,8 +1599,14 @@ impl<'a> Qwen35Layer<'a> {
         w: &DenseW,
         hidden: &Buffer,
     ) -> Result<(), VkError> {
-        matvec(dev, &self.scratch, rec, &w.gate, &self.cur2, &self.g)?;
-        matvec(dev, &self.scratch, rec, &w.up, &self.cur2, &self.u)?;
+        matvec_rows_shared(
+            dev,
+            &self.scratch,
+            rec,
+            &[(&w.gate, &self.g), (&w.up, &self.u)],
+            &self.cur2,
+            1,
+        )?;
         self.silu_mul(dev, rec, self.n_ff)?;
         matvec(dev, &self.scratch, rec, &w.down, &self.act, &self.ffn_out)?;
         d(
@@ -1639,8 +1701,14 @@ impl<'a> Qwen35Layer<'a> {
         let ff = m.ff;
         if first {
             // shared expert: gate/up -> SwiGLU -> down; its scalar gate rides in `s.sg`.
-            matvec(dev, &self.scratch, rec, &m.sh_gate, &self.cur2, &self.g)?;
-            matvec(dev, &self.scratch, rec, &m.sh_up, &self.cur2, &self.u)?;
+            matvec_rows_shared(
+                dev,
+                &self.scratch,
+                rec,
+                &[(&m.sh_gate, &self.g), (&m.sh_up, &self.u)],
+                &self.cur2,
+                1,
+            )?;
             self.silu_mul(dev, rec, sh)?;
             matvec(dev, &self.scratch, rec, &m.sh_down, &self.act, &s.sh_out)?;
             matvec(dev, &self.scratch, rec, &m.sh_gate_inp, &self.cur2, &s.sg)?;
@@ -3517,6 +3585,59 @@ mod tests {
         cfg.dense = true;
         let worst = check_whole_model(&cfg, 2e-4);
         eprintln!("qwen35 whole model dense F32 worst rel {worst:e}");
+    }
+
+    // One quantise for a shared input, sibling products overlapping: the same bits as one matvec at a time.
+    #[test]
+    fn matrices_sharing_an_input_give_the_same_bits_as_one_at_a_time() {
+        let mut cfg = config(false);
+        cfg.kinds = Kinds4::b();
+        let set = set_of(&cfg);
+        let (vk, e) = (Vulkan::new().unwrap(), cfg.e);
+        let pipes = Pipes::load(&vk, false, true, false, e).unwrap();
+        let dev = Dev {
+            vk: &vk,
+            pipes: &pipes,
+        };
+        let mats: Vec<Mat> = [("attn_q", cfg.nh), ("attn_k", cfg.nkv), ("attn_v", cfg.nkv)]
+            .iter()
+            .map(|(n, heads)| {
+                let name = format!("blk.1.{n}.weight");
+                load_mat(&vk, &set, &name, e, heads * cfg.hd, Q35Role::Matrix).unwrap()
+            })
+            .collect();
+        assert!(act_fmt_code(&mats[0]).is_some(), "the fixture is quantised");
+        let scratch = ActScratch::new(&vk, e, 4).unwrap();
+        for rows in [1usize, 3] {
+            let x: Vec<f32> = (0..rows * e)
+                .map(|i| (i % 37) as f32 / 37.0 - 0.5)
+                .collect();
+            let input = vk.buffer(4 * x.len() as u64).unwrap();
+            vk.upload(&input, &f32s(&x)).unwrap();
+            let run = |shared: bool| -> Vec<Vec<u8>> {
+                let out: Vec<Buffer> = mats
+                    .iter()
+                    .map(|m| vk.buffer(4 * (rows * m.rows) as u64).unwrap())
+                    .collect();
+                let mut rec = vk.record().unwrap();
+                if shared {
+                    let ms: Vec<(&Mat, &Buffer)> = mats.iter().zip(&out).collect();
+                    matvec_rows_shared(&dev, &scratch, &mut rec, &ms, &input, rows).unwrap();
+                } else {
+                    for (m, y) in mats.iter().zip(&out) {
+                        let (x, y) = (Bind::all(&input), Bind::all(y));
+                        matvec_rows(&dev, &scratch, &mut rec, m, x, y, rows).unwrap();
+                    }
+                }
+                vk.finish(&rec).unwrap();
+                vk.submit(&rec).unwrap();
+                vk.free_recorder(rec);
+                out.iter()
+                    .map(|b| vk.download(b, b.size()).unwrap())
+                    .collect()
+            };
+            assert_eq!(run(true), run(false), "{rows} rows");
+        }
     }
 
     #[test]

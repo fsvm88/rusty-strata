@@ -15,8 +15,8 @@ use strata_gguf::GgufSet;
 
 use crate::pooled::{ExpertW, Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
-    ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_rows, need, pc, rmsnorm,
-    rope_pairs, silu_mul_flat, vec_f32, zero,
+    ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_rows, matvec_rows_shared, need, pc,
+    rmsnorm, rope_pairs, silu_mul_flat, vec_f32, zero,
 };
 use crate::seq::{
     AttnKv, Head, MatShape, Role, download_attn, install_attn, load_role, submit_with,
@@ -275,9 +275,18 @@ impl<'a> Qwen3Layer<'a> {
             t,
             self.eps,
         )?;
-        self.mv(dev, rec, &self.q, &cs.norm, &cs.qraw, t)?;
-        self.mv(dev, rec, &self.k, &cs.norm, &cs.kraw, t)?;
-        self.mv(dev, rec, &self.v, &cs.norm, &cs.vraw, t)?;
+        matvec_rows_shared(
+            dev,
+            &self.scratch,
+            rec,
+            &[
+                (&self.q, &cs.qraw),
+                (&self.k, &cs.kraw),
+                (&self.v, &cs.vraw),
+            ],
+            &cs.norm,
+            t,
+        )?;
         rmsnorm(
             dev.vk,
             rec,
@@ -407,8 +416,14 @@ impl<'a> Qwen3Layer<'a> {
         let cs = &self.cs;
         if let Some(dense) = &self.dense {
             let ff = dense.gate.rows;
-            self.mv(dev, rec, &dense.gate, &cs.norm2, &cs.g, t)?;
-            self.mv(dev, rec, &dense.up, &cs.norm2, &cs.u, t)?;
+            matvec_rows_shared(
+                dev,
+                &self.scratch,
+                rec,
+                &[(&dense.gate, &cs.g), (&dense.up, &cs.u)],
+                &cs.norm2,
+                t,
+            )?;
             silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, t * ff)?;
             self.mv(dev, rec, &dense.down, &cs.act, &cs.expert_out, t)?;
             let n = t * self.e;
@@ -508,8 +523,14 @@ impl<'a> Qwen3Layer<'a> {
                 &pc(&[e as u32, n_rows as u32, 0, 0]),
                 [(n_vals as u32).div_ceil(256).max(1), 1, 1],
             )?;
-            self.mv(dev, rec, &ex.mats[0], &cs.expert_x, &cs.g, n_rows)?;
-            self.mv(dev, rec, &ex.mats[1], &cs.expert_x, &cs.u, n_rows)?;
+            matvec_rows_shared(
+                dev,
+                &self.scratch,
+                rec,
+                &[(&ex.mats[0], &cs.g), (&ex.mats[1], &cs.u)],
+                &cs.expert_x,
+                n_rows,
+            )?;
             silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, n_rows * ff)?;
             self.mv(dev, rec, &ex.mats[2], &cs.act, &cs.expert_out, n_rows)?;
             d(
