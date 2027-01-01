@@ -1,0 +1,38 @@
+# ADR 0065: removing duplicated code after the engine trait
+
+Status: **accepted** (queue set by the user, 2027-01-01). Progress is marked per item below.
+
+## Context
+
+ADR 0062 and 0063 gave the Vulkan engines one trait and one memory budget rule. A duplicate-block scan (8 normalised
+lines, test modules excluded) and spot diffs showed what is still copied. Effort is an estimate. So is any line count:
+no trial refactor was made.
+
+## Queue, ascending effort
+
+| # | Item | Effort | Evidence | Status |
+| --- | --- | --- | --- | --- |
+| 1 | `nemotron` `attn_step` takes an `eps` it discards | trivial | read | done |
+| 2 | One copy of the Rust kernels' `exp_ggml` and `sync_all` | small | `attention*.rs` bodies identical; `route.rs`, `q8k.rs` not compared | open |
+| 3 | One weight role and type list for the engines' `load_mat` | small | same list in 10 engine files; `qwen35`, `qwen4` not compared | open |
+| 4 | One helper for `dev.pipes.x.as_ref().ok_or_else(..)` | small, many sites | read | open |
+| 5 | Shared test helpers (`set_of`, `worst`, `cpu_logits`, `model_bytes`) in `strata-testkit` | medium-small | names only | open |
+| 6 | `deepseek2`: `step_fast_mla` against `run_token` | medium | scan only, not read | open |
+| 7 | Shared recording code for `granite`, `nemotron`, `lfm2`, `gemma4` (attention, Mamba, head, routed experts) | medium | diffs | open |
+| 8 | One routed GQA engine for `qwen2moe`, Mixtral, `qwen3` | large | diffs | open |
+| 9 | `qwen4.rs` internal repetition (prefix and routed-expert recording, pipelined against plain `run_token`) | large, high risk | scan only, not read | open |
+
+Item 7 comes before chunked prefill (execution plans item 6), which targets the same four engines.
+
+## Rules
+
+- No functional change: same logits, `/metrics` and slot files.
+- One item at a time, each reviewed and committed.
+- `mixtral`, `nemotron` and `gemma4` have no real-file run (ADR 0062): their evidence is synthetic parity only.
+- Items 6, 8 and 9 get their design written here before code.
+
+## Not queued
+
+The three expert pools (`Experts`, `MxPool`, the `qwen4` cache) manage memory differently. Unifying `build_qwen4`'s
+budget sizing with `build_pooled` would change behaviour. The `VkEngine` forwarding macros and `build_*` wrappers leave
+little to gain.

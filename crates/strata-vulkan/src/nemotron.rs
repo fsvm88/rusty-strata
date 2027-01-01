@@ -700,7 +700,6 @@ impl<'a> NemotronVk<'a> {
         rec: &mut Recorder,
         a: &AttnW,
         pos: usize,
-        eps: f32,
     ) -> Result<(), VkError> {
         let hp = &self.model.hp;
         let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
@@ -807,7 +806,6 @@ impl<'a> NemotronVk<'a> {
             ]),
             [nh as u32, 1, 1],
         )?;
-        let _ = eps;
         self.mv(dev, rec, &a.o, &self.work.att, Bind::all(&self.work.out))
     }
 
@@ -862,7 +860,7 @@ impl<'a> NemotronVk<'a> {
                 Ok(false)
             }
             Block::Attn(a) => {
-                self.attn_step(dev, rec, a, pos, eps)?;
+                self.attn_step(dev, rec, a, pos)?;
                 self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x)?;
                 Ok(false)
             }
