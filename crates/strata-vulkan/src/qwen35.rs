@@ -78,6 +78,43 @@ enum ActFmt {
     Q8K,
 }
 
+/// Uploads `t` rows `x` (`[t][e]`) into the device buffer `hidden` and the RoPE table of positions `pos..pos + t` into
+/// `table`, in one submission. The table is shared by every attention layer: `n_rot`, the base and the sections are
+/// per model, so one table serves all of them.
+pub(crate) fn upload_hidden_rows(
+    vk: &Vulkan,
+    model: &Qwen35Moe<'_>,
+    hidden: &Buffer,
+    table: &Buffer,
+    x: &[f32],
+    t: usize,
+    pos: usize,
+) -> Result<(), VkError> {
+    let hp = &model.hp;
+    if x.len() != t * hp.n_embd {
+        return Err(err(format!(
+            "input has {} values, expected {}",
+            x.len(),
+            t * hp.n_embd
+        )));
+    }
+    let sections = model.rope_sections();
+    let mut rope = Vec::with_capacity(t * hp.n_rot);
+    for i in 0..t {
+        rope.extend_from_slice(&rope_pairs(
+            hp.n_rot,
+            (pos + i) as u32,
+            hp.rope_base,
+            sections.as_ref(),
+        ));
+    }
+    let (x_bytes, rope_bytes) = (f32s(x), f32s(&rope));
+    vk.upload_many_separate(&[
+        (hidden, 0, x_bytes.as_slice()),
+        (table, 0, rope_bytes.as_slice()),
+    ])
+}
+
 fn act_fmt(kind: WKind) -> Option<ActFmt> {
     match kind {
         WKind::Q8_0 => Some(ActFmt::Q8_0),
@@ -295,7 +332,6 @@ impl ActScratch {
 
 /// Row-batched scratch for one `CHUNK35`-token prefill chunk of a layer.
 struct ChunkScratch {
-    x: Buffer,
     norm: Buffer,
     mixed: Buffer,
     residual: Buffer,
@@ -321,7 +357,6 @@ struct ChunkScratch {
     u: Buffer,
     act: Buffer,
     ffn_out: Buffer,
-    final_out: Buffer,
     router_logits: Buffer,
     route_probs: Buffer,
     route_ids: Buffer,
@@ -355,7 +390,6 @@ impl ChunkScratch {
         let t = CHUNK35.max(PAD_ROWS);
         let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer(4 * n.max(1) as u64) };
         Ok(Self {
-            x: b(t * e)?,
             norm: b(t * e)?,
             mixed: b(t * e)?,
             residual: b(t * e)?,
@@ -381,7 +415,6 @@ impl ChunkScratch {
             u: b(t * max_ff)?,
             act: b(t * max_ff)?,
             ffn_out: b(t * e)?,
-            final_out: b(t * e)?,
             router_logits: b(t * ne)?,
             route_probs: b(t * ne)?,
             route_ids: b(t * k)?,
@@ -508,7 +541,6 @@ struct AttnScratch {
     att: Buffer,
     kc: Buffer,
     vc: Buffer,
-    cs: Buffer,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -523,7 +555,6 @@ pub(crate) struct Qwen35Layer<'a> {
     post_norm: Buffer,
     mixer: Mixer,
     ffn: Ffn,
-    x: Buffer,
     cur: Buffer,
     mixed: Buffer,
     residual: Buffer,
@@ -533,7 +564,6 @@ pub(crate) struct Qwen35Layer<'a> {
     act: Buffer,
     temp_down: Buffer,
     ffn_out: Buffer,
-    final_out: Buffer,
     scratch: ActScratch,
     chunk: ChunkScratch,
     e: usize,
@@ -546,8 +576,6 @@ pub(crate) struct Qwen35Layer<'a> {
     n_head_kv: usize,
     head_dim: usize,
     n_rot: usize,
-    rope_base: f32,
-    rope_sections: Option<Sections>,
     n_k_heads: usize,
     n_v_heads: usize,
     conv_kernel: usize,
@@ -1065,7 +1093,6 @@ impl<'a> Qwen35Layer<'a> {
                     att: b(qdim)?,
                     kc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
                     vc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
-                    cs: b((CHUNK35 * n_rot).max(1))?,
                 },
             )
         } else {
@@ -1198,7 +1225,6 @@ impl<'a> Qwen35Layer<'a> {
             n_expert_used,
         )?;
         Ok(Self {
-            x: b(e)?,
             cur: b(e)?,
             mixed: b(e)?,
             residual: b(e)?,
@@ -1208,7 +1234,6 @@ impl<'a> Qwen35Layer<'a> {
             act: b(max_ff)?,
             temp_down: b(e)?,
             ffn_out: b(e)?,
-            final_out: b(e)?,
             scratch,
             chunk,
             attn_norm,
@@ -1225,8 +1250,6 @@ impl<'a> Qwen35Layer<'a> {
             n_head_kv,
             head_dim,
             n_rot,
-            rope_base: hp.rope_base,
-            rope_sections: model.rope_sections(),
             n_k_heads,
             n_v_heads,
             conv_kernel,
@@ -1261,29 +1284,22 @@ impl<'a> Qwen35Layer<'a> {
         Ok(())
     }
 
-    fn upload_token(&self, dev: &Dev, x: &[f32]) -> Result<(), VkError> {
-        dev.vk.upload(&self.x, &f32s(x))?;
-        if let Mixer::Attn(_, s) = &self.mixer {
-            let cs = rope_pairs(
-                self.n_rot,
-                self.pos as u32,
-                self.rope_base,
-                self.rope_sections.as_ref(),
-            );
-            dev.vk.upload(&s.cs, &f32s(&cs))?;
-        }
-        Ok(())
-    }
-
-    /// Records `rmsnorm(x, attn_norm) -> mixer -> x + mixed` into `self.residual`.
-    fn record_mixer(&self, dev: &Dev, rec: &mut Recorder) -> Result<(), VkError> {
+    /// Records `rmsnorm(hidden, attn_norm) -> mixer -> hidden + mixed` into `self.residual`; `hidden` is read only, and
+    /// `table` is the RoPE table of the row's position (attention layers).
+    fn record_mixer(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        hidden: &Buffer,
+        table: &Buffer,
+    ) -> Result<(), VkError> {
         let e = self.e;
         let eps = self.eps;
         rmsnorm(
             dev.vk,
             rec,
             &dev.pipes.rmsnorm,
-            &self.x,
+            hidden,
             &self.attn_norm,
             &self.cur,
             e,
@@ -1414,7 +1430,7 @@ impl<'a> Qwen35Layer<'a> {
                     dev.vk,
                     rec,
                     rope,
-                    &[Bind::all(&s.qn), Bind::all(&s.cs), Bind::all(&s.qrot)],
+                    &[Bind::all(&s.qn), Bind::all(table), Bind::all(&s.qrot)],
                     &pc(&[nh as u32, hd as u32, self.n_rot as u32, qdim as u32, 0, 1]),
                     [(qdim as u32).div_ceil(64).max(1), 1, 1],
                 )?;
@@ -1422,7 +1438,7 @@ impl<'a> Qwen35Layer<'a> {
                     dev.vk,
                     rec,
                     rope,
-                    &[Bind::all(&s.kn), Bind::all(&s.cs), Bind::all(&s.kc)],
+                    &[Bind::all(&s.kn), Bind::all(table), Bind::all(&s.kc)],
                     &pc(&[
                         nkv as u32,
                         hd as u32,
@@ -1493,7 +1509,7 @@ impl<'a> Qwen35Layer<'a> {
             rec,
             &dev.pipes.add,
             &[
-                Bind::all(&self.x),
+                Bind::all(hidden),
                 Bind::all(&self.mixed),
                 Bind::all(&self.residual),
             ],
@@ -1520,7 +1536,14 @@ impl<'a> Qwen35Layer<'a> {
         silu_mul_flat(dev, rec, &self.g, &self.u, &self.act, n)
     }
 
-    fn record_dense_ffn(&self, dev: &Dev, rec: &mut Recorder, w: &DenseW) -> Result<(), VkError> {
+    /// The dense SwiGLU FFN of one row; its output (residual + FFN) is written to `hidden`.
+    fn record_dense_ffn(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        w: &DenseW,
+        hidden: &Buffer,
+    ) -> Result<(), VkError> {
         matvec(dev, &self.scratch, rec, &w.gate, &self.cur2, &self.g)?;
         matvec(dev, &self.scratch, rec, &w.up, &self.cur2, &self.u)?;
         self.silu_mul(dev, rec, self.n_ff)?;
@@ -1532,7 +1555,7 @@ impl<'a> Qwen35Layer<'a> {
             &[
                 Bind::all(&self.residual),
                 Bind::all(&self.ffn_out),
-                Bind::all(&self.final_out),
+                Bind::all(hidden),
             ],
             &pc(&[self.e as u32]),
             [(self.e as u32).div_ceil(64).max(1), 1, 1],
@@ -1580,6 +1603,7 @@ impl<'a> Qwen35Layer<'a> {
         ids: &[usize],
         held: &[(usize, &ExpertW)],
         (first, last): (bool, bool),
+        hidden: &Buffer,
     ) -> Result<(), VkError> {
         let e = self.e;
         let sh = self.sh_ff;
@@ -1646,14 +1670,22 @@ impl<'a> Qwen35Layer<'a> {
             &[
                 Bind::all(&self.residual),
                 Bind::all(&self.ffn_out),
-                Bind::all(&self.final_out),
+                Bind::all(hidden),
             ],
             &pc(&[e as u32]),
             [(e as u32).div_ceil(64).max(1), 1, 1],
         )
     }
 
-    fn record_mixer_chunk(&self, dev: &Dev, rec: &mut Recorder, t: usize) -> Result<(), VkError> {
+    /// The mixer of `t` rows of `hidden` (read only), residual into `cs.residual`; `table` is the RoPE table of the rows.
+    fn record_mixer_chunk(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
+        hidden: &Buffer,
+        table: &Buffer,
+    ) -> Result<(), VkError> {
         let cs = &self.chunk;
         let e = self.e;
         let eps = self.eps;
@@ -1662,7 +1694,7 @@ impl<'a> Qwen35Layer<'a> {
             dev.vk,
             rec,
             &dev.pipes.rmsnorm,
-            &cs.x,
+            hidden,
             &self.attn_norm,
             &cs.norm,
             e,
@@ -1852,7 +1884,7 @@ impl<'a> Qwen35Layer<'a> {
                     t * nkv,
                     eps,
                 )?;
-                let (kc, vc, cs_table) = (&s.kc, &s.vc, &s.cs);
+                let (kc, vc, cs_table) = (&s.kc, &s.vc, table);
                 let rope = dev
                     .pipes
                     .rope
@@ -1951,7 +1983,7 @@ impl<'a> Qwen35Layer<'a> {
             rec,
             &dev.pipes.add,
             &[
-                Bind::all(&cs.x),
+                Bind::all(hidden),
                 Bind::all(&cs.mixed),
                 Bind::all(&cs.residual),
             ],
@@ -1986,6 +2018,7 @@ impl<'a> Qwen35Layer<'a> {
         rec: &mut Recorder,
         w: &DenseW,
         t: usize,
+        hidden: &Buffer,
     ) -> Result<(), VkError> {
         let cs = &self.chunk;
         matvec_rows(
@@ -2024,7 +2057,7 @@ impl<'a> Qwen35Layer<'a> {
             &[
                 Bind::all(&cs.residual),
                 Bind::all(&cs.ffn_out),
-                Bind::all(&cs.final_out),
+                Bind::all(hidden),
             ],
             &pc(&[n as u32]),
             [(n as u32).div_ceil(64).max(1), 1, 1],
@@ -2110,6 +2143,10 @@ impl<'a> Qwen35Layer<'a> {
         clippy::too_many_arguments,
         reason = "device, recorder, weights, scratch and the batch are all in scope"
     )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, weights, routes, batch, row count, last flag and the hidden buffer are all in scope"
+    )]
     fn record_moe_routed_chunk(
         &self,
         dev: &Dev,
@@ -2119,6 +2156,7 @@ impl<'a> Qwen35Layer<'a> {
         held: &[(usize, &ExpertW)],
         t: usize,
         last: bool,
+        hidden: &Buffer,
     ) -> Result<(), VkError> {
         let cs = &self.chunk;
         let e = self.e;
@@ -2221,34 +2259,29 @@ impl<'a> Qwen35Layer<'a> {
             &[
                 Bind::all(&cs.residual),
                 Bind::all(&cs.ffn_out),
-                Bind::all(&cs.final_out),
+                Bind::all(hidden),
             ],
             &pc(&[n as u32]),
             [(n as u32).div_ceil(64).max(1), 1, 1],
         )
     }
 
-    /// One batched prefill chunk through this layer: `x` is `[t][e]` and the result is `[t][e]`.
+    /// One batched prefill chunk of `t` rows through this layer. The rows are `hidden` and `table` holds their RoPE table,
+    /// both uploaded by [`Qwen35Vk::upload_rows`]; the output replaces `hidden` in place. The route ids are the only
+    /// host read (the MoE layers); the hidden rows themselves stay on the device.
     ///
     /// # Errors
-    /// [`VkError`] for an empty/oversized chunk, a wrong input length, a context overflow, a bad route, or a device
-    /// failure.
+    /// [`VkError`] for an empty/oversized chunk, a context overflow, a bad route, or a device failure.
     pub(crate) fn forward_chunk(
         &mut self,
         dev: &Dev,
-        x: &[f32],
+        hidden: &Buffer,
+        table: &Buffer,
         t: usize,
         experts: Option<(&Experts, &GgufSet, usize)>,
-    ) -> Result<Vec<f32>, VkError> {
+    ) -> Result<(), VkError> {
         if t == 0 || t > CHUNK35 {
             return Err(err(format!("a chunk holds 1..={CHUNK35} tokens, not {t}")));
-        }
-        if x.len() != t * self.e {
-            return Err(err(format!(
-                "input has {} values, expected {}",
-                x.len(),
-                t * self.e
-            )));
         }
         if self.pos + t > self.max_ctx {
             return Err(err(format!(
@@ -2256,26 +2289,13 @@ impl<'a> Qwen35Layer<'a> {
                 self.pos, t, self.max_ctx
             )));
         }
-        dev.vk.upload(&self.chunk.x, &f32s(x))?;
-        if let Mixer::Attn(_, s) = &self.mixer {
-            let mut table = Vec::with_capacity(t * self.n_rot);
-            for i in 0..t {
-                table.extend_from_slice(&rope_pairs(
-                    self.n_rot,
-                    (self.pos + i) as u32,
-                    self.rope_base,
-                    self.rope_sections.as_ref(),
-                ));
-            }
-            dev.vk.upload(&s.cs, &f32s(&table))?;
-        }
         match &self.ffn {
             Ffn::Dense(w) => {
                 let mut rec = dev.vk.record()?;
                 let res = self
-                    .record_mixer_chunk(dev, &mut rec, t)
+                    .record_mixer_chunk(dev, &mut rec, t, hidden, table)
                     .and_then(|()| self.record_post_norm_chunk(dev, &mut rec, t))
-                    .and_then(|()| self.record_dense_ffn_chunk(dev, &mut rec, w, t))
+                    .and_then(|()| self.record_dense_ffn_chunk(dev, &mut rec, w, t, hidden))
                     .and_then(|()| dev.vk.finish(&rec))
                     .and_then(|()| dev.vk.submit(&rec));
                 dev.vk.free_recorder(rec);
@@ -2284,7 +2304,7 @@ impl<'a> Qwen35Layer<'a> {
             Ffn::Moe(m, _) => {
                 let mut rec = dev.vk.record()?;
                 let res = self
-                    .record_mixer_chunk(dev, &mut rec, t)
+                    .record_mixer_chunk(dev, &mut rec, t, hidden, table)
                     .and_then(|()| self.record_post_norm_chunk(dev, &mut rec, t))
                     .and_then(|()| self.record_moe_prep_chunk(dev, &mut rec, m, t))
                     .and_then(|()| dev.vk.finish(&rec))
@@ -2311,7 +2331,7 @@ impl<'a> Qwen35Layer<'a> {
                 experts.run_batches(dev.vk, set, il, &routed, |held, last| {
                     let mut rec = dev.vk.record()?;
                     let res = self
-                        .record_moe_routed_chunk(dev, &mut rec, m, &routed, held, t, last)
+                        .record_moe_routed_chunk(dev, &mut rec, m, &routed, held, t, last, hidden)
                         .and_then(|()| dev.vk.finish(&rec))
                         .and_then(|()| dev.vk.submit(&rec));
                     dev.vk.free_recorder(rec);
@@ -2319,17 +2339,8 @@ impl<'a> Qwen35Layer<'a> {
                 })?;
             }
         }
-        let raw = dev
-            .vk
-            .download(&self.chunk.final_out, (4 * t * self.e) as u64)?;
-        let out: Vec<f32> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect();
         self.pos += t;
-        Ok(out)
+        Ok(())
     }
 
     /// One token's mixer part: `rmsnorm(x, attn_norm) -> mixer -> x + mixed` (the CPU `attn_residual-{il}` trace).
@@ -2337,20 +2348,17 @@ impl<'a> Qwen35Layer<'a> {
     /// # Errors
     /// [`VkError`] for a wrong input length, a full context, or a device failure.
     #[cfg(test)]
-    pub(crate) fn forward_mixer(&mut self, dev: &Dev, x: &[f32]) -> Result<Vec<f32>, VkError> {
-        if x.len() != self.e {
-            return Err(err(format!(
-                "input has {} values, expected {}",
-                x.len(),
-                self.e
-            )));
-        }
+    pub(crate) fn forward_mixer(
+        &mut self,
+        dev: &Dev,
+        hidden: &Buffer,
+        table: &Buffer,
+    ) -> Result<Vec<f32>, VkError> {
         if self.pos >= self.max_ctx {
             return Err(err(format!("context {} exceeded", self.max_ctx)));
         }
-        self.upload_token(dev, x)?;
         let mut rec = dev.vk.record()?;
-        let res = self.record_mixer(dev, &mut rec);
+        let res = self.record_mixer(dev, &mut rec, hidden, table);
         let done = res
             .and_then(|()| dev.vk.finish(&rec))
             .and_then(|()| dev.vk.submit(&rec));
@@ -2374,27 +2382,20 @@ impl<'a> Qwen35Layer<'a> {
     pub(crate) fn forward(
         &mut self,
         dev: &Dev,
-        x: &[f32],
+        hidden: &Buffer,
+        table: &Buffer,
         experts: Option<(&Experts, &GgufSet, usize)>,
-    ) -> Result<Vec<f32>, VkError> {
-        if x.len() != self.e {
-            return Err(err(format!(
-                "input has {} values, expected {}",
-                x.len(),
-                self.e
-            )));
-        }
+    ) -> Result<(), VkError> {
         if self.pos >= self.max_ctx {
             return Err(err(format!("context {} exceeded", self.max_ctx)));
         }
-        self.upload_token(dev, x)?;
         match &self.ffn {
             Ffn::Dense(w) => {
                 let mut rec = dev.vk.record()?;
                 let res = self
-                    .record_mixer(dev, &mut rec)
+                    .record_mixer(dev, &mut rec, hidden, table)
                     .and_then(|()| self.record_post_norm(dev, &mut rec))
-                    .and_then(|()| self.record_dense_ffn(dev, &mut rec, w))
+                    .and_then(|()| self.record_dense_ffn(dev, &mut rec, w, hidden))
                     .and_then(|()| dev.vk.finish(&rec))
                     .and_then(|()| dev.vk.submit(&rec));
                 dev.vk.free_recorder(rec);
@@ -2403,7 +2404,7 @@ impl<'a> Qwen35Layer<'a> {
             Ffn::Moe(m, s) => {
                 let mut rec = dev.vk.record()?;
                 let res = self
-                    .record_mixer(dev, &mut rec)
+                    .record_mixer(dev, &mut rec, hidden, table)
                     .and_then(|()| self.record_post_norm(dev, &mut rec))
                     .and_then(|()| self.record_moe_router(dev, &mut rec, m, s))
                     .and_then(|()| dev.vk.finish(&rec))
@@ -2426,7 +2427,7 @@ impl<'a> Qwen35Layer<'a> {
                 experts.run_batches(dev.vk, set, il, &routed, |held, last| {
                     let mut rec = dev.vk.record()?;
                     let res = self
-                        .record_moe_experts(dev, &mut rec, m, s, &ids, held, (first, last))
+                        .record_moe_experts(dev, &mut rec, m, s, &ids, held, (first, last), hidden)
                         .and_then(|()| dev.vk.finish(&rec))
                         .and_then(|()| dev.vk.submit(&rec));
                     dev.vk.free_recorder(rec);
@@ -2435,15 +2436,8 @@ impl<'a> Qwen35Layer<'a> {
                 })?;
             }
         }
-        let raw = dev.vk.download(&self.final_out, 4 * self.e as u64)?;
-        let out: Vec<f32> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect();
         self.pos += 1;
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -2467,6 +2461,11 @@ pub struct Qwen35Vk<'a> {
     head_normed: Buffer,
     head_scratch: ActScratch,
     logits: Buffer,
+    /// The hidden rows of the step or chunk in flight: uploaded once per call, updated in place by every layer and read
+    /// by the head.
+    hidden: Buffer,
+    /// The RoPE table of those rows (`n_rot` values per row), the same for every layer.
+    rope: Buffer,
     max_ctx: usize,
     pos: usize,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
@@ -2519,6 +2518,9 @@ impl<'a> Qwen35Vk<'a> {
         let head_normed = zero(&vk, 4 * e as u64)?;
         let head_scratch = ActScratch::new(&vk, e, 1)?;
         let logits = zero(&vk, 4 * hp.n_vocab as u64)?;
+        let rows = CHUNK35.max(PAD_ROWS);
+        let hidden = vk.buffer(4 * (rows * e) as u64)?;
+        let rope = vk.buffer(4 * (rows * hp.n_rot).max(1) as u64)?;
         // the experts last: what they may take is what the rest has left
         let experts = if hp.n_expert > 0 {
             let experts = moe_experts(set, &hp, expert_budget)?;
@@ -2541,6 +2543,8 @@ impl<'a> Qwen35Vk<'a> {
             head_normed,
             head_scratch,
             logits,
+            hidden,
+            rope,
             max_ctx,
             pos: 0,
             vk,
@@ -2819,26 +2823,65 @@ impl<'a> Qwen35Vk<'a> {
         validate_tokens(tokens, self.model.hp.n_vocab, self.pos, self.max_ctx)
     }
 
-    fn run_layers(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
-        let mut x = self
+    /// Checks `t` rows of embeddings `x` against the position and uploads them with their RoPE table
+    /// (see [`upload_hidden_rows`]).
+    fn upload_rows(&self, x: &[f32], t: usize) -> Result<(), VkError> {
+        if t == 0 || t > CHUNK35 {
+            return Err(err(format!("a chunk holds 1..={CHUNK35} tokens, not {t}")));
+        }
+        if self.pos + t > self.max_ctx {
+            return Err(err(format!(
+                "{} + {} tokens leave the context of {}",
+                self.pos, t, self.max_ctx
+            )));
+        }
+        upload_hidden_rows(
+            &self.vk,
+            &self.model,
+            &self.hidden,
+            &self.rope,
+            x,
+            t,
+            self.pos,
+        )
+    }
+
+    /// Embeds `token`, uploads it, and runs every layer on it; the output stays in `hidden`.
+    fn run_layers(&mut self, token: u32) -> Result<(), VkError> {
+        let x = self
             .model
             .embed(token, None)
             .map_err(|e| err(format!("embed: {e}")))?;
+        self.upload_rows(&x, 1)?;
         let dev = Dev {
             vk: &self.vk,
             pipes: &self.pipes,
         };
         for (il, layer) in self.layers.iter_mut().enumerate() {
-            x = layer.forward(&dev, &x, self.experts.as_ref().map(|e| (e, self.set, il)))?;
+            layer.forward(
+                &dev,
+                &self.hidden,
+                &self.rope,
+                self.experts.as_ref().map(|e| (e, self.set, il)),
+            )?;
         }
         self.pos += 1;
-        Ok(x)
+        Ok(())
     }
 
-    fn head(&self, dev: &Dev, x: &[f32]) -> Result<Vec<f32>, VkError> {
+    /// The logits of the row at byte `offset` of `hidden`. The row is copied to `head_x` on the device first, so the
+    /// hidden state takes no host round trip.
+    fn head(&self, dev: &Dev, offset: u64) -> Result<Vec<f32>, VkError> {
         let hp = &self.model.hp;
-        dev.vk.upload(&self.head_x, &f32s(x))?;
+        let bytes = 4 * hp.n_embd as u64;
         let mut rec = dev.vk.record()?;
+        dev.vk.copy_range(
+            &mut rec,
+            Bind::range(&self.hidden, offset, bytes),
+            Bind::all(&self.head_x),
+            bytes,
+        );
+        dev.vk.barrier(&mut rec);
         let res = rmsnorm(
             dev.vk,
             &mut rec,
@@ -2879,25 +2922,26 @@ impl<'a> Qwen35Vk<'a> {
     /// [`VkError`] for an out-of-vocabulary token, a full context, or a device failure.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(&[token])?;
-        let x = self.run_layers(token)?;
+        self.run_layers(token)?;
         let dev = Dev {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        self.head(&dev, &x)
+        self.head(&dev, 0)
     }
 
     /// Feeds a prompt chunk and returns the logits after its last token.
     ///
-    /// V3b splits the input into up to [`CHUNK35`] token chunks and runs each layer's batched T-row path; layers still
-    /// hand their residual chunk back through the host for now. On error the state is unspecified.
+    /// V3b splits the input into up to [`CHUNK35`] token chunks and runs each layer's batched T-row path. A chunk's rows
+    /// stay on the device from the embedding to the head (the route ids are read back for the MoE layers). On error the
+    /// state is unspecified.
     ///
     /// # Errors
     /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
         let e = self.model.hp.n_embd;
-        let mut last = Vec::new();
+        let mut last_t = 0;
         for part in tokens.chunks(CHUNK35) {
             let t = part.len();
             let mut x = Vec::with_capacity(t * e);
@@ -2908,28 +2952,31 @@ impl<'a> Qwen35Vk<'a> {
                     .map_err(|e| err(format!("embed: {e}")))?;
                 x.extend_from_slice(&row);
             }
+            self.upload_rows(&x, t)?;
             {
                 let dev = Dev {
                     vk: &self.vk,
                     pipes: &self.pipes,
                 };
                 for (il, layer) in self.layers.iter_mut().enumerate() {
-                    x = layer.forward_chunk(
+                    layer.forward_chunk(
                         &dev,
-                        &x,
+                        &self.hidden,
+                        &self.rope,
                         t,
                         self.experts.as_ref().map(|e| (e, self.set, il)),
                     )?;
                 }
             }
-            last = x[(t - 1) * e..t * e].to_vec();
             self.pos += t;
+            last_t = t;
         }
         let dev = Dev {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        self.head(&dev, &last)
+        // the last row of the last chunk is the one the head reads
+        self.head(&dev, (4 * last_t.saturating_sub(1) * e) as u64)
     }
 }
 
@@ -2994,6 +3041,18 @@ mod tests {
         })
     }
 
+    /// One token's device rows at `pos` for the layer checks: the hidden row and its RoPE table.
+    fn token_rows(vk: &Vulkan, model: &Qwen35Moe<'_>, x: &[f32], pos: usize) -> (Buffer, Buffer) {
+        let hidden = vk.buffer(4 * model.hp.n_embd as u64).unwrap();
+        let table = vk.buffer(4 * model.hp.n_rot as u64).unwrap();
+        upload_hidden_rows(vk, model, &hidden, &table, x, 1, pos).unwrap();
+        (hidden, table)
+    }
+
+    fn read_row(vk: &Vulkan, hidden: &Buffer, e: usize) -> Vec<f32> {
+        bytes_f32(&vk.download(hidden, 4 * e as u64).unwrap())
+    }
+
     fn check_layer(cfg: &Cfg35, il: usize) -> f64 {
         let set = set_of(cfg);
         let model = Qwen35Moe::load(&set).unwrap();
@@ -3013,14 +3072,16 @@ mod tests {
         let mut layer = Qwen35Layer::load(&vk, &set, il, 16).unwrap();
         assert_eq!(layer.positions(), 0);
         let mut worst_rel = 0f64;
-        for (x, w) in inputs.iter().zip(&want) {
-            let got = layer.forward_mixer(&dev, x).unwrap();
+        for (i, (x, w)) in inputs.iter().zip(&want).enumerate() {
+            let (hidden, table) = token_rows(&vk, &model, x, i);
+            let got = layer.forward_mixer(&dev, &hidden, &table).unwrap();
             worst_rel = worst_rel.max(worst(&got, w));
         }
         assert_eq!(layer.positions(), tokens.len());
         // resetting forgets the state: the first token again has the first token's result.
         layer.reset(&dev).unwrap();
-        let again = layer.forward_mixer(&dev, &inputs[0]).unwrap();
+        let (hidden, table) = token_rows(&vk, &model, &inputs[0], 0);
+        let again = layer.forward_mixer(&dev, &hidden, &table).unwrap();
         assert!(worst(&again, &want[0]) <= worst_rel + 1e-7);
         worst_rel
     }
@@ -3056,17 +3117,21 @@ mod tests {
         });
         let mut layer = Qwen35Layer::load(&vk, &set, il, 16).unwrap();
         let mut worst_rel = 0f64;
-        for (x, w) in inputs.iter().zip(&want) {
-            let got = layer
-                .forward(&dev, x, experts(&set, &experts_pool, il))
+        for (i, (x, w)) in inputs.iter().zip(&want).enumerate() {
+            let (hidden, table) = token_rows(&vk, &model, x, i);
+            layer
+                .forward(&dev, &hidden, &table, experts(&set, &experts_pool, il))
                 .unwrap();
+            let got = read_row(&vk, &hidden, model.hp.n_embd);
             worst_rel = worst_rel.max(worst(&got, w));
         }
         assert_eq!(layer.positions(), tokens.len());
         layer.reset(&dev).unwrap();
-        let again = layer
-            .forward(&dev, &inputs[0], experts(&set, &experts_pool, il))
+        let (hidden, table) = token_rows(&vk, &model, &inputs[0], 0);
+        layer
+            .forward(&dev, &hidden, &table, experts(&set, &experts_pool, il))
             .unwrap();
+        let again = read_row(&vk, &hidden, model.hp.n_embd);
         assert!(worst(&again, &want[0]) <= worst_rel + 1e-7);
         worst_rel
     }
