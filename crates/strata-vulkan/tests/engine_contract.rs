@@ -440,16 +440,9 @@ fn pooled(bytes: Vec<u8>, open: OpenPooled, two_paths: bool) {
     let steady = turns(full.as_mut(), false);
     same(&turns(full.as_mut(), true), &steady, "resized mid-sequence");
 
-    // a small shrink drops little: the experts that still fit stay where they are
-    let layers = full.layer_count();
-    let tier = full.expert_tier_mut().unwrap();
-    tier.resize_expert_cache_bytes(total).unwrap();
-    tier.preload_hottest(&[], usize::MAX).unwrap();
-    tier.resize_expert_cache_bytes(total - 1).unwrap();
-    assert!(
-        tier.expert_resident_slots() >= all - layers,
-        "one expert a layer at most"
-    );
+    // covers S19-R179: a shrink takes whole slabs, so even a byte can cost many experts, but never all of several slabs.
+    // Here the one-expert slab of the grow from nothing and the slab of all the others are the two.
+    tier_shrinks_by_a_slab(full.as_mut(), total, all);
     same(&rows(full.as_mut()), &want, "after a one-slot shrink");
 
     let tier = full.expert_tier_mut().unwrap();
@@ -457,6 +450,15 @@ fn pooled(bytes: Vec<u8>, open: OpenPooled, two_paths: bool) {
     let hot: Vec<u64> = (0..all as u64).collect();
     tier.adapt_from_counts(&hot, 4).unwrap();
     same(&rows(full.as_mut()), &want, "after an adaptive pass");
+}
+
+fn tier_shrinks_by_a_slab(e: &mut dyn VkEngine, total: u64, all: usize) {
+    let tier = e.expert_tier_mut().unwrap();
+    tier.resize_expert_cache_bytes(total).unwrap();
+    tier.preload_hottest(&[], usize::MAX).unwrap();
+    let (freed, _) = tier.resize_expert_cache_bytes(total - 1).unwrap();
+    assert!(freed > 0, "a slab goes back to the card");
+    assert!((1..all).contains(&tier.expert_resident_slots()));
 }
 
 macro_rules! pooled_tests {
