@@ -45,10 +45,9 @@ Short resume file: where things stand and what is open. Durable facts belong in 
   and bounded fence waits (S19-R038) merged.
 - 2027-01-01: the VRAM governor acts between tokens (S19-R159), synthetic tests only. To check on a real file: another
   program taking VRAM during a long reply.
-- **2027-01-01, GPU work is on hold until the user lifts it.** A loop of uncapped `moe_real` loads of the Qwen3.6-35B
-  file filled the card and crashed the desktop session (about 18:49-18:51). Before any real-file run: ask, check
-  `mem_info_vram_used`, and keep model plus KV within the 13.5 GB cap (the test harnesses apply no cap). `scripts/ci.sh`
-  uses the card too.
+- **GPU use:** the user lifted the hold after the 2027-01-01 crash, on condition that the desktop survives. Run every GPU
+  job (CI, tests, servers) through `scripts/gpu-guard.sh`; never load a large model through an uncapped test harness
+  (`moe_real`), use the server with `vram_budget_mib` so that desktop use plus budget stays under the guard's limit.
 - `perf/shared-experts` holds one unfinished change (`qwen35moe` decode experts share a quantised input): not run
   through CI, not measured. Not merged.
 - `main` is not pushed. `strata.service` still runs the binary installed before today's changes.
