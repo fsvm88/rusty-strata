@@ -1,0 +1,43 @@
+# ADR 0067: the governor keeps the card from running out of memory
+
+Status: accepted (2027-01-01). The user: the governor's only job is to make sure the card does not run out of memory
+when we use it, by any technique needed. Being built; **nothing here has run on a card**.
+
+## Context
+ADR 0066 refuses an allocation that would leave less than the floor free. Refusing is not enough: outside a filling
+expert pool a refusal fails the load or request, two resizes can leave an engine unusable, and one shrink allocates
+before it frees. Found by reading the code, not reproduced on a card.
+
+## Decision
+Refusal stays the one hard rule (ADR 0066, floor 1,024 MiB, the service included: a configured reserve below it is
+raised). On top of it, whoever can give memory back does so and tries again.
+
+1. A refusal says how many bytes are missing.
+2. **Retry** is one device-free loop: ask, and when refused give memory back, wait for the card to show it, ask again,
+   a bounded number of times. It gives up when nothing more can be given back.
+3. It runs where the owner of the memory knows what is safe to drop, **never inside the allocator**: the pools are
+   borrowed there and recorded commands may read their buffers. A pass that has failed is not run again (recurrent state
+   may have advanced).
+4. One free-memory figure for the allocator and every wait: the smaller of the driver's and the kernel's.
+5. Host-visible memory on the card that is refused falls back to host memory, so that uploads go on.
+6. A pool that shrinks frees first when both sizes do not fit (`gpt-oss` stacks, `qwen4exp` segments), and rounds a
+   shrink up to whole segments. A resize or fill that is refused keeps what fits; it never leaves a pool without a layer.
+7. A load that misses a routed expert for lack of memory evicts others and loads again.
+8. What a pass needs besides experts is allocated at its start, before any state changes.
+
+## Crash evidence
+Neither crash of 2027-01-01 is explained. The kernel logged `Not enough memory for command submission` and `Failed to
+pin framebuffer: -ENOMEM`, without saying which memory ran out; no OOM-killer or page allocation failure line. In the
+second, a 10 Hz watchdog saw at most 15,200 of 16,304 MiB used, which is outside the floor. Host RAM history was not
+checked. **This design cannot be said to prevent that crash.** Slabs (ADR 0066) remove most of the 35B's roughly 28,000
+allocations, a suspect, unproven.
+
+## Alternatives
+- Shrinking from a callback inside `Vulkan::allocate`: borrow panics, a deadlock on the slab lock, buffers destroyed
+  under recorded commands.
+- A kernel limit through the `dmem` cgroup controller (present on this host): it would bound what the process holds
+  whatever the program does. System configuration, so the user's decision; not done.
+- A watchdog process: rejected by the user.
+
+## Invalidation
+An out-of-memory on the card with the floor intact and no refusal logged: capacity is then not the cause.

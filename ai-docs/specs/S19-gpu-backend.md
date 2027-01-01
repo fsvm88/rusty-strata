@@ -337,6 +337,21 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   `try_read_tensor_range`). The reads return the mapped bytes for owned and file-backed sets. Untested: that the PLE gather
   drops no mapping and reads cached rows inline.
 
+## Making room (ADR 0067)
+
+- **S19-R180 A refusal carries the missing bytes.** The typed out-of-memory error says how many bytes would have had to be
+  free beyond what was. Untested: on a card.
+- **S19-R181 Refuse, give back, wait, retry.** One device-free loop: a refused request frees memory, waits until the free
+  figure shows it (bounded), and asks again, at most a fixed number of times; it stops when nothing can be freed.
+- **S19-R182 Card memory for staging falls back.** A refused host-visible allocation on the card's heap is made in host
+  memory instead. Untested: on a card.
+- **S19-R183 `qwen4exp` resizes stay usable.** A shrink frees whole segments until the target is met, never below the
+  slots a layer needs. A grow or rebuild that is refused keeps the segments that fit. Untested: on a card.
+- **S19-R184 `gpt-oss` stacks give way.** A shrink that cannot hold both stacks of a layer frees the old one first. A
+  refused size is retried with fewer slots; every layer always has a stack. Untested: on a card.
+- **S19-R185 A miss makes room.** A routed expert that cannot be allocated evicts experts the step does not read, whole
+  slabs first, and is loaded again. Untested: on a card.
+
 ## Real-file evidence
 
 - S19-R079 (informative) Real-file parity: teacher-forced greedy agreement with the CPU engine, per S19-R010.
