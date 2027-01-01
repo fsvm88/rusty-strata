@@ -27,7 +27,8 @@ Short resume file: where things stand and what is open. Durable facts belong in 
   routed layer) is done and reviewed, CI passed at `df80ad9b` (2027-01-01). Recommended next (awaiting the user's OK): defer step B,
   write the chunked prefill spec (item 6); spec and failing tests before code. The installed
   service binary predates all of it.
-- 2027-01-01: de-duplication queue in ADR 0065 (user set it; easiest first). It runs before chunked prefill.
+- 2027-01-01: de-duplication queue in ADR 0065 (user set it; easiest first), before chunked prefill. Items 1-6 done and committed,
+  CI passed at `b1e95c64`. Next: item 7 (shared recording for the four hybrid engines), then 8 and 9, design in the ADR first.
 
 ## Open items
 
