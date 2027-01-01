@@ -30,6 +30,8 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 - 2027-01-01: de-duplication queue in ADR 0065 (user set it; easiest first), before chunked prefill. Items 1-7 done and committed.
   Next, in order: ADR 0065 fixes 10 (slot estimate) and 11
   (lfm2/granite logit gap), then ADR 0065 items 8 and 9 (design in the ADR first).
+- 2027-01-01: docs audit against the code done and committed (docs and two doc comments, no behaviour change). Its code
+  findings are A1-A10 below, not yet ordered against the queue above. Full `scripts/ci.sh` was not run for it.
 
 ## Open items
 
