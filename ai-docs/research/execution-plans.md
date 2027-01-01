@@ -28,13 +28,18 @@ Effort is a judgement of code size and risk. Gains are estimates until the "Resu
 | 1 | Read `gpt-oss` logits from host-cached memory | one line | `gpt-oss` decode | ~3 ms of ~14 per token | **done**: fast path 84-85 to 131-135 tok/s (engine test, experts all on the card). The host-routed path, which the governor-on default takes, is unchanged |
 | 2 | `Vulkan::upload`/`download` use a kept staging buffer | one file | every per-layer engine | 3-8% decode | **done** (copies up to 1 MiB): `qwen3-4b` decode 48 to 57 tok/s, `qwen2moe` 32 to 52; prompt 0-12% (256-token prompt, old and new alternating). Larger than estimated; the old copy also blocked on the fence without spinning (cause not isolated) |
 | 3 | `qwen4exp`: large layer-major prefill above 16k context | few lines, unknown constraint | the daily driver | 2-5x long prompts (5x seen between 64k and 16k context) | **done** (limit 65,536, governor headroom with it): see below |
-| 4 | Keep the hidden row and rope tables on the card between layers | small per engine | `qwen3`, `qwen2moe`, Mixtral, then `qwen35`, `lfm2`, `granite`, `gemma4`, `nemotron` | 30-60% decode | |
+| 4 | Keep the hidden row and rope tables on the card between layers | small per engine | `qwen3`, `qwen2moe`, Mixtral, then `qwen35`, `lfm2`, `granite`, `gemma4`, `nemotron` | 30-60% decode | **done** for `qwen3`, `qwen2moe`, Mixtral, `qwen35`: see below |
 | 5 | One command buffer per token, routing on the card | medium per engine | the same, resident files | to within barriers of the floor | |
 | 6 | Chunked prefill (scan shaders, chunk router and combine) | large | `lfm2`, `granite`, `gemma4`, `nemotron` | 10x or more prompt speed | |
 | 7 | Tiled k-quant prompt GEMM and large chunks | large | `qwen3`, `qwen2moe`, `qwen35` | 3x or more prompt speed | |
 | 8 | CPU computes missed experts behind a flag and event | large | `qwen3moe` | unknown, measure first | |
 | 9 | `bailingmoe3` device graph | rewrite | Ling | 55 ms to a few ms | |
 | 10 | `nemochonk` native device graph | very large | NemoChonk | 2-3x decode, more for prompts | |
+
+**Item 4 results** (2027-01-01; `strata bench`, 256-token prompt, 64 generated, no cap; decode tok/s before and after):
+`qwen3-4b` 57 to 88, `qwen3moe` 30B 21 to 25, `qwen2moe` 52-54 to 72, `qwen35` 9B 61 to 72, `qwen35` 35B 32 to 44
+(single runs for the two MoE 30B+ files). Prompt speed rose too (`qwen3-4b` 330 to 440, `qwen2moe` 380 to 506). Parity
+figures are unchanged. Mixtral has synthetic tests only.
 
 **Item 3 results** (UD-Q5_K_XL, int8 KV, context 65,536, 2026-12-31):
 
