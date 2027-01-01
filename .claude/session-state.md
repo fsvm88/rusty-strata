@@ -67,7 +67,7 @@ in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries
 
 ### Large: new kernels or a structural change; spec first
 
-3. **P5** Device top-K outside `qwen4exp`.
+3. **P5** Not recommended: measured on `qwen3-4b`, host work between steps is about 100 us of 9.15 ms (greedy or sampled), so device top-K could gain about 1.5% at most. The user's call to drop it.
 4. **P6** Remainder: other needless barriers; batch `qwen35moe` decode experts. The shared-input part is done.
 5. **Resident KV window** (S07-R005). Candidate, not picked.
 6. **Cleanup 8** (ADR 0065) One routed GQA engine for `qwen2moe`, Mixtral, `qwen3`; design in the ADR first.
