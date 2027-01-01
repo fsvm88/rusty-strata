@@ -53,7 +53,7 @@ without a pool that is larger than the card does not load on them.
 | `qwen4exp` | `qwen4.rs` | device; some expert misses on CPU | 512 to 4096 | real |
 | `nemochonk` | `offload.rs`, `experts.rs` | CPU engine; Q8_0 matvecs and MXFP4 experts on device | CPU engine's | real |
 | `qwen35`, Hadamard-folded (Bonsai) | `engine.rs` (`VkBonsai`) | device | 256 | real |
-| `qwen35` dense, `qwen35moe` | `qwen35.rs` | device (chunk residual passes through the host) | 64 | real |
+| `qwen35` dense, `qwen35moe` | `qwen35.rs` | device | 64 | real |
 | `qwen3` dense, `qwen3moe` | `qwen3.rs` | device | 64 | `qwen3` real; `qwen3moe` synthetic parity (real file: chat and speed only) |
 | `qwen2moe` | `qwen2.rs` | device | 64 | real |
 | `mixtral` | `mixtral.rs` | device | 64 | synthetic |
@@ -82,7 +82,9 @@ memory (ADR 0063, which has the real-file speeds). `qwen3moe-30b` holds 9.6 of i
 ### Real-file figures
 
 Engine-level crate tests unless noted, f32 KV. "rel" is the largest logit difference from the CPU engine as a fraction
-of the row maximum. "Parity" means equal top-1 and four equal greedy tokens.
+of the row maximum. "Parity" means equal top-1 and four equal greedy tokens. The speeds predate the work items of
+[execution-plans.md](execution-plans.md) and ADR 0064, which have newer `strata bench` figures (for example `qwen3-4b` 99,
+`qwen2moe` 105, Qwen3.6-35B 57, Ling 17.5 tok/s; other conditions, so not directly comparable).
 
 | File | Parity and rel | Speed |
 | --- | --- | --- |
@@ -127,8 +129,8 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
   about 5% faster prompt GEMM, about 12% slower decode, more memory.
 - **`qwen3`, `qwen3moe`, `qwen2moe`, `mixtral`.** One path for prefill and decode. Tied output is supported except in
   `qwen2moe`, which requires `output.weight` as the CPU engine does.
-- **`gpt-oss`.** All-MXFP4 files record a whole decode token or prefill chunk in one command buffer, routing on the
-  device. F32/mixed experts use the host-grouped path. Decode slows as context grows.
+- **`gpt-oss`.** All-MXFP4 files with every expert resident record a whole decode token or prefill chunk in one command
+  buffer, routing on the device. F32/mixed experts, or a pool that is short, use the host-grouped path. Decode slows as context grows.
 - **`deepseek2`.** With device-routed experts (Q8_0 or Q4_K/Q5_K/Q6_K/IQ4_XS and `bufferDeviceAddress`) prefill is
   chunked. MLA attention also runs on the device when `nope <= 128`, `kv_lora <= 512`, `rope <= 64` and cache plus
   weights plus scratch fit 1 GiB; otherwise the host runs the CPU-exact attention core token by token. The device MLA
@@ -140,7 +142,7 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
   multiplied on the card. Quantised matrices stay on the CPU, so the real packs gain nothing that has been measured.
 - **`gemma4`, `nemotron_h_moe`, `lfm2moe`, `granitehybrid`.** Token-by-token prefill and one host route-id readback per
   MoE layer. LFM2's large rel comes from activation quantisation (~4e-3 per matrix) amplified by sigmoid routing.
-- **`bailingmoe3`.** One upload, submit and download per matrix product, hence the speed. Sequence state is host memory.
+- **`bailingmoe3`.** One submit-and-wait per matrix product (804 a token on Ling), hence the speed. Sequence state is host memory.
 - **`nemochonk`.** `VkOffload` computes with the CPU engine's bits; the expert store (`experts.rs`, MXFP4 only) is sized
   to free memory with its own guard (ADR [0058](../decisions/0058-nemochonk-on-hip.md) for the decisions;
   [freshbench](nemochonk-freshbench-2026-12-24.md) for older measurements). Under `auto`, the Vulkan offload is retried

@@ -1,13 +1,16 @@
 # Fastest execution per model: structure, budgets, pseudocode, choke points
 
 Question: what is the fastest way to run each model's layers on this machine, and how far is each engine from it?
-Design analysis only; nothing here is built. Written 2026-12-31 from the GGUF headers of the files on disk, the hardware,
+A design analysis; section 0 says which items have been built since, and
+[execution-audit-2027-01-01.md](execution-audit-2027-01-01.md) what the audit of 2027-01-01 corrected and queued. Written 2026-12-31 from the GGUF headers of the files on disk, the hardware,
 and a read of the engines on branch `refactor/shared-vk-engine`.
 
 How to read the figures: **measured** = run on this machine (date and source given); **derived** = arithmetic from tensor
 shapes or code; **estimate** = a model of the above, not tested. Predicted gains are estimates.
 
 ## 0. Answer in short
+
+This summary is the state on 2026-12-31, before items 1-5 and ADR 0064.
 
 - **The weights are not the limit for most engines; sync is.** The per-layer engines submit and wait 4-7 times per
   layer (~120 us each) and move the hidden row over PCIe between layers.
@@ -58,11 +61,12 @@ prefill, 65 against 77, rel 3.8e-2) and `qwen35moe` 35B (greedy step 1).
 **Item 3 results** (UD-Q5_K_XL, int8 KV, context 65,536, 2026-12-31):
 
 - Engine test, fixed 6,144 MiB cache: 8,192-token prompt 411-497 to 1,930 tok/s (expert reads 176 to 23 GB); 32,768
-  tokens 456 to 1,893 tok/s (747 to 69 GB). At 8,192 the final logits differ from the CPU engine's by the same 9.16e-2
+  tokens 456 to 1,893 tok/s (747 to 69 GB; most of the remaining 17 s is unexplained, audit M1). At 8,192 the final logits differ from the CPU engine's by the same 9.16e-2
   before and after, with the same top token.
 - Server with the service's config (governor, profile), old and new alternating: 27,862-token prompt, time to first
   token 61 s to 16-18 s; 7,148 tokens, 16.8 s to 7-12 s (varies between runs, not explained). Decode 76-89 before,
-  83-93 after. The governor's budget drops by the 768 MiB headroom (7,191 to 6,996 MiB of experts).
+  83-93 after. The governor keeps 768 MiB more free. The expert budgets recorded for it, 7,191 and 6,996 MiB, differ by only
+  195 MiB; not reconciled (audit M4).
 - Contexts above 65,536 still use 512-row chunks; not measured there.
 
 ## 1. Machine constants
@@ -134,6 +138,9 @@ expert on the card: no state, no sync, no compute.
 | DeepSeek V4.1 Flash | 6.60 | 1.80 | 115 | 14 | 114 (+ 105 n-gram table) | 30.9 | not computed |
 | DeepSeek V3.2 | 8.08 | 4.77 | 153 | 21 | 150 | 71.4 | not computed |
 
+Byte columns are file bytes; GFLOP leaves out the output head. What is loaded can be larger: `gpt-oss` experts take 20
+bytes per 32 values on the card against 17 in the file, 11.4 GiB instead of 9.5.
+
 **f32 KV is a bandwidth problem of its own.** At 8k cells, `qwen3-4b` reads 2.4 GB of KV per token beside 2.5 GB of
 weights, `qwen2moe` 3.2 GB beside 1.6, Mixtral 2.1 beside 4.5. Every device engine except `qwen4exp` and Bonsai stores
 f32 only.
@@ -143,6 +150,8 @@ f32 only.
 Baseline, 2026-12-31: `strata bench --device vulkan`, release build of this branch at `034da2c2`, f32 KV, 1,024-token
 prompt unless noted, 64 generated, 2 repetitions, context ~1.1k, service unloaded first. No VRAM cap (these engines
 accept none). "Predicted" is floor + KV read + waits x 0.12 ms (+ barriers for one-submit engines).
+
+The wait counts are those of that build; items 4, 5 and ADR 0064 have removed most of them since.
 
 | Model | Prompt tok/s | Decode tok/s | Decode ms measured | Predicted ms | Waits per token (from code) |
 |---|---:|---:|---:|---:|---:|
@@ -155,7 +164,7 @@ accept none). "Predicted" is floor + KV read + waits x 0.12 ms (+ barriers for o
 | DeepSeek V2-Lite | 548 | 114.8 | 8.7 | 3.4 | 1 |
 | LFM2 8B | 69 | 62.5 | 16 | 10 | ~72 |
 | Granite tiny (512 prompt) | 26 | 26.1 | 38 | 17 | ~124 |
-| Ling tiny (256 prompt) | 19 | 17.5 | 57 | ~55 | ~800 |
+| Ling tiny (256 prompt) | 19 | 17.5 | 57 | ~97 (does not hold: 71 us a wait here) | 804 |
 | Bonsai 27B | 1,198 (1,016-1,380) | 150 | - | - | 1; **MTP drafting is on by default**, so not comparable with the 12 ms floor |
 
 `qwen4exp` (13,824 MiB cap, int8 KV, 8,192-token prompt, 128 generated, no expert profile) and `nemochonk` (2,048-token
@@ -281,7 +290,7 @@ PLE on layer 1, 256 experts top-8 of 512 hidden, Q8_0 dense, Q5_K/Q6_K experts.
 Per layer (derived): delta layer ~65 MiB read (qkv+gate 25.5, ssm_out 8.5, hyper-connections ~8.6, router 2, shared 3.2,
 8 experts 17.6); attention layer ~61 MiB. Head 540 MB.
 
-**Decode, derived from scratch.** Experts are 24 GB against ~7 GB of slots (3,886 of 10,240 in the running service), so
+**Decode, derived from scratch.** Experts are 24 GB against ~8.7 GiB of slots (3,886 of 10,240 in the running service), so
 misses are permanent and the ideal is 5.2: flag, host computes misses in parallel with the card's hits, event. Floor
 5.5 ms + miss time on the critical path: a layer's card work is ~0.1 ms, and three missed experts cost ~0.25 ms of CPU
 time, so misses set the pace. 11-16 ms per token (63-90 tok/s measured) is what this predicts.
@@ -336,7 +345,7 @@ come back to the host, which records the expert batch with the right bindings.
   buffer device addresses (as in `deepseek2`) instead of per-expert bindings.
 - `qwen3moe` (17.6 GB of experts, ~9.6 resident): target 5.2 (flag and event per layer, misses on the CPU from the
   Q4_K/Q6_K CPU kernels, which exist) in place of "upload three tensors per missed expert, then compute on the card". A
-  missed expert is ~3.2 MiB: 0.12 ms to upload against ~0.15-0.3 ms to compute on the CPU **while the card works**; the
+  missed expert is ~2.7 MiB: 0.12 ms to upload against ~0.15-0.3 ms to compute on the CPU **while the card works**; the
   CPU path also stops the eviction churn (estimate; which wins needs a measurement).
 - Prefill: chunk 64 with host-grouped experts and repeated matvec (K-quants have no prompt GEMM here). Target 5.3 with
   `kquant_matvec_coop`/slot kernels, which `qwen4exp` already has, and chunks of 512-4,096.
@@ -423,7 +432,8 @@ with the mixer and dense work of the same block. So ~12-16 ms per token against 
 exceed the ~40 GiB of RAM free on a desktop, so cold misses can reach the SSD; this bounds the CPU path today too.
 
 Prefill (114 to 79 tok/s measured): 32-token chunks, ~4.5 submits per token. Target 5.3 with experts streamed per layer:
-47.9 GB over PCIe per pass = 1.8 s, so `C / 1.8 s`: 4,096-token passes give ~2,000 tok/s ceiling against ~35 at 64 today.
+47.9 GB over PCIe per pass = 1.8 s, so `C / 1.8 s`: 4,096-token passes give a ~2,000 tok/s ceiling against 79-114 tok/s
+measured today (chunk 32; the store and CPU misses do not re-stream every expert).
 The host's RAM must hold (or the SSD supply at 4.6-7 GB/s: 7-10 s per pass) the experts. The user has already ordered
 prompt processing on the card first (ADR 0058, open work).
 
@@ -434,6 +444,10 @@ of routed experts per token on a 62 GB machine, the SSD sets the speed; executio
 item is the 3-submit matvec (one kept mapped buffer each way, as `bailing` got). Not worth a native graph.
 
 ## 7. Parallelism, locking and memory rules for any new engine path
+
+Constraints found in the code afterwards, which the cost model and targets above leave out, are listed in the
+[audit](execution-audit-2027-01-01.md): per-layer prompt scratch, descriptor-bound experts, `pos` as a push constant,
+the 1 GiB device-MLA cap and others.
 
 | Concern | Rule |
 |---|---|

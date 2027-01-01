@@ -21,7 +21,8 @@ The as-built structure. Two engines exist: the **CPU reference engine** and the 
 
 Dependencies: `gguf` depends on no workspace crate; `reference`, `tok` and `template` on `gguf`; `engine` on `reference`
 and `gguf`; `vulkan` on `engine` and `gguf`; `server` on `config`, `engine`, `gguf`, `template`, `tok` and, with feature
-`vulkan`, on `strata-vulkan`; `cli` on `server` and forwards the feature. The default build has no GPU backend.
+`vulkan`, on `strata-vulkan`; `cli` on `server`, `config`, `engine`, `gguf`, `template` and `tok`, and forwards the
+feature. The default build has no GPU backend.
 
 Shaders: GLSL (`crates/strata-vulkan/shaders/*.comp`, compiled by `glslc`) is still most of the kernel set; the rust-gpu
 kernels are in `shaders/rust` (ADR 0061). Files allowed to use `unsafe` are listed in `unsafe-allowlist.txt`.
