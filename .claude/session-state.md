@@ -4,9 +4,6 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 
 ## GPU use
 
-**Running now: Qwen3.6-35B (`qwen35moe`), the model loading when the desktop crashed.** If this session died, read
-`target/qwen36-vram.log` and `journalctl -k -b -1`.
-
 The user allowed GPU runs again on 2027-01-01; `feat/vram-gate` passed full CI and real-file runs with the desktop up
 (ADR 0067, "Card runs"). Still: one GPU job at a time, never a large model through an uncapped harness (`moe_real`),
 sub-agents get no GPU access. Neither of the day's two desktop crashes is explained.
@@ -20,7 +17,7 @@ does not yet show the old stacks as freed).
 | Branch | State | To merge |
 |---|---|---|
 | `main` | Pushed as of `4a6da106`; the last code on it passed full CI | - |
-| `feat/vram-gate` | Admission (ADR 0066), the governor making room (ADR 0067), floor 768 MiB. Full CI and real files (Qwen4 35B, `gpt-oss` 20B, LFM2, `qwen3` 4B) pass on the card | the user's go-ahead to merge, then install |
+| `feat/vram-gate` | Admission (ADR 0066), the governor making room (ADR 0067), floor 768 MiB. Full CI and real files (Qwen3.6-35B, Qwen4 35B, `gpt-oss` 20B, LFM2, `qwen3` 4B) pass on the card | the user's go-ahead to merge, then install |
 | `fix/harmony-channels` | `gpt-oss` Harmony replies split into reasoning and content (S12a-R013). Constructed text only | full CI on the card |
 | `refactor/routed-gqa` | Cleanup 8 step 1 (worktree `../rs-wt-gqa`). Builds and passes clippy, **no test run** | full CI, then steps 2-3 (design: ADR 0065) |
 | `refactor/shared-vk-engine` | Already merged | can be deleted |

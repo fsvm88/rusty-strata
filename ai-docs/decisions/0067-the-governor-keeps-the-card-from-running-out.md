@@ -44,6 +44,9 @@ Full CI passed (2,326 default and 1,030 device tests). Real files through `strat
 than the floor free:
 - `qwen4exp` 35B, service settings, 13.5 GB cap: same reply before and after reserves of 6,000 and 500 MiB, a long
   prompt included; peak 14,899 of 16,304 MiB.
+- Qwen3.6-35B `qwen35moe` IQ2_M, the model that was loading at the second crash (context 8,192, not necessarily the
+  crash's settings): fresh loads at reserves of 6,000, 3,000 and 1,024 MiB, each shrunk to 9,000 and grown back, the same
+  reply every time; peak 15,376 MiB, 928 MiB free; GTT peak 369 MiB. The crash is still unexplained.
 - `gpt-oss` 20B (no cap): same reply at expert pools from 711 to 10,322 MiB; peak 15,252. The size reached at one
   reserve depended on the path (9,966 against 10,322 MiB); not looked into.
 - `lfm2moe` 8B: same reply across a 3.3 GB shrink and the grow back. Dense `qwen3` 4B: ran.
