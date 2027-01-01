@@ -25,6 +25,13 @@ two later merges and the load-log fix are not installed.
 Checked after that install: it loads and answers, 14,499 MiB of the card in use, warm decode 62-73 tok/s on a 42-token
 prompt with 318 tokens out (first request cold at 37.9; no old-binary figure for the same request).
 
+## Running the queue (user's goal, 2027-01-01)
+
+Work through every item. The desktop is in use. Before each launch on the card, check that the governor is in that
+model's allocation path and responds (`scripts/gov-check.sh`). Use Haiku sub-agents where useful (no card access for
+them; writers get their own worktree and target directory). One cargo build at a time, under `nice`. Do not push.
+Only item 2 installs; later installs are the user's call.
+
 ## Queue
 
 Ranked by effort, lowest first (the user's order; effort is a judgement). Re-ranked 2027-01-01. IDs: P and M in the
