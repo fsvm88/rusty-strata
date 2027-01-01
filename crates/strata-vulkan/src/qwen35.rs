@@ -1718,8 +1718,8 @@ impl<'a> Qwen35Layer<'a> {
                 .iter()
                 .position(|&i| i == id)
                 .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
-            matvec(dev, &self.scratch, rec, &ex.mats[0], &self.cur2, &self.g)?;
-            matvec(dev, &self.scratch, rec, &ex.mats[1], &self.cur2, &self.u)?;
+            let gate_up = [(&ex.mats[0], &self.g), (&ex.mats[1], &self.u)];
+            matvec_rows_shared(dev, &self.scratch, rec, &gate_up, &self.cur2, 1)?;
             self.silu_mul(dev, rec, ff)?;
             matvec(
                 dev,
