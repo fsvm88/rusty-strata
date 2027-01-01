@@ -1562,6 +1562,40 @@ impl<'a> Qwen35Layer<'a> {
         )
     }
 
+    /// One dense layer of a single token over `hidden`: the mixer, the post-norm, then the dense FFN. Records no host
+    /// step and leaves `pos` to the caller, which advances it once the whole submission has finished.
+    fn record_dense_token(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        hidden: &Buffer,
+        table: &Buffer,
+    ) -> Result<(), VkError> {
+        let Ffn::Dense(w) = &self.ffn else {
+            return Err(err("a routed layer has no dense token path"));
+        };
+        self.record_mixer(dev, rec, hidden, table)?;
+        self.record_post_norm(dev, rec)?;
+        self.record_dense_ffn(dev, rec, w, hidden)
+    }
+
+    /// The chunk form of [`Self::record_dense_token`] over `t` rows (the prefill kernels).
+    fn record_dense_chunk(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
+        hidden: &Buffer,
+        table: &Buffer,
+    ) -> Result<(), VkError> {
+        let Ffn::Dense(w) = &self.ffn else {
+            return Err(err("a routed layer has no dense chunk path"));
+        };
+        self.record_mixer_chunk(dev, rec, t, hidden, table)?;
+        self.record_post_norm_chunk(dev, rec, t)?;
+        self.record_dense_ffn_chunk(dev, rec, w, t, hidden)
+    }
+
     fn record_moe_router(
         &self,
         dev: &Dev,
@@ -2290,12 +2324,10 @@ impl<'a> Qwen35Layer<'a> {
             )));
         }
         match &self.ffn {
-            Ffn::Dense(w) => {
+            Ffn::Dense(_) => {
                 let mut rec = dev.vk.record()?;
                 let res = self
-                    .record_mixer_chunk(dev, &mut rec, t, hidden, table)
-                    .and_then(|()| self.record_post_norm_chunk(dev, &mut rec, t))
-                    .and_then(|()| self.record_dense_ffn_chunk(dev, &mut rec, w, t, hidden))
+                    .record_dense_chunk(dev, &mut rec, t, hidden, table)
                     .and_then(|()| dev.vk.finish(&rec))
                     .and_then(|()| dev.vk.submit(&rec));
                 dev.vk.free_recorder(rec);
@@ -2390,12 +2422,10 @@ impl<'a> Qwen35Layer<'a> {
             return Err(err(format!("context {} exceeded", self.max_ctx)));
         }
         match &self.ffn {
-            Ffn::Dense(w) => {
+            Ffn::Dense(_) => {
                 let mut rec = dev.vk.record()?;
                 let res = self
-                    .record_mixer(dev, &mut rec, hidden, table)
-                    .and_then(|()| self.record_post_norm(dev, &mut rec))
-                    .and_then(|()| self.record_dense_ffn(dev, &mut rec, w, hidden))
+                    .record_dense_token(dev, &mut rec, hidden, table)
                     .and_then(|()| dev.vk.finish(&rec))
                     .and_then(|()| dev.vk.submit(&rec));
                 dev.vk.free_recorder(rec);
@@ -2869,22 +2899,21 @@ impl<'a> Qwen35Vk<'a> {
         Ok(())
     }
 
-    /// The logits of the row at byte `offset` of `hidden`. The row is copied to `head_x` on the device first, so the
-    /// hidden state takes no host round trip.
-    fn head(&self, dev: &Dev, offset: u64) -> Result<Vec<f32>, VkError> {
+    /// Records the head over the row at byte `offset` of `hidden`. The row is copied to `head_x` on the device first, so
+    /// the hidden state takes no host round trip.
+    fn record_head(&self, dev: &Dev, rec: &mut Recorder, offset: u64) -> Result<(), VkError> {
         let hp = &self.model.hp;
         let bytes = 4 * hp.n_embd as u64;
-        let mut rec = dev.vk.record()?;
         dev.vk.copy_range(
-            &mut rec,
+            rec,
             Bind::range(&self.hidden, offset, bytes),
             Bind::all(&self.head_x),
             bytes,
         );
-        dev.vk.barrier(&mut rec);
-        let res = rmsnorm(
+        dev.vk.barrier(rec);
+        rmsnorm(
             dev.vk,
-            &mut rec,
+            rec,
             &dev.pipes.rmsnorm,
             &self.head_x,
             &self.output_norm,
@@ -2892,22 +2921,22 @@ impl<'a> Qwen35Vk<'a> {
             hp.n_embd,
             1,
             hp.eps,
+        )?;
+        matvec(
+            dev,
+            &self.head_scratch,
+            rec,
+            &self.output,
+            &self.head_normed,
+            &self.logits,
         )
-        .and_then(|()| {
-            matvec(
-                dev,
-                &self.head_scratch,
-                &mut rec,
-                &self.output,
-                &self.head_normed,
-                &self.logits,
-            )
-        })
-        .and_then(|()| dev.vk.finish(&rec))
-        .and_then(|()| dev.vk.submit(&rec));
-        dev.vk.free_recorder(rec);
-        res?;
-        let raw = dev.vk.download(&self.logits, 4 * hp.n_vocab as u64)?;
+    }
+
+    /// The logits the head last wrote to `logits`.
+    fn read_logits(&self) -> Result<Vec<f32>, VkError> {
+        let raw = self
+            .vk
+            .download(&self.logits, 4 * self.model.hp.n_vocab as u64)?;
         Ok(raw
             .as_chunks::<4>()
             .0
@@ -2916,12 +2945,78 @@ impl<'a> Qwen35Vk<'a> {
             .collect())
     }
 
+    /// The logits of the row at byte `offset` of `hidden`, in their own submission (the routed path).
+    fn head(&self, dev: &Dev, offset: u64) -> Result<Vec<f32>, VkError> {
+        let mut rec = dev.vk.record()?;
+        let res = self
+            .record_head(dev, &mut rec, offset)
+            .and_then(|()| dev.vk.finish(&rec))
+            .and_then(|()| dev.vk.submit(&rec));
+        dev.vk.free_recorder(rec);
+        res?;
+        self.read_logits()
+    }
+
+    /// Records every layer of a dense model over the `t` rows uploaded by [`Self::upload_rows`], then the head over the
+    /// row at byte `head_at`, if any. `batched` selects the chunk kernels (prefill); otherwise the single-token kernels.
+    fn record_dense(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
+        batched: bool,
+        head_at: Option<u64>,
+    ) -> Result<(), VkError> {
+        for layer in &self.layers {
+            if batched {
+                layer.record_dense_chunk(dev, rec, t, &self.hidden, &self.rope)?;
+            } else {
+                layer.record_dense_token(dev, rec, &self.hidden, &self.rope)?;
+            }
+        }
+        match head_at {
+            Some(offset) => self.record_head(dev, rec, offset),
+            None => Ok(()),
+        }
+    }
+
+    /// Runs a dense model's layers (and the head, if `head_at` is given) over the `t` uploaded rows in ONE submission.
+    /// Nothing is read back or written on the host between layers. Every layer's `pos` is the same here and is only
+    /// advanced after the submission has finished, so a failed submission leaves the sequence where it was.
+    fn run_dense(&mut self, t: usize, batched: bool, head_at: Option<u64>) -> Result<(), VkError> {
+        let dev = Dev {
+            vk: &self.vk,
+            pipes: &self.pipes,
+        };
+        let mut rec = self.vk.record()?;
+        let res = self
+            .record_dense(&dev, &mut rec, t, batched, head_at)
+            .and_then(|()| self.vk.finish(&rec))
+            .and_then(|()| self.vk.submit(&rec));
+        self.vk.free_recorder(rec);
+        res?;
+        for layer in &mut self.layers {
+            layer.pos += t;
+        }
+        self.pos += t;
+        Ok(())
+    }
+
     /// Feeds one token and returns its logits (`n_vocab` values).
     ///
     /// # Errors
     /// [`VkError`] for an out-of-vocabulary token, a full context, or a device failure.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(&[token])?;
+        if self.experts.is_none() {
+            let x = self
+                .model
+                .embed(token, None)
+                .map_err(|e| err(format!("embed: {e}")))?;
+            self.upload_rows(&x, 1)?;
+            self.run_dense(1, false, Some(0))?;
+            return self.read_logits();
+        }
         self.run_layers(token)?;
         let dev = Dev {
             vk: &self.vk,
@@ -2941,8 +3036,10 @@ impl<'a> Qwen35Vk<'a> {
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
         let e = self.model.hp.n_embd;
+        let dense = self.experts.is_none();
         let mut last_t = 0;
-        for part in tokens.chunks(CHUNK35) {
+        let mut parts = tokens.chunks(CHUNK35).peekable();
+        while let Some(part) = parts.next() {
             let t = part.len();
             let mut x = Vec::with_capacity(t * e);
             for &token in part {
@@ -2953,23 +3050,32 @@ impl<'a> Qwen35Vk<'a> {
                 x.extend_from_slice(&row);
             }
             self.upload_rows(&x, t)?;
-            {
-                let dev = Dev {
-                    vk: &self.vk,
-                    pipes: &self.pipes,
-                };
-                for (il, layer) in self.layers.iter_mut().enumerate() {
-                    layer.forward_chunk(
-                        &dev,
-                        &self.hidden,
-                        &self.rope,
-                        t,
-                        self.experts.as_ref().map(|e| (e, self.set, il)),
-                    )?;
+            if dense {
+                // the last row of the last chunk is the one the head reads; it rides that chunk's submission
+                let head_at = parts.peek().is_none().then(|| (4 * (t - 1) * e) as u64);
+                self.run_dense(t, true, head_at)?;
+            } else {
+                {
+                    let dev = Dev {
+                        vk: &self.vk,
+                        pipes: &self.pipes,
+                    };
+                    for (il, layer) in self.layers.iter_mut().enumerate() {
+                        layer.forward_chunk(
+                            &dev,
+                            &self.hidden,
+                            &self.rope,
+                            t,
+                            self.experts.as_ref().map(|e| (e, self.set, il)),
+                        )?;
+                    }
                 }
+                self.pos += t;
             }
-            self.pos += t;
             last_t = t;
+        }
+        if dense {
+            return self.read_logits();
         }
         let dev = Dev {
             vk: &self.vk,
@@ -3399,6 +3505,152 @@ mod tests {
         // Over 66 quantised tokens the route/softmax rounding drift against the CPU logits grows a little even
         // though every greedy token still agrees; the chunk path is bit-equal to the device's own token path.
         assert!(next_err < 5e-2, "step after multi-chunk error {next_err:e}");
+    }
+
+    /// The pre-batching dense token: every layer on its own submission, then the head. The oracle of the batched path.
+    fn step_layerwise(dev: &mut Qwen35Vk<'_>, token: u32) -> Vec<f32> {
+        dev.validate_tokens(&[token]).unwrap();
+        dev.run_layers(token).unwrap();
+        let d = Dev {
+            vk: &dev.vk,
+            pipes: &dev.pipes,
+        };
+        dev.head(&d, 0).unwrap()
+    }
+
+    /// The pre-batching dense prefill: per chunk, every layer's chunk path on its own submission, then the head.
+    fn prefill_layerwise(dev: &mut Qwen35Vk<'_>, tokens: &[u32]) -> Vec<f32> {
+        dev.validate_tokens(tokens).unwrap();
+        let e = dev.model.hp.n_embd;
+        let mut last_t = 0;
+        for part in tokens.chunks(CHUNK35) {
+            let t = part.len();
+            let mut x = Vec::with_capacity(t * e);
+            for &token in part {
+                x.extend_from_slice(&dev.model.embed(token, None).unwrap());
+            }
+            dev.upload_rows(&x, t).unwrap();
+            {
+                let d = Dev {
+                    vk: &dev.vk,
+                    pipes: &dev.pipes,
+                };
+                for (il, layer) in dev.layers.iter_mut().enumerate() {
+                    layer
+                        .forward_chunk(
+                            &d,
+                            &dev.hidden,
+                            &dev.rope,
+                            t,
+                            dev.experts.as_ref().map(|x| (x, dev.set, il)),
+                        )
+                        .unwrap();
+                }
+            }
+            dev.pos += t;
+            last_t = t;
+        }
+        let d = Dev {
+            vk: &dev.vk,
+            pipes: &dev.pipes,
+        };
+        dev.head(&d, (4 * (last_t - 1) * e) as u64).unwrap()
+    }
+
+    fn dense_cfg() -> Cfg35 {
+        let mut cfg = config(false);
+        cfg.dense = true;
+        cfg
+    }
+
+    #[test]
+    fn synthetic_qwen35_dense_batched_path_is_bit_equal_to_layerwise() {
+        let cfg = dense_cfg();
+        let set = set_of(&cfg);
+        let model = Qwen35Moe::load(&set).unwrap();
+        let n = model.hp.n_layer;
+        assert!(
+            (0..n).any(|il| model.is_attention_layer(il))
+                && (0..n).any(|il| !model.is_attention_layer(il)),
+            "the check needs both mixer kinds"
+        );
+        let tokens: Vec<u32> = (0..CHUNK35 + 2)
+            .map(|i| ((i * 7 + 3) % cfg.vocab) as u32)
+            .collect();
+        let mut fast = Qwen35Vk::open(&set, 128).unwrap();
+        let mut slow = Qwen35Vk::open(&set, 128).unwrap();
+        assert_eq!(
+            fast.prefill(&tokens).unwrap(),
+            prefill_layerwise(&mut slow, &tokens),
+            "dense prefill over two chunks"
+        );
+        assert_eq!(fast.positions(), tokens.len());
+        for (i, token) in [5u32, 11, 2, 40, 9].into_iter().enumerate() {
+            let want = step_layerwise(&mut slow, token);
+            assert_eq!(fast.step(token).unwrap(), want, "dense decode step {i}");
+        }
+        assert_eq!(fast.positions(), tokens.len() + 5);
+        assert_eq!(slow.positions(), fast.positions());
+    }
+
+    #[test]
+    fn synthetic_qwen35_dense_step_has_one_forward_wait() {
+        let set = set_of(&dense_cfg());
+        let mut dev = Qwen35Vk::open(&set, 16).unwrap();
+        assert!(dev.n_layer() >= 2, "the check needs more than one layer");
+        dev.step(7).unwrap();
+        let before = strata_testkit::faults::waits();
+        dev.step(19).unwrap();
+        let waits = strata_testkit::faults::waits() - before;
+        assert_eq!(
+            waits,
+            3,
+            "a dense step waited {waits} times over {} layers",
+            dev.n_layer()
+        );
+    }
+
+    #[test]
+    fn synthetic_qwen35_dense_prefill_waits_once_per_chunk() {
+        let set = set_of(&dense_cfg());
+        let mut dev = Qwen35Vk::open(&set, 128).unwrap();
+        assert!(dev.n_layer() >= 2, "the check needs more than one layer");
+        let tokens: Vec<u32> = (0..CHUNK35 + 2).map(|i| (i % 31) as u32).collect();
+        let before = strata_testkit::faults::waits();
+        dev.prefill(&tokens).unwrap();
+        let waits = strata_testkit::faults::waits() - before;
+        // per chunk: the staged upload and the one forward submission; then the logits readback
+        assert_eq!(
+            waits,
+            5,
+            "a dense prefill of two chunks waited {waits} times over {} layers",
+            dev.n_layer()
+        );
+    }
+
+    #[test]
+    fn synthetic_qwen35_dense_failed_submission_keeps_the_position() {
+        let set = set_of(&dense_cfg());
+        let mut clean = Qwen35Vk::open(&set, 16).unwrap();
+        clean.step(7).unwrap();
+        let want = clean.step(19).unwrap();
+        let mut dev = Qwen35Vk::open(&set, 16).unwrap();
+        dev.step(7).unwrap();
+        let guard = strata_testkit::faults::lock();
+        // a step records two submissions: the staged upload (passes) and the forward (fails)
+        strata_testkit::faults::arm(strata_testkit::faults::Fault::Record, 1, 1);
+        let failed = dev.step(19);
+        let fired = strata_testkit::faults::disarm();
+        drop(guard);
+        assert!(
+            failed.is_err(),
+            "the injected recording failure must surface"
+        );
+        assert_eq!(fired, 1);
+        assert_eq!(dev.positions(), 1, "a failed step must not advance");
+        let got = dev.step(19).unwrap();
+        assert_eq!(dev.positions(), 2);
+        assert_eq!(got, want, "a retry must match a clean engine bit for bit");
     }
 
     // covers S19-R104
