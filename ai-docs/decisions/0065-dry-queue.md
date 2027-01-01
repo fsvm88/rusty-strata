@@ -24,6 +24,18 @@ no trial refactor was made.
 
 Item 7 comes before chunked prefill (execution plans item 6), which targets the same four engines.
 
+## Found on the way, queued as fixes
+
+Not part of the de-duplication: these change behaviour, so the "no functional change" rule does not apply to them. Each
+gets its failing test or check first.
+
+| # | Item | Effort | Evidence | Status |
+| --- | --- | --- | --- | --- |
+| 10 | Session slot estimate of `granite`, `nemotron`, `lfm2` counts recurrent state at 8 bytes per byte (`row_state::slot_estimate`) | small | found by reading | open |
+| 11 | Prefill logits of the real `lfm2` and `granite` files differ from the CPU engine (rel 3.177e-1 and 1.239e-1, 5-token prompt; greedy tokens agree) | unknown until the cause is found | measured, same before the refactor | open |
+
+**Run order**, by ascending effort: 10, 11, then 8 and 9. Item 11's place is a guess: its cause has not been looked for.
+
 ## Rules
 
 - No functional change: same logits, `/metrics` and slot files.

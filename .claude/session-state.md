@@ -28,7 +28,8 @@ Short resume file: where things stand and what is open. Durable facts belong in 
   write the chunked prefill spec (item 6); spec and failing tests before code. The installed
   service binary predates all of it.
 - 2027-01-01: de-duplication queue in ADR 0065 (user set it; easiest first), before chunked prefill. Items 1-7 done and committed.
-  Next: 8 and 9, design in the ADR first.
+  Next, in order: fixes 10 (slot estimate) and 11
+  (lfm2/granite logit gap), then 8 and 9 (design in the ADR first).
 
 ## Open items
 
