@@ -27,10 +27,13 @@ Short resume file: where things stand and what is open. Durable facts belong in 
   routed layer) is done and reviewed, CI passed at `df80ad9b` (2027-01-01). Recommended next (awaiting the user's OK): defer step B,
   write the chunked prefill spec (item 6); spec and failing tests before code. The installed
   service binary predates all of it.
-- 2027-01-01: de-duplication queue in ADR 0065 (user set it; easiest first), before chunked prefill. Items 1-6 done and committed,
-  CI passed at `b1e95c64`. Next: item 7 (shared recording for the four hybrid engines), then 8 and 9, design in the ADR first.
+- 2027-01-01: de-duplication queue in ADR 0065 (user set it; easiest first), before chunked prefill. Items 1-7 done and committed.
+  Next: 8 and 9, design in the ADR first.
 
 ## Open items
+
+- `slot_bytes_estimate` of `granite`, `nemotron` and `lfm2` counts recurrent state at 8 bytes per byte of state, about
+  8x too much (found by reading, 2027-01-01; kept by the ADR 0065 refactor; `row_state::slot_estimate`).
 
 - **`qwen35moe` real-file test fails** (`moe_real`, Qwen3.6-35B UD-IQ2_M): greedy step 1 differs (11 against 13), prefill
   rel 7.6e-2. Same at `034da2c2`; found 2027-01-01, cause not looked for.

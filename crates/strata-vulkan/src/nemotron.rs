@@ -8,10 +8,8 @@
 //! `nemotron_h_moe` kind (`Slot::encode_nemotron_h`). Matrix kinds: F32/F16/BF16, Q8_0, Q5_0 repack and
 //! Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (Q5_1 refused; the real Nemotron-3-Nano Q4_K_M file uses Q5_1 and is 24.57 GB).
 
-use strata_engine::attention::{KvCache, KvFormat, KvStore};
-use strata_engine::deltanet::LinearState;
 use strata_engine::mamba2::Mamba2Shape;
-use strata_engine::model::{LayerState, SeqState};
+use strata_engine::model::SeqState;
 use strata_engine::nemotron_h::{BlockKind, NemotronH};
 use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
@@ -23,9 +21,8 @@ use crate::pooled::{ExpertW, Experts, LayerExperts, prepare_checked};
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, need, pc, rmsnorm, vec_f32, zero,
 };
-use crate::seq::{
-    MatShape, Role, check_attn_layer, check_state_shape, load_role, upload_kv, validate_tokens,
-};
+use crate::row_state::{self, LayerBufs};
+use crate::seq::{MatShape, Role, load_role, validate_tokens};
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 fn load_mat_ex(
@@ -452,40 +449,19 @@ impl<'a> NemotronVk<'a> {
     /// convolution and recurrent state of every Mamba2 layer.
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
-        let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
-        let attention = self
-            .layers
-            .iter()
-            .filter(|l| matches!(l.block, Block::Attn(_)))
-            .count();
-        attention * self.pos * width * 2 * 4
+        row_state::kv_bytes(&self.layer_bufs(), self.pos, self.kv_width())
     }
 
     /// Bytes of the Mamba-2 windows and states.
     #[must_use]
     pub fn recurrent_bytes(&self) -> usize {
-        let layers = self
-            .layers
-            .iter()
-            .filter(|l| matches!(l.block, Block::Mamba(_)))
-            .count();
-        layers * (self.shape.window_len() + self.shape.state_len()) * 4
+        row_state::recurrent_bytes(&self.layer_bufs())
     }
 
     /// A lower bound of the slot-file size at the current position (without ids or logits).
     #[must_use]
     pub fn slot_bytes_estimate(&self) -> usize {
-        let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
-        let mut total = 1024 + self.pos * 4;
-        let rec = (self.shape.window_len() + self.shape.state_len()) * 4;
-        for layer in &self.layers {
-            match &layer.block {
-                Block::Attn(_) => total += 8 * self.pos * width,
-                Block::Mamba(_) => total += 8 * rec,
-                Block::Dense(_) | Block::Moe(_) => {}
-            }
-        }
-        total
+        row_state::slot_estimate(&self.layer_bufs(), self.pos, self.kv_width())
     }
 
     /// Starts a new sequence: clears every attention cache and Mamba2 state.
@@ -493,21 +469,31 @@ impl<'a> NemotronVk<'a> {
     /// # Errors
     /// [`VkError`] when a clear fails.
     pub fn reset(&mut self) -> Result<(), VkError> {
-        for layer in &self.layers {
-            match &layer.block {
-                Block::Attn(a) => {
-                    self.vk.fill_zero(&a.kc)?;
-                    self.vk.fill_zero(&a.vc)?;
-                }
-                Block::Mamba(m) => {
-                    self.vk.fill_zero(&m.conv_state)?;
-                    self.vk.fill_zero(&m.s_state)?;
-                }
-                Block::Dense(_) | Block::Moe(_) => {}
-            }
-        }
+        row_state::reset(&self.vk, &self.layer_bufs())?;
         self.pos = 0;
         Ok(())
+    }
+
+    /// Values per KV cell.
+    fn kv_width(&self) -> usize {
+        self.model.hp.n_head_kv * self.model.hp.head_dim
+    }
+
+    fn layer_bufs(&self) -> Vec<LayerBufs<'_>> {
+        self.layers
+            .iter()
+            .map(|l| match &l.block {
+                Block::Attn(a) => LayerBufs::Attn {
+                    kc: &a.kc,
+                    vc: &a.vc,
+                },
+                Block::Mamba(m) => LayerBufs::Recurrent {
+                    conv: (&m.conv_state, self.shape.window_len()),
+                    ssm: Some((&m.s_state, self.shape.state_len())),
+                },
+                Block::Dense(_) | Block::Moe(_) => LayerBufs::Stateless,
+            })
+            .collect()
     }
 
     fn validate_tokens(&self, tokens: &[u32]) -> Result<(), VkError> {
@@ -605,52 +591,7 @@ impl<'a> NemotronVk<'a> {
     /// # Errors
     /// [`VkError`] on a readback failure.
     pub fn state(&self) -> Result<SeqState, VkError> {
-        let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
-        let mut layers = Vec::with_capacity(self.layers.len());
-        for layer in &self.layers {
-            match &layer.block {
-                Block::Mamba(m) => {
-                    let conv = bytes_f32(
-                        &self
-                            .vk
-                            .download(&m.conv_state, (4 * self.shape.window_len()) as u64)?,
-                    );
-                    let s = bytes_f32(
-                        &self
-                            .vk
-                            .download(&m.s_state, (4 * self.shape.state_len()) as u64)?,
-                    );
-                    layers.push(LayerState::Linear(LinearState { conv, s }));
-                }
-                Block::Attn(a) => {
-                    let cells = self.pos * width;
-                    let (k, v) = if cells > 0 {
-                        (
-                            bytes_f32(&self.vk.download(&a.kc, (4 * cells) as u64)?),
-                            bytes_f32(&self.vk.download(&a.vc, (4 * cells) as u64)?),
-                        )
-                    } else {
-                        (Vec::new(), Vec::new())
-                    };
-                    layers.push(LayerState::Attn(KvCache {
-                        format: KvFormat::F32,
-                        k: KvStore::F32(k),
-                        v: KvStore::F32(v),
-                        index: Default::default(),
-                    }));
-                }
-                Block::Dense(_) | Block::Moe(_) => layers.push(LayerState::Attn(KvCache {
-                    format: KvFormat::F32,
-                    k: KvStore::F32(Vec::new()),
-                    v: KvStore::F32(Vec::new()),
-                    index: Default::default(),
-                })),
-            }
-        }
-        Ok(SeqState {
-            pos: self.pos as u32,
-            layers,
-        })
+        row_state::download(&self.vk, &self.layer_bufs(), self.pos, self.kv_width())
     }
 
     /// Replaces the sequence state after checking every layer's shape.
@@ -658,40 +599,13 @@ impl<'a> NemotronVk<'a> {
     /// # Errors
     /// [`VkError`] for a state that does not fit this model or an upload failure.
     pub fn install_state(&mut self, st: &SeqState) -> Result<(), VkError> {
-        let pos = check_state_shape(st, self.layers.len(), self.max_ctx)?;
-        let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
-        for (il, (layer, ls)) in self.layers.iter().zip(&st.layers).enumerate() {
-            match (&layer.block, ls) {
-                (Block::Mamba(_), LayerState::Linear(s)) => {
-                    if s.conv.len() != self.shape.window_len()
-                        || s.s.len() != self.shape.state_len()
-                    {
-                        return Err(err(format!(
-                            "the Mamba2 state of layer {il} does not fit the shape"
-                        )));
-                    }
-                }
-                (Block::Attn(_), LayerState::Attn(_)) => {
-                    check_attn_layer(il, ls, pos, width)?;
-                }
-                (Block::Dense(_) | Block::Moe(_), LayerState::Attn(_)) => {
-                    check_attn_layer(il, ls, 0, 0)?;
-                }
-                _ => return Err(err(format!("layer {il} has the wrong state kind"))),
-            }
-        }
-        for (layer, ls) in self.layers.iter().zip(&st.layers) {
-            match (&layer.block, ls) {
-                (Block::Mamba(m), LayerState::Linear(s)) => {
-                    self.vk.upload(&m.conv_state, &f32s(&s.conv))?;
-                    self.vk.upload(&m.s_state, &f32s(&s.s))?;
-                }
-                (Block::Attn(a), LayerState::Attn(c)) => {
-                    upload_kv(&self.vk, &a.kc, &a.vc, c, pos)?;
-                }
-                _ => {}
-            }
-        }
+        let pos = row_state::install(
+            &self.vk,
+            &self.layer_bufs(),
+            st,
+            self.max_ctx,
+            self.kv_width(),
+        )?;
         self.pos = pos;
         Ok(())
     }
@@ -958,6 +872,7 @@ impl Mamba2Row for NemotronVk<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use strata_engine::model::LayerState;
     use strata_testkit as testkit;
     use strata_testkit::moe_trio::argmax;
     use strata_testkit::parity::{set_of, worst_of_row as worst};
@@ -972,6 +887,41 @@ mod tests {
             .iter()
             .map(|&t| model.forward(&mut st, t).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn synthetic_nemotron_refuses_a_state_that_does_not_fit_and_keeps_its_own() {
+        let set = set_of(&model_bytes());
+        let mut dev = NemotronVk::open(&set, 32).unwrap();
+        dev.prefill(&[3, 10, 17]).unwrap();
+        let good = dev.state().unwrap();
+        let (kv, recurrent) = (dev.kv_bytes(), dev.recurrent_bytes());
+        let linear = good
+            .layers
+            .iter()
+            .position(|l| matches!(l, LayerState::Linear(_)))
+            .unwrap();
+        let mut short = good.clone();
+        let LayerState::Linear(l) = &mut short.layers[linear] else {
+            unreachable!()
+        };
+        l.conv.pop();
+        let refusal = dev.install_state(&short).unwrap_err().to_string();
+        assert!(refusal.contains("the Mamba2 state of layer"), "{refusal}");
+        let attn = good
+            .layers
+            .iter()
+            .position(|l| matches!(l, LayerState::Attn(_)))
+            .unwrap();
+        let mut swapped = good.clone();
+        swapped.layers.swap(linear, attn);
+        let refusal = dev.install_state(&swapped).unwrap_err().to_string();
+        assert!(refusal.contains("has the wrong state kind"), "{refusal}");
+        assert_eq!((dev.kv_bytes(), dev.recurrent_bytes()), (kv, recurrent));
+        dev.reset().unwrap();
+        assert_eq!(dev.kv_bytes(), 0);
+        dev.install_state(&good).unwrap();
+        assert_eq!(dev.kv_bytes(), kv);
     }
 
     #[test]

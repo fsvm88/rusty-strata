@@ -36,6 +36,7 @@ mod qwen3;
 mod qwen35;
 pub mod qwen4;
 mod qwen4_host_cache;
+mod row_state;
 mod seq;
 pub mod topk;
 mod vk_engine;

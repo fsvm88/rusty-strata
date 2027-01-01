@@ -7,11 +7,9 @@
 //! shared expert. One token at a time for now; slots use the CPU engine's `granitehybrid` kind
 //! (`Slot::encode_granitehybrid`). Matrix kinds: F32/F16/BF16, Q8_0, Q5_0 repack and Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL.
 
-use strata_engine::attention::{KvCache, KvFormat, KvStore};
-use strata_engine::deltanet::LinearState;
 use strata_engine::granitehybrid::GraniteHybrid;
 use strata_engine::mamba2::Mamba2Shape;
-use strata_engine::model::{LayerState, SeqState};
+use strata_engine::model::SeqState;
 use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
@@ -23,9 +21,8 @@ use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, need, pc, rmsnorm, silu_mul_flat,
     vec_f32, zero,
 };
-use crate::seq::{
-    MatShape, Role, check_attn_layer, check_state_shape, load_role, upload_kv, validate_tokens,
-};
+use crate::row_state::{self, LayerBufs};
+use crate::seq::{MatShape, Role, load_role, validate_tokens};
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 fn load_mat_ex(
@@ -431,39 +428,19 @@ impl<'a> GraniteVk<'a> {
     /// Device bytes of the sequence state: attention f32 KV at the current position plus fixed Mamba2 states.
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
-        let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
-        let attention = self
-            .layers
-            .iter()
-            .filter(|l| matches!(l.mixer, GrMixer::Attn(_)))
-            .count();
-        attention * self.pos * width * 2 * 4
+        row_state::kv_bytes(&self.layer_bufs(), self.pos, self.kv_width())
     }
 
     /// Bytes of the Mamba-2 windows and states.
     #[must_use]
     pub fn recurrent_bytes(&self) -> usize {
-        let layers = self
-            .layers
-            .iter()
-            .filter(|l| matches!(l.mixer, GrMixer::Mamba(_)))
-            .count();
-        layers * (self.shape.window_len() + self.shape.state_len()) * 4
+        row_state::recurrent_bytes(&self.layer_bufs())
     }
 
     /// A lower bound of the slot-file size at the current position (without ids or logits).
     #[must_use]
     pub fn slot_bytes_estimate(&self) -> usize {
-        let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
-        let rec = (self.shape.window_len() + self.shape.state_len()) * 4;
-        let mut total = 1024 + self.pos * 4;
-        for layer in &self.layers {
-            match &layer.mixer {
-                GrMixer::Attn(_) => total += 8 * self.pos * width,
-                GrMixer::Mamba(_) => total += 8 * rec,
-            }
-        }
-        total
+        row_state::slot_estimate(&self.layer_bufs(), self.pos, self.kv_width())
     }
 
     /// Starts a new sequence: clears every attention cache and Mamba2 state.
@@ -471,20 +448,30 @@ impl<'a> GraniteVk<'a> {
     /// # Errors
     /// [`VkError`] when a clear fails.
     pub fn reset(&mut self) -> Result<(), VkError> {
-        for layer in &self.layers {
-            match &layer.mixer {
-                GrMixer::Attn(a) => {
-                    self.vk.fill_zero(&a.kc)?;
-                    self.vk.fill_zero(&a.vc)?;
-                }
-                GrMixer::Mamba(m) => {
-                    self.vk.fill_zero(&m.conv_state)?;
-                    self.vk.fill_zero(&m.s_state)?;
-                }
-            }
-        }
+        row_state::reset(&self.vk, &self.layer_bufs())?;
         self.pos = 0;
         Ok(())
+    }
+
+    /// Values per KV cell.
+    fn kv_width(&self) -> usize {
+        self.model.hp.n_head_kv * self.model.hp.head_dim
+    }
+
+    fn layer_bufs(&self) -> Vec<LayerBufs<'_>> {
+        self.layers
+            .iter()
+            .map(|l| match &l.mixer {
+                GrMixer::Attn(a) => LayerBufs::Attn {
+                    kc: &a.kc,
+                    vc: &a.vc,
+                },
+                GrMixer::Mamba(m) => LayerBufs::Recurrent {
+                    conv: (&m.conv_state, self.shape.window_len()),
+                    ssm: Some((&m.s_state, self.shape.state_len())),
+                },
+            })
+            .collect()
     }
 
     fn validate_tokens(&self, tokens: &[u32]) -> Result<(), VkError> {
@@ -594,46 +581,7 @@ impl<'a> GraniteVk<'a> {
     /// # Errors
     /// [`VkError`] on a readback failure.
     pub fn state(&self) -> Result<SeqState, VkError> {
-        let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
-        let mut layers = Vec::with_capacity(self.layers.len());
-        for layer in &self.layers {
-            match &layer.mixer {
-                GrMixer::Mamba(m) => {
-                    let conv = bytes_f32(
-                        &self
-                            .vk
-                            .download(&m.conv_state, (4 * self.shape.window_len()) as u64)?,
-                    );
-                    let s = bytes_f32(
-                        &self
-                            .vk
-                            .download(&m.s_state, (4 * self.shape.state_len()) as u64)?,
-                    );
-                    layers.push(LayerState::Linear(LinearState { conv, s }));
-                }
-                GrMixer::Attn(a) => {
-                    let cells = self.pos * width;
-                    let (k, v) = if cells > 0 {
-                        (
-                            bytes_f32(&self.vk.download(&a.kc, (4 * cells) as u64)?),
-                            bytes_f32(&self.vk.download(&a.vc, (4 * cells) as u64)?),
-                        )
-                    } else {
-                        (Vec::new(), Vec::new())
-                    };
-                    layers.push(LayerState::Attn(KvCache {
-                        format: KvFormat::F32,
-                        k: KvStore::F32(k),
-                        v: KvStore::F32(v),
-                        index: Default::default(),
-                    }));
-                }
-            }
-        }
-        Ok(SeqState {
-            pos: self.pos as u32,
-            layers,
-        })
+        row_state::download(&self.vk, &self.layer_bufs(), self.pos, self.kv_width())
     }
 
     /// Replaces the sequence state after checking every layer's shape.
@@ -641,37 +589,13 @@ impl<'a> GraniteVk<'a> {
     /// # Errors
     /// [`VkError`] for a state that does not fit this model or an upload failure.
     pub fn install_state(&mut self, st: &SeqState) -> Result<(), VkError> {
-        let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
-        let pos = check_state_shape(st, self.layers.len(), self.max_ctx)?;
-        for (il, (layer, ls)) in self.layers.iter().zip(&st.layers).enumerate() {
-            match (&layer.mixer, ls) {
-                (GrMixer::Mamba(_), LayerState::Linear(s)) => {
-                    if s.conv.len() != self.shape.window_len()
-                        || s.s.len() != self.shape.state_len()
-                    {
-                        return Err(err(format!(
-                            "the Mamba2 state of layer {il} does not fit the shape"
-                        )));
-                    }
-                }
-                (GrMixer::Attn(_), LayerState::Attn(_)) => {
-                    check_attn_layer(il, ls, pos, width)?;
-                }
-                _ => return Err(err(format!("layer {il} has the wrong state kind"))),
-            }
-        }
-        for (layer, ls) in self.layers.iter().zip(&st.layers) {
-            match (&layer.mixer, ls) {
-                (GrMixer::Mamba(m), LayerState::Linear(s)) => {
-                    self.vk.upload(&m.conv_state, &f32s(&s.conv))?;
-                    self.vk.upload(&m.s_state, &f32s(&s.s))?;
-                }
-                (GrMixer::Attn(a), LayerState::Attn(c)) => {
-                    upload_kv(&self.vk, &a.kc, &a.vc, c, pos)?;
-                }
-                _ => {}
-            }
-        }
+        let pos = row_state::install(
+            &self.vk,
+            &self.layer_bufs(),
+            st,
+            self.max_ctx,
+            self.kv_width(),
+        )?;
         self.pos = pos;
         Ok(())
     }
@@ -961,6 +885,7 @@ impl Mamba2Row for GraniteVk<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use strata_engine::model::LayerState;
     use strata_testkit as testkit;
     use strata_testkit::moe_trio::argmax;
     use strata_testkit::parity::{set_of, worst_of_row as worst};
@@ -975,6 +900,41 @@ mod tests {
             .iter()
             .map(|&t| model.forward(&mut st, t).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn synthetic_granite_refuses_a_state_that_does_not_fit_and_keeps_its_own() {
+        let set = set_of(&model_bytes());
+        let mut dev = GraniteVk::open(&set, 32).unwrap();
+        dev.prefill(&[3, 10, 17]).unwrap();
+        let good = dev.state().unwrap();
+        let (kv, recurrent) = (dev.kv_bytes(), dev.recurrent_bytes());
+        let linear = good
+            .layers
+            .iter()
+            .position(|l| matches!(l, LayerState::Linear(_)))
+            .unwrap();
+        let mut short = good.clone();
+        let LayerState::Linear(l) = &mut short.layers[linear] else {
+            unreachable!()
+        };
+        l.conv.pop();
+        let refusal = dev.install_state(&short).unwrap_err().to_string();
+        assert!(refusal.contains("the Mamba2 state of layer"), "{refusal}");
+        let attn = good
+            .layers
+            .iter()
+            .position(|l| matches!(l, LayerState::Attn(_)))
+            .unwrap();
+        let mut swapped = good.clone();
+        swapped.layers.swap(linear, attn);
+        let refusal = dev.install_state(&swapped).unwrap_err().to_string();
+        assert!(refusal.contains("has the wrong state kind"), "{refusal}");
+        assert_eq!((dev.kv_bytes(), dev.recurrent_bytes()), (kv, recurrent));
+        dev.reset().unwrap();
+        assert_eq!(dev.kv_bytes(), 0);
+        dev.install_state(&good).unwrap();
+        assert_eq!(dev.kv_bytes(), kv);
     }
 
     #[test]

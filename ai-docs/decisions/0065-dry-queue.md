@@ -18,7 +18,7 @@ no trial refactor was made.
 | 4 | One helper for `dev.pipes.x.as_ref().ok_or_else(..)` (`qwen35::need`, error texts unchanged) | small, many sites | 103 sites; `qwen4` uses another form and is not touched | done |
 | 5 | Shared test helpers in `strata-testkit` (`parity::set_of`, `worst_per_value`, `worst_of_row`) | medium-small | `model_bytes` and `cpu_logits` are per architecture and stay | done |
 | 6 | `deepseek2`: `step_fast_mla` and `run_token` share `record_post_attention` | medium | synthetic tests reach both paths; real V2-Lite file gives the same figures before and after (prefill rel 4.648e-2, 4 tokens equal) | done |
-| 7 | Shared recording code for `granite`, `nemotron`, `lfm2`, `gemma4` (attention, Mamba, head, routed experts) | medium | diffs | open |
+| 7 | Shared code for `granite`, `nemotron`, `lfm2`, `gemma4` (`hybrid.rs`, `mamba_row.rs`, `row_state.rs`) | medium | real `granite` and `lfm2` files give the same figures before and after (prefill rel 1.239e-1 and 3.177e-1, 4 tokens equal); `nemotron` and `gemma4` synthetic only | done |
 | 8 | One routed GQA engine for `qwen2moe`, Mixtral, `qwen3` | large | diffs | open |
 | 9 | `qwen4.rs` internal repetition (prefix and routed-expert recording, pipelined against plain `run_token`) | large, high risk | scan only, not read | open |
 
