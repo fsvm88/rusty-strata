@@ -38,7 +38,7 @@ pub struct ThinkSplitter {
     start: bool,
     /// The reply began with `[THINK]`: `[/THINK]` ends its one reasoning part.
     bracket: bool,
-    /// Set for a reply in the Harmony format (S12a-R013).
+    /// Set for a reply in the Harmony format (S12a-R016).
     harmony: Option<Harmony>,
 }
 
@@ -346,7 +346,7 @@ mod tests {
         whole
     }
 
-    // covers S12a-R013
+    // covers S12a-R016
     #[test]
     fn harmony_channels_become_reasoning_and_content() {
         let reply = "<|channel|>analysis<|message|>Think <b>.<|end|>\
@@ -364,7 +364,7 @@ mod tests {
         assert_eq!(split(reply), (String::new(), "Hi".into()));
     }
 
-    // covers S12a-R013
+    // covers S12a-R016
     #[test]
     fn a_harmony_tool_call_stays_visible() {
         let call = "<|channel|>commentary to=functions.f <|constrain|>json<|message|>{}<|call|>";
@@ -372,7 +372,7 @@ mod tests {
         assert_eq!(split(&reply), ("need f".into(), call.into()));
     }
 
-    // covers S12a-R013
+    // covers S12a-R016
     #[test]
     fn markup_later_in_an_ordinary_reply_is_plain_text() {
         let reply = "The marker <|channel|> is used by gpt-oss.";

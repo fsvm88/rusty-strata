@@ -18,11 +18,11 @@ does not yet show the old stacks as freed).
 |---|---|---|
 | `main` | Holds `feat/vram-gate` (ADR 0066, ADR 0067, floor 768 MiB), not pushed past `4a6da106`. Full CI and real files (Qwen3.6-35B, Qwen4 35B, `gpt-oss` 20B, LFM2, `qwen3` 4B) passed on the card | push when the user asks |
 | `feat/vram-gate` | Merged into `main` | can be deleted |
-| `fix/harmony-channels` | `gpt-oss` Harmony replies split into reasoning and content (S12a-R013). Constructed text only | full CI on the card |
-| `refactor/routed-gqa` | Cleanup 8 step 1 (worktree `../rs-wt-gqa`). Builds and passes clippy, **no test run** | full CI, then steps 2-3 (design: ADR 0065) |
+| `fix/harmony-channels` | Merged into `main` (S12a-R016); one real `gpt-oss` reply split correctly | can be deleted |
+| `refactor/routed-gqa` | Merged into `main` (cleanup 8 step 1; no real-file run, speed unmeasured) | can be deleted with worktree `../rs-wt-gqa` |
 | `refactor/shared-vk-engine` | Already merged | can be deleted |
 
-`strata.service` runs `main` at `ba8eccd9`, installed 2027-01-01 (previous binary: `/usr/local/bin/strata.bak-2027-01-01`).
+`strata.service` runs `main` at `ba8eccd9`, installed 2027-01-01 (previous binary: `/usr/local/bin/strata.bak-2027-01-01`). The two later merges are not installed.
 Checked after install: it loads and answers, 14,499 MiB of the card in use, warm decode 62-73 tok/s on a 42-token prompt
 with 318 tokens out (4 requests, first one cold at 37.9; no old-binary figure for the same request).
 
@@ -50,7 +50,7 @@ in `ai-docs/research/execution-plans.md`. Delete entries when done.
 ### Open work
 
 3. **P6** remainder: other needless barriers.
-4. **Cleanup 8** one routed GQA engine for `qwen2moe`, Mixtral, `qwen3` (step 1 on its branch).
+4. **Cleanup 8** one routed GQA engine for `qwen2moe`, Mixtral, `qwen3` (step 1 done; steps 2-3: design in ADR 0065).
 5. **Work item 6** chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron` (start with `gemma4`).
 6. **Work item 7** tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); after cleanup 8.
 7. **Work item 9** `bailingmoe3` device graph. **Work item 10** `nemochonk` native device graph.

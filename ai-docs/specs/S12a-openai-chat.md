@@ -7,11 +7,6 @@ Sources: upstream `serve/server.py` `_openai`, `openai_chunks`, `openai_collect`
 - **S12a-R001 Non-stream response:** `{id:"chatcmpl-<24 hex>", object:"chat.completion", created, model, choices:[{index:0, message:{role:"assistant", content, reasoning_content?}, finish_reason}], usage:{prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details:{cached_tokens}}}`; `content` is `null` when empty; `reasoning_content` present only when the model thought.
 - **S12a-R002 Stream response (SSE):** `data: <chunk>` frames, `object:"chat.completion.chunk"`; first chunk `delta:{role:"assistant",content:""}`; then `{content}` / `{reasoning_content}` deltas; a final chunk with empty delta, `finish_reason`, and `usage`; then `data: [DONE]`. Errors after the stream started are a `data: {"error":{type,message}}` frame followed by `[DONE]`.
 - **S12a-R003 Reasoning split:** when the rendered prompt ends with `<think>` the output starts as reasoning; text up to `</think>` is `reasoning_content`, the rest `content` (leading whitespace after `</think>` dropped once); a partial `</think>` tag is never emitted; with thinking disabled the output is plain content.
-- **S12a-R013 Harmony channels** (`gpt-oss`): a reply that starts with `<|channel|>` or `<|start|>` is read as Harmony
-  messages, `[<|start|>role]<|channel|>NAME ...<|message|>body`, each ended by `<|end|>`, `<|return|>`, `<|call|>` or the
-  next message. The `analysis` channel is `reasoning_content`, any other channel `content`; the markup itself is not
-  shown, and a partial marker is never emitted. **Not met:** a tool call (a header with `to=`) is not parsed: it stays in
-  `content` with its markup. Tested on constructed text only.
 - **S12a-R004 Stop strings:** `stop` (string or list <= 4) cuts `content` at the earliest match; only a possible-prefix tail is held back; generation is cancelled; `finish_reason:"stop"`.
 - **S12a-R005 Token budget:** `max_completion_tokens` (preferred) or `max_tokens`; absent, `0` or `-1` = the rest of the context; `prompt + max > context` -> 400 (never truncated), **except** with `reasoning.fit_max_tokens` on (config), where the budget is shortened to the room instead (`tests/settings.rs::fit_max_tokens_shortens_instead_of_refusing`), because that flag exists to make small-context reasoning requests work; reaching the budget -> `finish_reason:"length"`.
 - **S12a-R006 Sampling validation (400):** `temperature >= 0`, `0 < top_p <= 1`, `top_k` integer 1..64, `0 <= min_p <= 1`, `seed` positive integer, numbers must be numbers. Absent temperature = the configured default, else the model file's (S13-R009), else greedy.
@@ -24,6 +19,12 @@ Sources: upstream `serve/server.py` `_openai`, `openai_chunks`, `openai_collect`
 - **S12a-R013 Client disconnect:** dropping the response (stream or request) cancels generation promptly.
 - **S12a-R014 Auth:** with an API key, `Authorization: Bearer` or `x-api-key` must match (constant time) else 401 `authentication_error`; `/health` is open.
 - **S12a-R015 Endpoints:** `GET /health` (+`/api/health`) and `GET /v1/models` (+`/models`) shapes as in S12; unknown paths -> 404 JSON error.
+- **S12a-R016 Harmony channels** (`gpt-oss`): a reply that starts with `<|channel|>` or `<|start|>` is read as Harmony
+  messages, `[<|start|>role]<|channel|>NAME ...<|message|>body`, each ended by `<|end|>`, `<|return|>`, `<|call|>` or the
+  next message. The `analysis` channel is `reasoning_content`, any other channel `content`; the markup itself is not
+  shown, and a partial marker is never emitted. **Not met:** a tool call (a header with `to=`) is not parsed: it stays in
+  `content` with its markup. Tested on
+  constructed text, and once on the real `gpt-oss` 20B (one short reply, streamed and not, 2027-01-01).
 
 ## Request history
 
