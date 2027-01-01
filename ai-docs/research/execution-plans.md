@@ -29,7 +29,7 @@ Effort is a judgement of code size and risk. Gains are estimates until the "Resu
 | 2 | `Vulkan::upload`/`download` use a kept staging buffer | one file | every per-layer engine | 3-8% decode | **done** (copies up to 1 MiB): `qwen3-4b` decode 48 to 57 tok/s, `qwen2moe` 32 to 52; prompt 0-12% (256-token prompt, old and new alternating). Larger than estimated; the old copy also blocked on the fence without spinning (cause not isolated) |
 | 3 | `qwen4exp`: large layer-major prefill above 16k context | few lines, unknown constraint | the daily driver | 2-5x long prompts (5x seen between 64k and 16k context) | **done** (limit 65,536, governor headroom with it): see below |
 | 4 | Keep the hidden row and rope tables on the card between layers | small per engine | `qwen3`, `qwen2moe`, Mixtral, `qwen35` | 30-60% decode | **done** for `qwen3`, `qwen2moe`, Mixtral, `qwen35`: see below |
-| 5 | One command buffer per token, routing on the card | medium per engine | the same, resident files | to within barriers of the floor | |
+| 5 | One command buffer per token, routing on the card | medium per engine | the same, resident files | to within barriers of the floor | **done for dense files only** (`qwen3`, `qwen35`): see below. Routed models and `lfm2`/`granite`/`gemma4`/`nemotron` not started |
 | 6 | Chunked prefill (scan shaders, chunk router and combine) | large | `lfm2`, `granite`, `gemma4`, `nemotron` | 10x or more prompt speed | |
 | 7 | Tiled k-quant prompt GEMM and large chunks | large | `qwen3`, `qwen2moe`, `qwen35` | 3x or more prompt speed | |
 | 8 | CPU computes missed experts behind a flag and event | large | `qwen3moe` | unknown, measure first | |
@@ -43,6 +43,13 @@ figures are unchanged. Mixtral has synthetic tests only.
 
 `lfm2`, `granite`, `gemma4` and `nemotron` were listed here by mistake: they already keep the hidden row on the card.
 What they pay per layer is one submit (three for a MoE layer), which is item 5.
+
+**Item 5 results, dense files** (2027-01-01, same bench, alternating): `qwen3-4b` decode 88 to 99 tok/s, `qwen35` 9B 73
+to 78. Layers and head are one submission; positions advance only after it completes. The 9B figure is still well above
+its 8.5 ms floor (12.8 ms a token): not explained.
+
+Two real-file checks fail, both the same at `034da2c2` before this work: `qwen35` 9B on a 70-token prompt (top-1 after
+prefill, 65 against 77, rel 3.8e-2) and `qwen35moe` 35B (greedy step 1).
 
 **Item 3 results** (UD-Q5_K_XL, int8 KV, context 65,536, 2026-12-31):
 
@@ -259,6 +266,8 @@ One thread per chain walking `t` in order keeps the CPU engine's operation order
 float reordering) is needed. `gdn_chunk` in the `qwen35`/`qwen4` engines is this already.
 
 ## 6. Per model
+
+The "Current:" notes in this section describe the engines as analysed on 2026-12-31, before the work items of section 0.
 
 ### 6.1 `qwen4exp` (Qwen4-35B-A3B, the daily driver)
 

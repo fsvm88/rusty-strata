@@ -23,12 +23,15 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 - 2026-12-31: per-model execution analysis in `ai-docs/research/execution-plans.md` (baselines, pseudocode, work list
   cheapest first; user's order). Items 1-3 done and committed (`gpt-oss` logit readback, kept copy staging, `qwen4exp`
   layer-major prefill to a 64k context); CI passed after them. Item 4 (hidden row stays on the card) done for `qwen3`,
-  `qwen2moe`, Mixtral, `qwen35`; `lfm2`, `granite`, `gemma4`, `nemotron` next. The installed service binary predates all of it.
+  `qwen2moe`, Mixtral, `qwen35`; Item 5 done for dense `qwen3`/`qwen35`. Next: on-card routing for the routed
+  engines (needs a spec first), then chunked prefill (item 6). The installed service binary predates all of it.
 
 ## Open items
 
 - **`qwen35moe` real-file test fails** (`moe_real`, Qwen3.6-35B UD-IQ2_M): greedy step 1 differs (11 against 13), prefill
   rel 7.6e-2. Same at `034da2c2`; found 2027-01-01, cause not looked for.
+- **`qwen35` 9B real-file parity fails past a few tokens** (70-token prompt, ctx 256: top-1 65 against 77, rel 3.8e-2).
+  Same at `034da2c2`; the default 5-token check passes.
 Unmet requirements are marked **Not met** in their specs; this list is only what is worth doing next.
 
 1. **VRAM governor adjustment between tokens** (S19-R159), queued by the user, not started. The Vulkan `qwen4exp`
