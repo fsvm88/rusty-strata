@@ -16,8 +16,8 @@ This summary is the state on 2026-12-31, before items 1-5 and ADR 0064.
   layer (~120 us each) and move the hidden row over PCIe between layers.
 - **Prompts are the worst case.** Five engines prefill one token at a time; the k-quant engines re-read each matrix per
   token.
-- **`qwen4exp` decode already has the target shape.** Its long-context prefill did not; it now does up to 65,536
-  (~4x at 32k tokens).
+- **`qwen4exp` decode already has the target shape.** Its long-context prefill did not; it now does up to 131,072
+  (~4x at 32k tokens; 2x at 128k, audit M7).
 - Bonsai's decode is at the target shape; DeepSeek V2-Lite submits once but runs at 2-3x its floor, and `gpt-oss`
   submits once only when the governor leaves all its experts on the card.
 
@@ -304,7 +304,8 @@ The only structural difference from 5.1 is that routing goes through the host ev
 Decode levers left, all bytes: a higher expert hit rate (slots), fewer bytes per missed expert (quantisation), and the
 ~40 MiB of dense weights per layer. No restructuring.
 
-**Prefill was not at the target** (the 16k limit below is now 65,536, item 3 in section 0; 512 rows still apply above it). Non-resident experts per pass ~14 GB, so the transfer-bound ceiling is
+**Prefill was not at the target.** (Written before item 3; the text and the table below describe the old 16k limit.
+Layer-major now runs up to 131,072, audit M7.) Non-resident experts per pass ~14 GB, so the transfer-bound ceiling is
 `C / 0.55 s`:
 
 | Chunk C | Ceiling tok/s |

@@ -43,8 +43,8 @@ skipped Vulkan (S19-R117). The Vulkan engines share one request path (`device_se
 (`offload_device.rs`). The device is tried again at every load (S27-R011).
 
 VRAM policy (ADR 0056, 0063): the governor (`vram_governor.rs`) sizes the `qwen4exp` expert cache, the `nemochonk` expert
-store and the other engines' expert pools around `device.vram_reserve_mib`. For `qwen4exp` it acts between requests only; the `nemochonk` store is also
-dropped between passes inside a request.
+store and the other engines' expert pools around `device.vram_reserve_mib`. It grows and shrinks between requests; inside one it only shrinks, before a decode step or a
+prompt piece (S19-R159). The `nemochonk` store is also dropped between passes inside a request.
 
 ## Loading a model (ADR 0059)
 

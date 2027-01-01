@@ -178,14 +178,14 @@ hashes still differ between placements.
 
 Chunk rows depend on context, cache budget and free memory (`chunk_rows_for`): 4096 up to ctx 8k with a cache of at most
 7 GiB, 2048 up to 16k (cache at most 8 GiB, or enough free memory), 1024 up to 32k, else 512; narrow fixtures use 512.
-With chunks of at most 2,048 rows and ctx at most 64k (`LAYER_MAJOR_MAX_CTX`; 16k until 2026-12-31, figures in
+With chunks of at most 2,048 rows and ctx at most 128k (`LAYER_MAJOR_MAX_CTX`; 16k until 2026-12-31, 64k until 2027-01-01; figures in
 [execution-plans.md](execution-plans.md)), layer-major prefill runs macro chunks of up to 12,288 rows and
 prefetches the next layer's experts. The governor then keeps 768 MiB extra free.
 
 ### Storage tiers and memory
 
 1. **Card:** an expert slot pool packed per matrix-layout class, sized by `device.expert_cache_mib` (default 4 GiB) or
-   the governor (`device.vram_reserve_mib`, `POST /v1/vram`, 2 s sampler;
+   the governor (`device.vram_reserve_mib`, `POST /v1/vram`, 2 s sampler, and a shrink-only check inside a request, S19-R159;
    ADR [0056](../decisions/0056-vram-reserve-governor.md)). A profile preloads and ranks it;
    `device.expert_adapt_every` swaps experts by routed counts; `expert_profile_save` keeps profile and counts. The first
    request that did not adapt at its start adapts once during decode. Chunk prefill pins top-ranked experts; decode
