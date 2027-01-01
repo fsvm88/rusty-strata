@@ -16,14 +16,15 @@ use strata_gguf::GgufSet;
 use crate::pooled::{ExpertW, Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
     ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_rows, matvec_rows_shared, need, pc,
-    rmsnorm, rope_pairs, silu_mul_flat, vec_f32, zero,
+    rope_pairs, silu_mul_flat, vec_f32,
 };
+use crate::routed_gqa::{self, AttnWeights, ChunkScratch, ChunkShape, QkStep, RopeKind};
 use crate::seq::{
     AttnKv, Head, MatShape, Role, download_attn, install_attn, load_role, submit_with,
     validate_tokens,
 };
 use crate::weights::WKind;
-use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
+use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
 
 const CHUNK2: usize = 64;
 
@@ -44,95 +45,8 @@ fn load_mat(
     load_role(vk, set, "qwen2moe", role, name, shape)
 }
 
-struct Chunk2Scratch {
-    norm: Buffer,
-    qraw: Buffer,
-    kraw: Buffer,
-    vraw: Buffer,
-    qrot: Buffer,
-    att: Buffer,
-    mixed: Buffer,
-    residual: Buffer,
-    norm2: Buffer,
-    g: Buffer,
-    u: Buffer,
-    act: Buffer,
-    router_logits: Buffer,
-    route_probs: Buffer,
-    route_ids: Buffer,
-    wts: Buffer,
-    down_all: Buffer,
-    sh_out: Buffer,
-    sg: Buffer,
-    expert_x: Buffer,
-    expert_out: Buffer,
-    /// Written by the host (the row indices of each expert batch), never read back.
-    expert_idx: HostBuffer,
-    /// The route ids of the chunk, copied here by the prefix; the host reads them after that submission.
-    route_host: HostBuffer,
-    kc: Buffer,
-    vc: Buffer,
-}
-
-impl Chunk2Scratch {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the layer's weight dimensions all size one chunk scratch"
-    )]
-    fn new(
-        vk: &Vulkan,
-        max_ctx: usize,
-        e: usize,
-        qdim: usize,
-        kvdim: usize,
-        ff: usize,
-        shff: usize,
-        ne: usize,
-        k: usize,
-    ) -> Result<Self, VkError> {
-        let t = CHUNK2.max(PAD_ROWS);
-        let max_ff = ff.max(shff);
-        let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer(4 * n.max(1) as u64) };
-        Ok(Self {
-            norm: b(t * e)?,
-            qraw: b(t * qdim)?,
-            kraw: b(t * kvdim)?,
-            vraw: b(t * kvdim)?,
-            qrot: b(t * qdim)?,
-            att: b(t * qdim)?,
-            mixed: b(t * e)?,
-            residual: b(t * e)?,
-            norm2: b(t * e)?,
-            g: b(t * max_ff)?,
-            u: b(t * max_ff)?,
-            act: b(t * max_ff)?,
-            router_logits: b(t * ne)?,
-            route_probs: b(t * ne)?,
-            route_ids: b(t * k)?,
-            wts: b(t * k)?,
-            down_all: b(t * k * e)?,
-            sh_out: b(t * e)?,
-            sg: b(t)?,
-            expert_x: b(t * e)?,
-            expert_out: b(t * e)?,
-            expert_idx: vk.device_buffer_mapped((8 * t * k) as u64)?,
-            route_host: vk.host_readback_mapped((4 * t * k) as u64)?,
-            kc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
-            vc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
-        })
-    }
-}
-
 struct Qwen2Layer<'a> {
-    attn_norm: Buffer,
-    ffn_norm: Buffer,
-    q: Mat,
-    k: Mat,
-    v: Mat,
-    o: Mat,
-    bq: Option<Buffer>,
-    bk: Option<Buffer>,
-    bv: Option<Buffer>,
+    attn: AttnWeights,
     router: Mat,
     ff: usize,
     sh_gate: Mat,
@@ -141,14 +55,10 @@ struct Qwen2Layer<'a> {
     sh_gate_inp: Mat,
     n_ff_shexp: usize,
     scratch: ActScratch,
-    cs: Chunk2Scratch,
+    cs: ChunkScratch,
     e: usize,
     n_expert: usize,
     n_expert_used: usize,
-    eps: f32,
-    n_head: usize,
-    n_head_kv: usize,
-    head_dim: usize,
     pos: usize,
     _set: PhantomData<&'a GgufSet>,
 }
@@ -164,25 +74,6 @@ fn opt_vec_f32(
     } else {
         Ok(Some(vec_f32(vk, set, name, len)?))
     }
-}
-
-fn add_bias_rows(
-    dev: &Dev,
-    rec: &mut Recorder,
-    x: &Buffer,
-    b: &Buffer,
-    rows: usize,
-    cols: usize,
-) -> Result<(), VkError> {
-    let n = rows * cols;
-    d(
-        dev.vk,
-        rec,
-        &dev.pipes.bias,
-        &[Bind::all(x), Bind::all(b)],
-        &pc(&[cols as u32, rows as u32]),
-        [(n as u32).div_ceil(256).max(1), 1, 1],
-    )
 }
 
 impl<'a> Qwen2Layer<'a> {
@@ -209,6 +100,26 @@ impl<'a> Qwen2Layer<'a> {
         let bq = opt_vec_f32(vk, set, &t("attn_q.bias"), qdim)?;
         let bk = opt_vec_f32(vk, set, &t("attn_k.bias"), kvdim)?;
         let bv = opt_vec_f32(vk, set, &t("attn_v.bias"), kvdim)?;
+        let attn = AttnWeights {
+            attn_norm,
+            ffn_norm,
+            q,
+            k,
+            v,
+            o,
+            qk: QkStep::Bias,
+            q_norm: None,
+            k_norm: None,
+            bq,
+            bk,
+            bv,
+            rope: RopeKind::Neox,
+            e,
+            n_head: nh,
+            n_head_kv: nkv,
+            head_dim: hd,
+            eps: hp.eps,
+        };
         let router = load_mat(vk, set, &t("ffn_gate_inp.weight"), e, ne, Role::Router)?;
         let shff = hp.n_ff_shexp;
         let sh_gate = load_mat(vk, set, &t("ffn_gate_shexp.weight"), e, shff, Role::Matrix)?;
@@ -223,17 +134,23 @@ impl<'a> Qwen2Layer<'a> {
         };
         let max_cols = e.max(qdim).max(kvdim).max(ff).max(shff);
         let scratch = ActScratch::new(vk, max_cols, PAD_ROWS)?;
-        let cs = Chunk2Scratch::new(vk, max_ctx, e, qdim, kvdim, ff, shff, ne, hp.n_expert_used)?;
+        let cs = ChunkScratch::new(
+            vk,
+            &ChunkShape {
+                chunk: CHUNK2,
+                max_ctx,
+                e,
+                qdim,
+                kvdim,
+                ff,
+                ne,
+                k: hp.n_expert_used,
+                shared_ff: Some(shff),
+                qk_norm: false,
+            },
+        )?;
         Ok(Self {
-            attn_norm,
-            ffn_norm,
-            q,
-            k,
-            v,
-            o,
-            bq,
-            bk,
-            bv,
+            attn,
             router,
             ff,
             sh_gate,
@@ -246,10 +163,6 @@ impl<'a> Qwen2Layer<'a> {
             e,
             n_expert: ne,
             n_expert_used: hp.n_expert_used,
-            eps: hp.eps,
-            n_head: nh,
-            n_head_kv: nkv,
-            head_dim: hd,
             pos: 0,
             _set: PhantomData,
         })
@@ -276,133 +189,6 @@ impl<'a> Qwen2Layer<'a> {
         t: usize,
     ) -> Result<(), VkError> {
         matvec_rows(dev, &self.scratch, rec, m, Bind::all(x), Bind::all(y), t)
-    }
-
-    /// The attention block of `t` rows of `hidden` (read) into `cs.residual`, and their FFN norm into `cs.norm2`.
-    fn record_attn(
-        &self,
-        dev: &Dev,
-        rec: &mut Recorder,
-        t: usize,
-        hidden: &Buffer,
-        table: &Buffer,
-    ) -> Result<(), VkError> {
-        let cs = &self.cs;
-        let (e, nh, nkv, hd) = (self.e, self.n_head, self.n_head_kv, self.head_dim);
-        let (qdim, kvdim) = (nh * hd, nkv * hd);
-        let tu = t as u32;
-        rmsnorm(
-            dev.vk,
-            rec,
-            &dev.pipes.rmsnorm,
-            hidden,
-            &self.attn_norm,
-            &cs.norm,
-            e,
-            t,
-            self.eps,
-        )?;
-        matvec_rows_shared(
-            dev,
-            &self.scratch,
-            rec,
-            &[
-                (&self.q, &cs.qraw),
-                (&self.k, &cs.kraw),
-                (&self.v, &cs.vraw),
-            ],
-            &cs.norm,
-            t,
-        )?;
-        if let Some(b) = &self.bq {
-            add_bias_rows(dev, rec, &cs.qraw, b, t, qdim)?;
-        }
-        if let Some(b) = &self.bk {
-            add_bias_rows(dev, rec, &cs.kraw, b, t, kvdim)?;
-        }
-        if let Some(b) = &self.bv {
-            add_bias_rows(dev, rec, &cs.vraw, b, t, kvdim)?;
-        }
-        let rope = need(&dev.pipes.rope, "rope_neox")?;
-        d(
-            dev.vk,
-            rec,
-            rope,
-            &[Bind::all(&cs.qraw), Bind::all(table), Bind::all(&cs.qrot)],
-            &pc(&[nh as u32, hd as u32, hd as u32, qdim as u32, 0, tu]),
-            [(t * qdim).div_ceil(64).max(1) as u32, 1, 1],
-        )?;
-        d(
-            dev.vk,
-            rec,
-            rope,
-            &[Bind::all(&cs.kraw), Bind::all(table), Bind::all(&cs.kc)],
-            &pc(&[
-                nkv as u32,
-                hd as u32,
-                hd as u32,
-                kvdim as u32,
-                self.pos as u32,
-                tu,
-            ]),
-            [(t * kvdim).div_ceil(64).max(1) as u32, 1, 1],
-        )?;
-        let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
-        d(
-            dev.vk,
-            rec,
-            copy,
-            &[Bind::all(&cs.vraw), Bind::all(&cs.vc)],
-            &pc(&[(t * kvdim) as u32, kvdim as u32, self.pos as u32]),
-            [((t * kvdim) as u32).div_ceil(256).max(1), 1, 1],
-        )?;
-        let attn = need(&dev.pipes.attention, "attention_prompt")?;
-        let scale = 1.0f32 / (hd as f32).sqrt();
-        d(
-            dev.vk,
-            rec,
-            attn,
-            &[
-                Bind::all(&cs.qrot),
-                Bind::all(&cs.kc),
-                Bind::all(&cs.vc),
-                Bind::all(&cs.att),
-            ],
-            &pc(&[
-                nh as u32,
-                nkv as u32,
-                hd as u32,
-                self.pos as u32,
-                scale.to_bits(),
-                tu,
-            ]),
-            [nh as u32, tu, 1],
-        )?;
-        self.mv(dev, rec, &self.o, &cs.att, &cs.mixed, t)?;
-        let n = t * e;
-        d(
-            dev.vk,
-            rec,
-            &dev.pipes.add,
-            &[
-                Bind::all(hidden),
-                Bind::all(&cs.mixed),
-                Bind::all(&cs.residual),
-            ],
-            &pc(&[n as u32]),
-            [(n as u32).div_ceil(64).max(1), 1, 1],
-        )?;
-        rmsnorm(
-            dev.vk,
-            rec,
-            &dev.pipes.rmsnorm,
-            &cs.residual,
-            &self.ffn_norm,
-            &cs.norm2,
-            e,
-            t,
-            self.eps,
-        )
     }
 
     fn record_moe_prep(&self, dev: &Dev, rec: &mut Recorder, t: usize) -> Result<(), VkError> {
@@ -455,8 +241,9 @@ impl<'a> Qwen2Layer<'a> {
             t,
         )?;
         silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, t * self.n_ff_shexp)?;
-        self.mv(dev, rec, &self.sh_down, &cs.act, &cs.sh_out, t)?;
-        self.mv(dev, rec, &self.sh_gate_inp, &cs.norm2, &cs.sg, t)
+        let sh = cs.shared_bufs()?;
+        self.mv(dev, rec, &self.sh_down, &cs.act, &sh.out, t)?;
+        self.mv(dev, rec, &self.sh_gate_inp, &cs.norm2, &sh.gate, t)
     }
 
     /// The prefix of the layer over `t` rows: attention, then the router and the shared expert, then the route ids copied
@@ -469,7 +256,17 @@ impl<'a> Qwen2Layer<'a> {
         hidden: &Buffer,
         table: &Buffer,
     ) -> Result<(), VkError> {
-        self.record_attn(dev, rec, t, hidden, table)?;
+        routed_gqa::record_attn(
+            dev,
+            rec,
+            &self.attn,
+            &self.scratch,
+            &self.cs,
+            self.pos,
+            t,
+            hidden,
+            table,
+        )?;
         self.record_moe_prep(dev, rec, t)?;
         let cs = &self.cs;
         let bytes = (4 * t * self.n_expert_used) as u64;
@@ -564,6 +361,7 @@ impl<'a> Qwen2Layer<'a> {
         if !last {
             return Ok(());
         }
+        let sh = cs.shared_bufs()?;
         let combine = need(&dev.pipes.moe_combine_t, "moe_combine_t")?;
         d(
             dev.vk,
@@ -573,8 +371,8 @@ impl<'a> Qwen2Layer<'a> {
                 Bind::all(&cs.residual),
                 Bind::all(&cs.down_all),
                 Bind::all(&cs.wts),
-                Bind::all(&cs.sh_out),
-                Bind::all(&cs.sg),
+                Bind::all(&sh.out),
+                Bind::all(&sh.gate),
                 Bind::all(hidden),
             ],
             &pc(&[e as u32, k as u32, 1, 1, t as u32, 0, 0, 0]),
