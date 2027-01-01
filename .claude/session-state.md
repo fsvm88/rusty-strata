@@ -16,13 +16,15 @@ does not yet show the old stacks as freed).
 
 | Branch | State | To merge |
 |---|---|---|
-| `main` | Pushed as of `4a6da106`; the last code on it passed full CI | - |
-| `feat/vram-gate` | Admission (ADR 0066), the governor making room (ADR 0067), floor 768 MiB. Full CI and real files (Qwen3.6-35B, Qwen4 35B, `gpt-oss` 20B, LFM2, `qwen3` 4B) pass on the card | the user's go-ahead to merge, then install |
+| `main` | Holds `feat/vram-gate` (ADR 0066, ADR 0067, floor 768 MiB), not pushed past `4a6da106`. Full CI and real files (Qwen3.6-35B, Qwen4 35B, `gpt-oss` 20B, LFM2, `qwen3` 4B) passed on the card | push when the user asks |
+| `feat/vram-gate` | Merged into `main` | can be deleted |
 | `fix/harmony-channels` | `gpt-oss` Harmony replies split into reasoning and content (S12a-R013). Constructed text only | full CI on the card |
 | `refactor/routed-gqa` | Cleanup 8 step 1 (worktree `../rs-wt-gqa`). Builds and passes clippy, **no test run** | full CI, then steps 2-3 (design: ADR 0065) |
 | `refactor/shared-vk-engine` | Already merged | can be deleted |
 
-`strata.service` runs a release installed before 2027-01-01's work: none of it is live.
+`strata.service` runs `main` at `ba8eccd9`, installed 2027-01-01 (previous binary: `/usr/local/bin/strata.bak-2027-01-01`).
+Checked after install: it loads and answers, 14,499 MiB of the card in use, warm decode 62-73 tok/s on a 42-token prompt
+with 318 tokens out (4 requests, first one cold at 37.9; no old-binary figure for the same request).
 
 ## What `main` gained on 2027-01-01
 
@@ -38,10 +40,10 @@ in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
 ### Before anything else
 
-1. Merge and install `feat/vram-gate` (the user's call).
-2. Left open on that branch: a pass's own scratch relies on the 256 MiB above the floor (unmeasured); dense weights are
+1. Left open on the governor: a pass's own scratch relies on the 256 MiB above the floor (unmeasured); dense weights are
    one allocation each; the floor is not proven to be enough. The service asks for a 500 MiB reserve and gets 1,024 MiB
-   (about 1,792 with `qwen4exp`'s prompt headroom, against 1,268 before): expert cache and likely decode speed are lost.
+   (about 1,792 with `qwen4exp`'s prompt headroom, against 1,268 before): expert cache is lost; the decode cost is not
+   measured against the old binary.
    Offered, not decided: a `dmem` cgroup limit (the controller is present); lavapipe (`vulkan-swrast`) to run the device
    code without the card.
 
