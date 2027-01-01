@@ -67,7 +67,7 @@ prefill, 65 against 77, rel 3.8e-2) and `qwen35moe` 35B (greedy step 1).
   token 61 s to 16-18 s; 7,148 tokens, 16.8 s to 7-12 s (varies between runs, not explained). Decode 76-89 before,
   83-93 after. The governor keeps 768 MiB more free. The expert budgets recorded for it, 7,191 and 6,996 MiB, differ by only
   195 MiB; the load log applies the whole 768 MiB (audit M4).
-- Contexts above 65,536 still use 512-row chunks; not measured there.
+- Since 2027-01-01 layer-major runs to 131,072 (audit M7); above that it is 512-row chunks, not measured.
 
 ## 1. Machine constants
 

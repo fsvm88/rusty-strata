@@ -66,7 +66,30 @@ const LONG_CHUNK: usize = 512;
 
 /// The longest context that prefills layer-major (the largest one measured on the real file). The server keeps free
 /// card memory for that path up to the same context.
-pub const LAYER_MAJOR_MAX_CTX: usize = 65536;
+pub const LAYER_MAJOR_MAX_CTX: usize = 131_072;
+
+/// The layer-major macro chunks, tallest first: `(residual cap in bytes, most rows)`. A taller one stages each expert
+/// once for more tokens (2.9x against 512-row chunks at 128k on the real file, against 1.5x for the smaller one).
+const MACRO_CHUNKS: [(usize, usize); 2] = [(768 << 20, 24_576), (384 << 20, 12_288)];
+
+/// The layer-major macro-chunk height on a card with `free` bytes (unknown: the smallest), for a residual of
+/// `row_bytes` a row, expert staging that still has to grow by `stage_growth` bytes and the engine's `chunk` rows. The
+/// tallest of [`MACRO_CHUNKS`] whose scratch is free; `None` when none is.
+fn macro_rows_for(
+    free: Option<u64>,
+    stage_growth: u64,
+    row_bytes: usize,
+    chunk: usize,
+) -> Option<usize> {
+    let rows = |&(cap, most): &(usize, usize)| (cap / row_bytes.max(1)).clamp(chunk, most);
+    match free {
+        None => MACRO_CHUNKS.last().map(rows),
+        Some(free) => MACRO_CHUNKS
+            .iter()
+            .find(|&&(cap, _)| free >= (cap as u64).saturating_add(stage_growth))
+            .map(rows),
+    }
+}
 
 /// The prompt chunk height for a model, context, expert-cache budget and the card's free device memory before the
 /// cache is allocated: production-width models take 2,048 rows while the context is up to 16k and either the cache
@@ -4126,7 +4149,7 @@ impl<'a> Qwen4Vk<'a> {
         Ok(out)
     }
 
-    /// The largest layer-major macro-chunk the current shape and memory budget allow (up to 12,288 rows, the 384 MiB
+    /// The largest layer-major macro-chunk the current shape and memory budget allow ([`MACRO_CHUNKS`]; the
     /// temporary residual cap), or `None` when layer-major prefill is off (non-production width, longer contexts or too
     /// little free device memory for the prompt's temporary residual and expert staging buffers).
     fn layer_major_rows(&self) -> Option<usize> {
@@ -4143,12 +4166,12 @@ impl<'a> Qwen4Vk<'a> {
             .max()
             .unwrap_or(0);
         let stage_growth = stage.saturating_sub(self.vk.upload_staging_bytes());
-        let scratch = (384u64 << 20).saturating_add(stage_growth);
-        if self.vk.free_bytes_now().is_some_and(|free| free < scratch) {
-            return None;
-        }
-        let he_macro = hp.n_embd * hp.hc;
-        Some(((384usize << 20) / (he_macro * 4)).clamp(self.chunk, 12288))
+        macro_rows_for(
+            self.vk.free_bytes_now(),
+            stage_growth,
+            hp.n_embd * hp.hc * 4,
+            self.chunk,
+        )
     }
 
     /// The largest prompt piece one [`Self::prefill`] call should take so layer-major prefill and its next-layer
@@ -12796,6 +12819,20 @@ mod tests {
     use super::*;
     use strata_gguf::GgmlType;
     use strata_testkit::device::qwen4::{Cfg4, Kinds4, set_of};
+
+    #[test]
+    fn the_macro_chunk_is_the_tallest_whose_scratch_is_free() {
+        const MIB: u64 = 1 << 20;
+        // 2 hyper-connection streams of 4,096 values: 32 KiB a row, as on the real file
+        let row = 2 * 4096 * 4;
+        let rows = |free| macro_rows_for(Some(free * MIB), 100 * MIB, row, 512);
+        assert_eq!(rows(2048), Some(24_576));
+        assert_eq!(rows(868), Some(24_576));
+        assert_eq!(rows(867), Some(12_288));
+        assert_eq!(rows(484), Some(12_288));
+        assert_eq!(rows(483), None);
+        assert_eq!(macro_rows_for(None, 0, row, 512), Some(12_288));
+    }
 
     #[test]
     fn cpu_layer_run_many_matches_run_bit_for_bit() {

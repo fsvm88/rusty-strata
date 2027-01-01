@@ -56,23 +56,22 @@ in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries
 ### Medium: several files, or a cause not yet known
 
 1. **M8** Partly measured (audit document): raising the device-MLA cap hung the compute ring. Open: can long prompts do so under the default cap (contexts to ~11.9k)? Probing risks a GPU reset: needs the user's OK.
-2. **M7** Layer-major prefill above 64k context and 12,288 rows.
-3. **Memory plan** Whole-model plan before upload (S19-R053). Candidate, not picked by the user.
+2. **Memory plan** Whole-model plan before upload (S19-R053). Candidate, not picked by the user.
 
 ### Large: new kernels or a structural change; spec first
 
-4. **P5** Device top-K outside `qwen4exp`.
-5. **P6** Remainder: other needless barriers; batch `qwen35moe` decode experts. The shared-input part is done.
-6. **Resident KV window** (S07-R005). Candidate, not picked.
-7. **Cleanup 8** (ADR 0065) One routed GQA engine for `qwen2moe`, Mixtral, `qwen3`; design in the ADR first.
-8. **Work item 6** Chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron`; needs shared scratch.
-9. **ADR 0064 step B** Route on the card; needs id-taking kernels. Deferral recommended, not decided.
-10. **Work item 7** Tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); needs shared scratch.
-11. **Work item 8** CPU computes missed `qwen3moe` experts. Not recommended: M6 measured the CPU (680-790 us an expert) no faster than loading it (about 560 us). The user's call to drop it.
+3. **P5** Device top-K outside `qwen4exp`.
+4. **P6** Remainder: other needless barriers; batch `qwen35moe` decode experts. The shared-input part is done.
+5. **Resident KV window** (S07-R005). Candidate, not picked.
+6. **Cleanup 8** (ADR 0065) One routed GQA engine for `qwen2moe`, Mixtral, `qwen3`; design in the ADR first.
+7. **Work item 6** Chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron`; needs shared scratch.
+8. **ADR 0064 step B** Route on the card; needs id-taking kernels. Deferral recommended, not decided.
+9. **Work item 7** Tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); needs shared scratch.
+10. **Work item 8** CPU computes missed `qwen3moe` experts. Not recommended: M6 measured the CPU (680-790 us an expert) no faster than loading it (about 560 us). The user's call to drop it.
 
 ### Very large: engine rewrites and high-risk restructuring
 
-12. **Cleanup 9** (ADR 0065) Remove the repetition inside `qwen4.rs`; high risk.
-13. **Device/CPU layer split** (S19-R071, R094). Candidate, not picked.
-14. **Work item 9** `bailingmoe3` device graph.
-15. **Work item 10** `nemochonk` native device graph.
+11. **Cleanup 9** (ADR 0065) Remove the repetition inside `qwen4.rs`; high risk.
+12. **Device/CPU layer split** (S19-R071, R094). Candidate, not picked.
+13. **Work item 9** `bailingmoe3` device graph.
+14. **Work item 10** `nemochonk` native device graph.
