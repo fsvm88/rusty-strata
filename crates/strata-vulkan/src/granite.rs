@@ -17,6 +17,7 @@ use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
 use crate::hybrid::{RoutedRow, RowParts};
+use crate::mamba_row::{AttnW, Mamba2Row, MambaParts, MambaW};
 use crate::pooled::{ExpertW, Experts, LayerExperts, prepare_checked};
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, need, pc, rmsnorm, silu_mul_flat,
@@ -52,28 +53,6 @@ fn load_mat(
     rows: usize,
 ) -> Result<Mat, VkError> {
     load_mat_ex(vk, set, name, cols, rows, None)
-}
-
-struct MambaW {
-    ssm_in: Mat,
-    conv_w: Buffer,
-    conv_b: Option<Buffer>,
-    dt_b: Buffer,
-    a: Buffer,
-    d: Buffer,
-    norm: Option<Buffer>,
-    out: Mat,
-    conv_state: Buffer,
-    s_state: Buffer,
-}
-
-struct AttnW {
-    q: Mat,
-    k: Mat,
-    v: Mat,
-    o: Mat,
-    kc: Buffer,
-    vc: Buffer,
 }
 
 struct DenseW {
@@ -265,42 +244,25 @@ impl<'a> GraniteVk<'a> {
             let t = |s: &str| format!("blk.{il}.{s}");
             let attn_norm = vec_f32(&vk, set, &t("attn_norm.weight"), e)?;
             let mixer = if model.is_mamba(il) {
-                let cd = shape.conv_dim();
-                let conv_w = vec_f32(&vk, set, &t("ssm_conv1d.weight"), cd * shape.d_conv)?;
-                let conv_b = if set.tensor_info(&t("ssm_conv1d.bias")).is_some() {
-                    Some(vec_f32(&vk, set, &t("ssm_conv1d.bias"), cd)?)
-                } else {
-                    None
-                };
-                let dt_b = vec_f32(&vk, set, &t("ssm_dt.bias"), shape.n_head)?;
-                let a = vec_f32(&vk, set, &t("ssm_a"), shape.n_head)?;
-                let d = vec_f32(&vk, set, &t("ssm_d"), shape.n_head)?;
-                let norm_w = if set.tensor_info(&t("ssm_norm.weight")).is_some() {
-                    Some(vec_f32(&vk, set, &t("ssm_norm.weight"), shape.d_inner)?)
-                } else {
-                    None
-                };
-                GrMixer::Mamba(Box::new(MambaW {
-                    ssm_in: load_mat(&vk, set, &t("ssm_in.weight"), e, shape.in_proj_dim())?,
-                    conv_w,
-                    conv_b,
-                    dt_b,
-                    a,
-                    d,
-                    norm: norm_w,
-                    out: load_mat(&vk, set, &t("ssm_out.weight"), shape.d_inner, e)?,
-                    conv_state: zero(&vk, (4 * shape.window_len()) as u64)?,
-                    s_state: zero(&vk, (4 * shape.state_len()) as u64)?,
-                }))
+                GrMixer::Mamba(Box::new(MambaW::load(
+                    &vk,
+                    set,
+                    "granitehybrid",
+                    il,
+                    e,
+                    &shape,
+                )?))
             } else {
-                GrMixer::Attn(AttnW {
-                    q: load_mat(&vk, set, &t("attn_q.weight"), e, qdim)?,
-                    k: load_mat(&vk, set, &t("attn_k.weight"), e, kvdim)?,
-                    v: load_mat(&vk, set, &t("attn_v.weight"), e, kvdim)?,
-                    o: load_mat(&vk, set, &t("attn_output.weight"), qdim, e)?,
-                    kc: zero(&vk, (4 * max_ctx * kvdim) as u64)?,
-                    vc: zero(&vk, (4 * max_ctx * kvdim) as u64)?,
-                })
+                GrMixer::Attn(AttnW::load(
+                    &vk,
+                    set,
+                    "granitehybrid",
+                    il,
+                    e,
+                    qdim,
+                    kvdim,
+                    max_ctx,
+                )?)
             };
             let ffn_norm = vec_f32(&vk, set, &t("ffn_norm.weight"), e)?;
             let ffn = if moe {
@@ -546,168 +508,6 @@ impl<'a> GraniteVk<'a> {
             &pc(&[n as u32, sc.to_bits()]),
             [(n as u32).div_ceil(64).max(1), 1, 1],
         )
-    }
-
-    fn mamba_step(
-        &self,
-        dev: &Dev,
-        rec: &mut Recorder,
-        m: &MambaW,
-        eps: f32,
-    ) -> Result<(), VkError> {
-        let sh = self.shape;
-        let (di, cd, ds, nh, ng) = (sh.d_inner, sh.conv_dim(), sh.d_state, sh.n_head, sh.n_group);
-        let conv = need(&dev.pipes.mamba2_conv, "granite mamba2_conv")?;
-        let cb = m.conv_b.as_ref().unwrap_or(&self.work.zero);
-        d(
-            dev.vk,
-            rec,
-            conv,
-            &[
-                Bind::all(&self.work.zxbcdt),
-                Bind::all(&m.conv_w),
-                Bind::all(cb),
-                Bind::all(&m.conv_state),
-                Bind::all(&self.work.conv_out),
-            ],
-            &pc(&[di as u32, cd as u32, sh.d_conv as u32]),
-            [(cd as u32).div_ceil(64).max(1), 1, 1],
-        )?;
-        let scan = need(&dev.pipes.mamba2_scan, "granite mamba2_scan")?;
-        d(
-            dev.vk,
-            rec,
-            scan,
-            &[
-                Bind::all(&self.work.zxbcdt),
-                Bind::all(&self.work.conv_out),
-                Bind::all(&m.dt_b),
-                Bind::all(&m.a),
-                Bind::all(&m.d),
-                Bind::all(&m.s_state),
-                Bind::all(&self.work.y),
-            ],
-            &pc(&[di as u32, cd as u32, ds as u32, nh as u32, ng as u32]),
-            [(di as u32).div_ceil(64).max(1), 1, 1],
-        )?;
-        let ybuf = if let Some(nw) = &m.norm {
-            let g = need(&dev.pipes.group_rms_norm, "granite group_rms_norm")?;
-            d(
-                dev.vk,
-                rec,
-                g,
-                &[
-                    Bind::all(&self.work.y),
-                    Bind::all(nw),
-                    Bind::all(&self.work.yn),
-                ],
-                &pc(&[(di / ng) as u32, ng as u32, eps.to_bits()]),
-                [ng as u32, 1, 1],
-            )?;
-            &self.work.yn
-        } else {
-            &self.work.y
-        };
-        self.mv(dev, rec, &m.out, ybuf, Bind::all(&self.work.out))
-    }
-
-    fn attn_step(
-        &self,
-        dev: &Dev,
-        rec: &mut Recorder,
-        a: &AttnW,
-        pos: usize,
-    ) -> Result<(), VkError> {
-        let hp = &self.model.hp;
-        let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
-        let (qdim, kvdim) = (nh * hd, nkv * hd);
-        self.mv(dev, rec, &a.q, &self.work.norm, Bind::all(&self.work.qraw))?;
-        self.mv(dev, rec, &a.k, &self.work.norm, Bind::all(&self.work.kraw))?;
-        self.mv(dev, rec, &a.v, &self.work.norm, Bind::all(&self.work.vraw))?;
-        let qsrc = if hp.rope {
-            let rope = need(&dev.pipes.rope_norm, "rope_norm")?;
-            d(
-                dev.vk,
-                rec,
-                rope,
-                &[
-                    Bind::all(&self.work.qraw),
-                    Bind::all(&self.cs),
-                    Bind::all(&self.work.qrot),
-                ],
-                &pc(&[nh as u32, hd as u32, hp.n_rot as u32, qdim as u32, 0, 1]),
-                [(qdim as u32).div_ceil(64).max(1), 1, 1],
-            )?;
-            d(
-                dev.vk,
-                rec,
-                rope,
-                &[
-                    Bind::all(&self.work.kraw),
-                    Bind::all(&self.cs),
-                    Bind::all(&a.kc),
-                ],
-                &pc(&[
-                    nkv as u32,
-                    hd as u32,
-                    hp.n_rot as u32,
-                    kvdim as u32,
-                    pos as u32,
-                    1,
-                ]),
-                [(kvdim as u32).div_ceil(64).max(1), 1, 1],
-            )?;
-            &self.work.qrot
-        } else {
-            let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
-            d(
-                dev.vk,
-                rec,
-                copy,
-                &[Bind::all(&self.work.kraw), Bind::all(&a.kc)],
-                &pc(&[kvdim as u32, kvdim as u32, pos as u32]),
-                [(kvdim as u32).div_ceil(256).max(1), 1, 1],
-            )?;
-            &self.work.qraw
-        };
-        let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
-        d(
-            dev.vk,
-            rec,
-            copy,
-            &[Bind::all(&self.work.vraw), Bind::all(&a.vc)],
-            &pc(&[kvdim as u32, kvdim as u32, pos as u32]),
-            [(kvdim as u32).div_ceil(256).max(1), 1, 1],
-        )?;
-        let scale = if hp.attention_scale == 0.0 {
-            1.0f32 / (hd as f32).sqrt()
-        } else {
-            hp.attention_scale
-        };
-        let attn_pipe = need(&dev.pipes.gptoss_attention, "granite attention")?;
-        d(
-            dev.vk,
-            rec,
-            attn_pipe,
-            &[
-                Bind::all(qsrc),
-                Bind::all(&a.kc),
-                Bind::all(&a.vc),
-                Bind::all(&self.work.att),
-                Bind::all(&self.neg_sinks),
-            ],
-            &pc(&[
-                nh as u32,
-                nkv as u32,
-                hd as u32,
-                pos as u32,
-                scale.to_bits(),
-                1,
-                0,
-            ]),
-            [nh as u32, 1, 1],
-        )?;
-        self.mv(dev, rec, &a.o, &self.work.att, Bind::all(&self.work.out))
     }
 
     fn swiglu(
@@ -1126,6 +926,35 @@ impl RoutedRow for GraniteVk<'_> {
             )?;
         }
         Ok(())
+    }
+}
+
+impl Mamba2Row for GraniteVk<'_> {
+    fn mamba_parts(&self) -> MambaParts<'_> {
+        let (hp, w) = (&self.model.hp, &self.work);
+        MambaParts {
+            shape: self.shape,
+            norm: &w.norm,
+            out: &w.out,
+            zero: &w.zero,
+            zxbcdt: &w.zxbcdt,
+            conv_out: &w.conv_out,
+            y: &w.y,
+            yn: &w.yn,
+            qraw: &w.qraw,
+            kraw: &w.kraw,
+            vraw: &w.vraw,
+            qrot: &w.qrot,
+            att: &w.att,
+            table: &self.cs,
+            neg_sinks: &self.neg_sinks,
+            n_head: hp.n_head,
+            n_head_kv: hp.n_head_kv,
+            head_dim: hp.head_dim,
+            rope: hp.rope,
+            n_rot: hp.n_rot,
+            attention_scale: hp.attention_scale,
+        }
     }
 }
 
