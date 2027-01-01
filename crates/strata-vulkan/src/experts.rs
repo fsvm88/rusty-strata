@@ -43,7 +43,7 @@ const RECORDERS: u64 = (KEPT as u64 + 3) * RECORDER;
 impl From<VkError> for NoStore {
     fn from(e: VkError) -> Self {
         Self {
-            cause: if e.no_memory {
+            cause: if e.out_of_memory() {
                 NoStoreCause::NoMemory
             } else {
                 NoStoreCause::Device

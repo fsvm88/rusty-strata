@@ -12,6 +12,8 @@ pub mod engine;
 pub use engine::{CHUNK, KvKind, SNAP_ROWS, VkBonsai, WINDOW_MAX};
 mod expert_pool;
 mod experts;
+#[allow(dead_code, reason = "its first users are the resizes, next commit")]
+mod make_room;
 pub mod slab_plan;
 pub mod vram_gate;
 pub use experts::{EXPERT_KINDS, act_q8_on_device, relu_sq_on_device};
@@ -95,23 +97,27 @@ pub fn rust_shader_entry(name: &str) -> Option<(&'static str, &'static [u8])> {
 pub struct VkError {
     /// What was being done, and what went wrong.
     pub what: String,
-    no_memory: bool,
+    /// For a lack of video memory: the bytes that would have had to be free beyond what was (0: not known).
+    short: Option<u64>,
 }
 
 impl VkError {
     /// An error that is not a lack of memory.
     #[must_use]
     pub fn new(what: String) -> Self {
-        Self {
-            what,
-            no_memory: false,
-        }
+        Self { what, short: None }
     }
 
     /// Whether the driver found no device memory for an allocation.
     #[must_use]
     pub fn out_of_memory(&self) -> bool {
-        self.no_memory
+        self.short.is_some()
+    }
+
+    /// For a lack of memory, the missing bytes (S19-R180); 0 when the driver refused and did not say.
+    #[must_use]
+    pub fn short_bytes(&self) -> Option<u64> {
+        self.short
     }
 }
 
@@ -231,7 +237,7 @@ pub(crate) fn fault(kind: strata_testkit::faults::Fault) -> Result<(), VkError> 
 fn vk_err(what: &str, e: vk::Result) -> VkError {
     VkError {
         what: format!("{what}: {e:?}"),
-        no_memory: e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+        short: (e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY).then_some(0),
     }
 }
 
@@ -711,7 +717,12 @@ impl Recorder {
 #[derive(Clone, Copy)]
 enum MemoryPolicy {
     DeviceLocal,
-    HostVisible { prefer: vk::MemoryPropertyFlags },
+    HostVisible {
+        prefer: vk::MemoryPropertyFlags,
+    },
+    /// Host-visible coherent memory that is not on the card: where [`MemoryPolicy::HostVisible`] goes when the card has
+    /// no room (S19-R182).
+    HostOnly,
 }
 
 /// The first allowed memory type that fits `policy`; host memories fall back from `prefer` to plain host-visible coherent.
@@ -729,6 +740,12 @@ fn select_memory_type(
     match policy {
         MemoryPolicy::DeviceLocal => first(vk::MemoryPropertyFlags::DEVICE_LOCAL),
         MemoryPolicy::HostVisible { prefer } => first(host | prefer).or_else(|| first(host)),
+        MemoryPolicy::HostOnly => (0..mem.memory_type_count).find(|&i| {
+            let flags = mem.memory_types[i as usize].property_flags;
+            bits & (1 << i) != 0
+                && flags.contains(host)
+                && !flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        }),
     }
 }
 
@@ -953,11 +970,26 @@ impl Vulkan {
     /// that; on RADV it is the card's free memory, also when another process takes some (`tests/vram_accounting.rs`).
     #[must_use]
     pub fn free_bytes_now(&self) -> Option<u64> {
-        self.memory_budget_now().map(|(free, _)| free)
+        self.memory_budget_now()
+            .map(|(free, _)| free)
+            .or_else(|| self.kernel_free())
     }
 
-    /// `(free, budget)` bytes of the heap this process allocates from, from `VK_EXT_memory_budget`; `None` without the
-    /// extension. On RADV the budget is the heap's total and the usage includes other processes, so
+    /// The kernel's figure for the card's free memory.
+    fn kernel_free(&self) -> Option<u64> {
+        let (dir, _) = self.card.as_ref()?;
+        let number = |name: &str| -> Option<u64> {
+            std::fs::read_to_string(dir.join(name))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        Some(number("mem_info_vram_total")?.saturating_sub(number("mem_info_vram_used")?))
+    }
+
+    /// `(free, budget)` bytes of the heap this process allocates from, from `VK_EXT_memory_budget`, the free figure no
+    /// larger than the kernel's; `None` without the extension. On RADV the budget is the heap's total and the usage includes other processes, so
     /// `budget - free - our_live_bytes` is what other programs hold (the governor's `held_by_others`).
     #[must_use]
     pub fn memory_budget_now(&self) -> Option<(u64, u64)> {
@@ -975,7 +1007,9 @@ impl Vulkan {
                 .get_physical_device_memory_properties2(self.pdev, &mut p2);
         }
         let budget = b.heap_budget[heap];
-        Some((budget.saturating_sub(b.heap_usage[heap]), budget))
+        let driver = budget.saturating_sub(b.heap_usage[heap]);
+        let free = vram_gate::free_of(Some(driver), self.kernel_free()).unwrap_or(driver);
+        Some((free, budget))
     }
 
     /// The alignment a storage-buffer binding offset must have (`min_storage_buffer_offset_alignment`).
@@ -1164,20 +1198,9 @@ impl Vulkan {
             .card
             .as_ref()
             .and_then(|(_, f)| f.lock().ok().map(|()| Turn(f)));
-        let kernel = self.card.as_ref().and_then(|(dir, _)| {
-            let number = |name: &str| -> Option<u64> {
-                std::fs::read_to_string(dir.join(name))
-                    .ok()?
-                    .trim()
-                    .parse()
-                    .ok()
-            };
-            Some(number("mem_info_vram_total")?.saturating_sub(number("mem_info_vram_used")?))
-        });
-        let free = vram_gate::free_of(self.free_bytes_now(), kernel);
-        vram_gate::admit(size, free, self.floor.get()).map_err(|what| VkError {
-            what,
-            no_memory: true,
+        vram_gate::admit(size, self.free_bytes_now(), self.floor.get()).map_err(|r| VkError {
+            what: r.what,
+            short: Some(r.short),
         })?;
         Ok(turn)
     }
@@ -1216,24 +1239,32 @@ impl Vulkan {
             unsafe { self.device.destroy_buffer(raw, None) };
             let kind = match policy {
                 MemoryPolicy::DeviceLocal => "device-local",
-                MemoryPolicy::HostVisible { .. } => "host-visible",
+                MemoryPolicy::HostVisible { .. } | MemoryPolicy::HostOnly => "host-visible",
             };
             return Err(VkError::new(format!("no {kind} memory type")));
+        };
+        // The card's memory is asked for and taken under one lock, so that two processes do not take the same room
+        // (S19-R178). Dropped at the end of this function.
+        let (ty, _turn) = match self.admit(ty, req.size) {
+            Ok(turn) => (ty, turn),
+            // memory the host can see does not have to be the card's (S19-R182)
+            Err(e) => match matches!(policy, MemoryPolicy::HostVisible { .. })
+                .then(|| {
+                    select_memory_type(&self.mem, req.memory_type_bits, MemoryPolicy::HostOnly)
+                })
+                .flatten()
+            {
+                Some(host) => (host, None),
+                None => {
+                    // SAFETY: the buffer is unused.
+                    unsafe { self.device.destroy_buffer(raw, None) };
+                    return Err(e);
+                }
+            },
         };
         let ai = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(ty);
-        // The card's memory is asked for and taken under one lock, so that two processes do not take the same room
-        // (S19-R178). Dropped at the end of this function.
-        let admitted = self.admit(ty, req.size);
-        let _turn = match admitted {
-            Ok(turn) => turn,
-            Err(e) => {
-                // SAFETY: the buffer is unused.
-                unsafe { self.device.destroy_buffer(raw, None) };
-                return Err(e);
-            }
-        };
         // SAFETY: a live device and a valid allocate info.
         let mem = match unsafe { self.device.allocate_memory(&ai, None) } {
             Ok(m) => m,
@@ -3143,6 +3174,7 @@ mod tests {
         assert_eq!(vk.download(&other, 64).unwrap(), [0x3Cu8; 64]);
     }
 
+    // covers S19-R182
     #[test]
     fn memory_types_follow_the_policy_without_a_card() {
         let host = F::HOST_VISIBLE | F::HOST_COHERENT;
@@ -3165,5 +3197,11 @@ mod tests {
         assert_eq!(h(!8, F::DEVICE_LOCAL), Some(1));
         assert_eq!(h(2, F::HOST_CACHED), Some(1));
         assert_eq!(h(1, F::HOST_CACHED), None);
+        // S19-R182: the fallback never takes the card's memory
+        let host_only = |bits| select_memory_type(&m, bits, MemoryPolicy::HostOnly);
+        assert_eq!(
+            (host_only(all), host_only(8), host_only(8 | 2)),
+            (Some(1), None, Some(1))
+        );
     }
 }

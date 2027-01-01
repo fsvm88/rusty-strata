@@ -22,25 +22,45 @@ pub fn free_of(driver: Option<u64>, kernel: Option<u64>) -> Option<u64> {
     }
 }
 
+/// Why an allocation is not made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// The bytes that would have had to be free beyond what was; all of it when the free figure is unknown.
+    pub short: u64,
+    /// The reason, with the figures.
+    pub what: String,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.what)
+    }
+}
+
 /// Admits an allocation of `size` bytes that leaves at least `floor` of `free` free.
 ///
 /// # Errors
-/// The reason, with the figures; also when `free` is unknown.
-pub fn admit(size: u64, free: Option<u64>, floor: u64) -> Result<(), String> {
+/// A [`Refusal`], also when `free` is unknown.
+pub fn admit(size: u64, free: Option<u64>, floor: u64) -> Result<(), Refusal> {
     let Some(free) = free else {
-        return Err(
-            "the card's free memory cannot be read, so no video memory is allocated".to_owned(),
-        );
+        return Err(Refusal {
+            short: size,
+            what: "the card's free memory cannot be read, so no video memory is allocated"
+                .to_owned(),
+        });
     };
     if size <= free.saturating_sub(floor) {
         return Ok(());
     }
-    Err(format!(
-        "refusing {} MiB of video memory: {} MiB are free and {} MiB have to stay free",
-        size.div_ceil(1 << 20),
-        free >> 20,
-        floor >> 20
-    ))
+    Err(Refusal {
+        short: size.saturating_add(floor).saturating_sub(free),
+        what: format!(
+            "refusing {} MiB of video memory: {} MiB are free and {} MiB have to stay free",
+            size.div_ceil(1 << 20),
+            free >> 20,
+            floor >> 20
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -49,7 +69,7 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
 
-    // covers S19-R178
+    // covers S19-R178, S19-R180
     #[test]
     fn an_allocation_must_leave_the_floor_free() {
         let floor = 1024 * MIB;
@@ -57,6 +77,11 @@ mod tests {
         assert!(admit(976 * MIB + 1, Some(2000 * MIB), floor).is_err());
         // below the floor nothing is admitted, however small
         assert!(admit(4, Some(1000 * MIB), floor).is_err());
+        // S19-R180: what is missing
+        assert_eq!(
+            admit(MIB, Some(1000 * MIB), floor).unwrap_err().short,
+            25 * MIB
+        );
         assert!(admit(0, Some(1024 * MIB), floor).is_ok());
     }
 
@@ -64,7 +89,7 @@ mod tests {
     #[test]
     fn an_unreadable_card_is_refused() {
         let e = admit(4, None, DEFAULT_FLOOR).unwrap_err();
-        assert!(e.contains("cannot be read"), "{e}");
+        assert!(e.what.contains("cannot be read"), "{e}");
     }
 
     // covers S19-R178
