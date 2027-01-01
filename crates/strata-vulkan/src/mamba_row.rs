@@ -6,6 +6,7 @@ use strata_engine::mamba2::Mamba2Shape;
 use strata_gguf::GgufSet;
 
 use crate::hybrid::RoutedRow;
+use crate::qwen35::matvec_rows_shared;
 use crate::qwen35::{Dev, Mat, d, need, pc, vec_f32, zero};
 use crate::seq::{MatShape, Role, load_role};
 use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
@@ -223,9 +224,8 @@ pub(crate) trait Mamba2Row: RoutedRow {
         let p = self.mamba_parts();
         let (nh, nkv, hd) = (p.n_head, p.n_head_kv, p.head_dim);
         let (qdim, kvdim) = (nh * hd, nkv * hd);
-        self.mv(dev, rec, &a.q, p.norm, Bind::all(p.qraw))?;
-        self.mv(dev, rec, &a.k, p.norm, Bind::all(p.kraw))?;
-        self.mv(dev, rec, &a.v, p.norm, Bind::all(p.vraw))?;
+        let qkv = [(&a.q, p.qraw), (&a.k, p.kraw), (&a.v, p.vraw)];
+        matvec_rows_shared(dev, self.parts().scratch, rec, &qkv, p.norm, 1)?;
         let qsrc = if p.rope {
             let rope = need(&dev.pipes.rope_norm, "rope_norm")?;
             d(

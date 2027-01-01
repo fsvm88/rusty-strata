@@ -197,7 +197,9 @@ q, k and v, and the gate and up of each feed-forward, quantise their shared inpu
 `mixtral`, `qwen35`; `matvec_rows_shared`, bit-equal to one at a time). Real files, two prebuilt test binaries
 alternated, undisturbed runs (some runs of both builds spike by 30-60%, cause not looked for): `qwen3-4b` 9.45-9.56
 against 10.07-10.20 ms a token, `qwen35` 9B 12.35-12.57 against 12.70-12.99. CPU parity figures unchanged on both and on
-`qwen2moe`. **Left:** other barriers, and batching the `qwen35moe` decode experts.
+`qwen2moe`. Then the hybrids (`lfm2`, the Mamba engines' attention, routed expert gate and up): `lfm2` 6.28-6.48
+against 6.76-6.87 ms a token and `granite` 16.04-16.11 against 17.33-17.45, same prefill figures. `gpt-oss` is MXFP4,
+which the shared path does not cover. **Left:** other barriers, and batching the `qwen35moe` decode experts.
 
 ### M7, done 2027-01-01
 

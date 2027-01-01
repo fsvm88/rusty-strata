@@ -5,6 +5,7 @@
 use strata_gguf::GgufSet;
 
 use crate::pooled::{ExpertW, Experts, Routed};
+use crate::qwen35::matvec_rows_shared;
 use crate::qwen35::{ActScratch, Dev, Mat, d, err, matvec_rows, need, pc, silu_mul_flat};
 use crate::seq::{Head, submit_with};
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
@@ -234,8 +235,8 @@ pub(crate) fn gated_experts(
             .iter()
             .position(|&i| i == id)
             .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
-        row.mv(dev, rec, &ex.mats[0], b.norm, Bind::all(b.g))?;
-        row.mv(dev, rec, &ex.mats[1], b.norm, Bind::all(b.u))?;
+        let gate_up = [(&ex.mats[0], b.g), (&ex.mats[1], b.u)];
+        matvec_rows_shared(dev, row.parts().scratch, rec, &gate_up, b.norm, 1)?;
         silu_mul_flat(dev, rec, b.g, b.u, b.act, ff)?;
         row.mv(
             dev,

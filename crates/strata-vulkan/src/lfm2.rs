@@ -14,6 +14,7 @@ use strata_gguf::GgufSet;
 
 use crate::hybrid::{GatedBufs, RoutedRow, RowParts, gated_experts};
 use crate::pooled::{ExpertW, Experts, LayerExperts, prepare_checked};
+use crate::qwen35::matvec_rows_shared;
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, d, err, f32s, need, pc, rmsnorm, silu_mul_flat, vec_f32, zero,
 };
@@ -496,9 +497,12 @@ impl<'a> Lfm2Vk<'a> {
             LfmMixer::Attn(a) => {
                 let (nh, nkv) = (hp.n_head, hp.n_head_kv);
                 let (qdim, kvdim) = (nh * hd, nkv * hd);
-                self.mv(dev, rec, &a.q, &self.work.norm, Bind::all(&self.work.qraw))?;
-                self.mv(dev, rec, &a.k, &self.work.norm, Bind::all(&self.work.kraw))?;
-                self.mv(dev, rec, &a.v, &self.work.norm, Bind::all(&self.work.vraw))?;
+                let qkv = [
+                    (&a.q, &self.work.qraw),
+                    (&a.k, &self.work.kraw),
+                    (&a.v, &self.work.vraw),
+                ];
+                matvec_rows_shared(dev, self.parts().scratch, rec, &qkv, &self.work.norm, 1)?;
                 rmsnorm(
                     dev.vk,
                     rec,
