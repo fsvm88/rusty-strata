@@ -15,8 +15,8 @@ use strata_gguf::GgufSet;
 
 use crate::pooled::{ExpertW, Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
-    ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_rows, pc, rmsnorm, rope_pairs,
-    silu_mul_flat, vec_f32, zero,
+    ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_rows, need, pc, rmsnorm,
+    rope_pairs, silu_mul_flat, vec_f32, zero,
 };
 use crate::seq::{
     AttnKv, Head, MatShape, Role, download_attn, install_attn, load_role, submit_with,
@@ -288,11 +288,7 @@ impl<'a> MixtralLayer<'a> {
         if let Some(b) = &self.bv {
             add_bias_rows(dev, rec, &cs.vraw, b, t, kvdim)?;
         }
-        let rope = dev
-            .pipes
-            .rope_norm
-            .as_ref()
-            .ok_or_else(|| err("rope_norm pipeline missing"))?;
+        let rope = need(&dev.pipes.rope_norm, "rope_norm")?;
         d(
             dev.vk,
             rec,
@@ -316,11 +312,7 @@ impl<'a> MixtralLayer<'a> {
             ]),
             [(t * kvdim).div_ceil(64).max(1) as u32, 1, 1],
         )?;
-        let copy = dev
-            .pipes
-            .copy_rows
-            .as_ref()
-            .ok_or_else(|| err("copy_rows pipeline missing"))?;
+        let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
         d(
             dev.vk,
             rec,
@@ -329,11 +321,7 @@ impl<'a> MixtralLayer<'a> {
             &pc(&[(t * kvdim) as u32, kvdim as u32, self.pos as u32]),
             [((t * kvdim) as u32).div_ceil(256).max(1), 1, 1],
         )?;
-        let attn = dev
-            .pipes
-            .attention
-            .as_ref()
-            .ok_or_else(|| err("attention_prompt pipeline missing"))?;
+        let attn = need(&dev.pipes.attention, "attention_prompt")?;
         let scale = 1.0f32 / (hd as f32).sqrt();
         d(
             dev.vk,
@@ -393,11 +381,7 @@ impl<'a> MixtralLayer<'a> {
             if t == 1 { 0 } else { tu },
         ]);
         if t == 1 {
-            let route = dev
-                .pipes
-                .route
-                .as_ref()
-                .ok_or_else(|| err("route_fast pipeline missing"))?;
+            let route = need(&dev.pipes.route, "route_fast")?;
             d(
                 dev.vk,
                 rec,
@@ -412,11 +396,7 @@ impl<'a> MixtralLayer<'a> {
                 [1, 1, 1],
             )?;
         } else {
-            let route = dev
-                .pipes
-                .route_t
-                .as_ref()
-                .ok_or_else(|| err("route_t pipeline missing"))?;
+            let route = need(&dev.pipes.route_t, "route_t")?;
             d(
                 dev.vk,
                 rec,
@@ -452,11 +432,7 @@ impl<'a> MixtralLayer<'a> {
         let cs = &self.cs;
         let (e, k, ff) = (self.e, self.n_expert_used, self.ff);
         let total_uses = routed.uses();
-        let rows = dev
-            .pipes
-            .rows
-            .as_ref()
-            .ok_or_else(|| err("rows gather_scatter pipeline missing"))?;
+        let rows = need(&dev.pipes.rows, "rows gather_scatter")?;
         for &(id, ex) in held {
             let (cursor, n_rows) = routed.span(id);
             let n_vals = n_rows * e;
@@ -500,11 +476,7 @@ impl<'a> MixtralLayer<'a> {
         if !last {
             return Ok(());
         }
-        let combine = dev
-            .pipes
-            .moe_combine_t
-            .as_ref()
-            .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+        let combine = need(&dev.pipes.moe_combine_t, "moe_combine_t")?;
         d(
             dev.vk,
             rec,

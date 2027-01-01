@@ -17,7 +17,8 @@ use strata_gguf::GgufSet;
 
 use crate::pooled::{ExpertTensor, Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
-    ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm, vec_f32, zero,
+    ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, need, pc, rmsnorm, vec_f32,
+    zero,
 };
 use crate::seq::{
     AttnKv, MatShape, Role, download_attn, install_attn, load_role, submit_with, validate_tokens,
@@ -557,11 +558,7 @@ impl<'a> Gemma4Vk<'a> {
         out: &Buffer,
         n: usize,
     ) -> Result<(), VkError> {
-        let pipe = dev
-            .pipes
-            .gelu_mul
-            .as_ref()
-            .ok_or_else(|| err("gemma4 gelu_mul pipeline missing"))?;
+        let pipe = need(&dev.pipes.gelu_mul, "gemma4 gelu_mul")?;
         d(
             dev.vk,
             rec,
@@ -580,11 +577,7 @@ impl<'a> Gemma4Vk<'a> {
         n: usize,
         sc: f32,
     ) -> Result<(), VkError> {
-        let pipe = dev
-            .pipes
-            .scale
-            .as_ref()
-            .ok_or_else(|| err("gemma4 scale pipeline missing"))?;
+        let pipe = need(&dev.pipes.scale, "gemma4 scale")?;
         d(
             dev.vk,
             rec,
@@ -642,11 +635,7 @@ impl<'a> Gemma4Vk<'a> {
             match &layer.v {
                 Some(wv) => self.mv(&dev, rec, wv, &self.work.norm, Bind::all(&self.work.vraw))?,
                 None => {
-                    let copy = dev
-                        .pipes
-                        .copy_rows
-                        .as_ref()
-                        .ok_or_else(|| err("copy_rows pipeline missing"))?;
+                    let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
                     d(
                         dev.vk,
                         rec,
@@ -690,11 +679,7 @@ impl<'a> Gemma4Vk<'a> {
                 nkv,
                 eps,
             )?;
-            let rope = dev
-                .pipes
-                .rope
-                .as_ref()
-                .ok_or_else(|| err("rope_neox pipeline missing"))?;
+            let rope = need(&dev.pipes.rope, "rope_neox")?;
             let cs = if layer.swa {
                 &self.cs_swa
             } else {
@@ -727,11 +712,7 @@ impl<'a> Gemma4Vk<'a> {
                 ]),
                 [(kvdim as u32).div_ceil(64).max(1), 1, 1],
             )?;
-            let copy = dev
-                .pipes
-                .copy_rows
-                .as_ref()
-                .ok_or_else(|| err("copy_rows pipeline missing"))?;
+            let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
             d(
                 dev.vk,
                 rec,
@@ -740,11 +721,7 @@ impl<'a> Gemma4Vk<'a> {
                 &pc(&[kvdim as u32, kvdim as u32, pos as u32]),
                 [(kvdim as u32).div_ceil(256).max(1), 1, 1],
             )?;
-            let attn_pipe = dev
-                .pipes
-                .gptoss_attention
-                .as_ref()
-                .ok_or_else(|| err("gemma4 attention pipeline missing"))?;
+            let attn_pipe = need(&dev.pipes.gptoss_attention, "gemma4 attention")?;
             let window = if layer.swa { hp.window } else { 0 };
             d(
                 dev.vk,
@@ -852,11 +829,7 @@ impl<'a> Gemma4Vk<'a> {
                     &self.work.moe_in,
                     Bind::all(&self.work.router_logits),
                 )?;
-                let route = dev
-                    .pipes
-                    .route
-                    .as_ref()
-                    .ok_or_else(|| err("route_fast pipeline missing"))?;
+                let route = need(&dev.pipes.route, "route_fast")?;
                 d(
                     dev.vk,
                     rec,
@@ -1064,11 +1037,7 @@ impl<'a> Gemma4Vk<'a> {
                         }
                     }
                     if last {
-                        let combine = dev
-                            .pipes
-                            .moe_combine
-                            .as_ref()
-                            .ok_or_else(|| err("moe_combine pipeline missing"))?;
+                        let combine = need(&dev.pipes.moe_combine, "moe_combine")?;
                         d(
                             dev.vk,
                             rec,

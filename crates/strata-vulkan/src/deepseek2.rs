@@ -19,7 +19,7 @@ use strata_gguf::{Dims, GgmlType, GgufSet};
 use crate::pooled::{Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, act_fmt_code, bytes_f32, d, err, f32s, matvec_rows,
-    matvec_rows_prepared, pc, quantize_act_for, rmsnorm, silu_mul_flat, vec_f32, zero,
+    matvec_rows_prepared, need, pc, quantize_act_for, rmsnorm, silu_mul_flat, vec_f32, zero,
 };
 use crate::seq::{MatShape, Role, load_role, validate_tokens};
 use crate::weights::WKind;
@@ -1584,11 +1584,7 @@ impl<'a> Deepseek2Vk<'a> {
         let grid = [(mat.rows as u32).div_ceil(8).max(1), k, 1];
         match mat.kind {
             WKind::Q8_0 => {
-                let pipe = dev
-                    .pipes
-                    .q8_ids
-                    .as_ref()
-                    .ok_or_else(|| err("matvec_q8_0_ids pipeline missing"))?;
+                let pipe = need(&dev.pipes.q8_ids, "matvec_q8_0_ids")?;
                 d(
                     dev.vk,
                     rec,
@@ -1610,11 +1606,7 @@ impl<'a> Deepseek2Vk<'a> {
                 )
             }
             WKind::Quant(kind) => {
-                let pipe = dev
-                    .pipes
-                    .kquant_ids
-                    .as_ref()
-                    .ok_or_else(|| err("kquant_matvec_ids pipeline missing"))?;
+                let pipe = need(&dev.pipes.kquant_ids, "kquant_matvec_ids")?;
                 let kind = kind | if per_slot { 0x100 } else { 0 };
                 d(
                     dev.vk,
@@ -1670,11 +1662,7 @@ impl<'a> Deepseek2Vk<'a> {
         let grid = [gy, (mat.rows as u32).div_ceil(8).max(1), 1];
         match mat.kind {
             WKind::Q8_0 => {
-                let pipe = dev
-                    .pipes
-                    .q8_ids_rows
-                    .as_ref()
-                    .ok_or_else(|| err("matvec_q8_0_rows_ids pipeline missing"))?;
+                let pipe = need(&dev.pipes.q8_ids_rows, "matvec_q8_0_rows_ids")?;
                 d(
                     dev.vk,
                     rec,
@@ -1697,11 +1685,7 @@ impl<'a> Deepseek2Vk<'a> {
                 )
             }
             WKind::Quant(kind) => {
-                let pipe = dev
-                    .pipes
-                    .kquant_ids_rows
-                    .as_ref()
-                    .ok_or_else(|| err("kquant_matvec_rows_ids pipeline missing"))?;
+                let pipe = need(&dev.pipes.kquant_ids_rows, "kquant_matvec_rows_ids")?;
                 let kind = kind | if per_slot { 0x100 } else { 0 };
                 d(
                     dev.vk,
@@ -1760,11 +1744,7 @@ impl<'a> Deepseek2Vk<'a> {
             .expert_ids
             .as_ref()
             .ok_or_else(|| err("device expert address table missing"))?;
-        let route = dev
-            .pipes
-            .route_ds2
-            .as_ref()
-            .ok_or_else(|| err("route_ds2 pipeline missing"))?;
+        let route = need(&dev.pipes.route_ds2, "route_ds2")?;
         let sigmoid = u32::from(matches!(hp.gating, Gating::Sigmoid));
         d(
             dev.vk,
@@ -1874,11 +1854,7 @@ impl<'a> Deepseek2Vk<'a> {
             &mut qa,
             true,
         )?;
-        let combine = dev
-            .pipes
-            .moe_combine_t
-            .as_ref()
-            .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+        let combine = need(&dev.pipes.moe_combine_t, "moe_combine_t")?;
         d(
             dev.vk,
             rec,
@@ -2271,11 +2247,7 @@ impl<'a> Deepseek2Vk<'a> {
                     Bind::all(&cw.router_logits),
                     t,
                 )?;
-                let route = dev
-                    .pipes
-                    .route_ds2
-                    .as_ref()
-                    .ok_or_else(|| err("route_ds2 pipeline missing"))?;
+                let route = need(&dev.pipes.route_ds2, "route_ds2")?;
                 let sigmoid = u32::from(matches!(hp.gating, Gating::Sigmoid));
                 d(
                     &self.vk,
@@ -2368,11 +2340,7 @@ impl<'a> Deepseek2Vk<'a> {
                     k,
                     &mut qd,
                 )?;
-                let combine = dev
-                    .pipes
-                    .moe_combine_t
-                    .as_ref()
-                    .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+                let combine = need(&dev.pipes.moe_combine_t, "moe_combine_t")?;
                 d(
                     &self.vk,
                     rec,
@@ -3264,11 +3232,7 @@ impl<'a> Deepseek2Vk<'a> {
                             &mut qa,
                             true,
                         )?;
-                        let combine = dev
-                            .pipes
-                            .moe_combine_t
-                            .as_ref()
-                            .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+                        let combine = need(&dev.pipes.moe_combine_t, "moe_combine_t")?;
                         d(
                             &self.vk,
                             &mut rec,

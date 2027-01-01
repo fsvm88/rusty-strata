@@ -16,8 +16,8 @@ use strata_gguf::GgufSet;
 
 use crate::pooled::{Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
-    ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm, silu_mul_flat,
-    vec_f32, zero,
+    ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, need, pc, rmsnorm,
+    silu_mul_flat, vec_f32, zero,
 };
 use crate::seq::{
     MatShape, Role, check_attn_layer, check_state_shape, load_role, submit_with, upload_kv,
@@ -522,11 +522,7 @@ impl<'a> Lfm2Vk<'a> {
                     &self.work.norm,
                     Bind::all(&self.work.bcx),
                 )?;
-                let pipe = dev
-                    .pipes
-                    .lfm2_conv
-                    .as_ref()
-                    .ok_or_else(|| err("lfm2_conv pipeline missing"))?;
+                let pipe = need(&dev.pipes.lfm2_conv, "lfm2_conv")?;
                 d(
                     dev.vk,
                     rec,
@@ -576,11 +572,7 @@ impl<'a> Lfm2Vk<'a> {
                     nkv,
                     eps,
                 )?;
-                let rope = dev
-                    .pipes
-                    .rope
-                    .as_ref()
-                    .ok_or_else(|| err("rope_neox pipeline missing"))?;
+                let rope = need(&dev.pipes.rope, "rope_neox")?;
                 d(
                     dev.vk,
                     rec,
@@ -612,11 +604,7 @@ impl<'a> Lfm2Vk<'a> {
                     ]),
                     [(kvdim as u32).div_ceil(64).max(1), 1, 1],
                 )?;
-                let copy = dev
-                    .pipes
-                    .copy_rows
-                    .as_ref()
-                    .ok_or_else(|| err("copy_rows pipeline missing"))?;
+                let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
                 d(
                     dev.vk,
                     rec,
@@ -625,11 +613,7 @@ impl<'a> Lfm2Vk<'a> {
                     &pc(&[kvdim as u32, kvdim as u32, pos as u32]),
                     [(kvdim as u32).div_ceil(256).max(1), 1, 1],
                 )?;
-                let attn_pipe = dev
-                    .pipes
-                    .gptoss_attention
-                    .as_ref()
-                    .ok_or_else(|| err("lfm2 attention pipeline missing"))?;
+                let attn_pipe = need(&dev.pipes.gptoss_attention, "lfm2 attention")?;
                 let scale = 1.0f32 / (hd as f32).sqrt();
                 d(
                     dev.vk,
@@ -725,11 +709,7 @@ impl<'a> Lfm2Vk<'a> {
                     &self.work.norm,
                     Bind::all(&self.work.router_logits),
                 )?;
-                let route = dev
-                    .pipes
-                    .route_lfm2
-                    .as_ref()
-                    .ok_or_else(|| err("route_lfm2 pipeline missing"))?;
+                let route = need(&dev.pipes.route_lfm2, "route_lfm2")?;
                 d(
                     dev.vk,
                     rec,
@@ -899,11 +879,7 @@ impl<'a> Lfm2Vk<'a> {
                         )?;
                     }
                     if last {
-                        let combine = dev
-                            .pipes
-                            .moe_combine
-                            .as_ref()
-                            .ok_or_else(|| err("moe_combine pipeline missing"))?;
+                        let combine = need(&dev.pipes.moe_combine, "moe_combine")?;
                         d(
                             dev.vk,
                             rec,

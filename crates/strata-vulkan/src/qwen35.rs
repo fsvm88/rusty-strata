@@ -310,6 +310,12 @@ pub(crate) struct Dev<'a> {
     pub(crate) pipes: &'a Pipes,
 }
 
+/// A kernel [`Pipes`] loads only for some engines; `what` names it in the error.
+pub(crate) fn need<'a>(pipe: &'a Option<Pipeline>, what: &str) -> Result<&'a Pipeline, VkError> {
+    pipe.as_ref()
+        .ok_or_else(|| err(format!("{what} pipeline missing")))
+}
+
 /// Per-token activation scratch sized for the widest matrix input of the caller.
 pub(crate) struct ActScratch {
     pub(crate) rounded: Buffer,
@@ -1328,11 +1334,7 @@ impl<'a> Qwen35Layer<'a> {
                 matvec(dev, &self.scratch, rec, &w.gate, &self.cur, &s.z)?;
                 matvec(dev, &self.scratch, rec, &w.alpha, &self.cur, &s.alpha)?;
                 matvec(dev, &self.scratch, rec, &w.beta, &self.cur, &s.beta)?;
-                let gates = dev
-                    .pipes
-                    .delta_gates
-                    .as_ref()
-                    .ok_or_else(|| err("delta_gates pipeline missing"))?;
+                let gates = need(&dev.pipes.delta_gates, "delta_gates")?;
                 d(
                     dev.vk,
                     rec,
@@ -1347,11 +1349,7 @@ impl<'a> Qwen35Layer<'a> {
                     &pc(&[nv as u32, 1]),
                     [(nv as u32).div_ceil(64).max(1), 1, 1],
                 )?;
-                let conv = dev
-                    .pipes
-                    .delta_conv
-                    .as_ref()
-                    .ok_or_else(|| err("delta_conv pipeline missing"))?;
+                let conv = need(&dev.pipes.delta_conv, "delta_conv")?;
                 d(
                     dev.vk,
                     rec,
@@ -1366,11 +1364,7 @@ impl<'a> Qwen35Layer<'a> {
                     &pc(&[cd as u32, ck as u32, 1, 0]),
                     [(cd as u32).div_ceil(64).max(1), 1, 1],
                 )?;
-                let gdn = dev
-                    .pipes
-                    .gdn_gate
-                    .as_ref()
-                    .ok_or_else(|| err("gdn_gate pipeline missing"))?;
+                let gdn = need(&dev.pipes.gdn_gate, "gdn_gate")?;
                 d(
                     dev.vk,
                     rec,
@@ -1396,11 +1390,7 @@ impl<'a> Qwen35Layer<'a> {
                 matvec(dev, &self.scratch, rec, &w.q, &self.cur, &s.qfull)?;
                 matvec(dev, &self.scratch, rec, &w.k, &self.cur, &s.kraw)?;
                 matvec(dev, &self.scratch, rec, &w.v, &self.cur, &s.vraw)?;
-                let split = dev
-                    .pipes
-                    .attn_split
-                    .as_ref()
-                    .ok_or_else(|| err("attn_split pipeline missing"))?;
+                let split = need(&dev.pipes.attn_split, "attn_split")?;
                 d(
                     dev.vk,
                     rec,
@@ -1431,11 +1421,7 @@ impl<'a> Qwen35Layer<'a> {
                     nkv,
                     eps,
                 )?;
-                let rope = dev
-                    .pipes
-                    .rope
-                    .as_ref()
-                    .ok_or_else(|| err("rope_neox pipeline missing"))?;
+                let rope = need(&dev.pipes.rope, "rope_neox")?;
                 d(
                     dev.vk,
                     rec,
@@ -1459,11 +1445,7 @@ impl<'a> Qwen35Layer<'a> {
                     ]),
                     [(kvdim as u32).div_ceil(64).max(1), 1, 1],
                 )?;
-                let copy = dev
-                    .pipes
-                    .copy_rows
-                    .as_ref()
-                    .ok_or_else(|| err("copy_rows pipeline missing"))?;
+                let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
                 d(
                     dev.vk,
                     rec,
@@ -1472,11 +1454,7 @@ impl<'a> Qwen35Layer<'a> {
                     &pc(&[kvdim as u32, kvdim as u32, self.pos as u32]),
                     [(kvdim as u32).div_ceil(256).max(1), 1, 1],
                 )?;
-                let attn = dev
-                    .pipes
-                    .attention
-                    .as_ref()
-                    .ok_or_else(|| err("attention_prompt pipeline missing"))?;
+                let attn = need(&dev.pipes.attention, "attention_prompt")?;
                 let scale = 1.0f32 / (hd as f32).sqrt();
                 d(
                     dev.vk,
@@ -1498,11 +1476,7 @@ impl<'a> Qwen35Layer<'a> {
                     ]),
                     [nh as u32, 1, 1],
                 )?;
-                let gate = dev
-                    .pipes
-                    .sigmoid_gate
-                    .as_ref()
-                    .ok_or_else(|| err("sigmoid_gate pipeline missing"))?;
+                let gate = need(&dev.pipes.sigmoid_gate, "sigmoid_gate")?;
                 d(
                     dev.vk,
                     rec,
@@ -1614,11 +1588,7 @@ impl<'a> Qwen35Layer<'a> {
         s: &MoeScratch,
     ) -> Result<(), VkError> {
         matvec(dev, &self.scratch, rec, &m.router, &self.cur2, &s.logits)?;
-        let route = dev
-            .pipes
-            .route
-            .as_ref()
-            .ok_or_else(|| err("route_fast pipeline missing"))?;
+        let route = need(&dev.pipes.route, "route_fast")?;
         d(
             dev.vk,
             rec,
@@ -1687,11 +1657,7 @@ impl<'a> Qwen35Layer<'a> {
         if !last {
             return Ok(());
         }
-        let combine = dev
-            .pipes
-            .moe_combine
-            .as_ref()
-            .ok_or_else(|| err("moe_combine pipeline missing"))?;
+        let combine = need(&dev.pipes.moe_combine, "moe_combine")?;
         d(
             dev.vk,
             rec,
@@ -1789,11 +1755,7 @@ impl<'a> Qwen35Layer<'a> {
                     Bind::all(&cs.beta),
                     t,
                 )?;
-                let gates = dev
-                    .pipes
-                    .delta_gates
-                    .as_ref()
-                    .ok_or_else(|| err("delta_gates pipeline missing"))?;
+                let gates = need(&dev.pipes.delta_gates, "delta_gates")?;
                 d(
                     dev.vk,
                     rec,
@@ -1808,11 +1770,7 @@ impl<'a> Qwen35Layer<'a> {
                     &pc(&[nv as u32, tu]),
                     [(nv * t).div_ceil(64).max(1) as u32, 1, 1],
                 )?;
-                let conv = dev
-                    .pipes
-                    .delta_conv
-                    .as_ref()
-                    .ok_or_else(|| err("delta_conv pipeline missing"))?;
+                let conv = need(&dev.pipes.delta_conv, "delta_conv")?;
                 d(
                     dev.vk,
                     rec,
@@ -1827,11 +1785,7 @@ impl<'a> Qwen35Layer<'a> {
                     &pc(&[cd as u32, ck as u32, tu, 0]),
                     [(cd as u32).div_ceil(64).max(1), 1, 1],
                 )?;
-                let gdn = dev
-                    .pipes
-                    .gdn_gate
-                    .as_ref()
-                    .ok_or_else(|| err("gdn_gate pipeline missing"))?;
+                let gdn = need(&dev.pipes.gdn_gate, "gdn_gate")?;
                 d(
                     dev.vk,
                     rec,
@@ -1889,11 +1843,7 @@ impl<'a> Qwen35Layer<'a> {
                     Bind::all(&cs.vraw),
                     t,
                 )?;
-                let split = dev
-                    .pipes
-                    .attn_split
-                    .as_ref()
-                    .ok_or_else(|| err("attn_split pipeline missing"))?;
+                let split = need(&dev.pipes.attn_split, "attn_split")?;
                 d(
                     dev.vk,
                     rec,
@@ -1929,11 +1879,7 @@ impl<'a> Qwen35Layer<'a> {
                     eps,
                 )?;
                 let (kc, vc, cs_table) = (&s.kc, &s.vc, table);
-                let rope = dev
-                    .pipes
-                    .rope
-                    .as_ref()
-                    .ok_or_else(|| err("rope_neox pipeline missing"))?;
+                let rope = need(&dev.pipes.rope, "rope_neox")?;
                 d(
                     dev.vk,
                     rec,
@@ -1957,11 +1903,7 @@ impl<'a> Qwen35Layer<'a> {
                     ]),
                     [(t * kvdim).div_ceil(64).max(1) as u32, 1, 1],
                 )?;
-                let copy = dev
-                    .pipes
-                    .copy_rows
-                    .as_ref()
-                    .ok_or_else(|| err("copy_rows pipeline missing"))?;
+                let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
                 d(
                     dev.vk,
                     rec,
@@ -1970,11 +1912,7 @@ impl<'a> Qwen35Layer<'a> {
                     &pc(&[(t * kvdim) as u32, kvdim as u32, self.pos as u32]),
                     [((t * kvdim) as u32).div_ceil(256).max(1), 1, 1],
                 )?;
-                let attn = dev
-                    .pipes
-                    .attention
-                    .as_ref()
-                    .ok_or_else(|| err("attention_prompt pipeline missing"))?;
+                let attn = need(&dev.pipes.attention, "attention_prompt")?;
                 let scale = 1.0f32 / (hd as f32).sqrt();
                 d(
                     dev.vk,
@@ -1996,11 +1934,7 @@ impl<'a> Qwen35Layer<'a> {
                     ]),
                     [nh as u32, tu, 1],
                 )?;
-                let gate = dev
-                    .pipes
-                    .sigmoid_gate
-                    .as_ref()
-                    .ok_or_else(|| err("sigmoid_gate pipeline missing"))?;
+                let gate = need(&dev.pipes.sigmoid_gate, "sigmoid_gate")?;
                 let n = t * qdim;
                 d(
                     dev.vk,
@@ -2126,11 +2060,7 @@ impl<'a> Qwen35Layer<'a> {
             Bind::all(&cs.router_logits),
             t,
         )?;
-        let route = dev
-            .pipes
-            .route_t
-            .as_ref()
-            .ok_or_else(|| err("route_t pipeline missing"))?;
+        let route = need(&dev.pipes.route_t, "route_t")?;
         d(
             dev.vk,
             rec,
@@ -2208,11 +2138,7 @@ impl<'a> Qwen35Layer<'a> {
         let ff = m.ff;
         let total_uses = routed.uses();
         let idx = cs.expert_idx.borrow();
-        let rows_pipe = dev
-            .pipes
-            .rows
-            .as_ref()
-            .ok_or_else(|| err("rows gather_scatter pipeline missing"))?;
+        let rows_pipe = need(&dev.pipes.rows, "rows gather_scatter")?;
         for &(id, ex) in held {
             let (cursor, n_rows) = routed.span(id);
             let n_vals = n_rows * e;
@@ -2276,11 +2202,7 @@ impl<'a> Qwen35Layer<'a> {
         if !last {
             return Ok(());
         }
-        let combine = dev
-            .pipes
-            .moe_combine_t
-            .as_ref()
-            .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+        let combine = need(&dev.pipes.moe_combine_t, "moe_combine_t")?;
         d(
             dev.vk,
             rec,

@@ -14,7 +14,8 @@ use strata_gguf::{GgmlType, GgufSet};
 use crate::mx_pool::{MxMat, MxPool, MxStack};
 use crate::pooled::{ExpertW, Experts, LayerExperts, Routed, TierPool, prepare_checked};
 use crate::qwen35::{
-    ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_rows, pc, rmsnorm, vec_f32, zero,
+    ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_rows, need, pc, rmsnorm, vec_f32,
+    zero,
 };
 use crate::seq::{
     AttnKv, Head, MatShape, Role, download_attn, install_attn, load_role, validate_tokens,
@@ -69,11 +70,7 @@ fn mx_mv_grouped_rows(
     y: &Buffer,
     ne: usize,
 ) -> Result<(), VkError> {
-    let pipe = dev
-        .pipes
-        .mxfp4_grouped_rows
-        .as_ref()
-        .ok_or_else(|| err("expert_mxfp4_grouped_rows pipeline missing"))?;
+    let pipe = need(&dev.pipes.mxfp4_grouped_rows, "expert_mxfp4_grouped_rows")?;
     d(
         dev.vk,
         rec,
@@ -114,11 +111,7 @@ fn mx_mv_rows_ids(
     y: &Buffer,
     t: usize,
 ) -> Result<(), VkError> {
-    let pipe = dev
-        .pipes
-        .mxfp4_rows_ids
-        .as_ref()
-        .ok_or_else(|| err("expert_mxfp4_rows_ids pipeline missing"))?;
+    let pipe = need(&dev.pipes.mxfp4_rows_ids, "expert_mxfp4_rows_ids")?;
     d(
         dev.vk,
         rec,
@@ -168,11 +161,7 @@ fn mx_mv(
         &pc(&[nblocks_u, 0, 0, 0]),
         [nblocks_u, 1, 1],
     )?;
-    let pipe = dev
-        .pipes
-        .mxfp4_chunk
-        .as_ref()
-        .ok_or_else(|| err("expert_mxfp4_chunk pipeline missing"))?;
+    let pipe = need(&dev.pipes.mxfp4_chunk, "expert_mxfp4_chunk")?;
     let items = Bind::range(items_buf, (items_offset * 8) as u64, (n_rows * 8) as u64);
     d(
         vk,
@@ -205,11 +194,7 @@ fn mx_mv_ids(
     per_slot: u32,
     y: &Buffer,
 ) -> Result<(), VkError> {
-    let pipe = dev
-        .pipes
-        .mxfp4_ids
-        .as_ref()
-        .ok_or_else(|| err("expert_mxfp4_ids pipeline missing"))?;
+    let pipe = need(&dev.pipes.mxfp4_ids, "expert_mxfp4_ids")?;
     d(
         dev.vk,
         rec,
@@ -241,11 +226,7 @@ fn bias_ids(
     rows: usize,
     k: usize,
 ) -> Result<(), VkError> {
-    let pipe = dev
-        .pipes
-        .expert_bias_ids
-        .as_ref()
-        .ok_or_else(|| err("gptoss expert_bias_ids pipeline missing"))?;
+    let pipe = need(&dev.pipes.expert_bias_ids, "gptoss expert_bias_ids")?;
     let total = rows * k;
     d(
         dev.vk,
@@ -586,11 +567,7 @@ impl<'a> GptOssLayer<'a> {
         if let Some(b) = &self.bv {
             add_bias_rows(dev, rec, &cs.vraw, b, t, kvdim)?;
         }
-        let rope = dev
-            .pipes
-            .rope
-            .as_ref()
-            .ok_or_else(|| err("rope_neox pipeline missing"))?;
+        let rope = need(&dev.pipes.rope, "rope_neox")?;
         d(
             dev.vk,
             rec,
@@ -614,11 +591,7 @@ impl<'a> GptOssLayer<'a> {
             ]),
             [(t * kvdim).div_ceil(64).max(1) as u32, 1, 1],
         )?;
-        let copy = dev
-            .pipes
-            .copy_rows
-            .as_ref()
-            .ok_or_else(|| err("copy_rows pipeline missing"))?;
+        let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
         d(
             dev.vk,
             rec,
@@ -724,11 +697,7 @@ impl<'a> GptOssLayer<'a> {
             if t == 1 { 0 } else { tu },
         ]);
         if t == 1 {
-            let route = dev
-                .pipes
-                .route
-                .as_ref()
-                .ok_or_else(|| err("route_fast pipeline missing"))?;
+            let route = need(&dev.pipes.route, "route_fast")?;
             d(
                 dev.vk,
                 rec,
@@ -743,11 +712,7 @@ impl<'a> GptOssLayer<'a> {
                 [1, 1, 1],
             )?;
         } else {
-            let route = dev
-                .pipes
-                .route_t
-                .as_ref()
-                .ok_or_else(|| err("route_t pipeline missing"))?;
+            let route = need(&dev.pipes.route_t, "route_t")?;
             d(
                 dev.vk,
                 rec,
@@ -817,11 +782,7 @@ impl<'a> GptOssLayer<'a> {
             );
         }
         dev.vk.barrier(rec);
-        let rows = dev
-            .pipes
-            .rows
-            .as_ref()
-            .ok_or_else(|| err("rows gather_scatter pipeline missing"))?;
+        let rows = need(&dev.pipes.rows, "rows gather_scatter")?;
         let ids: Vec<usize> = match batch {
             Batch::Stacks(_, held) => held.iter().map(|&(id, _)| id).collect(),
             Batch::Mats(held) => held.iter().map(|&(id, _)| id).collect(),
@@ -875,11 +836,7 @@ impl<'a> GptOssLayer<'a> {
                 self.mv(dev, rec, &ex.mats[1], &cs.expert_x, &cs.u, n_rows)?;
             }
             add_bias_slice(dev, rec, &cs.u, &self.up_b, id * ff, n_rows, ff)?;
-            let swi = dev
-                .pipes
-                .swiglu_oai
-                .as_ref()
-                .ok_or_else(|| err("swiglu_oai pipeline missing"))?;
+            let swi = need(&dev.pipes.swiglu_oai, "swiglu_oai")?;
             let n_act = n_rows * ff;
             d(
                 dev.vk,
@@ -926,11 +883,7 @@ impl<'a> GptOssLayer<'a> {
         if !last {
             return Ok(());
         }
-        let combine = dev
-            .pipes
-            .moe_combine_t
-            .as_ref()
-            .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+        let combine = need(&dev.pipes.moe_combine_t, "moe_combine_t")?;
         d(
             dev.vk,
             rec,
@@ -980,11 +933,7 @@ impl<'a> GptOssLayer<'a> {
         let grouped =
             k.is_power_of_two() && mx.gate.nb <= 128 && mx.up.nb <= 128 && mx.down.nb <= 128;
         if grouped {
-            let group = dev
-                .pipes
-                .moe_group
-                .as_ref()
-                .ok_or_else(|| err("moe_group pipeline missing"))?;
+            let group = need(&dev.pipes.moe_group, "moe_group")?;
             let group_binds = [
                 Bind::all(&cs.grp_counts),
                 Bind::all(&cs.grp_starts),
@@ -1081,11 +1030,7 @@ impl<'a> GptOssLayer<'a> {
                 t,
             )?;
         }
-        let swi = dev
-            .pipes
-            .swiglu_oai
-            .as_ref()
-            .ok_or_else(|| err("swiglu_oai pipeline missing"))?;
+        let swi = need(&dev.pipes.swiglu_oai, "swiglu_oai")?;
         let n_act = t * k * ff;
         d(
             dev.vk,
@@ -1136,11 +1081,7 @@ impl<'a> GptOssLayer<'a> {
                 t,
             )?;
         }
-        let combine = dev
-            .pipes
-            .moe_combine_t
-            .as_ref()
-            .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+        let combine = need(&dev.pipes.moe_combine_t, "moe_combine_t")?;
         d(
             dev.vk,
             rec,
@@ -1203,11 +1144,7 @@ impl<'a> GptOssLayer<'a> {
             &cs.u,
         )?;
         bias_ids(dev, rec, &cs.u, &self.up_b, &cs.route_ids, ff, k)?;
-        let swi = dev
-            .pipes
-            .swiglu_oai
-            .as_ref()
-            .ok_or_else(|| err("swiglu_oai pipeline missing"))?;
+        let swi = need(&dev.pipes.swiglu_oai, "swiglu_oai")?;
         let n_act = k * ff;
         d(
             dev.vk,
@@ -1242,11 +1179,7 @@ impl<'a> GptOssLayer<'a> {
             &cs.down_all,
         )?;
         bias_ids(dev, rec, &cs.down_all, &self.down_b, &cs.route_ids, e, k)?;
-        let combine = dev
-            .pipes
-            .moe_combine_t
-            .as_ref()
-            .ok_or_else(|| err("moe_combine_t pipeline missing"))?;
+        let combine = need(&dev.pipes.moe_combine_t, "moe_combine_t")?;
         d(
             dev.vk,
             rec,

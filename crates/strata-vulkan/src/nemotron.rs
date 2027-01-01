@@ -19,7 +19,8 @@ use strata_gguf::GgufSet;
 
 use crate::pooled::{Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
-    ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm, vec_f32, zero,
+    ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, need, pc, rmsnorm, vec_f32,
+    zero,
 };
 use crate::seq::{
     MatShape, Role, check_attn_layer, check_state_shape, load_role, submit_with, upload_kv,
@@ -585,11 +586,7 @@ impl<'a> NemotronVk<'a> {
     }
 
     fn relu_sq(&self, dev: &Dev, rec: &mut Recorder, x: &Buffer, n: usize) -> Result<(), VkError> {
-        let pipe = dev
-            .pipes
-            .relu_sq
-            .as_ref()
-            .ok_or_else(|| err("nemotron relu_sq pipeline missing"))?;
+        let pipe = need(&dev.pipes.relu_sq, "nemotron relu_sq")?;
         d(
             dev.vk,
             rec,
@@ -609,11 +606,7 @@ impl<'a> NemotronVk<'a> {
     ) -> Result<(), VkError> {
         let sh = self.shape;
         let (di, cd, ds, nh, ng) = (sh.d_inner, sh.conv_dim(), sh.d_state, sh.n_head, sh.n_group);
-        let conv = dev
-            .pipes
-            .mamba2_conv
-            .as_ref()
-            .ok_or_else(|| err("nemotron mamba2_conv pipeline missing"))?;
+        let conv = need(&dev.pipes.mamba2_conv, "nemotron mamba2_conv")?;
         let cb = m.conv_b.as_ref().unwrap_or(&self.work.zero);
         d(
             dev.vk,
@@ -629,11 +622,7 @@ impl<'a> NemotronVk<'a> {
             &pc(&[di as u32, cd as u32, sh.d_conv as u32]),
             [(cd as u32).div_ceil(64).max(1), 1, 1],
         )?;
-        let scan = dev
-            .pipes
-            .mamba2_scan
-            .as_ref()
-            .ok_or_else(|| err("nemotron mamba2_scan pipeline missing"))?;
+        let scan = need(&dev.pipes.mamba2_scan, "nemotron mamba2_scan")?;
         d(
             dev.vk,
             rec,
@@ -651,11 +640,7 @@ impl<'a> NemotronVk<'a> {
             [(di as u32).div_ceil(64).max(1), 1, 1],
         )?;
         let ybuf = if let Some(nw) = &m.norm {
-            let g = dev
-                .pipes
-                .group_rms_norm
-                .as_ref()
-                .ok_or_else(|| err("nemotron group_rms_norm pipeline missing"))?;
+            let g = need(&dev.pipes.group_rms_norm, "nemotron group_rms_norm")?;
             d(
                 dev.vk,
                 rec,
@@ -689,11 +674,7 @@ impl<'a> NemotronVk<'a> {
         self.mv(dev, rec, &a.k, &self.work.norm, Bind::all(&self.work.kraw))?;
         self.mv(dev, rec, &a.v, &self.work.norm, Bind::all(&self.work.vraw))?;
         let qsrc = if hp.rope {
-            let rope = dev
-                .pipes
-                .rope_norm
-                .as_ref()
-                .ok_or_else(|| err("rope_norm pipeline missing"))?;
+            let rope = need(&dev.pipes.rope_norm, "rope_norm")?;
             d(
                 dev.vk,
                 rec,
@@ -727,11 +708,7 @@ impl<'a> NemotronVk<'a> {
             )?;
             &self.work.qrot
         } else {
-            let copy = dev
-                .pipes
-                .copy_rows
-                .as_ref()
-                .ok_or_else(|| err("copy_rows pipeline missing"))?;
+            let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
             d(
                 dev.vk,
                 rec,
@@ -742,11 +719,7 @@ impl<'a> NemotronVk<'a> {
             )?;
             &self.work.qraw
         };
-        let copy = dev
-            .pipes
-            .copy_rows
-            .as_ref()
-            .ok_or_else(|| err("copy_rows pipeline missing"))?;
+        let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
         d(
             dev.vk,
             rec,
@@ -760,11 +733,7 @@ impl<'a> NemotronVk<'a> {
         } else {
             hp.attention_scale
         };
-        let attn_pipe = dev
-            .pipes
-            .gptoss_attention
-            .as_ref()
-            .ok_or_else(|| err("nemotron attention pipeline missing"))?;
+        let attn_pipe = need(&dev.pipes.gptoss_attention, "nemotron attention")?;
         d(
             dev.vk,
             rec,
@@ -858,11 +827,7 @@ impl<'a> NemotronVk<'a> {
                     &self.work.norm,
                     Bind::all(&self.work.router_logits),
                 )?;
-                let route = dev
-                    .pipes
-                    .route_sigmoid
-                    .as_ref()
-                    .ok_or_else(|| err("nemotron route_sigmoid pipeline missing"))?;
+                let route = need(&dev.pipes.route_sigmoid, "nemotron route_sigmoid")?;
                 d(
                     dev.vk,
                     rec,
@@ -1034,11 +999,7 @@ impl<'a> NemotronVk<'a> {
                         )?;
                     }
                     if last {
-                        let combine = dev
-                            .pipes
-                            .moe_combine
-                            .as_ref()
-                            .ok_or_else(|| err("moe_combine pipeline missing"))?;
+                        let combine = need(&dev.pipes.moe_combine, "moe_combine")?;
                         if let Some(up) = &m.latent_up {
                             d(
                                 dev.vk,

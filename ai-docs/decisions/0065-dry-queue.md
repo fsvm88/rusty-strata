@@ -15,7 +15,7 @@ no trial refactor was made.
 | 1 | `nemotron` `attn_step` takes an `eps` it discards | trivial | read | done |
 | 2 | One copy of the Rust kernels' `exp_ggml` and `sync_all` (`shaders/rust/src/ggml.rs`) | small | stripped disassembly of the 14 affected modules is the same, ignoring ids and order; `q8k.rs` rounds differently and keeps its own | done |
 | 3 | One weight role and type list for the engines' `load_mat` (`seq.rs`: `Role`, `load_role`) | small | ten engines; `qwen35` accepts more types and keeps its own role; `qwen4` not compared | done |
-| 4 | One helper for `dev.pipes.x.as_ref().ok_or_else(..)` | small, many sites | read | open |
+| 4 | One helper for `dev.pipes.x.as_ref().ok_or_else(..)` (`qwen35::need`, error texts unchanged) | small, many sites | 103 sites; `qwen4` uses another form and is not touched | done |
 | 5 | Shared test helpers (`set_of`, `worst`, `cpu_logits`, `model_bytes`) in `strata-testkit` | medium-small | names only | open |
 | 6 | `deepseek2`: `step_fast_mla` against `run_token` | medium | scan only, not read | open |
 | 7 | Shared recording code for `granite`, `nemotron`, `lfm2`, `gemma4` (attention, Mamba, head, routed experts) | medium | diffs | open |
