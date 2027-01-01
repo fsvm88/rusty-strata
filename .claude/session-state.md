@@ -54,7 +54,7 @@ in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries
 ### Medium: several files, or a cause not yet known
 
 1. **P2** Share `gpt-oss` scratch across layers (about 1.1 GiB); may not be enough alone (M5). Prerequisite for larger chunks.
-2. **M8** Is the 1 GiB device-MLA cap needed? Measure V2-Lite at 16k and 32k.
+2. **M8** Partly measured (audit document): raising the device-MLA cap hung the compute ring. Open: can long prompts do so under the default cap (contexts to ~11.9k)? Probing risks a GPU reset: needs the user's OK.
 3. **M7** Layer-major prefill above 64k context and 12,288 rows.
 4. **M2** Per-dispatch timestamps for the one-submit engines that run near 2x their floor.
 5. **Memory plan** Whole-model plan before upload (S19-R053). Candidate, not picked by the user.

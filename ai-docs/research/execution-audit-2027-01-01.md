@@ -151,6 +151,22 @@ cache, temporary timers (not committed).
 costs about 560 us warm plus a small share of card compute, so computing misses on the CPU (work item 8) would not be
 faster on this host. The read-and-repack figure varies too much between runs to split it further.
 
+### M8, partly measured 2027-01-01: do not raise the cap
+
+Real DeepSeek-Coder-V2-Lite Q4_K_M, 13.5 GB VRAM cap, one run each.
+
+| Context, prompt | Attention | Result |
+|---|---|---|
+| 16k, 12,712 tokens | host (default cap; the device path needs 1,325 MiB) | first token after 585 s, then 1.7 tok/s |
+| 16k, 12,712 tokens | device (cap raised) | `ERROR_DEVICE_LOST`: the compute ring timed out and the driver reset it |
+| 32k, 30,020 tokens | host | no reply within 900 s |
+| 32k | device (needs 2,425 MiB) | stopped before it could run into the same reset |
+
+The kernel log (`ring comp_1.0.1 timeout`, `Ring comp_1.0.1 reset succeeded`) shows a device-path submission ran past the
+driver's limit. **Open:** whether long prompts can do the same under the default cap, where contexts up to about 11.9k
+use the device path. Not probed: it risks resetting the desktop's GPU. A submission would have to be bounded by the work
+it records before the cap can be raised.
+
 ### Effect on items 6-10 and ADR 0064 step B
 
 | Item | Effect |
