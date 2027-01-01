@@ -29,7 +29,9 @@ governor is on when unset.)
 - **G4, guard inside a request** (S19-R159, on Vulkan 2027-01-01): before a decode step or a prompt piece, at most every
   250 ms, a shortfall against the configured reserve shrinks the expert pool by that much. Shrink only. Tested on
   synthetic files (`qwen4exp`, `qwen3moe`: same text, fewer experts resident); **untested on a real file**, its cost
-  unmeasured.
+  unmeasured. Two attempts on `qwen3moe` 30B could not make a shortfall: with about 1.5 GiB free, a second process's
+  3 GiB model and a 1.2 GiB buffer both left the card's VRAM use unchanged (the driver placed them elsewhere), and the
+  reply was the same text. Whether the desktop's own growth shows up in that state is not known.
 - **G5**, real-pack measurement.
 
 `POST /v1/vram {reserve_mib}` sets the governor's reserve and settles, respecting the ceiling; an unloaded engine applies
