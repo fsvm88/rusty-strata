@@ -60,7 +60,7 @@ in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries
 ### Large: new kernels or a structural change; spec first
 
 4. **P5** Device top-K outside `qwen4exp`.
-5. **P6** Drop needless barriers; batch `qwen35moe` decode experts. M2 also shows one activation quantise per matrix product: shared inputs (q/k/v, gate/up) could be quantised once.
+5. **P6** Remainder: other needless barriers; batch `qwen35moe` decode experts. The shared-input part is done.
 6. **VRAM governor between tokens** (S19-R159), queued by the user: act at decode steps and prompt pieces without changing replies.
 7. **Resident KV window** (S07-R005). Candidate, not picked.
 8. **Cleanup 8** (ADR 0065) One routed GQA engine for `qwen2moe`, Mixtral, `qwen3`; design in the ADR first.

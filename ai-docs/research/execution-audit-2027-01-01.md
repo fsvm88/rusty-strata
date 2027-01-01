@@ -189,6 +189,14 @@ The matvec kernel dominates. Against the file sizes (2.5 and 5.7 GB, as a rough 
 about 300 to 400 GB/s, under the 600 the floor column assumes. There is one quantise dispatch per matrix product, so an
 input shared by q/k/v or gate/up is quantised again for each. `qwen2moe` submits per layer and was not comparable.
 
+### P6, first part, done 2027-01-01
+
+q, k and v, and the gate and up of each feed-forward, quantise their shared input once and overlap (`qwen3`, `qwen2`,
+`mixtral`, `qwen35`; `matvec_rows_shared`, bit-equal to one at a time). Real files, two prebuilt test binaries
+alternated, undisturbed runs (some runs of both builds spike by 30-60%, cause not looked for): `qwen3-4b` 9.45-9.56
+against 10.07-10.20 ms a token, `qwen35` 9B 12.35-12.57 against 12.70-12.99. CPU parity figures unchanged on both and on
+`qwen2moe`. **Left:** other barriers, and batching the `qwen35moe` decode experts.
+
 ### Effect on items 6-10 and ADR 0064 step B
 
 | Item | Effect |
