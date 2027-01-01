@@ -85,8 +85,12 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
   a `VkError` naming both sizes, before the driver is called. Untested: the binding check (unreachable where the two limits
   are equal).
 - **S19-R038 Device loss.** A lost device is a typed error, never a hang. An error naming `ERROR_DEVICE_LOST` unloads the
-  server engine and drops its saved sessions; the next request reloads. **Not met:** there is no pre-call device check, fence
-  waits are unbounded, and no test forces a loss.
+  server engine and drops its saved sessions; the next request reloads. **Bounded waits:** every wait for a submission
+  gives up after 60 s and reports `ERROR_DEVICE_LOST` (a submission that is still running then is taken for hung). The
+  card may still be using the command buffer, buffers and device of that submission, so from that moment the device is
+  poisoned: nothing of it is freed, recycled or destroyed (it is leaked until the process ends), and every later
+  submission or wait on it fails at once with the same error. **Not met:** there is no pre-call device check, and no test
+  forces a real loss (the timeout is tested with an injected limit).
 - **S19-R040 Device memory accounting.** Live and peak device bytes are counted for every device buffer (host buffers
   excluded) and released on drop.
 - **S19-R041 One attention shape.** A layer whose attention tensors have another shape than the others is refused at open,

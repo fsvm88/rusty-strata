@@ -127,6 +127,69 @@ impl std::fmt::Display for VkError {
 
 impl std::error::Error for VkError {}
 
+/// How long a wait for a submission may take before the card is taken for hung (S19-R038).
+const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The devices on which a wait gave up. Their command buffers, buffers and the rest may still be in use by the card, so
+/// none of it is freed, recycled or destroyed again; it is leaked with the device, whose handle therefore stays taken.
+static HUNG: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+static ANY_HUNG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a wait gave up on `dev`.
+fn hung(dev: &ash::Device) -> bool {
+    use ash::vk::Handle;
+    ANY_HUNG.load(std::sync::atomic::Ordering::Acquire)
+        && HUNG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&dev.handle().as_raw())
+}
+
+fn poison(dev: &ash::Device) {
+    use ash::vk::Handle;
+    HUNG.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(dev.handle().as_raw());
+    ANY_HUNG.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// The error of a call on a hung device: a lost one, which the server answers by unloading the engine.
+fn refuse_if_hung(dev: &ash::Device) -> Result<(), VkError> {
+    if hung(dev) {
+        return Err(vk_err(
+            "a submission on this device did not finish in time",
+            vk::Result::ERROR_DEVICE_LOST,
+        ));
+    }
+    Ok(())
+}
+
+/// Waits for `fence` up to [`WAIT_LIMIT`]; one that gives up poisons the device and reports it lost.
+///
+// SAFETY: the caller passes a live fence of `dev`.
+unsafe fn wait_fence(dev: &ash::Device, fence: vk::Fence) -> Result<(), vk::Result> {
+    if hung(dev) {
+        return Err(vk::Result::ERROR_DEVICE_LOST);
+    }
+    let limit = u64::try_from(WAIT_LIMIT.as_nanos()).unwrap_or(u64::MAX);
+    // SAFETY: as the caller promises.
+    let r = unsafe { dev.wait_for_fences(&[fence], true, limit) };
+    #[cfg(test)]
+    let r = if strata_testkit::faults::hit(strata_testkit::faults::Fault::Hang) {
+        Err(vk::Result::TIMEOUT)
+    } else {
+        r
+    };
+    r.map_err(|e| {
+        if e == vk::Result::TIMEOUT {
+            poison(dev);
+            vk::Result::ERROR_DEVICE_LOST
+        } else {
+            e
+        }
+    })
+}
+
 /// An error where a unit test asked for one.
 #[cfg(test)]
 pub(crate) fn fault(kind: strata_testkit::faults::Fault) -> Result<(), VkError> {
@@ -246,6 +309,9 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        if hung(&self.dev) {
+            return;
+        }
         LIVE_BYTES.fetch_sub(self.alloc, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: every submission is waited for, so no GPU work uses the buffer; the device outlives it (see the type's documentation).
         unsafe {
@@ -286,6 +352,9 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        if hung(&self.dev) {
+            return;
+        }
         // SAFETY: the pipeline's work has completed (every submission is waited for); the device outlives it.
         unsafe {
             self.dev.destroy_pipeline(self.raw, None);
@@ -354,6 +423,9 @@ unsafe impl Send for HostBuffer {}
 
 impl Drop for HostBuffer {
     fn drop(&mut self) {
+        if hung(&self.buf.dev) {
+            return;
+        }
         // SAFETY: the memory is mapped (since creation) and no GPU work uses it; `buf` frees it right after.
         unsafe { self.buf.dev.unmap_memory(self.buf.mem) };
     }
@@ -487,6 +559,9 @@ pub struct Semaphore {
 
 impl Drop for Semaphore {
     fn drop(&mut self) {
+        if hung(&self.dev) {
+            return;
+        }
         // SAFETY: the queue operations that use the semaphore have completed, and the device is alive.
         unsafe { self.dev.destroy_semaphore(self.raw, None) };
     }
@@ -505,6 +580,9 @@ pub struct Signal {
 
 impl Drop for Signal {
     fn drop(&mut self) {
+        if hung(&self.dev) {
+            return;
+        }
         // SAFETY: the owner waits for every submission that sets the event before dropping it ([`Vulkan::submit_signalled`]).
         unsafe { self.dev.destroy_event(self.event, None) };
     }
@@ -1549,6 +1627,7 @@ impl Vulkan {
 
     /// Copies `size` bytes between two buffers and waits.
     fn copy(&self, src: &Buffer, dst: &Buffer, size: u64) -> Result<(), VkError> {
+        refuse_if_hung(&self.device)?;
         let cbai = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.pool)
             .level(vk::CommandBufferLevel::PRIMARY)
@@ -1576,13 +1655,17 @@ impl Vulkan {
                     let r = self
                         .device
                         .queue_submit(self.queue, &submit, fence)
-                        .and_then(|()| self.device.wait_for_fences(&[fence], true, u64::MAX));
-                    self.device.destroy_fence(fence, None);
+                        .and_then(|()| wait_fence(&self.device, fence));
+                    if !hung(&self.device) {
+                        self.device.destroy_fence(fence, None);
+                    }
                     r
                 })
         };
-        // SAFETY: the submission finished (or never started).
-        unsafe { self.device.free_command_buffers(self.pool, &cbs) };
+        if !hung(&self.device) {
+            // SAFETY: the submission finished or never started (a hung device is skipped: it may still be running).
+            unsafe { self.device.free_command_buffers(self.pool, &cbs) };
+        }
         r.map_err(|e| vk_err("copy", e))
     }
 
@@ -1702,6 +1785,7 @@ impl Vulkan {
         iters: u32,
         fill: Option<u32>,
     ) -> Result<f64, VkError> {
+        refuse_if_hung(&self.device)?;
         if buffers.len() as u32 != pipeline.n_buffers {
             return Err(VkError::new(format!(
                 "{} buffers for a pipeline of {}",
@@ -1808,8 +1892,10 @@ impl Vulkan {
             let r = self
                 .device
                 .queue_submit(self.queue, &submit, fence)
-                .and_then(|()| self.device.wait_for_fences(&[fence], true, u64::MAX));
-            self.device.destroy_fence(fence, None);
+                .and_then(|()| wait_fence(&self.device, fence));
+            if !hung(&self.device) {
+                self.device.destroy_fence(fence, None);
+            }
             r
         };
         result.map_err(|e| vk_err("submit", e))?;
@@ -2230,6 +2316,7 @@ impl Vulkan {
         if let Some(e) = &rec.error {
             return Err(VkError::new(e.clone()));
         }
+        refuse_if_hung(&self.device)?;
         let cbs = [rec.cb];
         let signal_sem = [signal.raw];
         let submit = [vk::SubmitInfo::default()
@@ -2284,6 +2371,7 @@ impl Vulkan {
         wait: Option<&Semaphore>,
         signal: Option<&Semaphore>,
     ) -> Result<Pending, VkError> {
+        refuse_if_hung(&self.device)?;
         let wait_sem = wait.map(|w| [w.raw]);
         let wait_stage = wait.map(|_| [vk::PipelineStageFlags::COMPUTE_SHADER]);
         let signal_sem = signal.map(|s| [s.raw]);
@@ -2329,14 +2417,16 @@ impl Vulkan {
         const SPIN: std::time::Duration = std::time::Duration::from_millis(2);
         #[cfg(test)]
         strata_testkit::faults::waited();
+        refuse_if_hung(&self.device)?;
         // SAFETY: the fence was created by `start` on this device and is waited for exactly once (`Pending` is consumed).
         unsafe {
             let from = std::time::Instant::now();
             let r = loop {
                 match self.device.get_fence_status(pending.0) {
-                    Ok(true) => break Ok(()),
+                    // under test every wait goes through `wait_fence`, where the injected hang is
+                    Ok(true) if cfg!(not(test)) => break Ok(()),
                     Ok(false) if from.elapsed() < SPIN => std::hint::spin_loop(),
-                    _ => break self.device.wait_for_fences(&[pending.0], true, u64::MAX),
+                    _ => break wait_fence(&self.device, pending.0),
                 }
             };
             if r.is_ok() {
@@ -2385,6 +2475,8 @@ impl Vulkan {
         if strata_testkit::faults::hit(strata_testkit::faults::Fault::Settle) {
             return Err(VkError::new("injected failure".into()));
         }
+        // on a hung device it is not known what still runs, and waiting for idle would not return
+        refuse_if_hung(&self.device)?;
         // SAFETY: a live device whose one queue is used by the calling thread only (as for `submit`).
         match unsafe { self.device.device_wait_idle() } {
             Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => Ok(()),
@@ -2524,6 +2616,9 @@ impl Vulkan {
     pub fn free_recorder(&self, rec: Recorder) {
         #[cfg(test)]
         strata_testkit::faults::recorder(-1);
+        if hung(&self.device) {
+            return;
+        }
         if let Some((qp, _)) = rec.prof {
             // SAFETY: no submission is pending (every submit waits); the pool's results were read or are unwanted.
             unsafe { self.device.destroy_query_pool(qp, None) };
@@ -2561,6 +2656,11 @@ impl Vulkan {
 
 impl Drop for Vulkan {
     fn drop(&mut self) {
+        if hung(&self.device) {
+            // the device and instance are leaked, so the loader has to stay too
+            std::mem::forget(self._entry.clone());
+            return;
+        }
         // SAFETY: every submission was waited for; the handles are destroyed in reverse creation order.
         unsafe {
             let _ = self.device.device_wait_idle();
@@ -2610,6 +2710,32 @@ mod tests {
         );
         assert_eq!(vk.download(&b, 8).unwrap(), [4, 5, 6, 7, 8, 0, 0, 0]);
         assert_eq!(vk.download(&c, 16).unwrap(), [7u8; 16]);
+    }
+
+    // covers S19-R038
+    #[test]
+    fn a_wait_that_gives_up_reports_a_lost_device_and_nothing_of_it_is_reused() {
+        let Ok(vk) = Vulkan::new() else { return };
+        let b = vk.buffer(16).unwrap();
+        let guard = strata_testkit::faults::lock();
+        strata_testkit::faults::arm(strata_testkit::faults::Fault::Hang, 0, 1);
+        let first = vk.fill_zero(&b);
+        let fired = strata_testkit::faults::disarm();
+        drop(guard);
+        assert_eq!(fired, 1);
+        let e = first.unwrap_err().to_string();
+        assert!(e.contains("ERROR_DEVICE_LOST"), "{e}");
+        // the device is poisoned: later work fails at once, and dropping its objects destroys nothing
+        let e = vk.fill_zero(&b).unwrap_err().to_string();
+        assert!(e.contains("ERROR_DEVICE_LOST"), "{e}");
+        assert!(vk.download(&b, 16).is_err());
+        assert!(vk.settle().is_err());
+        drop(b);
+        drop(vk);
+        // another device of this process is not affected
+        let vk = Vulkan::new().unwrap();
+        let b = vk.buffer(16).unwrap();
+        vk.fill_zero(&b).unwrap();
     }
 
     #[test]

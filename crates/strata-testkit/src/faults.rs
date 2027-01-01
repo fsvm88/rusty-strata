@@ -45,9 +45,11 @@ pub enum Fault {
     ExpertNoMemory,
     /// Waiting for the device to be idle after an error: what it still runs is not known then.
     Settle,
+    /// A wait for a submission that gives up at its limit, as on a hung card.
+    Hang,
 }
 
-const KINDS: usize = 11;
+const KINDS: usize = 12;
 /// Calls of each kind still to let through, and then to fail.
 static ARMED: Mutex<[(usize, usize); KINDS]> = Mutex::new([(0, 0); KINDS]);
 static FIRED: AtomicUsize = AtomicUsize::new(0);
