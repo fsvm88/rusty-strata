@@ -39,6 +39,7 @@ raised). On top of it, whoever can give memory back does so and tries again.
   and loads only.
 
 ## Card runs (2027-01-01, RX 9070 XT, desktop running)
+"The 35B" below is Qwen4 (`qwen4exp`), which has its own segments and does not use the slabs.
 Full CI passed (2,326 default and 1,030 device tests). Real files through `strata serve`, no kernel errors, never less
 than the floor free:
 - `qwen4exp` 35B, service settings, 13.5 GB cap: same reply before and after reserves of 6,000 and 500 MiB, a long
@@ -49,7 +50,10 @@ than the floor free:
 - Two processes: a second load beside a full card was refused (206 MiB wanted, 798 free); with about 2.7 GB left, the
   second's pool stopped at a real refusal and replied correctly while the first shrank.
 
-**Not seen on a card:** the miss that evicts and retries (S19-R185; device-free tests only), the give-back after an
+The miss that evicts and retries (S19-R185) runs in a device test with a raised floor on a synthetic `qwen3moe` file;
+that test found that a refused full slab was not asked for again as one slot, since fixed.
+
+**Not seen on a card:** that path on a real file, the give-back after an
 allocation (S19-R188), and whether a `gpt-oss` shrink took the free-first path outside injected faults. Decode speed at
 the new reserve was not measured.
 

@@ -1127,8 +1127,15 @@ impl Vulkan {
                     .div_ceil(slot_bytes.max(1));
                 let slots =
                     slab_plan::slots_of(slot_bytes, usize::try_from(wanted).unwrap_or(usize::MAX));
-                let size = slot_bytes.saturating_mul(slots as u64).max(4);
-                let memory = self.slab_memory(types, size)?;
+                // a full slab the card has no room for is asked for again as one slot (S19-R185)
+                let (slots, memory) =
+                    match self.slab_memory(types, slot_bytes.saturating_mul(slots as u64).max(4)) {
+                        Ok(memory) => (slots, memory),
+                        Err(e) if e.out_of_memory() && slots > 1 => {
+                            (1, self.slab_memory(types, slot_bytes.max(4))?)
+                        }
+                        Err(e) => return Err(e),
+                    };
                 let at = state.plan.add(&needed, slots);
                 state.memory.insert(at.0, memory);
                 at
@@ -1177,6 +1184,8 @@ impl Vulkan {
         let Some(ty) = select_memory_type(&self.mem, types, MemoryPolicy::DeviceLocal) else {
             return Err(VkError::new("no device-local memory type".into()));
         };
+        #[cfg(test)]
+        fault(strata_testkit::faults::Fault::ExpertNoMemory)?;
         let mem = self.take_memory(ty, size)?;
         use std::sync::atomic::Ordering::Relaxed;
         let live = LIVE_BYTES.fetch_add(size, Relaxed) + size;

@@ -1335,3 +1335,68 @@ mod tests {
         assert!(e.contains("model:"), "{e}");
     }
 }
+
+#[cfg(test)]
+mod make_room_tests {
+    use strata_testkit::faults::{self, Fault};
+    use strata_testkit::{self as testkit, require};
+
+    use super::*;
+    use crate::VkEngine;
+
+    fn rows(e: &mut dyn VkEngine) -> Vec<Vec<f32>> {
+        e.reset().unwrap();
+        e.prefill(&[7, 19, 3, 42, 11, 5, 23, 31]).unwrap();
+        (0..4).map(|t| e.step(t + 2).unwrap()).collect()
+    }
+
+    // covers S19-R185: a real shortage in the middle of a request is met by the pool, with the same logits
+    #[test]
+    fn a_card_that_refuses_new_slabs_mid_request_changes_no_logit() {
+        if Vulkan::new().is_err() {
+            require::missing("vulkan", "no Vulkan device");
+            return;
+        }
+        let bytes = testkit::tiny_qwen3moe_opts(
+            11,
+            &testkit::Qwen3Opts {
+                quantised: false,
+                ..Default::default()
+            },
+        );
+        let set = GgufSet::from_bytes(bytes).unwrap();
+        let mut e = Qwen3Vk::open_pooled(&set, 32, u64::MAX).unwrap();
+        let want = rows(&mut e);
+        let total = e.expert_tier().unwrap().expert_total_bytes();
+        let all = e.expert_tier().unwrap().expert_resident_slots();
+
+        // from nothing to a third of the experts, then the budget for all of them with the rest not loaded
+        let tier = e.expert_tier_mut().unwrap();
+        tier.resize_expert_cache_bytes(0).unwrap();
+        tier.resize_expert_cache_bytes(total / 3).unwrap();
+        tier.preload_hottest(&[], usize::MAX).unwrap();
+        tier.resize_expert_cache_bytes(total).unwrap();
+        let held = tier.expert_resident_slots();
+        assert!(held > 0 && held < all, "{held} of {all}");
+        tier.take_expert_stats();
+        // from here no video memory is admitted
+        e.vk.floor.set(u64::MAX);
+        let got = rows(&mut e);
+        e.vk.floor.set(0);
+
+        assert_eq!(got, want);
+        let tier = e.expert_tier().unwrap();
+        assert!(tier.take_expert_stats().misses > 0, "nothing was loaded");
+        assert!(tier.expert_resident_slots() <= held);
+
+        // the slab of all is refused: a slab of one is taken, and nothing has to be evicted or fail
+        let _one = faults::lock();
+        let tier = e.expert_tier_mut().unwrap();
+        tier.resize_expert_cache_bytes(0).unwrap();
+        tier.resize_expert_cache_bytes(total).unwrap();
+        faults::arm(Fault::ExpertNoMemory, 0, 1);
+        let got = rows(&mut e);
+        assert_eq!(faults::disarm(), 1, "no slab was asked for");
+        assert_eq!(got, want);
+    }
+}
