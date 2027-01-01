@@ -2,19 +2,18 @@
 
 Short resume file: where things stand and what is open. Durable facts belong in `ai-docs/`; history is in git.
 
-## Read first: GPU testing of `feat/vram-gate` is under way
+## GPU use
 
-The user allowed GPU runs on 2027-01-01 (floor set to 768 MiB), desktop running. The card drives the desktop and it
-crashed twice that day: if this session died, check `journalctl -k -b -1` before running anything again. Order: device
-unit tests, integration tests, full CI, a small real model, `gpt-oss` 20B with a forced shrink, the 35B last. One GPU
-job at a time. Passed so far: CI, Qwen3 4B, LFM2, `gpt-oss` 20B; the 35B is running now. Never load a large model through an uncapped harness (`moe_real`). Sub-agents get no GPU access.
+The user allowed GPU runs again on 2027-01-01; `feat/vram-gate` passed full CI and real-file runs with the desktop up
+(ADR 0067, "Card runs"). Still: one GPU job at a time, never a large model through an uncapped harness (`moe_real`),
+sub-agents get no GPU access. Neither of the day's two desktop crashes is explained.
 
 ## Branches
 
 | Branch | State | To merge |
 |---|---|---|
 | `main` | Pushed as of `4a6da106`; the last code on it passed full CI | - |
-| `feat/vram-gate` | Admission of every device allocation (ADR 0066) and the governor making room (ADR 0067, S19-R180..R188). Lints and device-free tests pass; **no device code has run** | full CI on the card, then a real model |
+| `feat/vram-gate` | Admission (ADR 0066), the governor making room (ADR 0067), floor 768 MiB. Full CI and real files pass on the card | the user's go-ahead to merge, then install |
 | `fix/harmony-channels` | `gpt-oss` Harmony replies split into reasoning and content (S12a-R013). Constructed text only | full CI on the card |
 | `refactor/routed-gqa` | Cleanup 8 step 1 (worktree `../rs-wt-gqa`). Builds and passes clippy, **no test run** | full CI, then steps 2-3 (design: ADR 0065) |
 | `refactor/shared-vk-engine` | Already merged | can be deleted |
@@ -35,7 +34,7 @@ in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
 ### Before anything else
 
-1. Run `feat/vram-gate` on the card (needs the user's OK).
+1. Merge and install `feat/vram-gate` (the user's call).
 2. Left open on that branch: a pass's own scratch relies on the 256 MiB above the floor (unmeasured); dense weights are
    one allocation each; the floor is not proven to be enough. The service asks for a 500 MiB reserve and gets 1,024 MiB
    (about 1,792 with `qwen4exp`'s prompt headroom, against 1,268 before): expert cache and likely decode speed are lost.

@@ -1,7 +1,7 @@
 # ADR 0067: the governor keeps the card from running out of memory
 
 Status: accepted (2027-01-01). The user: the governor's only job is to make sure the card does not run out of memory
-when we use it, by any technique needed. Built; **nothing here has run on a card**, and the device paths have not run at all.
+when we use it, by any technique needed. Built and run on the card (below).
 
 ## Context
 ADR 0066 refuses an allocation that would leave less than the floor free. Refusing is not enough: outside a filling
@@ -37,6 +37,21 @@ raised). On top of it, whoever can give memory back does so and tries again.
 - A refused `gpt-oss` grow can leave its first layers larger than the rest until the next resize.
 - Dense weights are still one allocation each; `qwen4exp`'s and the `gpt-oss` stacks' pools react to refusals in resizes
   and loads only.
+
+## Card runs (2027-01-01, RX 9070 XT, desktop running)
+Full CI passed (2,326 default and 1,030 device tests). Real files through `strata serve`, no kernel errors, never less
+than the floor free:
+- `qwen4exp` 35B, service settings, 13.5 GB cap: same reply before and after reserves of 6,000 and 500 MiB, a long
+  prompt included; peak 14,899 of 16,304 MiB.
+- `gpt-oss` 20B (no cap): same reply at expert pools from 711 to 10,322 MiB; peak 15,252. The size reached at one
+  reserve depended on the path (9,966 against 10,322 MiB); not looked into.
+- `lfm2moe` 8B: same reply across a 3.3 GB shrink and the grow back. Dense `qwen3` 4B: ran.
+- Two processes: a second load beside a full card was refused (206 MiB wanted, 798 free); with about 2.7 GB left, the
+  second's pool stopped at a real refusal and replied correctly while the first shrank.
+
+**Not seen on a card:** the miss that evicts and retries (S19-R185; device-free tests only), the give-back after an
+allocation (S19-R188), and whether a `gpt-oss` shrink took the free-first path outside injected faults. Decode speed at
+the new reserve was not measured.
 
 ## Crash evidence
 Neither crash of 2027-01-01 is explained. The kernel logged `Not enough memory for command submission` and `Failed to

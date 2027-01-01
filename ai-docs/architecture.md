@@ -47,7 +47,7 @@ store and the other engines' expert pools around `device.vram_reserve_mib`. It g
 prompt piece (S19-R159). The `nemochonk` store is also dropped between passes inside a request.
 
 Under it, the allocator (`vram_gate.rs`, ADR 0066) refuses any device-local allocation that would leave less than the floor
-(768 MiB) free, and the pools make room instead of failing where they can (ADR 0067). Not run on a card.
+(768 MiB) free, and the pools make room instead of failing where they can (ADR 0067).
 
 ## Loading a model (ADR 0059)
 

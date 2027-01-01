@@ -290,10 +290,10 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
 - **S19-R178 Every device-local allocation is admitted** (ADR 0066). Before it allocates from a device-local heap the
   engine reads the card's free memory and refuses, with the typed out-of-memory error, what would leave less than the
   floor (768 MiB; `STRATA_VRAM_FLOOR_MIB`, at least 256). No free figure means refusal. A filling expert pool stops at
-  a refusal and keeps what it has. Untested: on a card.
+  a refusal and keeps what it has. Card runs: ADR 0067.
 - **S19-R179 Pooled experts live in slabs** (ADR 0066). The shared expert pool puts an expert's matrices in one slot of a
   slab (128 MiB, one expert shape a slab, each matrix its own buffer at an offset) and evicts whole slabs, coldest first,
-  when it shrinks, so the memory returns to the card. Untested: on a card.
+  when it shrinks, so the memory returns to the card. Card runs: ADR 0067.
 - **S19-R160 A governed load counts the KV cache of its context.** The load's fixed bytes include a KV estimate (attention
   layers x KV heads x (key + value) x element bytes, plus indexer keys), scaling with context and format. Untested: the
   recurrent-layer exclusion and the fixed allowance.
@@ -342,24 +342,24 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
 ## Making room (ADR 0067)
 
 - **S19-R180 A refusal carries the missing bytes.** The typed out-of-memory error says how many bytes would have had to be
-  free beyond what was. Untested: on a card.
+  free beyond what was. Card runs: ADR 0067.
 - **S19-R181 Freed memory is waited for.** Before it asks again after freeing, the engine waits until the free figure shows
   it, 2 s at most.
 - **S19-R182 Card memory for staging falls back.** A refused host-visible allocation on the card's heap is made in host
-  memory instead. Untested: on a card.
+  memory instead. Card runs: ADR 0067.
 - **S19-R183 `qwen4exp` resizes stay usable.** A shrink frees whole segments until the target is met, never below the
-  slots a layer needs. A grow or rebuild that is refused keeps the segments that fit. Untested: on a card.
+  slots a layer needs. A grow or rebuild that is refused keeps the segments that fit. Card runs: ADR 0067.
 - **S19-R184 `gpt-oss` stacks give way.** A shrink that cannot hold both stacks of a layer frees the old one first. A
-  refused size is retried with fewer slots; every layer always has a stack. Untested: on a card.
+  refused size is retried with fewer slots; every layer always has a stack. Card runs: ADR 0067.
 - **S19-R185 A miss makes room.** A routed expert that cannot be allocated evicts experts the step does not read, whole
-  slabs first, and is loaded again; a batch that does not fit beside itself runs in halves. Untested: on a card.
+  slabs first, and is loaded again; a batch that does not fit beside itself runs in halves. Card runs: ADR 0067.
 - **S19-R186 Sizing keeps the floor.** What sizes a buffer or a pool against free memory keeps the floor, and 256 MiB of
-  slack for what follows (the slack is not measured). A configured reserve below that is raised. Untested: on a card.
+  slack for what follows (the slack is not measured). A configured reserve below that is raised. Card runs: ADR 0067.
 - **S19-R187 A shrink starts from what is held.** The governor takes a shortfall off the memory the pool holds, not off
-  a budget it has not filled. Untested: on a card.
+  a budget it has not filled. Card runs: ADR 0067.
 
 - **S19-R188 An allocation is checked again.** One that leaves the card below the floor is given back and refused.
-  Untested: on a card.
+  Card runs: ADR 0067.
 
 ## Real-file evidence
 

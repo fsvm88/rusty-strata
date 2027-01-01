@@ -2,7 +2,7 @@
 
 Status: accepted (2027-01-01, the user's requirement: "every time VRAM is allocated, the governor checks the current
 state of things and decides whether to allow the allocation. We should never get into a situation where we run out of
-VRAM"). Implemented; **not yet run on a card**.
+VRAM"). Implemented; card runs in ADR 0067.
 
 ## Context
 
