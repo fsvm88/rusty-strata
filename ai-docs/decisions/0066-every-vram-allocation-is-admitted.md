@@ -32,7 +32,7 @@ The user asked for upstream Strata's way of holding experts, to cut fragmentatio
 cache as independent slabs and give VRAM back by releasing tail slabs; that is the mode it uses on AMD
 (`BankedSlabs` in `expert_cache.cpp`). Here: one slot layout per slab (so a freed slot fits the next expert of its shape
 exactly), one `VkBuffer` per matrix bound at an offset (engines and shaders unchanged), whole-slab eviction on a shrink,
-and admission per slab. The 35B's pool goes from about 28,000 allocations to about 70 (computed, not run).
+and admission per slab. The 35B's pool goes from about 28,000 allocations to about 70 (computed; not counted on a card).
 
 Not covered: the dense weights (still one allocation each, a few thousand), `gpt-oss`'s MXFP4 stacks and `qwen4exp`'s
 segments (both already allocate in large pieces).

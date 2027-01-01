@@ -48,8 +48,7 @@ Plain grouped-query attention plus a routed MoE, like `qwen3moe` and Mixtral, wi
   (slot 0 first). MXFP4 expert matrices run through the Q8_0-activation kernel (S01-R028).
 - **S17e-R007 Layer and head:** `x_out = moe(post_norm(attn(norm(x)) + x)) + (attn(norm(x)) + x)`; the head is the output RMS norm and the
   untied output matrix; a non-finite value anywhere is `ModelError::NonFinite`.
-- **S17e-R008 Chunks:** `forward_batch` and `forward_batch_all` are bit-identical to feeding the tokens one by one (also through the batched prefill of
-  Any block size, see U2).
+- **S17e-R008 Chunks:** `forward_batch` and `forward_batch_all` are bit-identical to feeding the tokens one by one (any chunk size, see U2).
 - **S17e-R009 State:** the sequence state is the attention-only `SeqState`; checkpoint, restore, truncation and every KV format work as for
   the other attention-only models; a refused token or an empty chunk consumes nothing.
 - **S17e-R010 llama.cpp oracle:** logits and top-1 agree with llama.cpp (CPU, one thread, F32 KV, flash attention off) at nine positions of a
@@ -80,4 +79,5 @@ Plain grouped-query attention plus a routed MoE, like `qwen3moe` and Mixtral, wi
 - **U7 Tokenizer and template.** The `gpt-4o` pre-tokenizer (S02-R047, checked against llama.cpp over a synthetic
   vocabulary and against Python `regex` on 1528 splits) and the Harmony chat template (byte-identical to the Python
   reference on 56 conversations, S03-R012) are built. Not checked: token ids against a real gpt-oss vocabulary (its
-  special tokens `<|start|>`, `<|channel|>`, `<|message|>`, ...).
+  special tokens `<|start|>`, `<|channel|>`, `<|message|>`, ...). The server splits a Harmony reply into reasoning and
+  content (S12a-R016); tool calls in that form are not parsed.

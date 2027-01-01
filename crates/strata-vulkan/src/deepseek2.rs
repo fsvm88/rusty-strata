@@ -1,10 +1,9 @@
 //! `deepseek2` / `deepseek32` on the native Vulkan layer (queue items 10 and 11): the matrix projections (including
-//! the V3.2 lightning indexer's), `wo` and the dense/shared/routed FFN run on the device over the shared `Pipes`; the
-//! stateful MLA attention core, the indexer normalisation/rotation/top-k selection and the router stay on the host and
-//! are the CPU engine's own `Deepseek2::attend_projected` / `Deepseek2::route_logits`, so the latent cache, NORM RoPE
-//! with YaRN scaling, absorbed per-head products, indexer selection, grouped/bias/normalised routing and weight scale
-//! are bit-exact by construction (the exact-mode split of the HIP reference). One token at a time in `prefill` for
-//! now; slots use the CPU `Slot::encode_deepseek2` kind.
+//! the V3.2 lightning indexer's), `wo` and the dense/shared/routed FFN run on the device over the shared `Pipes`.
+//! MLA attention and the router also run on the device where the file and its size allow (limits in
+//! `ai-docs/research/vulkan-engines.md`), with prompt chunks. Otherwise the host runs the CPU engine's own
+//! `Deepseek2::attend_projected` / `Deepseek2::route_logits` token by token; the indexer selection is always on the
+//! host. Slots use the CPU `Slot::encode_deepseek2` kind.
 
 use rayon::prelude::*;
 use strata_engine::attention::KvStore;

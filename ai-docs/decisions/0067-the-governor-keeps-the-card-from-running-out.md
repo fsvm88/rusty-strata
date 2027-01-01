@@ -60,6 +60,9 @@ that test found that a refused full slab was not asked for again as one slot, si
 allocation (S19-R188), and whether a `gpt-oss` shrink took the free-first path outside injected faults. Decode speed at
 the new reserve was not measured.
 
+Installed in `strata.service` (2027-01-01): the 35B `qwen4exp` loaded and answered with 14,499 MiB in use; four short
+requests decoded at 37.9 (cold), 62, 69 and 73 tok/s. There is no old-binary figure for the same requests.
+
 ## Crash evidence
 Neither crash of 2027-01-01 is explained. The kernel logged `Not enough memory for command submission` and `Failed to
 pin framebuffer: -ENOMEM`, without saying which memory ran out; no OOM-killer or page allocation failure line. In the

@@ -31,16 +31,17 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
 - **Built to share the machine.** The engine keeps a set amount of video memory free for the desktop and shrinks or
   grows the experts it holds there to match (`qwen4exp`, `nemochonk` and the other mixture-of-experts engines), so
   such a model can be larger than the card. Rarely used `qwen4exp` experts can stay in the model file
-  on the SSD behind a host RAM cache, so a model larger than the RAM can run. The folded Bonsai engine also drops
+  on the SSD behind a host RAM cache, so a model larger than the RAM can run. No allocation may leave less than
+  768 MiB of video memory free (ADR 0066, 0067): expert pools give way, and a model that cannot is refused at load. The folded Bonsai engine also drops
   the tensors it uploads to the GPU from the process's resident memory; the other Vulkan engines do not.
-- **Specified claim by claim.** Each behaviour has a numbered requirement in `ai-docs/specs/`; 677 of the 694
+- **Specified claim by claim.** Each behaviour has a numbered requirement in `ai-docs/specs/`; 692 of the 707
   requirements have a test (`cargo run -q -p xtask -- spec-coverage`).
 
 ## State of things
 
 | Model | How well it is tested |
 | --- | --- |
-| **Qwen4-35B-A3B** on Vulkan | **The most tested.** It is the model in daily use (the UD-Q5_K_XL quantisation, 64K context). Paired real-prompt harness: decode 63-90 tokens/s and TTFT 4.74-4.92 s; a 64K direct f32 prefill ran at 411.7 tokens/s. Its CPU-order kernels make production decode independent of expert placement and bit-identical across placements; it has its own speed harness and quality checks. |
+| **Qwen4-35B-A3B** on Vulkan | **The most tested.** It is the model in daily use (the UD-Q5_K_XL quantisation, 64K context). Paired real-prompt harness: decode 63-90 tokens/s and TTFT 4.74-4.92 s; a 64K direct f32 prefill ran at 411.7 tokens/s (figures older than the 768 MiB floor of ADR 0067). Its CPU-order kernels make production decode independent of expert placement and bit-identical across placements; it has its own speed harness and quality checks. |
 | Ternary Bonsai 27B (dense `qwen35`) | Runs on Vulkan: server chat 84-86 tokens/s on the Q2_0 file, 91-92 on PTQ1_0. |
 | Qwen3.8 "Swift" (`qwen4exp`) | Measured on an earlier build and backend; the model file is no longer on this machine. |
 | Mistral 5 Nano (NemoChonk) | Well tested with one file (UD-Q4_K_XL): checked against llama.cpp on the CPU engine, and Vulkan gives the same replies as the CPU. About 29 tokens/s decode; the 2,624-token prompt runs at 99 tokens/s. **Long prompts are slow** (about 79 tokens/s at 65K). |

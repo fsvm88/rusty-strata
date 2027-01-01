@@ -19,7 +19,7 @@ request-level sampling parameters and their defaults/validation (shared with S12
 | `penalty_repeat` | 1.0 | `!= 1` enables |
 | `penalty_freq`, `penalty_present` | 0 | `!= 0` enables |
 | `penalty_last_n` | 0 in the struct; **64 when any penalty is on and none given** | window = last N tokens of history |
-| `seed` | random when absent/0 | positive int; reproducible |
+| `seed` | random when absent | positive int (0 is a 400); reproducible |
 | `min_keep` | 1 | top_p keeps at least this many |
 
 A model file's `general.sampling.*` recommendations are applied by the server (S13-R009).

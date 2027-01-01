@@ -70,9 +70,13 @@ Extend these instead of adding inline conditions:
 - `strata-vulkan/src/expert_pool.rs` (bookkeeping, no device code), `pooled.rs` and `mx_pool.rs` (`gpt-oss` MXFP4): the
   resizable routed-expert pools (ADR 0063); `weights.rs`: device-free weight preparation of the `qwen4exp` and `qwen35`
   engines; `topk.rs`: host side of the device top-K.
+- `strata-vulkan/src/{vram_gate,slab_plan,make_room}.rs`: whether an allocation is admitted, how pooled experts fill
+  slabs, and the bounded free-and-retry (ADR 0066, 0067).
 - `strata-vulkan/src/seq.rs`: the token checks, matrix loading, attention-KV state and dense output head that several
   engines share, with the weight roles and their types (`Role`). An engine keeps only what differs (its recurrent
   state; `qwen35`'s wider types).
+- `strata-vulkan/src/routed_gqa.rs`: the chunk scratch and attention block of `qwen3`/`qwen3moe`, `qwen2moe` and
+  Mixtral (ADR 0065 item 8, step 1 of 3).
 - `strata-vulkan/src/hybrid.rs` (`RoutedRow`): the one-row matrix product, residual add, head and routed-layer
   submissions of `granite`, `nemotron`, `lfm2` and `gemma4`; `mamba_row.rs`: the `Mamba2` mixer and attention of
   `granite` and `nemotron`; `row_state.rs`: sequence state of `granite`, `nemotron` and `lfm2`.

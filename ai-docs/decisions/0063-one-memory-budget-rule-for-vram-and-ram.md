@@ -25,7 +25,7 @@ Real file, 2026-12-31: `qwen4exp` gave the same text, slot file and `/v1/vram` s
 
 User's decision: every engine that routes experts keeps them in a resizable pool, so the governor can size it at load and
 between requests. An engine that cannot (dense models, and those below) warns when its model looks too big and loads
-anyway.
+anyway. (Since ADR 0066 a load that would leave less than the floor free is refused.)
 
 **Why it needs no new kernels.** The engines already read the route ids back before they record the expert work. The
 pool sits in that gap: make the routed experts resident, record, submit.

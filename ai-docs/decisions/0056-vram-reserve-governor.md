@@ -3,6 +3,9 @@
 Status: accepted. Built for Vulkan `qwen4exp` (G1, G3); G2 and G4 existed on HIP only. The `nemochonk` expert store has
 its own simpler guard (ADR 0058, S27-R025). Measurements (G5) were taken on HIP; none on Vulkan.
 
+Since ADR 0066 and 0067 the reserve actually kept is at least the 768 MiB floor plus 256 MiB, whatever is configured,
+and the Vulkan engines refuse and retry allocations themselves.
+
 ## Context
 A fixed `device.expert_cache_mib` guesses what other programs use. The desktop's share varies (about 1.8 GB median,
 4.6 GB maximum observed), and out of video memory the compositor fails. A loaded engine's own footprint is nearly fixed,

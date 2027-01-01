@@ -49,14 +49,14 @@ in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
 ### Open work
 
-3. **P6** remainder: other needless barriers.
-4. **Cleanup 8** one routed GQA engine for `qwen2moe`, Mixtral, `qwen3` (step 1 done; steps 2-3: design in ADR 0065).
-5. **Work item 6** chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron` (start with `gemma4`).
-6. **Work item 7** tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); after cleanup 8.
-7. **Work item 9** `bailingmoe3` device graph. **Work item 10** `nemochonk` native device graph.
-8. **Cleanup 9** remove the repetition inside `qwen4.rs`; high risk.
-9. `gpt-oss` tool calls in Harmony form are not parsed.
-10. Real files refused at load: `gemma4` 26B head width 512 on Vulkan; Nemotron 3 Nano `Q5_1` on Vulkan; the Mixtral
+2. **P6** remainder: other needless barriers.
+3. **Cleanup 8** one routed GQA engine for `qwen2moe`, Mixtral, `qwen3` (step 1 done; steps 2-3: design in ADR 0065).
+4. **Work item 6** chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron` (start with `gemma4`).
+5. **Work item 7** tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); after cleanup 8.
+6. **Work item 9** `bailingmoe3` device graph. **Work item 10** `nemochonk` native device graph.
+7. **Cleanup 9** remove the repetition inside `qwen4.rs`; high risk.
+8. `gpt-oss` tool calls in Harmony form are not parsed.
+9. Real files refused at load: `gemma4` 26B head width 512 on Vulkan; Nemotron 3 Nano `Q5_1` on Vulkan; the Mixtral
     8x7B file's one-tensor-per-expert layout on both engines.
 
 ### Waiting on the user

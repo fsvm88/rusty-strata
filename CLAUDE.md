@@ -17,7 +17,7 @@ Solo personal/research repo. Global defaults in `~/.claude/CLAUDE.md` apply (ai-
   governor's reserve instead.
 - Upstream reference checkout (read-only, older source-install revision): `/var/lib/strata/strata`. Do not edit it.
   `strata.service` on testbox runs **this repo's** installed binary (`/usr/local/bin/strata`, a Vulkan release; see `.claude/session-state.md`) serving Qwen4-35B-A3B UD-Q5_K_XL (config `/etc/strata/strata.toml`, copy and
-  rationale in local-setup `arch-node1/systemd/strata.toml` and local-setup ADR 0009; VRAM reserve 500 MiB). Do not
+  rationale in local-setup `arch-node1/systemd/strata.toml` and local-setup ADR 0009; VRAM reserve 500 MiB configured, 1,024 applied by the floor rule of ADR 0067). Do not
   stop/restart it for experiments: free the card with `scripts/unload.sh` (it reloads on the next request).
   local-setup's stock `vram_watchdog.sh` kills every process named `strata`, the service included: use a copy that kills
   only the harness's port.

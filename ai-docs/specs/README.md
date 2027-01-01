@@ -14,7 +14,7 @@ Design order: the spec (and its ADR) before the tests and the code.
 | [S05](S05-sampling.md) | Sampling | Built |
 | [S06](S06-speculative-decoding.md) | Speculative decoding | Prompt lookup and MTP built; `--mtp` for `qwen4exp` only (Vulkan Bonsai uses its file's own head) |
 | [S07](S07-kv-and-state.md) | KV cache and state | KV formats, rollback, slots built; the resident KV window (R005) is not built |
-| [S08](S08-expert-placement.md) | Expert placement and cache | Vulkan expert cache and profile for `qwen4exp`; pools and governor also for the other MoE engines (ADR 0063); no in-request guard |
+| [S08](S08-expert-placement.md) | Expert placement and cache | Vulkan expert cache and profile for `qwen4exp`; pools and governor also for the other MoE engines (ADR 0063), with the in-request guard (S19-R159) |
 | [S09](S09-prefill.md) | Prefill | Chunked prefill built |
 | [S10](S10-conversation-cache.md) | Conversation and prompt cache | In-memory cache built; no disk form (slot files are S12f) |
 | [S11](S11-backend-and-numerics.md) | Numerics and CPU kernels | AVX2 kernels and the scalar reference; no AVX-512 or NEON |

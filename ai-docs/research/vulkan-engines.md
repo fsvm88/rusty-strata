@@ -43,6 +43,12 @@ keep experts off the card. `nemochonk`, `deepseek4`/`deepseek41` and `bailingmoe
 below). The other engines hold the whole model in device memory, and those with a pool the non-expert weights, so a file
 without a pool that is larger than the card does not load on them.
 
+**Running out of card memory** (ADR [0066](../decisions/0066-every-vram-allocation-is-admitted.md),
+[0067](../decisions/0067-the-governor-keeps-the-card-from-running-out.md)). Every device-local allocation is admitted
+against the free figure and refused below a 768 MiB floor; a reserve below the floor plus 256 MiB is raised to it.
+Expert pools then give way and retry; what has nothing to give back fails its load or request. Most figures on this
+page are older than this rule and its larger reserve.
+
 ## Coverage and evidence
 
 "Synthetic" means tiny generated files compared with the CPU engine (tests in the module or `tests/`, and

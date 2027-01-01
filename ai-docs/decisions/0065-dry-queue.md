@@ -19,7 +19,7 @@ no trial refactor was made.
 | 5 | Shared test helpers in `strata-testkit` (`parity::set_of`, `worst_per_value`, `worst_of_row`) | medium-small | `model_bytes` and `cpu_logits` are per architecture and stay | done |
 | 6 | `deepseek2`: `step_fast_mla` and `run_token` share `record_post_attention` | medium | synthetic tests reach both paths; real V2-Lite file gives the same figures before and after (prefill rel 4.648e-2, 4 tokens equal) | done |
 | 7 | Shared code for `granite`, `nemotron`, `lfm2`, `gemma4` (`hybrid.rs`, `mamba_row.rs`, `row_state.rs`, `seq::Head`; `granite` and `lfm2` share the gated-expert loop, `gemma4` and `nemotron` keep their own) | medium | real `granite` and `lfm2` files give the same figures before and after (prefill rel 1.239e-1 and 3.177e-1, 4 tokens equal); `nemotron` and `gemma4` synthetic only | done |
-| 8 | One routed GQA engine for `qwen2moe`, Mixtral, `qwen3` | large | diffs | open |
+| 8 | One routed GQA engine for `qwen2moe`, Mixtral, `qwen3` | large | diffs | step 1 of 3 done (`routed_gqa.rs`) |
 | 9 | `qwen4.rs` internal repetition (prefix and routed-expert recording, pipelined against plain `run_token`) | large, high risk | scan only, not read | open |
 
 Item 7 comes before chunked prefill (execution plans item 6), which targets the same four engines.
@@ -70,7 +70,8 @@ layer is routed. Each caller keeps its own expert handling.
 
 Not a single engine: the block layouts differ. `lfm2`'s attention (QK norm, NEOX RoPE) and `gemma4`'s stay their own.
 
-**Item 8** (design, 2027-01-01, from diffs of `qwen3.rs`, `qwen2.rs` and `mixtral.rs`; no code yet). The three have the
+**Item 8** (design, 2027-01-01, from diffs of `qwen3.rs`, `qwen2.rs` and `mixtral.rs`; step 1 is built, checked on
+synthetic models only). The three have the
 same method set and differ in six places. One engine, `RoutedGqaVk`, holds the shared code; each architecture keeps its
 public type as a thin constructor that builds a description of the differences.
 

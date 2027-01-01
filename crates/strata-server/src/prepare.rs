@@ -172,7 +172,7 @@ pub(crate) fn prepare_request(
     req.tools = original_tools;
     let ctx_len = engine.max_context();
     // The token-count endpoint asks how long the prompt is, not whether it would run: it returns the count past the
-    // context instead of a 400 (S12b-R012).
+    // context instead of a 400 (S12b-R010).
     let max_new = if enforce_context {
         if ids.len() >= ctx_len {
             return Err(ApiError::invalid(format!(

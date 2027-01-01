@@ -109,7 +109,7 @@ by upstream Strata): `src/models/deepseek4.cpp`, `src/llama-kv-cache-dsv4.cpp` (
   (`Deepseek4Vk`) is a matvec offload: the graph stays the CPU engine's code, only F32 matrices run on the device (one
   over the device budget stays on the CPU); synthetic only, speed unmeasured. See
   [vulkan-engines.md](../research/vulkan-engines.md).
-- **U4 KV formats:** `--kv-type` is ignored (f32).
+- **U4 KV formats:** the CPU engine ignores `--kv` (the state is f32); the Vulkan engine refuses any format but f32.
 - **U5 Not implemented:** the next-token-prediction block (refused), image-token routing (`exp_probs_b_vl`, refused), `hyper_connection.count` other
   than 4, compression ratios other than 0, 4, 128, Kimi-style or other attention temperature, the `DFLASH` and `HY_V4` variants that reuse parts
   of this graph.

@@ -201,8 +201,8 @@ Indexer keys are cached **raw** (per cell): `k_raw = Wik · cur [128]`. Blocks =
 pooled_b = mean over the r raw keys of block b;  pooled_b = rms(pooled_b)*g_ik;  then IMRoPE at the block's position ( = block start index b*r on all four tracks for text, as llama.cpp's `set_input_qsa`; so no extra-track rule for keys ).
 q_i      = rope( rms( Wiq · cur ) * g_iq )  per indexer head (4 heads × 128), rope with the query token's position
 score(b) = sum_{head=0..3} relu( q_i[head] · pooled_b )          # DeepSeek "lightning indexer"
-(token-level) every cell inherits its block's score; the visible tail (tokens at index >= ((q_idx+1)/r)*r, i.e. incomplete block containing/after the query) gets +1e9 so it always wins top-k; cells that are future/foreign get -inf (the ordinary attention mask is added)
-top-k width = min(n_kv, indexer_top_k + r - 1) over cells ( = 2048+3 cells, i.e. up to 2048 cells' worth of whole blocks plus the tail )
+(token-level) every cell inherits its block's score; the visible tail (tokens at index >= ((q_idx+1)/r)*r, i.e. incomplete block containing/after the query) is always selected (llama.cpp adds +1e9 to its score; `strata_reference::qsa::selection` reserves it from the budget); cells that are future/foreign get -inf (the ordinary attention mask is added)
+top-k width = min(n_kv, indexer_top_k + r - 1) over cells ( = 2048+3 cells; the tail counts against it, and the best blocks fill the rest )
 attention mask for this query = original causal mask restricted to the selected cells (everything else -inf)
 ```
 This is exactly specified only for a single text sequence with no gaps; the llama.cpp implementation also handles multi-sequence caches, unpooled leftover cells ("dead block" with finite bias), and 2D image positions (ranking cells by (t,y,x)). For our scope: **single-sequence text positions contiguous from 0** are normative; other cases are not specified.
