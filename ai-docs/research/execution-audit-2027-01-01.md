@@ -167,6 +167,14 @@ driver's limit. **Open:** whether long prompts can do the same under the default
 use the device path. Not probed: it risks resetting the desktop's GPU. A submission would have to be bounded by the work
 it records before the cap can be raised.
 
+### P2, done 2027-01-01
+
+`gpt-oss` layers share one chunk and activation scratch; only the KV cache is per layer. Real 20B MXFP4, 13.5 GB VRAM
+cap, 4k context, 1,024 MiB reserve: free memory before the pool is sized went from 10,559 to 11,857 MiB, and the pool
+from 648-672 to 744 experts (11,034 of 11,390 MiB), with the same reply text. Decode speed unchanged within noise
+(three alternations: 40.0-54.5 tok/s before, 53.2-54.9 after). Still 356 MiB short of every expert at this reserve, so
+the one-submit path is not back; at 500 MiB it would be (computed, not run).
+
 ### Effect on items 6-10 and ADR 0064 step B
 
 | Item | Effect |
