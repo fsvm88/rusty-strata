@@ -16,29 +16,13 @@ use strata_engine::model::{LayerState, SeqState};
 use strata_engine::ops::{dot, rms_norm_weighted, sigmoid, silu_mul, softmax};
 use strata_engine::rope::{RopeScaling, rope_text_interleaved_scaling};
 use strata_engine::slotfile::Slot;
-use strata_gguf::{GgmlType, GgufSet};
+use strata_gguf::GgufSet;
 
 use crate::pooled::{Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{ActScratch, Dev, Mat, Pipes, bytes_f32, err, f32s, matvec_rows};
-use crate::seq::{MatShape, WeightRule, load_checked, validate_tokens};
+use crate::seq::{MatShape, Role, load_role, validate_tokens};
 use crate::weights::row_bytes;
 use crate::{Bind, Buffer, HostBuffer, VkError, Vulkan};
-
-fn allowed_bailing(ty: GgmlType) -> bool {
-    matches!(
-        ty,
-        GgmlType::F32
-            | GgmlType::F16
-            | GgmlType::Bf16
-            | GgmlType::Q8_0
-            | GgmlType::Q5_0
-            | GgmlType::Q4K
-            | GgmlType::Q5K
-            | GgmlType::Q6K
-            | GgmlType::Iq4Xs
-            | GgmlType::Iq4Nl
-    )
-}
 
 fn load_mat_ex(
     vk: &Vulkan,
@@ -54,12 +38,7 @@ fn load_mat_ex(
         base_row: 0,
         expert,
     };
-    let rule = WeightRule {
-        arch: "bailingmoe3",
-        role: "matrix",
-        allowed: &|ty| allowed_bailing(ty),
-    };
-    load_checked(vk, set, name, shape, &rule)
+    load_role(vk, set, "bailingmoe3", Role::Matrix, name, shape)
 }
 
 fn load_mat(
@@ -88,7 +67,7 @@ fn host_matrix_expert<'a>(
     let info = set
         .tensor_info(name)
         .ok_or_else(|| err(format!("missing tensor {name}")))?;
-    if !allowed_bailing(info.ty) {
+    if !Role::Matrix.allowed(info.ty) {
         return Err(err(format!(
             "{name}: {:?} is not supported as a host matrix for bailingmoe3 on Vulkan",
             info.ty
@@ -484,7 +463,9 @@ impl<'a> BailingVk<'a> {
                 .collect();
             let experts = Experts::new(
                 set,
-                |set, t, expert| prepare_checked(set, t, expert, "bailingmoe3", allowed_bailing),
+                |set, t, expert| {
+                    prepare_checked(set, t, expert, "bailingmoe3", |ty| Role::Matrix.allowed(ty))
+                },
                 hp.n_expert,
                 tensors,
                 expert_budget,

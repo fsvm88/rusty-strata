@@ -12,7 +12,7 @@ use strata_engine::lfm2::Lfm2Moe;
 use strata_engine::model::{LayerState, SeqState};
 use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
-use strata_gguf::{GgmlType, GgufSet};
+use strata_gguf::GgufSet;
 
 use crate::pooled::{Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
@@ -20,26 +20,10 @@ use crate::qwen35::{
     vec_f32, zero,
 };
 use crate::seq::{
-    MatShape, WeightRule, check_attn_layer, check_state_shape, load_checked, submit_with,
-    upload_kv, validate_tokens,
+    MatShape, Role, check_attn_layer, check_state_shape, load_role, submit_with, upload_kv,
+    validate_tokens,
 };
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
-
-fn allowed_lfm2(ty: GgmlType) -> bool {
-    matches!(
-        ty,
-        GgmlType::F32
-            | GgmlType::F16
-            | GgmlType::Bf16
-            | GgmlType::Q8_0
-            | GgmlType::Q5_0
-            | GgmlType::Q4K
-            | GgmlType::Q5K
-            | GgmlType::Q6K
-            | GgmlType::Iq4Xs
-            | GgmlType::Iq4Nl
-    )
-}
 
 fn load_mat_ex(
     vk: &Vulkan,
@@ -55,12 +39,7 @@ fn load_mat_ex(
         base_row: 0,
         expert,
     };
-    let rule = WeightRule {
-        arch: "lfm2moe",
-        role: "matrix",
-        allowed: &allowed_lfm2,
-    };
-    load_checked(vk, set, name, shape, &rule)
+    load_role(vk, set, "lfm2moe", Role::Matrix, name, shape)
 }
 
 fn load_mat(
@@ -355,7 +334,9 @@ impl<'a> Lfm2Vk<'a> {
         let experts = if hp.n_expert > 0 {
             let experts = Experts::new(
                 set,
-                |set, t, expert| prepare_checked(set, t, expert, "lfm2moe", allowed_lfm2),
+                |set, t, expert| {
+                    prepare_checked(set, t, expert, "lfm2moe", |ty| Role::Matrix.allowed(ty))
+                },
                 hp.n_expert,
                 tensors,
                 expert_budget,

@@ -21,37 +21,13 @@ use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, act_fmt_code, bytes_f32, d, err, f32s, matvec_rows,
     matvec_rows_prepared, pc, quantize_act_for, rmsnorm, silu_mul_flat, vec_f32, zero,
 };
-use crate::seq::{MatShape, WeightRule, load_checked, validate_tokens};
+use crate::seq::{MatShape, Role, load_role, validate_tokens};
 use crate::weights::WKind;
 use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, rust_shader};
 
 /// Prompt chunk rows of the batched prefill path (below 32 so the shared matvec kernels stay on their exact single-row
 /// arithmetic instead of the cooperative prompt GEMMs).
 const CHUNK: usize = 128;
-
-#[derive(Clone, Copy)]
-enum DsRole {
-    Matrix,
-}
-
-impl DsRole {
-    fn allowed(self, ty: GgmlType) -> bool {
-        let Self::Matrix = self;
-        matches!(
-            ty,
-            GgmlType::F32
-                | GgmlType::F16
-                | GgmlType::Bf16
-                | GgmlType::Q8_0
-                | GgmlType::Q5_0
-                | GgmlType::Q4K
-                | GgmlType::Q5K
-                | GgmlType::Q6K
-                | GgmlType::Iq4Xs
-                | GgmlType::Iq4Nl
-        )
-    }
-}
 
 fn load_mat_ex(
     vk: &Vulkan,
@@ -67,12 +43,7 @@ fn load_mat_ex(
         base_row: 0,
         expert,
     };
-    let rule = WeightRule {
-        arch: "deepseek2",
-        role: "matrix",
-        allowed: &|ty| DsRole::Matrix.allowed(ty),
-    };
-    load_checked(vk, set, name, shape, &rule)
+    load_role(vk, set, "deepseek2", Role::Matrix, name, shape)
 }
 
 fn load_mat(
@@ -1152,7 +1123,7 @@ impl<'a> Deepseek2Vk<'a> {
             let experts = Experts::new(
                 set,
                 |set, t, expert| {
-                    prepare_checked(set, t, expert, "deepseek2", |ty| DsRole::Matrix.allowed(ty))
+                    prepare_checked(set, t, expert, "deepseek2", |ty| Role::Matrix.allowed(ty))
                 },
                 hp.n_expert,
                 tensors,

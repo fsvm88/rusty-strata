@@ -13,33 +13,16 @@ use strata_engine::gemma4::Gemma4;
 use strata_engine::model::SeqState;
 use strata_engine::rope::theta_scale;
 use strata_engine::slotfile::Slot;
-use strata_gguf::{GgmlType, GgufSet};
+use strata_gguf::GgufSet;
 
 use crate::pooled::{ExpertTensor, Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, pc, rmsnorm, vec_f32, zero,
 };
 use crate::seq::{
-    AttnKv, MatShape, WeightRule, download_attn, install_attn, load_checked, submit_with,
-    validate_tokens,
+    AttnKv, MatShape, Role, download_attn, install_attn, load_role, submit_with, validate_tokens,
 };
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
-
-fn allowed_gemma4(ty: GgmlType) -> bool {
-    matches!(
-        ty,
-        GgmlType::F32
-            | GgmlType::F16
-            | GgmlType::Bf16
-            | GgmlType::Q8_0
-            | GgmlType::Q5_0
-            | GgmlType::Q4K
-            | GgmlType::Q5K
-            | GgmlType::Q6K
-            | GgmlType::Iq4Xs
-            | GgmlType::Iq4Nl
-    )
-}
 
 fn load_mat_ex(
     vk: &Vulkan,
@@ -56,12 +39,7 @@ fn load_mat_ex(
         base_row,
         expert,
     };
-    let rule = WeightRule {
-        arch: "gemma4",
-        role: "matrix",
-        allowed: &|ty| allowed_gemma4(ty),
-    };
-    load_checked(vk, set, name, shape, &rule)
+    load_role(vk, set, "gemma4", Role::Matrix, name, shape)
 }
 
 fn load_mat(
@@ -431,7 +409,9 @@ impl<'a> Gemma4Vk<'a> {
         let experts = if hp.n_expert > 0 {
             let experts = Experts::new(
                 set,
-                |set, t, expert| prepare_checked(set, t, expert, "gemma4", allowed_gemma4),
+                |set, t, expert| {
+                    prepare_checked(set, t, expert, "gemma4", |ty| Role::Matrix.allowed(ty))
+                },
                 hp.n_expert,
                 tensors,
                 expert_budget,

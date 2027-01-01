@@ -17,45 +17,11 @@ use crate::qwen35::{
     ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_rows, pc, rmsnorm, vec_f32, zero,
 };
 use crate::seq::{
-    AttnKv, Head, MatShape, WeightRule, download_attn, install_attn, load_checked, validate_tokens,
+    AttnKv, Head, MatShape, Role, download_attn, install_attn, load_role, validate_tokens,
 };
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 const CHUNKG: usize = 64;
-
-#[derive(Clone, Copy)]
-enum GptRole {
-    Matrix,
-    Router,
-}
-
-impl GptRole {
-    fn allowed(self, ty: GgmlType) -> bool {
-        match self {
-            Self::Matrix => matches!(
-                ty,
-                GgmlType::F32
-                    | GgmlType::F16
-                    | GgmlType::Bf16
-                    | GgmlType::Q8_0
-                    | GgmlType::Q4K
-                    | GgmlType::Q5K
-                    | GgmlType::Q6K
-                    | GgmlType::Q5_0
-                    | GgmlType::Iq4Xs
-                    | GgmlType::Iq4Nl
-            ),
-            Self::Router => ty == GgmlType::F32,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Matrix => "matrix",
-            Self::Router => "F32 router",
-        }
-    }
-}
 
 fn load_mat_ex(
     vk: &Vulkan,
@@ -64,7 +30,7 @@ fn load_mat_ex(
     cols: usize,
     rows: usize,
     expert: Option<(usize, usize)>,
-    role: GptRole,
+    role: Role,
 ) -> Result<Mat, VkError> {
     let shape = MatShape {
         cols,
@@ -72,12 +38,7 @@ fn load_mat_ex(
         base_row: 0,
         expert,
     };
-    let rule = WeightRule {
-        arch: "gptoss",
-        role: role.name(),
-        allowed: &|ty| role.allowed(ty),
-    };
-    load_checked(vk, set, name, shape, &rule)
+    load_role(vk, set, "gptoss", role, name, shape)
 }
 
 fn load_mat(
@@ -86,7 +47,7 @@ fn load_mat(
     name: &str,
     cols: usize,
     rows: usize,
-    role: GptRole,
+    role: Role,
 ) -> Result<Mat, VkError> {
     load_mat_ex(vk, set, name, cols, rows, None, role)
 }
@@ -510,16 +471,16 @@ impl<'a> GptOssLayer<'a> {
         let t = |s: &str| format!("blk.{il}.{s}");
         let attn_norm = vec_f32(vk, set, &t("attn_norm.weight"), e)?;
         let post_norm = vec_f32(vk, set, &t("post_attention_norm.weight"), e)?;
-        let q = load_mat(vk, set, &t("attn_q.weight"), e, qdim, GptRole::Matrix)?;
-        let k = load_mat(vk, set, &t("attn_k.weight"), e, kvdim, GptRole::Matrix)?;
-        let v = load_mat(vk, set, &t("attn_v.weight"), e, kvdim, GptRole::Matrix)?;
-        let o = load_mat(vk, set, &t("attn_output.weight"), qdim, e, GptRole::Matrix)?;
+        let q = load_mat(vk, set, &t("attn_q.weight"), e, qdim, Role::Matrix)?;
+        let k = load_mat(vk, set, &t("attn_k.weight"), e, kvdim, Role::Matrix)?;
+        let v = load_mat(vk, set, &t("attn_v.weight"), e, kvdim, Role::Matrix)?;
+        let o = load_mat(vk, set, &t("attn_output.weight"), qdim, e, Role::Matrix)?;
         let bq = opt_vec_f32(vk, set, &t("attn_q.bias"), qdim)?;
         let bk = opt_vec_f32(vk, set, &t("attn_k.bias"), kvdim)?;
         let bv = opt_vec_f32(vk, set, &t("attn_v.bias"), kvdim)?;
         let bo = vec_f32(vk, set, &t("attn_output.bias"), e)?;
         let sinks = vec_f32(vk, set, &t("attn_sinks.weight"), nh)?;
-        let router = load_mat(vk, set, &t("ffn_gate_inp.weight"), e, ne, GptRole::Router)?;
+        let router = load_mat(vk, set, &t("ffn_gate_inp.weight"), e, ne, Role::Router)?;
         let router_b = vec_f32(vk, set, &t("ffn_gate_inp.bias"), ne)?;
         let gate_b = vec_f32(vk, set, &t("ffn_gate_exps.bias"), ff * ne)?;
         let up_b = vec_f32(vk, set, &t("ffn_up_exps.bias"), ff * ne)?;
@@ -1528,7 +1489,7 @@ impl<'a> GptOssVk<'a> {
         let vk = Vulkan::new()?;
         let e = hp.n_embd;
         let pipes = Pipes::load(&vk, false, true, true, e)?;
-        let output = load_mat(&vk, set, "output.weight", e, hp.n_vocab, GptRole::Matrix)?;
+        let output = load_mat(&vk, set, "output.weight", e, hp.n_vocab, Role::Matrix)?;
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
             layers.push(GptOssLayer::load(&vk, set, &hp, il, max_ctx)?);
@@ -1558,7 +1519,7 @@ impl<'a> GptOssVk<'a> {
             let pool = Experts::new(
                 set,
                 |set, t, expert| {
-                    prepare_checked(set, t, expert, "gpt-oss", |ty| GptRole::Matrix.allowed(ty))
+                    prepare_checked(set, t, expert, "gpt-oss", |ty| Role::Matrix.allowed(ty))
                 },
                 ne,
                 tensors,

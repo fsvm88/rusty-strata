@@ -11,7 +11,7 @@ use strata_engine::model::SeqState;
 use strata_engine::qwen2moe::{Qwen2Moe, Qwen2MoeHparams};
 use strata_engine::rope::RopeScalingType;
 use strata_engine::slotfile::Slot;
-use strata_gguf::{GgmlType, GgufSet};
+use strata_gguf::GgufSet;
 
 use crate::pooled::{ExpertW, Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
@@ -19,7 +19,7 @@ use crate::qwen35::{
     silu_mul_flat, vec_f32, zero,
 };
 use crate::seq::{
-    AttnKv, Head, MatShape, WeightRule, download_attn, install_attn, load_checked, submit_with,
+    AttnKv, Head, MatShape, Role, download_attn, install_attn, load_role, submit_with,
     validate_tokens,
 };
 use crate::weights::WKind;
@@ -27,47 +27,13 @@ use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 const CHUNK2: usize = 64;
 
-#[derive(Clone, Copy)]
-enum Q2Role {
-    Matrix,
-    Router,
-}
-
-impl Q2Role {
-    fn allowed(self, ty: GgmlType) -> bool {
-        match self {
-            Self::Matrix => matches!(
-                ty,
-                GgmlType::F32
-                    | GgmlType::F16
-                    | GgmlType::Bf16
-                    | GgmlType::Q8_0
-                    | GgmlType::Q4K
-                    | GgmlType::Q5K
-                    | GgmlType::Q6K
-                    | GgmlType::Q5_0
-                    | GgmlType::Iq4Xs
-                    | GgmlType::Iq4Nl
-            ),
-            Self::Router => ty == GgmlType::F32,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Matrix => "matrix",
-            Self::Router => "F32 router",
-        }
-    }
-}
-
 fn load_mat(
     vk: &Vulkan,
     set: &GgufSet,
     name: &str,
     cols: usize,
     rows: usize,
-    role: Q2Role,
+    role: Role,
 ) -> Result<Mat, VkError> {
     let shape = MatShape {
         cols,
@@ -75,12 +41,7 @@ fn load_mat(
         base_row: 0,
         expert: None,
     };
-    let rule = WeightRule {
-        arch: "qwen2moe",
-        role: role.name(),
-        allowed: &|ty| role.allowed(ty),
-    };
-    load_checked(vk, set, name, shape, &rule)
+    load_role(vk, set, "qwen2moe", role, name, shape)
 }
 
 struct Chunk2Scratch {
@@ -241,32 +202,18 @@ impl<'a> Qwen2Layer<'a> {
         let t = |s: &str| format!("blk.{il}.{s}");
         let attn_norm = vec_f32(vk, set, &t("attn_norm.weight"), e)?;
         let ffn_norm = vec_f32(vk, set, &t("ffn_norm.weight"), e)?;
-        let q = load_mat(vk, set, &t("attn_q.weight"), e, qdim, Q2Role::Matrix)?;
-        let k = load_mat(vk, set, &t("attn_k.weight"), e, kvdim, Q2Role::Matrix)?;
-        let v = load_mat(vk, set, &t("attn_v.weight"), e, kvdim, Q2Role::Matrix)?;
-        let o = load_mat(vk, set, &t("attn_output.weight"), qdim, e, Q2Role::Matrix)?;
+        let q = load_mat(vk, set, &t("attn_q.weight"), e, qdim, Role::Matrix)?;
+        let k = load_mat(vk, set, &t("attn_k.weight"), e, kvdim, Role::Matrix)?;
+        let v = load_mat(vk, set, &t("attn_v.weight"), e, kvdim, Role::Matrix)?;
+        let o = load_mat(vk, set, &t("attn_output.weight"), qdim, e, Role::Matrix)?;
         let bq = opt_vec_f32(vk, set, &t("attn_q.bias"), qdim)?;
         let bk = opt_vec_f32(vk, set, &t("attn_k.bias"), kvdim)?;
         let bv = opt_vec_f32(vk, set, &t("attn_v.bias"), kvdim)?;
-        let router = load_mat(vk, set, &t("ffn_gate_inp.weight"), e, ne, Q2Role::Router)?;
+        let router = load_mat(vk, set, &t("ffn_gate_inp.weight"), e, ne, Role::Router)?;
         let shff = hp.n_ff_shexp;
-        let sh_gate = load_mat(
-            vk,
-            set,
-            &t("ffn_gate_shexp.weight"),
-            e,
-            shff,
-            Q2Role::Matrix,
-        )?;
-        let sh_up = load_mat(vk, set, &t("ffn_up_shexp.weight"), e, shff, Q2Role::Matrix)?;
-        let sh_down = load_mat(
-            vk,
-            set,
-            &t("ffn_down_shexp.weight"),
-            shff,
-            e,
-            Q2Role::Matrix,
-        )?;
+        let sh_gate = load_mat(vk, set, &t("ffn_gate_shexp.weight"), e, shff, Role::Matrix)?;
+        let sh_up = load_mat(vk, set, &t("ffn_up_shexp.weight"), e, shff, Role::Matrix)?;
+        let sh_down = load_mat(vk, set, &t("ffn_down_shexp.weight"), shff, e, Role::Matrix)?;
         let sh_gate_inp = Mat {
             buf: vec_f32(vk, set, &t("ffn_gate_inp_shexp.weight"), e)?,
             rows: 1,
@@ -700,7 +647,7 @@ impl<'a> Qwen2Vk<'a> {
         let vk = Vulkan::new()?;
         let e = hp.n_embd;
         let pipes = Pipes::load(&vk, false, true, true, e)?;
-        let output = load_mat(&vk, set, "output.weight", e, hp.n_vocab, Q2Role::Matrix)?;
+        let output = load_mat(&vk, set, "output.weight", e, hp.n_vocab, Role::Matrix)?;
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
             layers.push(Qwen2Layer::load(&vk, set, &hp, il, max_ctx)?);
@@ -717,7 +664,7 @@ impl<'a> Qwen2Vk<'a> {
         let experts = Experts::new(
             set,
             |set, t, expert| {
-                prepare_checked(set, t, expert, "qwen2moe", |ty| Q2Role::Matrix.allowed(ty))
+                prepare_checked(set, t, expert, "qwen2moe", |ty| Role::Matrix.allowed(ty))
             },
             hp.n_expert,
             tensors,

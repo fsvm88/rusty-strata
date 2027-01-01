@@ -43,6 +43,58 @@ pub(crate) struct WeightRule<'a> {
     pub(crate) allowed: &'a dyn Fn(GgmlType) -> bool,
 }
 
+/// What a weight of the engines with no role of their own is used as. `qwen35` and `qwen4exp` accept more types.
+#[derive(Clone, Copy)]
+pub(crate) enum Role {
+    Matrix,
+    Router,
+}
+
+impl Role {
+    pub(crate) fn allowed(self, ty: GgmlType) -> bool {
+        match self {
+            Self::Matrix => matches!(
+                ty,
+                GgmlType::F32
+                    | GgmlType::F16
+                    | GgmlType::Bf16
+                    | GgmlType::Q8_0
+                    | GgmlType::Q4K
+                    | GgmlType::Q5K
+                    | GgmlType::Q6K
+                    | GgmlType::Q5_0
+                    | GgmlType::Iq4Xs
+                    | GgmlType::Iq4Nl
+            ),
+            Self::Router => ty == GgmlType::F32,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Matrix => "matrix",
+            Self::Router => "F32 router",
+        }
+    }
+}
+
+/// [`load_checked`] under the shared [`Role`] of `arch`.
+pub(crate) fn load_role(
+    vk: &Vulkan,
+    set: &GgufSet,
+    arch: &str,
+    role: Role,
+    name: &str,
+    shape: MatShape,
+) -> Result<Mat, VkError> {
+    let rule = WeightRule {
+        arch,
+        role: role.name(),
+        allowed: &|ty| role.allowed(ty),
+    };
+    load_checked(vk, set, name, shape, &rule)
+}
+
 /// The rows of a tensor one matrix is made of.
 #[derive(Clone, Copy)]
 pub(crate) struct MatShape {
@@ -364,6 +416,31 @@ impl Head {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shared_roles_accept_their_types_and_name_themselves() {
+        use GgmlType as T;
+        for ty in [
+            T::F32,
+            T::F16,
+            T::Bf16,
+            T::Q8_0,
+            T::Q4K,
+            T::Q5K,
+            T::Q6K,
+            T::Q5_0,
+            T::Iq4Xs,
+            T::Iq4Nl,
+        ] {
+            assert!(Role::Matrix.allowed(ty), "{ty:?}");
+            assert_eq!(Role::Router.allowed(ty), ty == T::F32, "{ty:?}");
+        }
+        for ty in [T::Q4_0, T::Iq2Xxs, T::Iq3Xxs] {
+            assert!(!Role::Matrix.allowed(ty), "{ty:?}");
+        }
+        assert_eq!(Role::Matrix.name(), "matrix");
+        assert_eq!(Role::Router.name(), "F32 router");
+    }
 
     fn what(r: Result<impl Sized, VkError>) -> String {
         r.err().map(|e| e.what).unwrap_or_default()

@@ -11,7 +11,7 @@ use strata_engine::mixtral::{Mixtral, MixtralHparams};
 use strata_engine::model::SeqState;
 use strata_engine::rope::RopeScalingType;
 use strata_engine::slotfile::Slot;
-use strata_gguf::{GgmlType, GgufSet};
+use strata_gguf::GgufSet;
 
 use crate::pooled::{ExpertW, Experts, LayerExperts, Routed, prepare_checked};
 use crate::qwen35::{
@@ -19,46 +19,12 @@ use crate::qwen35::{
     silu_mul_flat, vec_f32, zero,
 };
 use crate::seq::{
-    AttnKv, Head, MatShape, WeightRule, download_attn, install_attn, load_checked, submit_with,
+    AttnKv, Head, MatShape, Role, download_attn, install_attn, load_role, submit_with,
     validate_tokens,
 };
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 const CHUNKMX: usize = 64;
-
-#[derive(Clone, Copy)]
-enum MxRole {
-    Matrix,
-    Router,
-}
-
-impl MxRole {
-    fn allowed(self, ty: GgmlType) -> bool {
-        match self {
-            Self::Matrix => matches!(
-                ty,
-                GgmlType::F32
-                    | GgmlType::F16
-                    | GgmlType::Bf16
-                    | GgmlType::Q8_0
-                    | GgmlType::Q4K
-                    | GgmlType::Q5K
-                    | GgmlType::Q6K
-                    | GgmlType::Q5_0
-                    | GgmlType::Iq4Xs
-                    | GgmlType::Iq4Nl
-            ),
-            Self::Router => ty == GgmlType::F32,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Matrix => "matrix",
-            Self::Router => "F32 router",
-        }
-    }
-}
 
 fn load_mat(
     vk: &Vulkan,
@@ -66,7 +32,7 @@ fn load_mat(
     name: &str,
     cols: usize,
     rows: usize,
-    role: MxRole,
+    role: Role,
 ) -> Result<Mat, VkError> {
     let shape = MatShape {
         cols,
@@ -74,12 +40,7 @@ fn load_mat(
         base_row: 0,
         expert: None,
     };
-    let rule = WeightRule {
-        arch: "mixtral",
-        role: role.name(),
-        allowed: &|ty| role.allowed(ty),
-    };
-    load_checked(vk, set, name, shape, &rule)
+    load_role(vk, set, "mixtral", role, name, shape)
 }
 
 struct ChunkMxScratch {
@@ -231,14 +192,14 @@ impl<'a> MixtralLayer<'a> {
         let t = |s: &str| format!("blk.{il}.{s}");
         let attn_norm = vec_f32(vk, set, &t("attn_norm.weight"), e)?;
         let ffn_norm = vec_f32(vk, set, &t("ffn_norm.weight"), e)?;
-        let q = load_mat(vk, set, &t("attn_q.weight"), e, qdim, MxRole::Matrix)?;
-        let k = load_mat(vk, set, &t("attn_k.weight"), e, kvdim, MxRole::Matrix)?;
-        let v = load_mat(vk, set, &t("attn_v.weight"), e, kvdim, MxRole::Matrix)?;
-        let o = load_mat(vk, set, &t("attn_output.weight"), qdim, e, MxRole::Matrix)?;
+        let q = load_mat(vk, set, &t("attn_q.weight"), e, qdim, Role::Matrix)?;
+        let k = load_mat(vk, set, &t("attn_k.weight"), e, kvdim, Role::Matrix)?;
+        let v = load_mat(vk, set, &t("attn_v.weight"), e, kvdim, Role::Matrix)?;
+        let o = load_mat(vk, set, &t("attn_output.weight"), qdim, e, Role::Matrix)?;
         let bq = opt_vec_f32(vk, set, &t("attn_q.bias"), qdim)?;
         let bk = opt_vec_f32(vk, set, &t("attn_k.bias"), kvdim)?;
         let bv = opt_vec_f32(vk, set, &t("attn_v.bias"), kvdim)?;
-        let router = load_mat(vk, set, &t("ffn_gate_inp.weight"), e, ne, MxRole::Router)?;
+        let router = load_mat(vk, set, &t("ffn_gate_inp.weight"), e, ne, Role::Router)?;
         let max_cols = e.max(qdim).max(kvdim).max(ff);
         let scratch = ActScratch::new(vk, max_cols, PAD_ROWS)?;
         let cs = ChunkMxScratch::new(vk, max_ctx, e, qdim, kvdim, ff, ne, hp.n_expert_used)?;
@@ -659,7 +620,7 @@ impl<'a> MixtralVk<'a> {
         } else {
             "token_embd.weight"
         };
-        let output = load_mat(&vk, set, out_name, e, hp.n_vocab, MxRole::Matrix)?;
+        let output = load_mat(&vk, set, out_name, e, hp.n_vocab, Role::Matrix)?;
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
             layers.push(MixtralLayer::load(&vk, set, &hp, il, max_ctx)?);
@@ -676,7 +637,7 @@ impl<'a> MixtralVk<'a> {
         let experts = Experts::new(
             set,
             |set, t, expert| {
-                prepare_checked(set, t, expert, "mixtral", |ty| MxRole::Matrix.allowed(ty))
+                prepare_checked(set, t, expert, "mixtral", |ty| Role::Matrix.allowed(ty))
             },
             hp.n_expert,
             tensors,
