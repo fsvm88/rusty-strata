@@ -2677,6 +2677,102 @@ impl<'a> Deepseek2Vk<'a> {
         Ok(())
     }
 
+    /// The part of layer `il` after its attention output in `work.att`: `wo`, the residual add to `x_in`, the norm, then
+    /// either the dense FFN with the layer's tail (`x_out`, `want_logits` and `project_next` as [`Self::record_tail`]) or
+    /// the router product. Returns whether the layer is routed, so the caller still has the experts to record.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, layer, both residual buffers and the two tail flags are all in scope"
+    )]
+    fn record_post_attention(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        il: usize,
+        x_in: &Buffer,
+        x_out: &Buffer,
+        want_logits: bool,
+        project_next: bool,
+    ) -> Result<bool, VkError> {
+        let hp = &self.model.hp;
+        let layer = &self.layers[il];
+        self.mv(
+            dev,
+            rec,
+            &layer.wo,
+            &self.work.att,
+            Bind::all(&self.work.mixed),
+        )?;
+        self.add(dev, rec, x_in, &self.work.mixed, &self.work.residual)?;
+        rmsnorm(
+            &self.vk,
+            rec,
+            &dev.pipes.rmsnorm,
+            &self.work.residual,
+            &layer.ffn_norm,
+            &self.work.norm2,
+            hp.n_embd,
+            1,
+            hp.eps,
+        )?;
+        let mut qn = None;
+        match &layer.ffn {
+            FfnW::Dense(dw) => {
+                self.mv_pre(
+                    dev,
+                    rec,
+                    &dw.gate,
+                    &self.work.norm2,
+                    Bind::all(&self.work.g),
+                    &mut qn,
+                    false,
+                )?;
+                self.mv_pre(
+                    dev,
+                    rec,
+                    &dw.up,
+                    &self.work.norm2,
+                    Bind::all(&self.work.u),
+                    &mut qn,
+                    false,
+                )?;
+                silu_mul_flat(
+                    dev,
+                    rec,
+                    &self.work.g,
+                    &self.work.u,
+                    &self.work.act,
+                    hp.n_ff,
+                )?;
+                let mut qa = None;
+                self.mv_pre(
+                    dev,
+                    rec,
+                    &dw.down,
+                    &self.work.act,
+                    Bind::all(&self.work.ffn),
+                    &mut qa,
+                    true,
+                )?;
+                self.add(dev, rec, &self.work.residual, &self.work.ffn, x_out)?;
+                self.record_tail(dev, rec, il, x_out, want_logits, project_next)?;
+                Ok(false)
+            }
+            FfnW::Moe { router, .. } => {
+                self.mv_pre(
+                    dev,
+                    rec,
+                    router,
+                    &self.work.norm2,
+                    Bind::all(&self.work.router_logits),
+                    &mut qn,
+                    false,
+                )?;
+                Ok(true)
+            }
+        }
+    }
+
     /// Fast device decode for non-indexer models with device routing/dense layers: the whole token (every layer's
     /// projections, device MLA attention, FFN/experts and the head) is recorded in one command buffer; the new latent
     /// cache row of each layer is copied device-to-host in that same command buffer so the host `SeqState` stays
@@ -2761,81 +2857,8 @@ impl<'a> Deepseek2Vk<'a> {
                         n,
                     );
                 }
-                let layer = &self.layers[il];
-                self.mv(
-                    &dev,
-                    &mut rec,
-                    &layer.wo,
-                    &self.work.att,
-                    Bind::all(&self.work.mixed),
-                )?;
-                self.add(&dev, &mut rec, x_in, &self.work.mixed, &self.work.residual)?;
-                rmsnorm(
-                    &self.vk,
-                    &mut rec,
-                    &dev.pipes.rmsnorm,
-                    &self.work.residual,
-                    &layer.ffn_norm,
-                    &self.work.norm2,
-                    e,
-                    1,
-                    hp.eps,
-                )?;
-                match &layer.ffn {
-                    FfnW::Dense(dw) => {
-                        let mut qn = None;
-                        self.mv_pre(
-                            &dev,
-                            &mut rec,
-                            &dw.gate,
-                            &self.work.norm2,
-                            Bind::all(&self.work.g),
-                            &mut qn,
-                            false,
-                        )?;
-                        self.mv_pre(
-                            &dev,
-                            &mut rec,
-                            &dw.up,
-                            &self.work.norm2,
-                            Bind::all(&self.work.u),
-                            &mut qn,
-                            false,
-                        )?;
-                        silu_mul_flat(
-                            &dev,
-                            &mut rec,
-                            &self.work.g,
-                            &self.work.u,
-                            &self.work.act,
-                            hp.n_ff,
-                        )?;
-                        let mut qa = None;
-                        self.mv_pre(
-                            &dev,
-                            &mut rec,
-                            &dw.down,
-                            &self.work.act,
-                            Bind::all(&self.work.ffn),
-                            &mut qa,
-                            true,
-                        )?;
-                        self.add(&dev, &mut rec, &self.work.residual, &self.work.ffn, x_out)?;
-                        self.record_tail(&dev, &mut rec, il, x_out, true, false)?;
-                    }
-                    FfnW::Moe { router, .. } => {
-                        let mut qn = None;
-                        self.mv_pre(
-                            &dev,
-                            &mut rec,
-                            router,
-                            &self.work.norm2,
-                            Bind::all(&self.work.router_logits),
-                            &mut qn,
-                            false,
-                        )?;
-                        self.record_moe_device(&dev, &mut rec, il, x_out, true, false)?;
-                    }
+                if self.record_post_attention(&dev, &mut rec, il, x_in, x_out, true, false)? {
+                    self.record_moe_device(&dev, &mut rec, il, x_out, true, false)?;
                 }
                 use_x = !use_x;
             }
@@ -3006,95 +3029,22 @@ impl<'a> Deepseek2Vk<'a> {
                     (4 * attdim) as u64,
                 );
                 self.vk.barrier(&mut rec);
-                let layer = &self.layers[il];
-                self.mv(
-                    &dev,
-                    &mut rec,
-                    &layer.wo,
-                    &self.work.att,
-                    Bind::all(&self.work.mixed),
-                )?;
-                self.add(&dev, &mut rec, x_in, &self.work.mixed, &self.work.residual)?;
-                rmsnorm(
-                    &self.vk,
-                    &mut rec,
-                    &dev.pipes.rmsnorm,
-                    &self.work.residual,
-                    &layer.ffn_norm,
-                    &self.work.norm2,
-                    e,
-                    1,
-                    hp.eps,
-                )?;
-                match &layer.ffn {
-                    FfnW::Dense(dw) => {
-                        let mut qn = None;
-                        self.mv_pre(
-                            &dev,
+                if self.record_post_attention(&dev, &mut rec, il, x_in, x_out, want_logits, true)? {
+                    if self.layers[il].device_routing && on_device {
+                        self.record_moe_device(&dev, &mut rec, il, x_out, want_logits, true)?;
+                    } else {
+                        let n = (4 * hp.n_expert.max(1)) as u64;
+                        self.vk.barrier(&mut rec);
+                        self.vk.copy_range(
                             &mut rec,
-                            &dw.gate,
-                            &self.work.norm2,
-                            Bind::all(&self.work.g),
-                            &mut qn,
-                            false,
-                        )?;
-                        self.mv_pre(
-                            &dev,
-                            &mut rec,
-                            &dw.up,
-                            &self.work.norm2,
-                            Bind::all(&self.work.u),
-                            &mut qn,
-                            false,
-                        )?;
-                        silu_mul_flat(
-                            &dev,
-                            &mut rec,
-                            &self.work.g,
-                            &self.work.u,
-                            &self.work.act,
-                            hp.n_ff,
-                        )?;
-                        let mut qa = None;
-                        self.mv_pre(
-                            &dev,
-                            &mut rec,
-                            &dw.down,
-                            &self.work.act,
-                            Bind::all(&self.work.ffn),
-                            &mut qa,
-                            true,
-                        )?;
-                        self.add(&dev, &mut rec, &self.work.residual, &self.work.ffn, x_out)?;
-                        self.record_tail(&dev, &mut rec, il, x_out, want_logits, true)?;
-                    }
-                    FfnW::Moe { router, .. } => {
-                        let mut qn = None;
-                        self.mv_pre(
-                            &dev,
-                            &mut rec,
-                            router,
-                            &self.work.norm2,
                             Bind::all(&self.work.router_logits),
-                            &mut qn,
-                            false,
-                        )?;
-                        if layer.device_routing && on_device {
-                            self.record_moe_device(&dev, &mut rec, il, x_out, want_logits, true)?;
-                        } else {
-                            let n = (4 * hp.n_expert.max(1)) as u64;
-                            self.vk.barrier(&mut rec);
-                            self.vk.copy_range(
-                                &mut rec,
-                                Bind::all(&self.work.router_logits),
-                                Bind::range(
-                                    self.host_io.rd.buffer(),
-                                    self.host_io.router_off as u64,
-                                    n,
-                                ),
+                            Bind::range(
+                                self.host_io.rd.buffer(),
+                                self.host_io.router_off as u64,
                                 n,
-                            );
-                        }
+                            ),
+                            n,
+                        );
                     }
                 }
                 Ok(())

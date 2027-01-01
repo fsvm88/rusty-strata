@@ -17,7 +17,7 @@ no trial refactor was made.
 | 3 | One weight role and type list for the engines' `load_mat` (`seq.rs`: `Role`, `load_role`) | small | ten engines; `qwen35` accepts more types and keeps its own role; `qwen4` not compared | done |
 | 4 | One helper for `dev.pipes.x.as_ref().ok_or_else(..)` (`qwen35::need`, error texts unchanged) | small, many sites | 103 sites; `qwen4` uses another form and is not touched | done |
 | 5 | Shared test helpers in `strata-testkit` (`parity::set_of`, `worst_per_value`, `worst_of_row`) | medium-small | `model_bytes` and `cpu_logits` are per architecture and stay | done |
-| 6 | `deepseek2`: `step_fast_mla` against `run_token` | medium | scan only, not read | open |
+| 6 | `deepseek2`: `step_fast_mla` and `run_token` share `record_post_attention` | medium | synthetic tests reach both paths; real V2-Lite file gives the same figures before and after (prefill rel 4.648e-2, 4 tokens equal) | done |
 | 7 | Shared recording code for `granite`, `nemotron`, `lfm2`, `gemma4` (attention, Mamba, head, routed experts) | medium | diffs | open |
 | 8 | One routed GQA engine for `qwen2moe`, Mixtral, `qwen3` | large | diffs | open |
 | 9 | `qwen4.rs` internal repetition (prefix and routed-expert recording, pipelined against plain `run_token`) | large, high risk | scan only, not read | open |
@@ -36,3 +36,10 @@ Item 7 comes before chunked prefill (execution plans item 6), which targets the 
 The three expert pools (`Experts`, `MxPool`, the `qwen4` cache) manage memory differently. Unifying `build_qwen4`'s
 budget sizing with `build_pooled` would change behaviour. The `VkEngine` forwarding macros and `build_*` wrappers leave
 little to gain.
+
+## Designs
+
+**Item 6.** `step_fast_mla` records a whole token in one command buffer and `run_token` submits several times per layer;
+that difference stays. Both record the same block after attention (`wo`, residual add, norm, then a dense FFN with the
+layer's tail, or the router product). That block becomes one method, `record_post_attention`, which says whether the
+layer is routed. Each caller keeps its own expert handling.
