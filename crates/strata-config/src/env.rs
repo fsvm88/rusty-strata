@@ -36,7 +36,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_VRAM_FLOOR_MIB",
         default: "1024 MiB",
-        doc: "Video memory every allocation has to leave free (ADR 0066, S19-R178); never below 256 MiB. An allocation that would cross it is refused, and an expert pool stops filling there.",
+        doc: "Video memory every allocation has to leave free (ADR 0066, S19-R178); never below 256 MiB. An allocation that would cross it is refused and an expert pool makes room instead (ADR 0067); what sizes itself to free memory keeps this and 256 MiB more, whatever the configured reserve.",
     },
     EnvVar {
         name: "STRATA_VK_QUEUE",

@@ -1,7 +1,7 @@
 # ADR 0067: the governor keeps the card from running out of memory
 
 Status: accepted (2027-01-01). The user: the governor's only job is to make sure the card does not run out of memory
-when we use it, by any technique needed. Being built; **nothing here has run on a card**.
+when we use it, by any technique needed. Built; **nothing here has run on a card**, and the device paths have not run at all.
 
 ## Context
 ADR 0066 refuses an allocation that would leave less than the floor free. Refusing is not enough: outside a filling
@@ -13,8 +13,9 @@ Refusal stays the one hard rule (ADR 0066, floor 1,024 MiB, the service included
 raised). On top of it, whoever can give memory back does so and tries again.
 
 1. A refusal says how many bytes are missing.
-2. **Retry** is one device-free loop: ask, and when refused give memory back, wait for the card to show it, ask again,
-   a bounded number of times. It gives up when nothing more can be given back.
+2. **Retry** is bounded and gives memory back first: wait for the card to show what was freed (2 s at most), ask
+   again, and give up when nothing more can be given back. The wait and the ask-for-less loop are device-free
+   (`make_room.rs`); the expert miss is `ExpertPool::ensure_making_room`.
 3. It runs where the owner of the memory knows what is safe to drop, **never inside the allocator**: the pools are
    borrowed there and recorded commands may read their buffers. A pass that has failed is not run again (recurrent state
    may have advanced).
@@ -23,7 +24,17 @@ raised). On top of it, whoever can give memory back does so and tries again.
 6. A pool that shrinks frees first when both sizes do not fit (`gpt-oss` stacks, `qwen4exp` segments), and rounds a
    shrink up to whole segments. A resize or fill that is refused keeps what fits; it never leaves a pool without a layer.
 7. A load that misses a routed expert for lack of memory evicts others and loads again.
-8. What a pass needs besides experts is allocated at its start, before any state changes.
+8. An allocation that turns out to have landed below the floor (another program in between) is given back.
+9. Whatever sizes itself to free memory keeps the floor and 256 MiB more, and a governed shrink starts from what the
+   pool holds, not from its budget.
+
+## Not done
+- What a pass allocates besides experts (per-token scratch in `deepseek2` and others) is not reserved at its start: it
+  relies on the 256 MiB above the floor, which is not measured. A refusal there fails the request cleanly.
+- Dense models and `deepseek4` have nothing to give back: one that does not fit is refused at load (before ADR 0066 it
+  loaded with a warning).
+- Dense weights are still one allocation each; `qwen4exp`'s and the `gpt-oss` stacks' pools react to refusals in resizes
+  and loads only.
 
 ## Crash evidence
 Neither crash of 2027-01-01 is explained. The kernel logged `Not enough memory for command submission` and `Failed to

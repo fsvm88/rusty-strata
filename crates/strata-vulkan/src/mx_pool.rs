@@ -475,6 +475,10 @@ impl TierPool for MxPool {
             .map(|(l, t)| l.slots as u64 * expert_bytes(t))
             .sum()
     }
+    // the stacks are allocated whole, filled or not
+    fn held_bytes(&self) -> u64 {
+        self.capacity_bytes()
+    }
     fn total_bytes(&self) -> u64 {
         self.n_expert as u64 * self.layer_bytes()
     }

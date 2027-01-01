@@ -984,6 +984,13 @@ impl Vulkan {
             .or_else(|| self.kernel_free())
     }
 
+    /// What can still be allocated: the free memory above the floor. What sizes a buffer to the card uses this.
+    #[must_use]
+    pub fn room_bytes_now(&self) -> Option<u64> {
+        self.free_bytes_now()
+            .map(|free| free.saturating_sub(self.floor.get()))
+    }
+
     /// The kernel's figure for the card's free memory.
     fn kernel_free(&self) -> Option<u64> {
         let (dir, _) = self.card.as_ref()?;
@@ -1185,11 +1192,14 @@ impl Vulkan {
         use std::sync::atomic::Ordering::Relaxed;
         let live = LIVE_BYTES.fetch_add(size, Relaxed) + size;
         PEAK_BYTES.fetch_max(live, Relaxed);
-        Ok(SlabMemory {
+        let slab = SlabMemory {
             mem,
             size,
             dev: self.device.clone(),
-        })
+        };
+        // a refusal drops the slab, which frees it
+        self.still_has_the_floor(size)?;
+        Ok(slab)
     }
 
     /// Asks whether `size` bytes of memory type `ty` may be taken (ADR 0066). A type outside the card's heaps is not
@@ -1212,6 +1222,25 @@ impl Vulkan {
             short: Some(r.short),
         })?;
         Ok(turn)
+    }
+
+    /// Reads the card again after an allocation of `size` bytes (S19-R188).
+    fn still_has_the_floor(&self, size: u64) -> Result<(), VkError> {
+        let floor = self.floor.get();
+        let free = self.free_bytes_now();
+        if !vram_gate::overdrawn(free, floor) {
+            return Ok(());
+        }
+        let free = free.unwrap_or(0);
+        Err(VkError {
+            what: format!(
+                "giving back {} MiB of video memory: {} MiB are left free and {} MiB have to stay free",
+                size.div_ceil(1 << 20),
+                free >> 20,
+                floor >> 20
+            ),
+            short: Some(floor.saturating_sub(free)),
+        })
     }
 
     /// What every device-local allocation leaves free (S19-R178).
@@ -1283,6 +1312,16 @@ impl Vulkan {
                 return Err(vk_err("allocate_memory", e));
             }
         };
+        if _turn.is_some()
+            && let Err(e) = self.still_has_the_floor(req.size)
+        {
+            // SAFETY: neither has been bound or used.
+            unsafe {
+                self.device.destroy_buffer(raw, None);
+                self.device.free_memory(mem, None);
+            }
+            return Err(e);
+        }
         let alloc = if matches!(policy, MemoryPolicy::DeviceLocal) {
             use std::sync::atomic::Ordering::Relaxed;
             let live = LIVE_BYTES.fetch_add(req.size, Relaxed) + req.size;

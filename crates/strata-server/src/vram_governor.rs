@@ -32,6 +32,13 @@ pub fn pool_budget(free: u64, reserve: u64, held: u64, ceiling: u64, experts_tot
         .min(experts_total)
 }
 
+/// The pool size that gives `short` bytes back: what it lacks comes off what it holds, not off a budget that is not
+/// filled yet (S19-R187).
+#[must_use]
+pub fn shrink_target(capacity: u64, held: u64, short: u64) -> u64 {
+    capacity.min(held).saturating_sub(short)
+}
+
 /// The smallest grow worth a resize pass after a load (S19-R150): below it the settle holds.
 pub const MIN_GROW_BYTES: u64 = 64 << 20;
 
@@ -400,6 +407,15 @@ mod store_guard_tests {
     fn rebuilt_at(budget: u64, free: u64) -> Option<u32> {
         let mut g = guard(budget);
         (0..600).find(|&t| g.observe(f64::from(t), Some(free), StoreState::Dropped) == Rebuild)
+    }
+
+    // covers S19-R187
+    #[test]
+    fn a_shrink_starts_from_what_the_pool_holds() {
+        // a budget of 10,000 of which 8,000 are filled: 1,000 short frees 1,000
+        assert_eq!(shrink_target(10_000, 8_000, 1_000), 7_000);
+        assert_eq!(shrink_target(10_000, 10_000, 1_000), 9_000);
+        assert_eq!(shrink_target(500, 400, 1_000), 0);
     }
 
     // covers S27-R025

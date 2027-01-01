@@ -195,6 +195,8 @@ pub trait ExpertTier {
     fn expert_cache_capacity_bytes(&self) -> u64;
     /// Bytes of every routed expert.
     fn expert_total_bytes(&self) -> u64;
+    /// The card memory the pool holds now: less than its capacity while slots are still to be filled (S19-R187).
+    fn expert_held_bytes(&self) -> u64;
     /// Resizes the slot pool; returns the bytes freed and added.
     ///
     /// # Errors
@@ -377,6 +379,9 @@ impl<T: PooledEngine> ExpertTier for T {
     }
     fn expert_cache_capacity_bytes(&self) -> u64 {
         self.pooled().map_or(0, |(_, _, x)| x.capacity_bytes())
+    }
+    fn expert_held_bytes(&self) -> u64 {
+        self.pooled().map_or(0, |(_, _, x)| x.held_bytes())
     }
     fn expert_total_bytes(&self) -> u64 {
         self.pooled().map_or(0, |(_, _, x)| x.total_bytes())
@@ -697,6 +702,10 @@ impl ExpertTier for Qwen4Vk<'_> {
         Qwen4Vk::preload_hottest(self, scores, max_experts)
     }
     fn expert_cache_capacity_bytes(&self) -> u64 {
+        Qwen4Vk::expert_cache_capacity_bytes(self)
+    }
+    // its segments are allocated whole, filled or not
+    fn expert_held_bytes(&self) -> u64 {
         Qwen4Vk::expert_cache_capacity_bytes(self)
     }
     fn expert_total_bytes(&self) -> u64 {

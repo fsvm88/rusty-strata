@@ -44,6 +44,7 @@ segments (both already allocate in large pieces).
 - `VK_EXT_memory_budget` alone: the driver reports freed and foreign memory late or not at all in some states (ADR 0056).
 
 ## Limits
+What a refusal leads to is since ADR 0067.
 
 - Only this program's allocations are refused. Other programs can still fill the card.
 - The second crash was a lack of video memory as the kernel saw it (`Not enough memory for command submission`,

@@ -2436,7 +2436,7 @@ impl<'a> Qwen4Vk<'a> {
             cur_sh_d: alloc_zero(&vk, (max_cols / 32).max(1))?,
             kvt,
         });
-        let chunk = chunk_rows_for(hp, max_ctx, expert_cache_bytes, vk.free_bytes_now());
+        let chunk = chunk_rows_for(hp, max_ctx, expert_cache_bytes, vk.room_bytes_now());
         let max_dense_rows = layers
             .iter()
             .map(|l| match &l.mixer {
@@ -4143,7 +4143,7 @@ impl<'a> Qwen4Vk<'a> {
             .unwrap_or(0);
         let stage_growth = stage.saturating_sub(self.vk.upload_staging_bytes());
         let scratch = (384u64 << 20).saturating_add(stage_growth);
-        if self.vk.free_bytes_now().is_some_and(|free| free < scratch) {
+        if self.vk.room_bytes_now().is_some_and(|room| room < scratch) {
             return None;
         }
         let he_macro = hp.n_embd * hp.hc;

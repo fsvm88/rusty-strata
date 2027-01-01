@@ -19,7 +19,7 @@ the device tests then fail instead of skipping (worth fixing), so that is not a 
 | Branch | State | To merge |
 |---|---|---|
 | `main` | Pushed as of `4a6da106`; the last code on it passed full CI | - |
-| `feat/vram-gate` | Every device-local allocation admitted against free memory (ADR 0066, S19-R178); pooled experts in 128 MiB slabs (S19-R179). Builds, clippy and device-free tests pass. **Never run on a card** | full CI on the card, then a real model |
+| `feat/vram-gate` | Admission of every device allocation (ADR 0066) and the governor making room (ADR 0067, S19-R180..R188). Lints and device-free tests pass; **no device code has run** | full CI on the card, then a real model |
 | `fix/harmony-channels` | `gpt-oss` Harmony replies split into reasoning and content (S12a-R013). Constructed text only | full CI on the card |
 | `refactor/routed-gqa` | Cleanup 8 step 1 (worktree `../rs-wt-gqa`). Builds and passes clippy, **no test run** | full CI, then steps 2-3 (design: ADR 0065) |
 | `refactor/shared-vk-engine` | Already merged | can be deleted |
@@ -41,9 +41,11 @@ in `ai-docs/research/execution-plans.md`. Delete entries when done.
 ### Before anything else
 
 1. Run `feat/vram-gate` on the card (needs the user's OK).
-2. Left open on that branch: `qwen4exp`'s segments and the `gpt-oss` stacks fail on a refusal instead of keeping what they
-   have; kept staging buffers are not allocated before pools are sized; dense weights are still one allocation each; the
-   floor (1,024 MiB) is not proven to be enough, and it makes the governor keep 1,280 MiB (the service asks for 500).
+2. Left open on that branch: a pass's own scratch relies on the 256 MiB above the floor (unmeasured); dense weights are
+   one allocation each; the floor is not proven to be enough. The service asks for a 500 MiB reserve and gets 1,280 MiB
+   (about 2,048 with `qwen4exp`'s prompt headroom, against 1,268 before): expert cache and likely decode speed are lost.
+   Offered, not decided: a `dmem` cgroup limit (the controller is present); lavapipe (`vulkan-swrast`) to run the device
+   code without the card.
 
 ### Open work
 

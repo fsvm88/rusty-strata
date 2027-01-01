@@ -12,6 +12,26 @@ pub fn floor_of(mib: Option<u64>) -> u64 {
     mib.map_or(DEFAULT_FLOOR, |m| m.saturating_mul(1 << 20).max(MIN_FLOOR))
 }
 
+/// How far below the floor an allocation may land before it is taken back: what the driver adds to a request.
+const OVERHEAD: u64 = 64 << 20;
+
+/// Whether the card, read after an allocation, has less than the floor: another program took memory in between, so the
+/// allocation is given back (S19-R188). An unread card keeps it: it was admitted on a figure.
+#[must_use]
+pub fn overdrawn(free_after: Option<u64>, floor: u64) -> bool {
+    free_after.is_some_and(|free| free < floor.saturating_sub(OVERHEAD))
+}
+
+/// What whoever sizes against free memory keeps for `configured`: at least the floor and [`SLACK`], so that what is
+/// allocated afterwards is still admitted (S19-R186).
+#[must_use]
+pub fn kept_free(configured: u64, floor: u64) -> u64 {
+    configured.max(floor.saturating_add(SLACK))
+}
+
+/// The room above the floor that sizing leaves for what comes after it (a pass's own scratch; not measured).
+pub const SLACK: u64 = 256 << 20;
+
 /// The free memory to decide with: the smaller of the driver's and the kernel's figures, either alone when the other is
 /// missing, `None` when both are.
 #[must_use]
@@ -83,6 +103,24 @@ mod tests {
             25 * MIB
         );
         assert!(admit(0, Some(1024 * MIB), floor).is_ok());
+    }
+
+    // covers S19-R188
+    #[test]
+    fn an_allocation_that_landed_below_the_floor_is_taken_back() {
+        let floor = 1024 * MIB;
+        assert!(!overdrawn(Some(floor), floor));
+        assert!(!overdrawn(Some(floor - OVERHEAD), floor));
+        assert!(overdrawn(Some(floor - OVERHEAD - 1), floor));
+        assert!(!overdrawn(None, floor));
+    }
+
+    // covers S19-R186
+    #[test]
+    fn sizing_never_keeps_less_than_the_floor_and_the_slack() {
+        let floor = 1024 * MIB;
+        assert_eq!(kept_free(500 * MIB, floor), 1280 * MIB);
+        assert_eq!(kept_free(4000 * MIB, floor), 4000 * MIB);
     }
 
     // covers S19-R178

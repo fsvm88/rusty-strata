@@ -318,10 +318,12 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   models agree within 2e-5, but on the real Q4_K_M file the logits differ by up to about 1 relative and greedy text can
   change (there both paths are about equally far from the CPU engine).
 - **S19-R174 A load sizes the pool from measured memory.** After the other weights, the KV cache and the scratch buffers,
-  the pool takes what is free less `device.vram_reserve_mib`, capped by `device.expert_cache_mib` and
-  `device.vram_budget_mib`. `device.vram_governor = false` without a byte limit loads every expert.
+  the pool takes what is free less `device.vram_reserve_mib` (raised to the floor and slack, S19-R186), capped by
+  `device.expert_cache_mib` and `device.vram_budget_mib`. `device.vram_governor = false` without a byte limit loads every
+  expert the card admits.
 - **S19-R175 A model that cannot give memory back warns.** A dense model, or an engine without a pool, that looks larger
-  than the free memory less the reserve logs the figures and loads anyway. An explicit `device.vram_budget_mib` is
+  than the free memory less the reserve logs the figures and tries to load; an allocation that would cross the floor is
+  refused (S19-R178) and fails the load. An explicit `device.vram_budget_mib` is
   still refused for them. Untested: the warning on a real load (its rule has a unit test).
 
 ## Host-side rules
@@ -351,6 +353,13 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   refused size is retried with fewer slots; every layer always has a stack. Untested: on a card.
 - **S19-R185 A miss makes room.** A routed expert that cannot be allocated evicts experts the step does not read, whole
   slabs first, and is loaded again. Untested: on a card.
+- **S19-R186 Sizing keeps the floor.** What sizes a buffer or a pool against free memory keeps the floor, and 256 MiB of
+  slack for what follows (the slack is not measured). A configured reserve below that is raised. Untested: on a card.
+- **S19-R187 A shrink starts from what is held.** The governor takes a shortfall off the memory the pool holds, not off
+  a budget it has not filled. Untested: on a card.
+
+- **S19-R188 An allocation is checked again.** One that leaves the card below the floor is given back and refused.
+  Untested: on a card.
 
 ## Real-file evidence
 

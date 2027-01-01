@@ -36,13 +36,11 @@ use crate::engine::{Engine, EngineError, GenRequest, GenStats, LoadInfo, SlotFai
 use crate::slots::vocab_rows;
 use crate::spec_support::SnapshotCache;
 
-/// The reserve the governor keeps when `configured` is asked for: at least the allocator's floor and a little more, so
-/// that what an engine allocates after its pool is sized is still admitted (ADR 0066).
-fn kept_free(configured: u64) -> u64 {
-    const SLACK: u64 = 256 << 20;
+/// The reserve the governor keeps when `configured` is asked for (S19-R186).
+pub(crate) fn kept_free(configured: u64) -> u64 {
     let floor =
         strata_vulkan::vram_gate::floor_of(strata_gguf::switch::number("STRATA_VRAM_FLOOR_MIB"));
-    configured.max(floor.saturating_add(SLACK))
+    strata_vulkan::vram_gate::kept_free(configured, floor)
 }
 
 /// Extra free device memory a governed `qwen4exp` load keeps above the configured reserve while layer-major prompt
@@ -450,7 +448,8 @@ impl VulkanBackedEngine {
         if short == 0 || current == 0 {
             return;
         }
-        match e.resize_expert_cache_bytes(current.saturating_sub(short)) {
+        let target = crate::vram_governor::shrink_target(current, e.expert_held_bytes(), short);
+        match e.resize_expert_cache_bytes(target) {
             Ok((freed, _)) if freed > 0 => {
                 self.governor
                     .lock()
@@ -837,7 +836,10 @@ impl VulkanBackedEngine {
                     ) {
                         crate::vram_governor::Verdict::Grow(grow) => current.saturating_add(grow),
                         crate::vram_governor::Verdict::Shrink(short) => {
-                            current.saturating_sub(short)
+                            let held = eng
+                                .expert_tier_mut()
+                                .map_or(current, |e| e.expert_held_bytes());
+                            crate::vram_governor::shrink_target(current, held, short)
                         }
                         crate::vram_governor::Verdict::Hold => current,
                     },
@@ -1365,6 +1367,7 @@ impl Engine for VulkanBackedEngine {
         let others = crate::vram_governor::held_by_others(card_total, free, ours);
         let current = e.expert_cache_capacity_bytes();
         let total = e.expert_total_bytes();
+        let held = e.expert_held_bytes();
         let ceiling = self.expert_ceiling(total, current);
         let room_to_ceiling = ceiling.min(total).saturating_sub(current);
         let reserve = self.effective_reserve();
@@ -1376,7 +1379,9 @@ impl Engine for VulkanBackedEngine {
             .observe(now, free, others, reserve, room_to_ceiling);
         let target = match action {
             crate::vram_governor::Verdict::Hold => return,
-            crate::vram_governor::Verdict::Shrink(short) => current.saturating_sub(short),
+            crate::vram_governor::Verdict::Shrink(short) => {
+                crate::vram_governor::shrink_target(current, held, short)
+            }
             crate::vram_governor::Verdict::Grow(bytes) => {
                 match crate::vram_governor::grow_above_reserve(bytes, free, reserve) {
                     crate::vram_governor::Verdict::Grow(grow) => current.saturating_add(grow),
@@ -1449,6 +1454,7 @@ impl Engine for VulkanBackedEngine {
             .ok_or_else(|| "VRAM: the Vulkan driver does not report a memory budget".to_owned())?;
         let current = e.expert_cache_capacity_bytes();
         let total = e.expert_total_bytes();
+        let held = e.expert_held_bytes();
         let ceiling = self.expert_ceiling(total, current);
         let target = if self.governs_vram() {
             match crate::vram_governor::settle(
@@ -1460,13 +1466,17 @@ impl Engine for VulkanBackedEngine {
                 0,
             ) {
                 crate::vram_governor::Verdict::Grow(room) => current.saturating_add(room),
-                crate::vram_governor::Verdict::Shrink(short) => current.saturating_sub(short),
+                crate::vram_governor::Verdict::Shrink(short) => {
+                    crate::vram_governor::shrink_target(current, held, short)
+                }
                 crate::vram_governor::Verdict::Hold => current,
             }
         } else {
             match crate::vram_governor::to_reserve(free, effective_reserve) {
                 crate::vram_governor::Verdict::Grow(room) => current.saturating_add(room),
-                crate::vram_governor::Verdict::Shrink(short) => current.saturating_sub(short),
+                crate::vram_governor::Verdict::Shrink(short) => {
+                    crate::vram_governor::shrink_target(current, held, short)
+                }
                 crate::vram_governor::Verdict::Hold => current,
             }
         };

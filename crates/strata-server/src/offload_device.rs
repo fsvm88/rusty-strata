@@ -252,6 +252,12 @@ fn backend(req: &DeviceRequest<'_>) -> Result<Offload, Refusal> {
     let cap = req.vram_budget_mib.map(|m| m.saturating_mul(1 << 20));
     let ask = StoreAsk::of(req);
     let reserve = req.vram_reserve_mib.saturating_mul(1 << 20);
+    // the store is sized against free memory, so it keeps the floor as the expert pools do (S19-R186)
+    #[cfg(feature = "vulkan")]
+    let reserve = match req.kind {
+        DeviceKind::Vulkan => crate::vulkan::kept_free(reserve),
+        _ => reserve,
+    };
     if req.vram_governor == Some(true) && ask == StoreAsk::Off {
         return Err(Refusal::Option(
             "device.vram_governor = true for nemochonk with device.expert_cache_mib = 0 (it gives the expert store's memory back, \

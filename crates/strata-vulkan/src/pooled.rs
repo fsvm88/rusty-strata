@@ -375,6 +375,8 @@ pub(crate) trait TierPool {
     /// Flat, `layer * n_expert + expert`.
     fn residency(&self) -> Vec<bool>;
     fn capacity_bytes(&self) -> u64;
+    /// The card memory held now.
+    fn held_bytes(&self) -> u64;
     fn total_bytes(&self) -> u64;
     /// `(freed, added)`: bytes given back, and room a grow opened that is not loaded yet.
     fn resize(&self, vk: &Vulkan, budget: u64) -> Result<(u64, u64), VkError>;
@@ -418,6 +420,9 @@ impl TierPool for Experts {
     }
     fn capacity_bytes(&self) -> u64 {
         self.pool().capacity_bytes()
+    }
+    fn held_bytes(&self) -> u64 {
+        self.pool().used_bytes()
     }
     fn total_bytes(&self) -> u64 {
         self.pool().total_bytes()
