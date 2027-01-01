@@ -129,6 +129,42 @@ fn qwen3moe_with_no_room_for_experts_keeps_the_tokens() {
     assert_eq!(run(&vk).0, want, "after the resize");
 }
 
+// covers S19-R159
+#[test]
+fn qwen3moe_gives_experts_back_during_a_request_and_keeps_the_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen3moe(dir.path());
+    let cpu = CpuEngine::open_lazy(&path, "m", 64).unwrap();
+    let options = VulkanOptions {
+        vram_governor: true,
+        vram_reserve_mib: 0,
+        ..VulkanOptions::default()
+    };
+    let vk = VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap();
+    vk.set_pass_guard_interval(std::time::Duration::ZERO);
+    let req = request_greedy(PROMPT.to_vec(), 8);
+    let mut want = Vec::new();
+    cpu.generate(&req, &AtomicBool::new(false), &mut |t| want.push(t))
+        .expect("cpu generate");
+    let resident = || {
+        let (device, _) = vk.expert_cache_residency().expect("a pool");
+        device.iter().filter(|&&r| r).count()
+    };
+    let mut got = Vec::new();
+    vk.generate(&req, &AtomicBool::new(false), &mut |t| got.push(t))
+        .expect("generate");
+    let before = resident();
+    got.clear();
+    vk.generate(&req, &AtomicBool::new(false), &mut |t| {
+        got.push(t);
+        vk.set_governor_reserve_unapplied_mib(1 << 30);
+    })
+    .expect("generate");
+    assert_eq!(got, want, "the shrink keeps the text");
+    let after = resident();
+    assert!(after < before, "{after} resident, {before} before");
+}
+
 #[test]
 fn qwen3moe_vulkan_context_overflow_is_the_typed_context_full_error() {
     let dir = tempfile::tempdir().unwrap();

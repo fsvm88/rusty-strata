@@ -281,8 +281,12 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   is at most 512 MiB and at least 64 MiB, within the ceiling.
 - **S19-R158 Governor tick.** With the governor on, a tick that finds the card short of the reserve shrinks the expert cache at
   once and counts the resize. Untested: the 2 s thread, its skip while a request runs, and the grow back.
-- **S19-R159 The in-request guard.** While a request runs, a pass boundary that finds free memory under the reserve shrinks
-  the expert cache, keeping the reply's text. **Not met:** the `qwen4exp` engine resizes only between requests.
+- **S19-R159 The in-request guard.** While a request runs, a pass boundary (before a decode step or a prompt piece) that
+  finds free memory under the reserve shrinks the expert pool by the shortfall, keeping the reply's text. With the
+  governor on, every engine with an expert pool does this, `qwen4exp` included. It looks at most every 250 ms, never
+  grows (growing stays with the between-request tick), and holds the configured reserve only: the prompt headroom of
+  S19-R158's reserve is what the running request itself uses. It does not refill the host expert cache mid-request. A
+  resize that fails is logged and the request goes on.
 - **S19-R160 A governed load counts the KV cache of its context.** The load's fixed bytes include a KV estimate (attention
   layers x KV heads x (key + value) x element bytes, plus indexer keys), scaling with context and format. Untested: the
   recurrent-layer exclusion and the fixed allowance.

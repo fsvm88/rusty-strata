@@ -203,6 +203,8 @@ pub struct VulkanBackedEngine {
     mtp_subset: Mutex<Option<std::sync::Arc<strata_engine::mtp::MtpSubsetHead>>>,
     before_load: Vec<String>,
     governor_reserve: AtomicU64,
+    /// The shortest time between two looks at free memory inside a request (S19-R159), in milliseconds.
+    pass_guard_ms: AtomicU64,
     governor: Mutex<crate::vram_governor::Governor>,
     governor_resizes: AtomicU64,
     governor_clock: Instant,
@@ -374,6 +376,7 @@ impl VulkanBackedEngine {
             mtp_subset: Mutex::new(None),
             before_load: before_load.to_vec(),
             governor_reserve,
+            pass_guard_ms: AtomicU64::new(250),
             governor: Mutex::new(crate::vram_governor::Governor::default()),
             governor_resizes: AtomicU64::new(0),
             governor_clock: Instant::now(),
@@ -407,6 +410,51 @@ impl VulkanBackedEngine {
         let guard = lock(&self.live);
         let tier = guard.as_ref()?.eng.expert_tier()?;
         Some(tier.expert_residency())
+    }
+
+    /// Test hook (S19-R159): how often a running request may look at free memory.
+    pub fn set_pass_guard_interval(&self, every: std::time::Duration) {
+        let ms = u64::try_from(every.as_millis()).unwrap_or(u64::MAX);
+        self.pass_guard_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// The in-request guard (S19-R159): shrinks the expert pool by what the card lacks of the configured reserve. Only a
+    /// shrink: a grow waits for the between-request tick, and the prompt headroom is this request's own to use.
+    fn guard_pass(&self, eng: &mut dyn VkEngine, last: &mut Option<Instant>) {
+        if !self.governs_vram() {
+            return;
+        }
+        let every = std::time::Duration::from_millis(self.pass_guard_ms.load(Ordering::Relaxed));
+        if last.is_some_and(|at| at.elapsed() < every) {
+            return;
+        }
+        *last = Some(Instant::now());
+        let Some(e) = eng.expert_tier_mut() else {
+            return;
+        };
+        let Some(free) = e.device_free_bytes() else {
+            return;
+        };
+        let reserve = self.governor_reserve.load(Ordering::Relaxed);
+        let short = reserve.saturating_sub(free);
+        let current = e.expert_cache_capacity_bytes();
+        if short == 0 || current == 0 {
+            return;
+        }
+        match e.resize_expert_cache_bytes(current.saturating_sub(short)) {
+            Ok((freed, _)) if freed > 0 => {
+                self.governor
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .resized(self.governor_clock.elapsed().as_secs_f64());
+                self.governor_resizes.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(target: "strata::device", short_mib = short >> 20, freed_mib = freed >> 20,
+                    "governor resize during a request");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(target: "strata::device", %error,
+                "governor resize during a request failed"),
+        }
     }
 
     /// Test hook (S19-R158): sets the governor's reserve the way `resize_expert_cache` does, but does not resize the
@@ -1543,6 +1591,8 @@ impl Engine for VulkanBackedEngine {
             .as_mut()
             .ok_or_else(|| EngineError::Failed("the Vulkan engine is not loaded".into()))?;
         let mut seq = VkSeq {
+            server: self,
+            guard_at: None,
             live,
             last: Vec::new(),
             context: self.context,
@@ -1643,6 +1693,8 @@ impl Engine for VulkanBackedEngine {
             turn: self.turn,
         };
         let mut seq = VkSeq {
+            server: self,
+            guard_at: None,
             live,
             last: lock(&self.session).clone().unwrap_or_default(),
             context: self.context,
@@ -1734,6 +1786,9 @@ fn log_host_cache_stats(c: &HostCacheStats) {
 
 /// One live Vulkan sequence for the shared request path.
 struct VkSeq<'a> {
+    server: &'a VulkanBackedEngine,
+    /// When this request last looked at free memory (S19-R159).
+    guard_at: Option<Instant>,
     live: &'a mut Live,
     last: Vec<f32>,
     context: usize,
@@ -1751,6 +1806,12 @@ struct VkSeq<'a> {
 }
 
 impl VkSeq<'_> {
+    /// A pass boundary: the in-request VRAM guard (S19-R159).
+    fn pass_boundary(&mut self) {
+        self.server
+            .guard_pass(self.live.eng.as_mut(), &mut self.guard_at);
+    }
+
     /// The bookkeeping of one decoded token, and the one-shot adaptive pass when it falls due.
     fn after_token(&mut self, token: u32) {
         self.live.history.push(token);
@@ -1795,6 +1856,7 @@ impl DeviceSeq for VkSeq<'_> {
     }
 
     fn step_residual(&mut self, token: u32) -> Result<(Vec<f32>, Vec<f32>), VkError> {
+        self.pass_boundary();
         if self.live.failed {
             return Err(VkError::new(
                 "an earlier step failed; reset the sequence".into(),
@@ -1819,6 +1881,7 @@ impl DeviceSeq for VkSeq<'_> {
     }
 
     fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
+        self.pass_boundary();
         if self.live.failed {
             return Err(VkError::new(
                 "an earlier step failed; reset the sequence".into(),
@@ -1854,6 +1917,7 @@ impl DeviceSeq for VkSeq<'_> {
     }
 
     fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
+        self.pass_boundary();
         if self.live.failed {
             return Err(VkError::new(
                 "an earlier step failed; reset the sequence".into(),
@@ -1873,6 +1937,7 @@ impl DeviceSeq for VkSeq<'_> {
 
     /// Chunks of up to `CHUNK` tokens go through the matrix-core GEMM path.
     fn prefill(&mut self, tokens: &[u32]) -> Result<(), VkError> {
+        self.pass_boundary();
         if self.live.failed {
             return Err(VkError::new(
                 "an earlier step failed; reset the sequence".into(),
@@ -1926,6 +1991,7 @@ impl DeviceSeq for VkSeq<'_> {
     /// A verify window: the weights are read once for the whole window (`VkBonsai::window`), in pieces of at most
     /// `WINDOW_MAX` tokens.
     fn window(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
+        self.pass_boundary();
         if self.live.failed {
             return Err(VkError::new(
                 "an earlier step failed; reset the sequence".into(),
@@ -2083,6 +2149,7 @@ impl DeviceSeq for VkSeq<'_> {
 
     /// Only `qwen4exp` selects on the device; `STRATA_DEVICE_TOPK=0` keeps the full row.
     fn step_top(&mut self, token: u32, k: usize) -> Option<Result<TopStep, VkError>> {
+        self.pass_boundary();
         if !self.device_top_k || self.live.failed || k > TopK::MAX_K {
             return None;
         }

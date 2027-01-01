@@ -257,6 +257,49 @@ fn a_governor_tick_shrinks_the_pool_below_the_reserve() {
     );
 }
 
+// covers S19-R159
+#[test]
+fn a_shortfall_during_a_request_shrinks_the_pool_and_keeps_the_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = synthetic_qwen4(dir.path());
+    let cpu: Arc<dyn Engine> = Arc::new(CpuEngine::open_lazy(&path, "m", 64).unwrap());
+    let options = VulkanOptions {
+        expert_cache_mib: Some(4),
+        vram_governor: true,
+        vram_reserve_mib: 0,
+        ..VulkanOptions::default()
+    };
+    let vk = VulkanBackedEngine::open(&path, "m", 64, options, &[]).unwrap();
+    vk.set_pass_guard_interval(std::time::Duration::ZERO);
+    vk.resize_expert_cache(Some(0)).expect("grow");
+    let req = request_greedy(PROMPT.to_vec(), 8);
+    let mut want = Vec::new();
+    cpu.generate(&req, &AtomicBool::new(false), &mut |t| want.push(t))
+        .expect("cpu generate");
+    let mut out = Vec::new();
+    // warm the pool, so that there is something to give back
+    vk.generate(&req, &AtomicBool::new(false), &mut |t| out.push(t))
+        .expect("generate");
+    let (device, _) = vk.expert_cache_residency().unwrap();
+    let before = device.iter().filter(|&&d| d).count();
+    let resizes = vk.governor_resizes();
+    out.clear();
+    // the card runs short of the reserve after the first token of the reply
+    vk.generate(&req, &AtomicBool::new(false), &mut |t| {
+        out.push(t);
+        vk.set_governor_reserve_unapplied_mib(1 << 30);
+    })
+    .expect("generate");
+    assert_eq!(out, want, "the shrink keeps the text");
+    assert!(
+        vk.governor_resizes() > resizes,
+        "the request's own pass boundaries shrank the pool"
+    );
+    let (device, _) = vk.expert_cache_residency().unwrap();
+    let after = device.iter().filter(|&&d| d).count();
+    assert!(after < before, "{after} resident, {before} before");
+}
+
 #[test]
 fn qwen4exp_vulkan_lookup_drafts_keep_the_text() {
     let dir = tempfile::tempdir().unwrap();

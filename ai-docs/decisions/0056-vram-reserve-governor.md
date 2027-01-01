@@ -26,7 +26,10 @@ governor is on when unset.)
   programs' use; below the reserve it shrinks at once; it grows only after the room has stayed above the margin
   (512 MiB + 2 sigma) for 30 s, in steps of at most 512 MiB; after our own resize samples are ignored for 5 s (freed
   memory shows up seconds late), but a shortfall still shrinks.
-- **G4, per-pass guard inside a request** with deferred eviction at pass boundaries: HIP only, not ported (S19-R159).
+- **G4, guard inside a request** (S19-R159, on Vulkan 2027-01-01): before a decode step or a prompt piece, at most every
+  250 ms, a shortfall against the configured reserve shrinks the expert pool by that much. Shrink only. Tested on
+  synthetic files (`qwen4exp`, `qwen3moe`: same text, fewer experts resident); **untested on a real file**, its cost
+  unmeasured.
 - **G5**, real-pack measurement.
 
 `POST /v1/vram {reserve_mib}` sets the governor's reserve and settles, respecting the ceiling; an unloaded engine applies
