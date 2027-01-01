@@ -304,22 +304,36 @@ impl Head {
         offset: u64,
         eps: f32,
     ) -> Result<Vec<f32>, VkError> {
-        let bytes = 4 * self.output.cols as u64;
         let mut rec = dev.vk.record()?;
-        dev.vk.copy_range(
-            &mut rec,
-            Bind::range(hidden, offset, bytes),
-            Bind::all(&self.x),
-            bytes,
-        );
-        dev.vk.barrier(&mut rec);
         let res = self
-            .record_logits(dev, &mut rec, eps)
+            .record_rows(dev, &mut rec, hidden, offset, eps)
             .and_then(|()| dev.vk.finish(&rec))
             .and_then(|()| dev.vk.submit(&rec));
         dev.vk.free_recorder(rec);
         res?;
         self.read_logits(dev)
+    }
+
+    /// Records the copy of the row at byte `offset` of `hidden` into the head, then the norm and output matrix over it.
+    /// Nothing is submitted: the caller ends and submits `rec`, then reads the logits with [`Self::read_logits`].
+    /// Ordered after earlier compute writes to `hidden` in the same recording (the copy barriers compute to transfer).
+    pub(crate) fn record_rows(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        hidden: &Buffer,
+        offset: u64,
+        eps: f32,
+    ) -> Result<(), VkError> {
+        let bytes = 4 * self.output.cols as u64;
+        dev.vk.copy_range(
+            rec,
+            Bind::range(hidden, offset, bytes),
+            Bind::all(&self.x),
+            bytes,
+        );
+        dev.vk.barrier(rec);
+        self.record_logits(dev, rec, eps)
     }
 
     /// Records the output norm and the output matrix over `self.x`.
@@ -346,7 +360,8 @@ impl Head {
         )
     }
 
-    fn read_logits(&self, dev: &Dev) -> Result<Vec<f32>, VkError> {
+    /// The logits last written by [`Self::record_rows`] or [`Self::run`] once their submission has finished.
+    pub(crate) fn read_logits(&self, dev: &Dev) -> Result<Vec<f32>, VkError> {
         let raw = dev.vk.download(&self.logits, 4 * self.output.rows as u64)?;
         Ok(bytes_f32(&raw))
     }

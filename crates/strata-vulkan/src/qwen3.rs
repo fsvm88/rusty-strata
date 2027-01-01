@@ -427,6 +427,19 @@ impl<'a> Qwen3Layer<'a> {
         )
     }
 
+    /// One layer over `t` rows of `hidden` (updated in place): the attention block, then [`Self::record_moe_prep`].
+    fn record_layer(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
+        hidden: &Buffer,
+        table: &Buffer,
+    ) -> Result<(), VkError> {
+        self.record_attn(dev, rec, t, hidden, table)?;
+        self.record_moe_prep(dev, rec, t, hidden)
+    }
+
     /// The FFN of `t` rows: a dense SwiGLU, or the router and route ids of a routed layer (the expert batches follow).
     /// A dense layer's output is written to `hidden`.
     fn record_moe_prep(
@@ -606,8 +619,7 @@ impl<'a> Qwen3Layer<'a> {
     ) -> Result<(), VkError> {
         let mut rec = dev.vk.record()?;
         let res = self
-            .record_attn(dev, &mut rec, t, hidden, table)
-            .and_then(|()| self.record_moe_prep(dev, &mut rec, t, hidden))
+            .record_layer(dev, &mut rec, t, hidden, table)
             .and_then(|()| dev.vk.finish(&rec))
             .and_then(|()| dev.vk.submit(&rec));
         dev.vk.free_recorder(rec);
@@ -857,12 +869,33 @@ impl<'a> Qwen3Vk<'a> {
         ])
     }
 
-    /// Runs every layer over the rows uploaded by [`Self::upload_rows`]; the output stays in `hidden`.
-    fn run_layers(&mut self, t: usize) -> Result<(), VkError> {
+    /// Runs every layer over the `t` rows uploaded by [`Self::upload_rows`]; the output stays in `hidden`. With
+    /// `want_logits`, the head then runs over the last row and its logits are returned.
+    ///
+    /// A dense model's layers and head go into one submission: nothing is read back between them, and the scratch
+    /// buffers are per layer. A routed model submits per layer, since each layer's route ids are read back before its
+    /// experts are recorded. Either way `pos` advances only after the submission it depends on has finished.
+    fn run_chunk(&mut self, t: usize, want_logits: bool) -> Result<Option<Vec<f32>>, VkError> {
+        let last_row = ((t - 1) * self.model.hp.n_embd * 4) as u64;
         let dev = Dev {
             vk: &self.vk,
             pipes: &self.pipes,
         };
+        if self.experts.is_none() {
+            let head_at = want_logits.then_some(last_row);
+            let mut rec = self.vk.record()?;
+            let res = self
+                .record_dense(&dev, &mut rec, t, head_at)
+                .and_then(|()| self.vk.finish(&rec))
+                .and_then(|()| self.vk.submit(&rec));
+            self.vk.free_recorder(rec);
+            res?;
+            for layer in &mut self.layers {
+                layer.pos += t;
+            }
+            self.pos += t;
+            return want_logits.then(|| self.head.read_logits(&dev)).transpose();
+        }
         for (il, layer) in self.layers.iter_mut().enumerate() {
             layer.forward_chunk(
                 &dev,
@@ -873,13 +906,33 @@ impl<'a> Qwen3Vk<'a> {
             )?;
         }
         self.pos += t;
-        Ok(())
+        want_logits
+            .then(|| {
+                self.head
+                    .run_rows(&dev, &self.hidden, last_row, self.model.hp.eps)
+            })
+            .transpose()
     }
 
-    /// The logits of row `offset / (4 * n_embd)` of `hidden` (the row is copied to the head on the device).
-    fn head(&self, dev: &Dev, offset: u64) -> Result<Vec<f32>, VkError> {
-        self.head
-            .run_rows(dev, &self.hidden, offset, self.model.hp.eps)
+    /// Records every layer of a dense model over `t` rows, then the head over the row at byte offset `head_at`, if any.
+    /// Every layer's `pos` is still the chunk's first position here: it advances only after the submission.
+    fn record_dense(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
+        head_at: Option<u64>,
+    ) -> Result<(), VkError> {
+        for layer in &self.layers {
+            layer.record_layer(dev, rec, t, &self.hidden, &self.rope)?;
+        }
+        match head_at {
+            Some(offset) => {
+                self.head
+                    .record_rows(dev, rec, &self.hidden, offset, self.model.hp.eps)
+            }
+            None => Ok(()),
+        }
     }
 
     /// Feeds one token and returns its logits (`n_vocab` values).
@@ -893,12 +946,8 @@ impl<'a> Qwen3Vk<'a> {
             .embed(token)
             .map_err(|e| err(format!("embed: {e}")))?;
         self.upload_rows(&x, 1)?;
-        self.run_layers(1)?;
-        let dev = Dev {
-            vk: &self.vk,
-            pipes: &self.pipes,
-        };
-        self.head(&dev, 0)
+        self.run_chunk(1, true)?
+            .ok_or_else(|| err("the head produced no logits"))
     }
 
     /// Feeds a prompt chunk and returns the logits after its last token.
@@ -908,8 +957,9 @@ impl<'a> Qwen3Vk<'a> {
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
         let e = self.model.hp.n_embd;
-        let mut last = 0u64;
-        for part in tokens.chunks(CHUNK3) {
+        let mut logits = None;
+        let mut parts = tokens.chunks(CHUNK3).peekable();
+        while let Some(part) = parts.next() {
             let t = part.len();
             let mut x = Vec::with_capacity(t * e);
             for &token in part {
@@ -920,14 +970,9 @@ impl<'a> Qwen3Vk<'a> {
                 x.extend_from_slice(&row);
             }
             self.upload_rows(&x, t)?;
-            self.run_layers(t)?;
-            last = ((t - 1) * e * 4) as u64;
+            logits = self.run_chunk(t, parts.peek().is_none())?;
         }
-        let dev = Dev {
-            vk: &self.vk,
-            pipes: &self.pipes,
-        };
-        self.head(&dev, last)
+        logits.ok_or_else(|| err("the prompt produced no logits"))
     }
 
     /// The sequence as the CPU engine's state: one f32 KV cache per layer.
@@ -1228,6 +1273,45 @@ mod tests {
         assert_eq!(argmax(&got), argmax(&want));
         let err = worst(&got, &want);
         assert!(err < 2e-5, "dense multi-chunk prefill error {err:e}");
+    }
+
+    #[test]
+    fn synthetic_qwen3_dense_failed_submission_keeps_the_position() {
+        let set = set_of(&dense_bytes(false));
+        let mut clean = Qwen3Vk::open(&set, 16).unwrap();
+        let want = clean.step(7).unwrap();
+        let mut dev = Qwen3Vk::open(&set, 16).unwrap();
+        let guard = testkit::faults::lock();
+        testkit::faults::arm(testkit::faults::Fault::Record, 0, 1);
+        let failed = dev.step(7);
+        testkit::faults::disarm();
+        drop(guard);
+        assert!(
+            failed.is_err(),
+            "the injected recording failure must surface"
+        );
+        assert_eq!(dev.positions(), 0, "a failed step must not advance");
+        let got = dev.step(7).unwrap();
+        assert_eq!(dev.positions(), 1);
+        assert_eq!(got, want, "a retry must match a clean engine bit for bit");
+    }
+
+    #[test]
+    fn synthetic_qwen3_dense_step_has_one_forward_wait() {
+        let set = set_of(&dense_bytes(false));
+        let mut dev = Qwen3Vk::open(&set, 16).unwrap();
+        assert!(dev.n_layer() >= 2, "the check needs more than one layer");
+        dev.step(7).unwrap();
+        let before = testkit::faults::waits();
+        dev.step(19).unwrap();
+        let waits = testkit::faults::waits() - before;
+        // the staged upload, the one forward submission, and the logits readback: none per layer
+        assert_eq!(
+            waits,
+            3,
+            "a dense step waited {waits} times over {} layers",
+            dev.n_layer()
+        );
     }
 
     // covers S19-R047

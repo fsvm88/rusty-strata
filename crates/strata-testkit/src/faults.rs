@@ -87,6 +87,12 @@ pub fn waited() {
     WAITS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Host waits for device work so far (see [`waited`]). Global: compare deltas with one test running at a time.
+#[must_use]
+pub fn waits() -> usize {
+    WAITS.load(Ordering::Relaxed)
+}
+
 /// Lets `skip` calls of `kind` pass and fails the `times` after them. Hold [`lock`].
 pub fn arm(kind: Fault, skip: usize, times: usize) {
     ARMED.lock().unwrap_or_else(PoisonError::into_inner)[kind as usize] = (skip, times);
