@@ -163,9 +163,11 @@ Real DeepSeek-Coder-V2-Lite Q4_K_M, 13.5 GB VRAM cap, one run each.
 | 32k | device (needs 2,425 MiB) | stopped before it could run into the same reset |
 
 The kernel log (`ring comp_1.0.1 timeout`, `Ring comp_1.0.1 reset succeeded`) shows a device-path submission ran past the
-driver's limit. **Open:** whether long prompts can do the same under the default cap, where contexts up to about 11.9k
-use the device path. Not probed: it risks resetting the desktop's GPU. A submission would have to be bounded by the work
-it records before the cap can be raised.
+driver's limit. **Under the default cap too:** contexts up to about 11.9k use the device path, and the longest
+submission of a prompt grew with its position: 0.23, 0.35 and 0.68 s at 1k, 2k and 4k tokens, 1.17 s at 7.5k (about 2 s
+extrapolated to 12k; the driver's job timeout is believed to be 2 s, not confirmed for this kernel). Since 2027-01-01
+the prompt chunk shrinks with the position (`device_chunk_rows`): longest 0.51 s at 4k and 0.59 s at 7.5k, same reply
+text, prompts read 6-12% slower. Not run near 12k. The 1 GiB cap stays.
 
 ### P2, done 2027-01-01
 

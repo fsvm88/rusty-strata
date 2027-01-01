@@ -48,6 +48,9 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 
 ## Queue
 
+0. **`gpt-oss` replies** carry raw `<|channel|>analysis<|message|>` markup in `/v1/chat/completions` (seen on the real
+   file, not investigated).
+
 One list, ranked by effort, lowest first (the user's order, 2027-01-01). Effort is a judgement from reading, not
 measured. IDs: P and M in `ai-docs/research/execution-audit-2027-01-01.md`, A from the docs audit, fixes and cleanups
 in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries when done. Unmet requirements are marked
@@ -55,7 +58,7 @@ in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries
 
 ### Medium: several files, or a cause not yet known
 
-1. **M8** Partly measured (audit document): raising the device-MLA cap hung the compute ring. Open: can long prompts do so under the default cap (contexts to ~11.9k)? Probing risks a GPU reset: needs the user's OK.
+1. **M8** Remainder: raise the device-MLA cap only with the user's OK for a long-context run (submissions are now bounded by position; not run near 12k).
 2. **Memory plan** Whole-model plan before upload (S19-R053). Candidate, not picked by the user.
 
 ### Large: new kernels or a structural change; spec first

@@ -133,7 +133,8 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
   buffer, routing on the device. F32/mixed experts, or a pool that is short, use the host-grouped path. Decode slows as context grows.
 - **`deepseek2`.** With device-routed experts (Q8_0 or Q4_K/Q5_K/Q6_K/IQ4_XS and `bufferDeviceAddress`) prefill is
   chunked. MLA attention also runs on the device when `nope <= 128`, `kv_lora <= 512`, `rope <= 64` and cache plus
-  weights plus scratch fit 1 GiB; otherwise the host runs the CPU-exact attention core token by token. The device MLA
+  weights plus scratch fit 1 GiB; otherwise the host runs the CPU-exact attention core token by token. Its prompt chunk
+  shrinks from 128 rows as the position grows, to keep a submission near 0.5 s. The device MLA
   path multiplies dequantised f32 `attn_k_b`/`attn_v_b` where the CPU quantises the activation, so it is not
   bit-identical on quantised weights (synthetic Q8_0: rel up to 9.4e-2, top-1 equal).
 - **`deepseek32`.** The lightning-indexer projections run on the device; its selection and the attention stay on the

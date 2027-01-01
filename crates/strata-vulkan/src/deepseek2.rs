@@ -29,6 +29,16 @@ use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, rust_
 /// arithmetic instead of the cooperative prompt GEMMs).
 const CHUNK: usize = 128;
 
+/// The rows of the prompt chunk that starts at position `pos` when attention runs on the device. A chunk is one
+/// submission, and each of its rows scores against every earlier position, so a long prompt at [`CHUNK`] rows runs past
+/// the driver's job timeout (the card resets the queue). Measured on DeepSeek V2-Lite (RX 9070 XT), 128 rows took 0.23,
+/// 0.35 and 0.68 s at 1k, 2k and 4k tokens: about `1 + 0.0012 * pos` ms a row, held here to about 0.5 s.
+fn device_chunk_rows(pos: usize) -> usize {
+    const BUDGET_US: usize = 500_000;
+    let row_us = 1000 + pos.saturating_mul(6) / 5;
+    (BUDGET_US / row_us).clamp(16, CHUNK)
+}
+
 fn load_mat_ex(
     vk: &Vulkan,
     set: &GgufSet,
@@ -3260,7 +3270,12 @@ impl<'a> Deepseek2Vk<'a> {
             let total = tokens.len();
             let mut start = 0usize;
             while start < total {
-                let end = (start + CHUNK).min(total);
+                let rows = if use_dev {
+                    device_chunk_rows(self.pos)
+                } else {
+                    CHUNK
+                };
+                let end = (start + rows).min(total);
                 last = self.prefill_chunk(&tokens[start..end], end == total)?;
                 start = end;
             }
@@ -3611,5 +3626,24 @@ mod tests {
         let next = b.step(18).unwrap();
         assert_eq!(argmax(&next), argmax(&want_next));
         assert!(worst(&next, &want_next) < 2e-4);
+    }
+}
+
+#[cfg(test)]
+mod chunk_budget_tests {
+    use super::{CHUNK, device_chunk_rows};
+
+    #[test]
+    fn a_device_chunk_shrinks_as_the_position_grows_and_stays_within_the_budget() {
+        assert_eq!(device_chunk_rows(0), CHUNK);
+        assert_eq!(device_chunk_rows(2_000), CHUNK);
+        assert!(device_chunk_rows(4_096) < CHUNK);
+        assert!(device_chunk_rows(12_000) <= 32);
+        assert_eq!(device_chunk_rows(1_000_000), 16);
+        // the modelled time of a chunk stays near the 0.5 s budget up to the largest context the path takes
+        for pos in (0..12_288).step_by(128) {
+            let ms = device_chunk_rows(pos) as f64 * (1.0 + 0.0012 * pos as f64);
+            assert!(ms <= 500.0, "{pos}: {ms} ms");
+        }
     }
 }
