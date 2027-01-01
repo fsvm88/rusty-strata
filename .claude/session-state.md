@@ -53,6 +53,10 @@ Short resume file: where things stand and what is open. Durable facts belong in 
   39.6/41.6/41.3 tok/s on `main` (one server run each, same text).
 - `refactor/routed-gqa` (worktree `../rs-wt-gqa`, `ac854579`): cleanup 8 step 1, builds and passes clippy, **no test run**.
   Not merged.
+- `fix/harmony-channels`: `gpt-oss` Harmony replies split into reasoning and content (S12a-R013), tested on constructed
+  text only. **Not merged:** full CI needs the card. With the GPU hidden (`VK_DRIVER_FILES=/nonexistent`,
+  `STRATA_REQUIRE_DEVICE=`) clippy, doctests and spec coverage pass and every failure is a device test in `strata-vulkan`
+  or `strata-server`'s `vulkan_*` files, which fail instead of skipping without an adapter (worth fixing).
 - `main` is not pushed. `strata.service` still runs the binary installed before today's changes.
 
 ## Queue
@@ -61,8 +65,8 @@ Short resume file: where things stand and what is open. Durable facts belong in 
     on Vulkan; the Mixtral 8x7B file's one-tensor-per-expert layout on both engines. Each needs a decision: support or
     leave.
 
-0. **`gpt-oss` replies** carry raw `<|channel|>analysis<|message|>` markup in `/v1/chat/completions` (seen on the real
-   file, not investigated).
+0. **`gpt-oss` replies** raw Harmony markup: fixed on `fix/harmony-channels`, to merge after a full CI run. Tool calls
+   in that format are still not parsed.
 
 One list, ranked by effort, lowest first (the user's order, 2027-01-01). Effort is a judgement from reading, not
 measured. IDs: P and M in `ai-docs/research/execution-audit-2027-01-01.md`, A from the docs audit, fixes and cleanups
