@@ -35,7 +35,8 @@ model or a new measurement means editing all of them, and there is no place to w
 
    | Capability | Engines | Covers |
    | --- | --- | --- |
-   | `ExpertTier` | `qwen4exp` | routed experts per layer, cache size and resize, slots, preload, route counts, adapt, residency, device memory, expert counters, host cache (enabled, preload, counters), CPU pool |
+   | `ExpertTier` | `qwen4exp`, and every MoE engine with a resizable expert pool (ADR 0063): `qwen3`, `qwen2moe`, Mixtral, `qwen35`, `gpt-oss`, `deepseek2`, `gemma4`, `nemotron`, `lfm2`, `granite`, `bailing`; `None` when the model has no pool | routed experts per layer, cache size and resize, slots, preload, route counts, adapt, residency, device memory, expert counters |
+   | `HostTier` | `qwen4exp` | host expert cache (enabled, preload), CPU expert pool |
    | `Rollback` | `qwen4exp`, Bonsai | mark, rollback; rewind rows (Bonsai) |
    | `DraftHead` | Bonsai | length, ready, propose |
    | `ResidualStream` | `qwen4exp` | step and prefill with residuals |

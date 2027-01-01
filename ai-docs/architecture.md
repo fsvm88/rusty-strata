@@ -31,7 +31,7 @@ kernels are in `shaders/rust` (ADR 0061). Files allowed to use `unsafe` are list
 The server talks to the `Engine` trait (`strata-server/src/engine.rs`): `MockEngine` in tests, `CpuEngine` (`cpu.rs`,
 families behind the `SeqLm` trait) and `VulkanBackedEngine` (`vulkan.rs`). Vulkan is the shared device engine across
 vendors and platforms (ADR 0062). Each architecture implements `strata_vulkan::VkEngine` (`vk_engine.rs`), and the
-server holds one as a `Box<dyn VkEngine>`. What only some engines do is a capability accessor (`ExpertTier`,
+server holds one as a `Box<dyn VkEngine>`. What only some engines do is a capability accessor (`ExpertTier`, `HostTier`,
 `Rollback`, `DraftHead`, `ResidualStream`, `DeviceTopK`). Every engine reports `strata_engine::metrics::EngineMetrics`,
 and `strata-vulkan/tests/engine_contract.rs` runs one contract over all of them.
 
