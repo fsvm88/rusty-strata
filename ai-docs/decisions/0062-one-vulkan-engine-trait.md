@@ -67,10 +67,10 @@ model or a new measurement means editing all of them, and there is no place to w
 3. `Box<dyn VkEngine>` replaces the enum.
 4. One parity, slot and refusal test harness over the trait, replacing the per-engine copies. Built: it replaces the 11
    copies of the refusal test and adds parity, slot and capability checks for every engine. The per-engine parity tests
-   (quantised kinds, long prompts, mixer and layer checks) stay. For Bonsai it checks refusals, KV placement and
-   capabilities only: on a synthetic folded file with 2-bit weights the device returns all-zero logits where the CPU
-   does not. The cause has not been looked for. The real `Q2_0` and `PTQ1_0` files give the same normal text as on `main`,
-   so the synthetic file is the likely cause.
+   (quantised kinds, long prompts, mixer and layer checks) stay. For Bonsai it first checked refusals, KV placement and
+   capabilities only: the synthetic folded file gave all-zero device logits. Found 2027-01-01: its Hadamard block was 16,
+   and the decode kernels quantise 32-value units inside a block. Such a file is now refused at load, and with block 32
+   Bonsai runs the parity and slot checks against the CPU engine.
 5. The metrics struct (decision 6). Built: `strata_engine::metrics::EngineMetrics`, returned by `VkEngine::take_metrics`.
    `DeviceSeq` takes it in one `take_metrics` call in place of `take_expert_stats`, `layers_on_device` and `kv_usage`
    (an exception to "`DeviceSeq` stays as it is"). Everything in it is on `/metrics` (S23-R018), as are the governor

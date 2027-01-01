@@ -297,6 +297,10 @@ fn qwen35_config() -> Cfg35 {
 /// A dense `qwen35` file declared as Hadamard-folded, which is what the Bonsai engine takes. The weights are not
 /// refolded: the CPU and the device apply the same transform to them, which is all a parity check needs.
 fn folded_bytes() -> Vec<u8> {
+    folded_with_block(32)
+}
+
+fn folded_with_block(block: u32) -> Vec<u8> {
     let text = |s: &str| Value::Str(s.into());
     let mut c = qwen35_config();
     c.dense = true;
@@ -328,7 +332,7 @@ fn folded_bytes() -> Vec<u8> {
     }
     c.extra_meta = [
         ("version", Value::U32(1)),
-        ("block_size", Value::U32(16)),
+        ("block_size", Value::U32(block)),
         ("transform", text("normalized-sylvester-walsh-hadamard")),
         ("axis", text("input-last-dimension")),
         ("sign_mode", text("identity")),
@@ -523,16 +527,13 @@ macro_rules! contract_tests {
 }
 
 contract_tests! {
-    // On this synthetic folded file the device returns all-zero logits where the CPU does not (cause not looked for),
-    // so feeding and slots are not compared here; `bonsai_real.rs` covers them on the real file.
     bonsai => Case {
         caps: Caps { rollback: true, draft_head: true, ..Caps::default() },
-        logits: false,
         recurrent: true,
         ..layered(
             folded_bytes(),
             open!(VkBonsai::load),
-            None,
+            cpu!(Qwen35Moe),
             Kv::DeviceAndHost,
         )
     };
@@ -626,4 +627,13 @@ contract_tests! {
         cpu!(BailingMoe3),
         Kv::Host,
     ) };
+}
+
+/// The decode kernels quantise 32-value units inside one block, so a smaller block would give all-zero logits.
+// covers S17-R009
+#[test]
+fn a_hadamard_block_below_a_quantisation_unit_is_refused() {
+    let set = GgufSet::from_bytes(folded_with_block(16)).unwrap();
+    let e = message(VkBonsai::load(&set, 64).map(|_| ()));
+    assert!(e.contains("block size"), "{e}");
 }

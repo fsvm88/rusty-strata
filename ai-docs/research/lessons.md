@@ -21,6 +21,16 @@ measured on the retired HIP backend; the rule carries over, the number does not.
 - Adaptive passes inside a request raise the hit rate but lower decode *(HIP)*.
 - Prefetching the next layer's experts from the previous token's routing stages nothing (they are already resident); a next-layer router predicted 65% of misses, yet net decode gained about 1% *(HIP)*.
 
+## Quantised logit gaps
+
+- Before chasing a device-against-CPU logit gap on a quantised file, run the CPU engine against itself with the input
+  embeddings scaled by 1 +- 2e-7. Activation quantisation turns one rounding flip into the next layer's error, so the
+  drift is large without any defect. Measured 2027-01-01 (real files; device gap against CPU self-drift):
+  `granitehybrid` 4 layers 2.8e-3 against 2.8e-3; `lfm2` logits 3.18e-1 against 2.9e-1 to 3.4e-1; `qwen35moe` 35B
+  7.6e-2 against 7.3e-2 to 8.3e-2; `qwen35` 9B (70 tokens) 3.8e-2 reported against 3.4e-2 to 4.1e-2.
+- Top-1 can differ at a near tie: the 35B's greedy step 1 has tokens 11 and 13 within 8.9e-4 of the logit scale, against
+  3.2e-2 of drift. `moe_real` asserts equality, so it can fail there with nothing wrong.
+
 ## CPU engine
 
 - Qwen3-30B-A3B decode on the 5950X is best with 8 threads on one CCD (not the default: set `cpu_set = "ccd"`); more threads, SMT or the second CCD are slower, and DRAM tops out around 50 GB/s.

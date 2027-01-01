@@ -637,6 +637,12 @@ impl<'a> VkBonsai<'a> {
                 .input_for(name, width, gdn_shape)
                 .map_err(|e| err(e.to_string()))?
                 .ok_or_else(|| err(format!("{name}: not folded")))?;
+            if !t.block().is_multiple_of(32) || t.block() > 4096 {
+                return Err(err(format!(
+                    "{name}: Hadamard block size {} is not supported on Vulkan: a multiple of 32 up to 4096",
+                    t.block()
+                )));
+            }
             let signs = vec![1.0f32; t.width()];
             let signs: Vec<f32> = t.signs().map_or(signs, <[f32]>::to_vec);
             let b = vk.buffer(4 * signs.len() as u64)?;
