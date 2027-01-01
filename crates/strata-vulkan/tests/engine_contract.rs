@@ -94,7 +94,6 @@ fn layered(bytes: Vec<u8>, open: Open, cpu: Option<Cpu>, kv: Kv) -> Case {
     }
 }
 
-/// The largest per-element error, relative to `max(|y|, 1)`.
 fn close(got: &[f32], want: &[f32], what: &str) {
     assert_eq!(argmax(got), argmax(want), "{what}: greedy token");
     let err = worst(got, want);

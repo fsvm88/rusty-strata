@@ -14,7 +14,7 @@ no trial refactor was made.
 | --- | --- | --- | --- | --- |
 | 1 | `nemotron` `attn_step` takes an `eps` it discards | trivial | read | done |
 | 2 | One copy of the Rust kernels' `exp_ggml` and `sync_all` (`shaders/rust/src/ggml.rs`) | small | stripped disassembly of the 14 affected modules is the same, ignoring ids and order; `q8k.rs` rounds differently and keeps its own | done |
-| 3 | One weight role and type list for the engines' `load_mat` (`seq.rs`: `Role`, `load_role`) | small | ten engines; `qwen35` accepts more types and keeps its own role; `qwen4` not compared | done |
+| 3 | One weight role and type list for the engines' `load_mat` (`seq.rs`: `Role`, `load_role`) | small | ten engines; `qwen35` accepts more types and keeps its own role; `qwen4` checks types its own way and is not touched | done |
 | 4 | One helper for `dev.pipes.x.as_ref().ok_or_else(..)` (`qwen35::need`, error texts unchanged) | small, many sites | 103 sites; `qwen4` uses another form and is not touched | done |
 | 5 | Shared test helpers in `strata-testkit` (`parity::set_of`, `worst_per_value`, `worst_of_row`) | medium-small | `model_bytes` and `cpu_logits` are per architecture and stay | done |
 | 6 | `deepseek2`: `step_fast_mla` and `run_token` share `record_post_attention` | medium | synthetic tests reach both paths; real V2-Lite file gives the same figures before and after (prefill rel 4.648e-2, 4 tokens equal) | done |

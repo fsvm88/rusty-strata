@@ -2678,7 +2678,7 @@ impl<'a> Deepseek2Vk<'a> {
     }
 
     /// The part of layer `il` after its attention output in `work.att`: `wo`, the residual add to `x_in`, the norm, then
-    /// either the dense FFN with the layer's tail (`x_out`, `want_logits` and `project_next` as [`Self::record_tail`]) or
+    /// either the dense FFN with the layer's tail (`x_out`, `want_logits` and `readback` as [`Self::record_tail`]) or
     /// the router product. Returns whether the layer is routed, so the caller still has the experts to record.
     #[allow(
         clippy::too_many_arguments,
@@ -2692,7 +2692,7 @@ impl<'a> Deepseek2Vk<'a> {
         x_in: &Buffer,
         x_out: &Buffer,
         want_logits: bool,
-        project_next: bool,
+        readback: bool,
     ) -> Result<bool, VkError> {
         let hp = &self.model.hp;
         let layer = &self.layers[il];
@@ -2755,7 +2755,7 @@ impl<'a> Deepseek2Vk<'a> {
                     true,
                 )?;
                 self.add(dev, rec, &self.work.residual, &self.work.ffn, x_out)?;
-                self.record_tail(dev, rec, il, x_out, want_logits, project_next)?;
+                self.record_tail(dev, rec, il, x_out, want_logits, readback)?;
                 Ok(false)
             }
             FfnW::Moe { router, .. } => {

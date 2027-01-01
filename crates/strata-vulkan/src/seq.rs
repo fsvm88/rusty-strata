@@ -43,7 +43,7 @@ pub(crate) struct WeightRule<'a> {
     pub(crate) allowed: &'a dyn Fn(GgmlType) -> bool,
 }
 
-/// What a weight of the engines with no role of their own is used as. `qwen35` and `qwen4exp` accept more types.
+/// What a weight of the engines with no role of their own is used as. `qwen35` accepts more types and `qwen4exp` checks its own.
 #[derive(Clone, Copy)]
 pub(crate) enum Role {
     Matrix,

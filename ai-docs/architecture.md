@@ -64,7 +64,8 @@ Extend these instead of adding inline conditions:
 - `strata-engine/src/{budget,meminfo}.rs`: what to give back or take to keep a memory reserve free (card or host), and
   the one `/proc/meminfo` reader (ADR 0063).
 - `strata-vulkan/src/seq.rs`: the token checks, matrix loading, attention-KV state and dense output head that several
-  engines share. An engine keeps only what differs (its allowed weight types, its recurrent state).
+  engines share, with the weight roles and their types (`Role`). An engine keeps only what differs (its recurrent
+  state; `qwen35`'s wider types).
 - `strata-server/src/reply_route.rs` (`ReplyRoute`): reply text in, events out (reasoning, rescued calls, tool parser,
   stop strings).
 - `strata-cli/src/cmd/launch/plan.rs`: context, key, identity, server arguments and reports. The identity strings are

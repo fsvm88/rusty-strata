@@ -56,7 +56,6 @@ fn argmax(v: &[f32]) -> usize {
         .unwrap_or(0)
 }
 
-/// The largest per-element error, relative to `max(|y|, 1)` (the metric of the neighbouring parity tests).
 /// The norm-wise relative error `|a - b| / |b|` (S19-R010).
 fn norm_rel(a: &[f32], b: &[f32]) -> f64 {
     assert!(
