@@ -42,8 +42,6 @@ Short resume file: where things stand and what is open. Durable facts belong in 
   rel 7.6e-2. Same at `034da2c2`; found 2027-01-01, cause not looked for.
 - **`qwen35` 9B real-file parity fails past a few tokens** (70-token prompt, ctx 256: top-1 65 against 77, rel 3.8e-2).
   Same at `034da2c2`; the default 5-token check passes.
-Not checked by the audit: `research/lessons.md` lines 20 and 26, `research/qwen4-35b-a3b.md` line 107,
-`research/betelgeuse.md` line 32, and the crate count in `THIRD_PARTY_NOTICES.md` beyond a rough `cargo tree`.
 
 Unmet requirements are marked **Not met** in their specs; this list is only what is worth doing next.
 
