@@ -7,7 +7,7 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 The user allowed GPU runs on 2027-01-01 (floor set to 768 MiB), desktop running. The card drives the desktop and it
 crashed twice that day: if this session died, check `journalctl -k -b -1` before running anything again. Order: device
 unit tests, integration tests, full CI, a small real model, `gpt-oss` 20B with a forced shrink, the 35B last. One GPU
-job at a time. Never load a large model through an uncapped harness (`moe_real`). Sub-agents get no GPU access.
+job at a time. Passed so far: CI, Qwen3 4B, LFM2, `gpt-oss` 20B; the 35B is running now. Never load a large model through an uncapped harness (`moe_real`). Sub-agents get no GPU access.
 
 ## Branches
 
