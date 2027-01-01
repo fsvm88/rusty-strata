@@ -22,7 +22,7 @@ use crate::seq::{
     AttnKv, Head, MatShape, WeightRule, download_attn, install_attn, load_checked, validate_tokens,
 };
 use crate::weights::WKind;
-use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
+use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 const CHUNK2: usize = 64;
 
@@ -104,7 +104,10 @@ struct Chunk2Scratch {
     sg: Buffer,
     expert_x: Buffer,
     expert_out: Buffer,
-    expert_idx: Buffer,
+    /// Written by the host (the row indices of each expert batch), never read back.
+    expert_idx: HostBuffer,
+    /// The route ids of the chunk, copied here by the prefix; the host reads them after that submission.
+    route_host: HostBuffer,
     kc: Buffer,
     vc: Buffer,
 }
@@ -150,7 +153,8 @@ impl Chunk2Scratch {
             sg: b(t)?,
             expert_x: b(t * e)?,
             expert_out: b(t * e)?,
-            expert_idx: b(2 * t * k)?,
+            expert_idx: vk.device_buffer_mapped((8 * t * k) as u64)?,
+            route_host: vk.host_readback_mapped((4 * t * k) as u64)?,
             kc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
             vc: zero(vk, (4 * max_ctx * kvdim) as u64)?,
         })
@@ -512,6 +516,43 @@ impl<'a> Qwen2Layer<'a> {
         self.mv(dev, rec, &self.sh_gate_inp, &cs.norm2, &cs.sg, t)
     }
 
+    /// The prefix of the layer over `t` rows: attention, then the router and the shared expert, then the route ids copied
+    /// to `route_host`. Nothing is submitted here; the caller ends and submits the recording.
+    fn record_prefix(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
+        hidden: &Buffer,
+        table: &Buffer,
+    ) -> Result<(), VkError> {
+        self.record_attn(dev, rec, t, hidden, table)?;
+        self.record_moe_prep(dev, rec, t)?;
+        let cs = &self.cs;
+        let bytes = (4 * t * self.n_expert_used) as u64;
+        dev.vk.copy_range(
+            rec,
+            Bind::range(&cs.route_ids, 0, bytes),
+            Bind::range(cs.route_host.buffer(), 0, bytes),
+            bytes,
+        );
+        dev.vk.barrier(rec);
+        Ok(())
+    }
+
+    /// The route ids of the `t` rows of the last prefix, from `route_host`: valid once that submission has finished.
+    fn read_route_ids(&self, t: usize) -> Result<Vec<Vec<usize>>, VkError> {
+        let k = self.n_expert_used;
+        let raw = self.cs.route_host.read(0, 4 * t * k)?;
+        let ids: Vec<usize> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c) as usize)
+            .collect();
+        Ok(ids.chunks(k).map(<[usize]>::to_vec).collect())
+    }
+
     /// The experts of one batch of a routed chunk, and the combine step with the last one (which writes `hidden`).
     #[allow(
         clippy::too_many_arguments,
@@ -544,7 +585,11 @@ impl<'a> Qwen2Layer<'a> {
                 rows,
                 &[
                     Bind::all(&cs.norm2),
-                    Bind::range(&cs.expert_idx, (cursor * 4) as u64, (n_rows * 4) as u64),
+                    Bind::range(
+                        cs.expert_idx.buffer(),
+                        (cursor * 4) as u64,
+                        (n_rows * 4) as u64,
+                    ),
                     Bind::all(&cs.expert_x),
                 ],
                 &pc(&[e as u32, n_rows as u32, 0, 0]),
@@ -561,7 +606,7 @@ impl<'a> Qwen2Layer<'a> {
                 &[
                     Bind::all(&cs.expert_out),
                     Bind::range(
-                        &cs.expert_idx,
+                        cs.expert_idx.buffer(),
                         ((total_uses + cursor) * 4) as u64,
                         (n_rows * 4) as u64,
                     ),
@@ -595,49 +640,19 @@ impl<'a> Qwen2Layer<'a> {
             [(e as u32).div_ceil(64).max(1), t as u32, 1],
         )
     }
+}
 
-    /// Runs one layer over the `t` rows of `hidden` (in place: the output replaces the input) with the RoPE table
-    /// `table`, both already uploaded by [`Qwen2Vk::upload_rows`]. Nothing of the hidden state is read back to the host.
-    pub(crate) fn forward_chunk(
-        &mut self,
-        dev: &Dev,
-        hidden: &Buffer,
-        table: &Buffer,
-        t: usize,
-        experts: (&Experts, &GgufSet, usize),
-    ) -> Result<(), VkError> {
-        let mut rec = dev.vk.record()?;
-        let res = self
-            .record_attn(dev, &mut rec, t, hidden, table)
-            .and_then(|()| self.record_moe_prep(dev, &mut rec, t))
-            .and_then(|()| dev.vk.finish(&rec))
-            .and_then(|()| dev.vk.submit(&rec));
-        dev.vk.free_recorder(rec);
-        res?;
-        let k = self.n_expert_used;
-        let raw = dev.vk.download(&self.cs.route_ids, (4 * t * k) as u64)?;
-        let vals: Vec<usize> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c) as usize)
-            .collect();
-        let ids_rows: Vec<Vec<usize>> = vals.chunks(k).map(<[usize]>::to_vec).collect();
-        let (experts, set, il) = experts;
-        let routed = Routed::new(&ids_rows, k, self.n_expert)?;
-        dev.vk.upload(&self.cs.expert_idx, &routed.index_bytes(k))?;
-        experts.run_batches(dev.vk, set, il, &routed, |held, last| {
-            let mut rec = dev.vk.record()?;
-            let res = self
-                .record_moe_routed(dev, &mut rec, &routed, held, t, last, hidden)
-                .and_then(|()| dev.vk.finish(&rec))
-                .and_then(|()| dev.vk.submit(&rec));
-            dev.vk.free_recorder(rec);
-            res
-        })?;
-        self.pos += t;
-        Ok(())
-    }
+/// Records with `f`, then ends and submits the recording and waits for it; the recorder is freed on every path.
+fn submit_with(
+    vk: &Vulkan,
+    f: impl FnOnce(&mut Recorder) -> Result<(), VkError>,
+) -> Result<(), VkError> {
+    let mut rec = vk.record()?;
+    let res = f(&mut rec)
+        .and_then(|()| vk.finish(&rec))
+        .and_then(|()| vk.submit(&rec));
+    vk.free_recorder(rec);
+    res
 }
 
 /// A `qwen2moe` model on one native Vulkan device (queue item 5).
@@ -845,29 +860,65 @@ impl<'a> Qwen2Vk<'a> {
         ])
     }
 
-    /// Runs every layer over the rows uploaded by [`Self::upload_rows`]; the output stays in `hidden`.
-    fn run_layers(&mut self, t: usize) -> Result<(), VkError> {
+    /// Runs every layer over the `t` rows uploaded by [`Self::upload_rows`] (the output stays in `hidden`), with one
+    /// host wait per layer (ADR 0064, step A). The prefix of layer 0 is submitted first. Each layer's expert batches
+    /// then run on the host-read route ids; the last batch of a layer also records the prefix of the next layer, and
+    /// after the last layer the head over row `head` (when given), so that submission is the layer's only wait.
+    /// Returns the logits when `head` is given. Positions advance only once every submission has finished.
+    fn run_chunk(&mut self, t: usize, head: Option<u64>) -> Result<Option<Vec<f32>>, VkError> {
+        let n = self.layers.len();
+        if n == 0 {
+            return Err(err("the model has no layers"));
+        }
+        let k = self.model.hp.n_expert_used;
+        let n_expert = self.model.hp.n_expert;
+        let eps = self.model.hp.eps;
         let dev = Dev {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        for (il, layer) in self.layers.iter_mut().enumerate() {
-            layer.forward_chunk(
-                &dev,
-                &self.hidden,
-                &self.rope,
-                t,
-                (&self.experts, self.set, il),
-            )?;
+        let (hidden, rope, head_unit) = (&self.hidden, &self.rope, &self.head);
+        submit_with(&self.vk, |rec| {
+            self.layers[0].record_prefix(&dev, rec, t, hidden, rope)
+        })?;
+        for il in 0..n {
+            let ids = self.layers[il].read_route_ids(t)?;
+            let routed = Routed::new(&ids, k, n_expert)?;
+            self.layers[il]
+                .cs
+                .expert_idx
+                .write(0, &routed.index_bytes(k))?;
+            let next = il + 1;
+            let mut chained = false;
+            let (layers, experts) = (&self.layers, &self.experts);
+            experts.run_batches(&self.vk, self.set, il, &routed, |held, last| {
+                chained |= last;
+                submit_with(&self.vk, |rec| {
+                    layers[il].record_moe_routed(&dev, rec, &routed, held, t, last, hidden)?;
+                    if !last {
+                        Ok(())
+                    } else if next < n {
+                        layers[next].record_prefix(&dev, rec, t, hidden, rope)
+                    } else if let Some(offset) = head {
+                        head_unit.record_rows(&dev, rec, hidden, offset, eps)
+                    } else {
+                        Ok(())
+                    }
+                })
+            })?;
+            if !chained {
+                return Err(err("no expert batch ran for a layer"));
+            }
+        }
+        let logits = match head {
+            Some(_) => Some(self.head.read_logits(&dev)?),
+            None => None,
+        };
+        for layer in &mut self.layers {
+            layer.pos += t;
         }
         self.pos += t;
-        Ok(())
-    }
-
-    /// The logits of row `offset / (4 * n_embd)` of `hidden` (the row is copied to the head on the device).
-    fn head(&self, dev: &Dev, offset: u64) -> Result<Vec<f32>, VkError> {
-        self.head
-            .run_rows(dev, &self.hidden, offset, self.model.hp.eps)
+        Ok(logits)
     }
 
     /// Feeds one token and returns its logits (`n_vocab` values).
@@ -881,12 +932,8 @@ impl<'a> Qwen2Vk<'a> {
             .embed(token)
             .map_err(|e| err(format!("embed: {e}")))?;
         self.upload_rows(&x, 1)?;
-        self.run_layers(1)?;
-        let dev = Dev {
-            vk: &self.vk,
-            pipes: &self.pipes,
-        };
-        self.head(&dev, 0)
+        self.run_chunk(1, Some(0))?
+            .ok_or_else(|| err("the head did not run"))
     }
 
     /// Feeds a prompt chunk and returns the logits after its last token.
@@ -896,8 +943,8 @@ impl<'a> Qwen2Vk<'a> {
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
         let e = self.model.hp.n_embd;
-        let mut last = 0u64;
-        for part in tokens.chunks(CHUNK2) {
+        let mut logits = None;
+        for (i, part) in tokens.chunks(CHUNK2).enumerate() {
             let t = part.len();
             let mut x = Vec::with_capacity(t * e);
             for &token in part {
@@ -908,14 +955,12 @@ impl<'a> Qwen2Vk<'a> {
                 x.extend_from_slice(&row);
             }
             self.upload_rows(&x, t)?;
-            self.run_layers(t)?;
-            last = ((t - 1) * e * 4) as u64;
+            // only the last chunk feeds the head: its last row holds the logits' token
+            let last_chunk = i * CHUNK2 + t == tokens.len();
+            let head = last_chunk.then(|| ((t - 1) * e * 4) as u64);
+            logits = self.run_chunk(t, head)?;
         }
-        let dev = Dev {
-            vk: &self.vk,
-            pipes: &self.pipes,
-        };
-        self.head(&dev, last)
+        logits.ok_or_else(|| err("no tokens to run"))
     }
 
     /// The sequence as the CPU engine's state: one f32 KV cache per layer.
@@ -1118,6 +1163,25 @@ mod tests {
         let err = worst(&got, &want);
         assert!(err < 2e-5, "multi-chunk prefill error {err:e}");
         assert_eq!(dev.positions(), tokens.len());
+    }
+
+    #[test]
+    fn synthetic_qwen2moe_step_has_one_wait_per_layer() {
+        let set = set_of(&model_bytes(true));
+        let mut dev = Qwen2Vk::open(&set, 16).unwrap();
+        assert!(dev.n_layer() >= 2, "the check needs more than one layer");
+        dev.step(7).unwrap();
+        let before = testkit::faults::waits();
+        dev.step(19).unwrap();
+        let waits = testkit::faults::waits() - before;
+        // the staged upload, the prefix of layer 0, one submission per layer (the last of each also carries the next
+        // prefix, or the head for the last layer), and the logits readback: none per routing step
+        assert_eq!(
+            waits,
+            dev.n_layer() + 3,
+            "a step waited {waits} times over {} layers",
+            dev.n_layer()
+        );
     }
 
     #[test]
