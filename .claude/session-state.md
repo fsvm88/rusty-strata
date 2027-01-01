@@ -2,17 +2,12 @@
 
 Short resume file: where things stand and what is open. Durable facts belong in `ai-docs/`; history is in git.
 
-## Read first: no GPU work until the user says so
+## Read first: GPU testing of `feat/vram-gate` is under way
 
-The desktop session crashed twice on 2027-01-01 while large models were loading (the second time under a 12,000 MiB
-server cap; kernel: `Not enough memory for command submission`, `Failed to pin framebuffer: -ENOMEM`). The card drives
-the desktop. `scripts/ci.sh` uses the card too. The user rejects an outside watchdog: allocations are checked in the
-program (`feat/vram-gate`). When the user allows a GPU run, prefer it with the desktop stopped
-(`sudo systemctl stop cosmic-greeter` from a text console); order: small synthetic tests, full CI, a small real model,
-the 35B last. Never load a large model through an uncapped harness (`moe_real`). Sub-agents get no GPU access.
-
-CPU-only runs are possible with `VK_DRIVER_FILES=/nonexistent VK_ICD_FILENAMES=/nonexistent STRATA_REQUIRE_DEVICE=`, but
-the device tests then fail instead of skipping (worth fixing), so that is not a passing CI.
+The user allowed GPU runs on 2027-01-01 (floor set to 768 MiB), desktop running. The card drives the desktop and it
+crashed twice that day: if this session died, check `journalctl -k -b -1` before running anything again. Order: device
+unit tests, integration tests, full CI, a small real model, `gpt-oss` 20B with a forced shrink, the 35B last. One GPU
+job at a time. Never load a large model through an uncapped harness (`moe_real`). Sub-agents get no GPU access.
 
 ## Branches
 
@@ -42,8 +37,8 @@ in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
 1. Run `feat/vram-gate` on the card (needs the user's OK).
 2. Left open on that branch: a pass's own scratch relies on the 256 MiB above the floor (unmeasured); dense weights are
-   one allocation each; the floor is not proven to be enough. The service asks for a 500 MiB reserve and gets 1,280 MiB
-   (about 2,048 with `qwen4exp`'s prompt headroom, against 1,268 before): expert cache and likely decode speed are lost.
+   one allocation each; the floor is not proven to be enough. The service asks for a 500 MiB reserve and gets 1,024 MiB
+   (about 1,792 with `qwen4exp`'s prompt headroom, against 1,268 before): expert cache and likely decode speed are lost.
    Offered, not decided: a `dmem` cgroup limit (the controller is present); lavapipe (`vulkan-swrast`) to run the device
    code without the card.
 

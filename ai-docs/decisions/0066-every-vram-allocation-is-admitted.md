@@ -18,7 +18,7 @@ allocation from a device-local heap, host-visible ones included.
 - **State**, read for each allocation: the smaller of the driver's free figure (`VK_EXT_memory_budget`) and the
   kernel's (`mem_info_vram_total - mem_info_vram_used` of the card's PCI device). With neither, the allocation is
   refused.
-- **Floor:** 1,024 MiB stays free. `STRATA_VRAM_FLOOR_MIB` changes it, never below 256 MiB.
+- **Floor:** 768 MiB stays free (the user, 2027-01-01; first 1,024). `STRATA_VRAM_FLOOR_MIB` changes it, never below 256 MiB.
 - **Races:** check and allocation run under an exclusive file lock on the card's `mem_info_vram_used`, so processes of
   this program do not both take the same room.
 - **Refusal** is the typed out-of-memory error. A pool that is filling stops there and takes what it holds as its
@@ -49,7 +49,7 @@ What a refusal leads to is since ADR 0067.
 - Only this program's allocations are refused. Other programs can still fill the card.
 - The second crash was a lack of video memory as the kernel saw it (`Not enough memory for command submission`,
   `Failed to pin framebuffer: -ENOMEM`), yet a watchdog sampling `mem_info_vram_used` ten times a second saw it stay
-  under 15,200 of 16,304 MiB, and this gate reads the same counter. Whether 1,024 MiB is margin enough is **not known**;
+  under 15,200 of 16,304 MiB, and this gate reads the same counter. Whether the floor is margin enough is **not known**;
   fragmentation is a suspect, unproven: the 35B's pool made about 28,000 separate allocations when it crashed.
 - Only expert pools react to a refusal. The `gpt-oss` MXFP4 stacks, `qwen4exp`'s segments and scratch or staging
   buffers fail their load or request instead.

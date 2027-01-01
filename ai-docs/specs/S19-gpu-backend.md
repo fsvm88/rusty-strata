@@ -289,7 +289,7 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   resize that fails is logged and the request goes on.
 - **S19-R178 Every device-local allocation is admitted** (ADR 0066). Before it allocates from a device-local heap the
   engine reads the card's free memory and refuses, with the typed out-of-memory error, what would leave less than the
-  floor (1,024 MiB; `STRATA_VRAM_FLOOR_MIB`, at least 256). No free figure means refusal. A filling expert pool stops at
+  floor (768 MiB; `STRATA_VRAM_FLOOR_MIB`, at least 256). No free figure means refusal. A filling expert pool stops at
   a refusal and keeps what it has. Untested: on a card.
 - **S19-R179 Pooled experts live in slabs** (ADR 0066). The shared expert pool puts an expert's matrices in one slot of a
   slab (128 MiB, one expert shape a slab, each matrix its own buffer at an offset) and evicts whole slabs, coldest first,

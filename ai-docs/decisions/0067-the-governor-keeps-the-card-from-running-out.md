@@ -9,7 +9,7 @@ expert pool a refusal fails the load or request, two resizes can leave an engine
 before it frees. Found by reading the code, not reproduced on a card.
 
 ## Decision
-Refusal stays the one hard rule (ADR 0066, floor 1,024 MiB, the service included: a configured reserve below it is
+Refusal stays the one hard rule (ADR 0066, floor 768 MiB (the user, 2027-01-01), the service included: a configured reserve below it is
 raised). On top of it, whoever can give memory back does so and tries again.
 
 1. A refusal says how many bytes are missing.

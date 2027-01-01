@@ -1,7 +1,7 @@
 //! Whether a device-local allocation may be made (ADR 0066, S19-R178). Device-free: the caller reads the card.
 
 /// The free memory every allocation has to leave, when nothing says otherwise.
-pub const DEFAULT_FLOOR: u64 = 1024 << 20;
+pub const DEFAULT_FLOOR: u64 = 768 << 20;
 
 /// The lowest floor that can be asked for.
 pub const MIN_FLOOR: u64 = 256 << 20;
