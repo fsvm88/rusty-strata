@@ -142,14 +142,17 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
 
 ## Per-family notes and limits
 
-- **`qwen35` / `qwen35moe`.** One router-id readback per MoE layer and chunk; `qwen35moe` experts are pooled (ADR 0063). K-quant prompt GEMMs use
-  the exact decode kernels. Cooperative-matrix GEMMs (Q8_0, F32/BF16; `n_embd >= 1024`) are f16-approximate. The `nextn`
+- **`qwen35` / `qwen35moe`.** One router-id readback per MoE layer and chunk; `qwen35moe` experts are pooled (ADR 0063). K-quant prompt products are
+  integer-exact (below). Cooperative-matrix GEMMs (Q8_0, F32/BF16; `n_embd >= 1024`) are f16-approximate. The `nextn`
   MTP block is not run (the CPU engine has no draft head for it either).
 - **Folded Bonsai.** Dense only (`n_expert == 0`), 2-bit packings PTQ1_0, PQ2_0 and Q2_0. The file's MTP head is armed
   by default (`STRATA_QWEN35_MTP`, default 3, 0 off). `STRATA_VK_PTQ1=repack` converts PTQ1_0 to the 36-byte form:
   about 5% faster prompt GEMM, about 12% slower decode, more memory.
 - **`qwen3`, `qwen3moe`, `qwen2moe`, `mixtral`.** One path for prefill and decode. Tied output is supported except in
   `qwen2moe`, which requires `output.weight` as the CPU engine does.
+- **K-quant prompt products (S19-R194).** On the shared layer path, 4 or more rows of a k-quant matrix go to
+  `kquant_matvec_tiled`, which decodes a weight item once for 8 rows; these engines and `qwen35`/`qwen35moe` take pieces
+  of 128 rows (64 before). **Not run on a card:** neither the bit parity with the one-token kernel nor any speed.
 - **`gpt-oss`.** All-MXFP4 files with every expert resident record a whole decode token or prefill chunk in one command
   buffer, routing on the device. F32/mixed experts, or a pool that is short, use the host-grouped path. Decode slows as context grows.
 - **`deepseek2`.** With device-routed experts (Q8_0 or Q4_K/Q5_K/Q6_K/IQ4_XS and `bufferDeviceAddress`) prefill is

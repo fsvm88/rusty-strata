@@ -77,6 +77,9 @@ Extend these instead of adding inline conditions:
   state; `qwen35`'s wider types).
 - `strata-vulkan/src/routed_gqa.rs`: the engine of `qwen3`/`qwen3moe`, `qwen2moe` and Mixtral; their files keep the
   loaders and the differences (ADR 0065 item 8).
+- `strata-vulkan/src/qwen35.rs` (`matvec_rows`, `matvec_rows_shared`): the matrix products of the shared layer path.
+  `plan::kquant_grid` picks the k-quant kernel: `kquant_matvec_tiled` for 4 rows and more, `kquant_matvec_t` below
+  (S19-R194).
 - `strata-vulkan/src/hybrid.rs` (`RoutedRow`): the matrix product, residual add, head, routed-layer submissions and
   expert gather/scatter over `t` rows of `granite`, `nemotron`, `lfm2`, `gemma4` and `bailingmoe3` (one token is
   `t = 1`; a prompt piece is up to 64, S19-R193, which `bailingmoe3` does not take); `mla.rs`: the latent-attention

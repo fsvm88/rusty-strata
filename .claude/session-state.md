@@ -35,7 +35,9 @@ Suspected, not reproduced (found by reading, 2027-01-02): `kquant_matvec_ids.com
 slot, but `IQ4_NL` has 32-value blocks, so a `deepseek2` file with an `IQ4_NL` down matrix would read the wrong ones.
 
 18. **KV cache window kept on the card** (`--kv-resident`, S07-R005; user: added). Spec first.
-19. **Work item 7** tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); after cleanup 8.
+19. **Work item 7** built, **not run on a card** (S19-R194): `kquant_matvec_tiled` and 128-row prompt pieces (own
+    commit, revert if slower than 64). Left: run `--test kquant_matvec_t`, the lib tests and the
+    `the_tiled_kquant_product_against_the_per_row_one` bench, then real-file prompt speed before and after.
 20. **Work item 8** (user: do it, in this order) the CPU computes missed experts. M6 found a CPU expert (680-790 us)
     slower than loading it (about 560 us): measure again before and after.
 22. **Cleanup 9** remove the repetition inside `qwen4.rs`; high risk.
