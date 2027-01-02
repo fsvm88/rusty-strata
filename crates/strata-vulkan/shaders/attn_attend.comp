@@ -18,9 +18,21 @@ layout(set = 0, binding = 4, std430) writeonly buffer BufA { float att[]; };
 shared float s[CHOSEN_MAX];
 shared float top;
 shared float scaling;
+shared double lane[64];
 
 uint cell_of(uint i) {
     return pc.listed != 0u ? chosen[i] : i;
+}
+
+// the f32 sum of the 8 weights from `i` (a multiple of 8), as the CPU adds them
+float group8(uint i) {
+    precise float a = s[i] + s[i + 4u];
+    precise float b = s[i + 2u] + s[i + 6u];
+    precise float c = s[i + 1u] + s[i + 5u];
+    precise float d = s[i + 3u] + s[i + 7u];
+    precise float ab = a + b;
+    precise float cd = c + d;
+    return ab + cd;
 }
 
 void main() {
@@ -49,24 +61,30 @@ void main() {
         s[i] = i < whole ? expf_ggml(x) : expf_libm(x);
     }
     barrier();
+    // The CPU sums the groups of 8 (`group8`) in order, in double, then the tail. Here the groups are summed in 64 lanes; the
+    // result is used when `inv_bracket` (exact.glsl) fixes the f32 scaling, and otherwise the CPU's order is summed again.
+    precise double part = 0.0lf;
+    for (uint g = id; g < whole / 8u; g += 64u) {
+        part = part + double(group8(8u * g));
+    }
+    lane[id] = part;
+    barrier();
     if (id == 0u) {
         precise double sum = 0.0lf;
-        for (uint i = 0u; i < whole; i += 8u) {
-            precise float a = s[i] + s[i + 4u];
-            precise float b = s[i + 2u] + s[i + 6u];
-            precise float c = s[i + 1u] + s[i + 5u];
-            precise float d = s[i + 3u] + s[i + 7u];
-            precise float ab = a + b;
-            precise float cd = c + d;
-            precise float group = ab + cd;
-            sum = sum + double(group);
-        }
+        for (uint l = 0u; l < 64u; ++l) { sum = sum + lane[l]; }
         for (uint i = whole; i < pc.count; ++i) { sum = sum + double(s[i]); }
-        // 1 / sum in double, corrected by its exact remainder
-        precise double inv = 1.0lf / sum;
-        precise double left = fma(-inv, sum, 1.0lf);
-        precise double fixed_inv = inv + left * inv;
-        scaling = float(fixed_inv);
+        float r;
+        if (!inv_bracket(sum, pc.count, r)) {
+            precise double serial = 0.0lf;
+            for (uint i = 0u; i < whole; i += 8u) { serial = serial + double(group8(i)); }
+            for (uint i = whole; i < pc.count; ++i) { serial = serial + double(s[i]); }
+            // 1 / sum in double, corrected by its exact remainder
+            precise double inv = 1.0lf / serial;
+            precise double left = fma(-inv, serial, 1.0lf);
+            precise double fixed_inv = inv + left * inv;
+            r = float(fixed_inv);
+        }
+        scaling = r;
     }
     barrier();
     for (uint i = id; i < pc.count; i += 64u) {

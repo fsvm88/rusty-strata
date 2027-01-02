@@ -182,7 +182,41 @@ float mean_of(double sum, uint n) {
     return float(c);
 }
 
-float rms_scale_of(double sum, uint n, float eps) {
-    precise float v = mean_of(sum, n) + eps;
+// the RMS scale from the f32 mean (`mean_of`): the only thing the scale depends on of the sum
+float rms_scale_of_mean(float m, float eps) {
+    precise float v = m + eps;
     return div_exact(1.0, sqrt_exact(v));
+}
+
+float rms_scale_of(double sum, uint n, float eps) {
+    return rms_scale_of_mean(mean_of(sum, n), eps);
+}
+
+// The f32 mean that `mean_of` gives for the CPU's sum, when a sum of the same `n` non-negative terms computed in another order
+// (`t`) already fixes it. Any order of the sum is within (n + d) * 2^-53 relative of the exact sum, where d is the depth of the other
+// order's adds (about n / 64 + 63 for a 64-lane tree; the bound is 4n + 64 here). `mean_of` is `q + r / n` for `q = sum / n`, with `r`
+// exact, so it is within a few 2^-53 of sum / n. The margins below (64 * 2^-53) cover that and the roundings of these few operations.
+// Then the CPU's mean lies between float(lo) and float(hi), because rounding to float is monotonic, and when they are equal it is
+// that float. Returns false when they differ: the caller then sums as the CPU does.
+// The f32 add, `sqrt_exact` and `div_exact` after the mean are correctly rounded, so the scale is the same float for the same mean.
+// Note: `mean_of` itself is NOT monotonic in the raw double sum (its rounding can move by one double ulp), which is why this works
+// with a margin and not by monotonicity of the whole chain.
+bool mean_bracket(double t, uint n, out float m) {
+    const double u = 1.1102230246251565e-16lf; // 2^-53
+    const double b = (4.0lf * double(n) + 64.0lf) * u;
+    precise double lo = t * (1.0lf - b) / double(n) * (1.0lf - 64.0lf * u);
+    precise double hi = t * (1.0lf + b) / double(n) * (1.0lf + 64.0lf * u);
+    m = float(lo);
+    return m == float(hi);
+}
+
+// The same for `float(1 / sum)` (`attn_attend`'s scaling): `fixed_inv` is within a few 2^-53 of 1 / sum and decreases in the sum, so the
+// CPU's result lies between float(1 / (t (1 + b))) and float(1 / (t (1 - b))), and when they are equal it is that float.
+bool inv_bracket(double t, uint n, out float r) {
+    const double u = 1.1102230246251565e-16lf; // 2^-53
+    const double b = (4.0lf * double(n) + 64.0lf) * u;
+    precise double lo = 1.0lf / (t * (1.0lf + b)) * (1.0lf - 64.0lf * u);
+    precise double hi = 1.0lf / (t * (1.0lf - b)) * (1.0lf + 64.0lf * u);
+    r = float(lo);
+    return r == float(hi);
 }

@@ -1,51 +1,82 @@
 #version 450
 #extension GL_GOOGLE_include_directive : enable
 // `RMSNorm(sum_s w[s] * row[s]) * norm` of one token's `k` rows of `n` values, with the CPU engine's bits (S27-R032): the sum starts at
-// +0 and adds row by row, unfused (`axpy`); the f32 squares are added in f64 one element after the other (`ops::rms_scale`), which only
-// one invocation can do. With `first_assigns` the first row is assigned instead of added to +0 (`moe::sum_slots`); with
-// `own_weights` every token has its own `k` weights.
+// +0 and adds row by row, unfused (`axpy`); the f32 squares are added in f64 one element after the other (`ops::rms_scale`).
+// With `first_assigns` the first row is assigned instead of added to +0 (`moe::sum_slots`); with `own_weights` every token has its
+// own `k` weights.
+// The f64 sum is taken in 64 lanes (lane `id` adds elements `id, id + 64, ...`, then lane 0 adds the 64 lane sums), and the CPU's
+// serial order is only reproduced when the lanes' sum falls in the same f32 mean (`mean_bracket`, exact.glsl). Otherwise lane 0 sums
+// serially, as the CPU does. `force_serial` takes that path always (a test hook; the engine pushes 0).
+// Each lane keeps its own elements in registers (`mine`), so no shared memory beyond the 64 lane sums is used.
 // One workgroup per token: grid [1, tokens, 1]. `n` is at most E_MAX.
 layout(local_size_x = 64) in;
 const uint E_MAX = 4064u;
-layout(push_constant) uniform Pc { uint n; uint k; uint first_assigns; uint own_weights; float eps; } pc;
+const uint PER_LANE = (E_MAX + 63u) / 64u;
+layout(push_constant) uniform Pc { uint n; uint k; uint first_assigns; uint own_weights; float eps; uint force_serial; } pc;
 layout(set = 0, binding = 0, std430) readonly buffer BufI { float x[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufW { float w[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufN { float norm[]; };
 layout(set = 0, binding = 3, std430) writeonly buffer BufO { float o[]; };
 #include "exact.glsl"
 
-shared float v[E_MAX];
+shared double lane[64];
 shared float s;
+
+// element `i` of the token's row sums (`base` and `wbase` of this token)
+float row_value(uint base, uint wbase, uint i) {
+    precise float sum = 0.0;
+    for (uint r = 0u; r < pc.k; ++r) {
+        precise float m = x[base + r * pc.n + i] * w[wbase + r];
+        if (r == 0u && pc.first_assigns != 0u) {
+            sum = m;
+        } else {
+            sum = sum + m;
+        }
+    }
+    return sum;
+}
 
 void main() {
     const uint id = gl_LocalInvocationID.x;
     const uint t = gl_WorkGroupID.y;
     const uint base = t * pc.k * pc.n;
     const uint wbase = pc.own_weights != 0u ? t * pc.k : 0u;
-    for (uint i = id; i < pc.n; i += 64u) {
-        precise float sum = 0.0;
-        for (uint r = 0u; r < pc.k; ++r) {
-            precise float m = x[base + r * pc.n + i] * w[wbase + r];
-            if (r == 0u && pc.first_assigns != 0u) {
-                sum = m;
-            } else {
-                sum = sum + m;
-            }
-        }
-        v[i] = sum;
+    float mine[PER_LANE];
+    precise double part = 0.0lf;
+    for (uint j = 0u; j < PER_LANE; ++j) {
+        const uint i = id + 64u * j;
+        if (i >= pc.n) { break; }
+        mine[j] = row_value(base, wbase, i);
+        precise float sq = mine[j] * mine[j];
+        part = part + double(sq);
     }
+    lane[id] = part;
     barrier();
     if (id == 0u) {
-        precise double total = 0.0lf;
-        for (uint i = 0u; i < pc.n; ++i) {
-            precise float sq = v[i] * v[i];
-            total = total + double(sq);
+        float m;
+        bool known = false;
+        if (pc.force_serial == 0u) {
+            precise double total = 0.0lf;
+            for (uint l = 0u; l < 64u; ++l) { total = total + lane[l]; }
+            known = mean_bracket(total, pc.n, m);
         }
-        s = rms_scale_of(total, pc.n, pc.eps);
+        if (known) {
+            s = rms_scale_of_mean(m, pc.eps);
+        } else {
+            precise double total = 0.0lf;
+            for (uint i = 0u; i < pc.n; ++i) {
+                precise float v = row_value(base, wbase, i);
+                precise float sq = v * v;
+                total = total + double(sq);
+            }
+            s = rms_scale_of(total, pc.n, pc.eps);
+        }
     }
     barrier();
-    for (uint i = id; i < pc.n; i += 64u) {
-        precise float y = v[i] * s;
+    for (uint j = 0u; j < PER_LANE; ++j) {
+        const uint i = id + 64u * j;
+        if (i >= pc.n) { break; }
+        precise float y = mine[j] * s;
         precise float z = y * norm[i];
         o[t * pc.n + i] = z;
     }

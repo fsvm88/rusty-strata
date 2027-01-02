@@ -43,7 +43,7 @@ struct StreamPipes {
 impl StreamPipes {
     fn new(vk: &Vulkan) -> Result<Self, VkError> {
         Ok(Self {
-            read: vk.pipeline(code("stream_read")?, 4, 20, None)?,
+            read: vk.pipeline(code("stream_read")?, 4, 24, None)?,
             write: vk.pipeline(code("stream_write")?, 4, 12, None)?,
             act: vk.pipeline(code("expert_act_q8")?, 3, 12, None)?,
             matvec_f32: vk.pipeline(code("matvec_f32_exact")?, 3, 8, None)?,
@@ -71,6 +71,7 @@ impl StreamPipes {
                 u32::from(first_assigns),
                 u32::from(own_weights),
                 eps.to_bits(),
+                0,
             ]),
             [1, word(n)?, 1],
         )

@@ -589,3 +589,64 @@ pub fn math_probe(vk: &Vulkan, a: &[f32], b: &[f32]) -> Result<Vec<f32>, VkError
     done?;
     Ok(floats(&vk.download(&out, size)?))
 }
+
+/// `stream_read` on its own, for parity tests: `tokens` tokens of `k` rows of `e` values, with the weights `w` (`k` of them, or
+/// `tokens * k` with `own_weights`), the norm `norm` of `e` values, and `eps`. `force_serial` takes the CPU's serial f64 sum on the
+/// device (the engine always pushes 0, which takes the fast path when the lane sums fall in the CPU's f32 mean).
+#[allow(clippy::too_many_arguments)]
+pub fn stream_read_probe(
+    vk: &Vulkan,
+    (x, w, norm): (&[f32], &[f32], &[f32]),
+    (e, k, tokens): (usize, usize, usize),
+    (first_assigns, own_weights): (bool, bool),
+    eps: f32,
+    force_serial: bool,
+) -> Result<Vec<f32>, VkError> {
+    let weights = if own_weights { tokens * k } else { k };
+    if !vk.float64()
+        || e == 0
+        || e > 4064
+        || k == 0
+        || tokens == 0
+        || x.len() != tokens * k * e
+        || w.len() != weights
+        || norm.len() != e
+    {
+        return Err(VkError::new(
+            "stream_read probe: no double precision, or the sizes do not agree".into(),
+        ));
+    }
+    let p = vk.pipeline(code("stream_read")?, 4, 24, None)?;
+    let (xb, wb, nb) = (filled(vk, x)?, filled(vk, w)?, filled(vk, norm)?);
+    let size = (tokens * e * 4) as u64;
+    let out = vk.buffer(size)?;
+    let mut rec = vk.record()?;
+    let done = vk
+        .dispatch(
+            &mut rec,
+            &p,
+            &[
+                Bind::all(&xb),
+                Bind::all(&wb),
+                Bind::all(&nb),
+                Bind::all(&out),
+            ],
+            &push(&[
+                word(e)?,
+                word(k)?,
+                u32::from(first_assigns),
+                u32::from(own_weights),
+                eps.to_bits(),
+                u32::from(force_serial),
+            ]),
+            [1, word(tokens)?, 1],
+        )
+        .and_then(|()| {
+            vk.barrier(&mut rec);
+            vk.finish(&rec)
+        })
+        .and_then(|()| vk.submit(&rec));
+    vk.free_recorder(rec);
+    done?;
+    Ok(floats(&vk.download(&out, size)?))
+}
