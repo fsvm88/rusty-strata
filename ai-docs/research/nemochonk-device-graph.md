@@ -1,9 +1,9 @@
 # `nemochonk` native device graph: design (work item 10)
 
-State: **stages 1 to 4 built, all test-only** ([S27](../specs/S27-nemochonk-hip.md) R028-R039). Stages 1, 2 and 3a passed
-their card tests; **3b and 4 have not been run on a card** (shaders compile and pass `spirv-val`). Nothing here is timed.
-Stages 5 and 6 are a plan. Figures are from the real `nemochonk-nano-q4` header or measurements named; the rest are
-estimates.
+State: **stages 1 to 4 pass on the card** (test-only kernels and graph). **Stage 5 is built and has not been run on a card**:
+the whole model as one sequence (`NemoVk`), served only with `STRATA_NEMOCHONK_GRAPH=1` and `--device vulkan`
+([S27](../specs/S27-nemochonk-hip.md) R040-R046). Nothing here is timed. Stage 6 is a plan. Figures are from the real
+`nemochonk-nano-q4` header or measurements named; the rest are estimates.
 
 ## Shape of the real file
 40 blocks, `n_embd` 3072, 3 streams. Mixer: 32 GDP blocks (24 heads, `dk` 128, `dv` 64, conv 4, 16,896 channels) and 8
@@ -51,26 +51,30 @@ another `exp` does not count.
 | Head top-K | wired (stage 2); ties to the lower id | `topk.rs`, on a copy of the last token's row |
 
 ## Memory on the 16 GB card (13.5 GB cap for model and KV)
-| What | Size | Basis |
-|---|---|---|
-| Dense matrices | 4,517 MiB | counted by the offload on the real file (S27-R019) |
-| GDP state and conv history | 30 MiB | 32 x (24 x 64 x 128 + 3 x 16,896) x 4 B |
-| K, V, indexer keys | about 20 MiB per 1,000 cells, 1.3 GiB at 64k (`f32`) | ADR 0058 |
-| Scratch, command buffers | under 300 MiB | estimate |
-| Expert store (what is left) | about 6.5-7 GiB at 64k: about 2,100 experts | estimate; 3.19 MiB an expert |
+`strata_engine::nemo_graph::graph_bytes` on the real file's header (MiB; `--ignored the_real_files_plan` prints it). It is a
+count of the buffers, not a measurement of the card.
 
-The 44.6 GiB of experts do not fit; misses stay.
+| Cells | Weights | GDP state and rewind copy | K, V, indexer keys | Scratch | Total without the store |
+|---|---|---|---|---|---|
+| 4,096 | 4,626 | 60 | 80 | 48 | 4,815 |
+| 32,768 | 4,626 | 60 | 640 | 48 | 5,375 |
+| 65,536 | 4,626 | 60 | 1,280 | 48 | 6,015 |
 
-## State, slots, rewind
-- GDP state and history keep `LayerState::Linear`'s layout (R030); K, V and indexer keys keep `KvCache`'s. A slot save reads
-  them back (30 MiB + the KV) and writes the same `KIND_NEMOCHONK` file; restore uploads.
-- Rewind (S26-R010): copy the GDP states in VRAM before a verify window, then run the delta rule over the kept tokens' inputs,
-  which the window left on the card. Not designed beyond this.
-- **Fallback (R010 no longer holds).** With state on the card the CPU cannot finish a failed call. The request must fail and
-  the next one replay from the last host snapshot (prompt cache). Keeping a host copy every token would move 30 MiB a token.
-- **One logical device.** The expert store is on a second one today (`experts.rs`); the graph needs the store on its own
-  device, still as a separate allocation the guard can free between tokens (R025). The graph does this since 3b
-  (`experts.rs` takes a shared device; the offload still opens its own). The guard is not wired to the graph.
+The dense weights fit, all of them, so nothing dense stays on the CPU (the token embedding stays there: a table lookup).
+The 44.6 GiB of experts do not fit: the store takes what is left (at 64k under the cap about 7.5 GiB, about 2,000 experts of
+3.75 MiB; estimate), and the CPU computes the misses.
+
+## State, slots, rewind, failure (as built, S27-R042..R044)
+- GDP state and history keep `LayerState::Linear`'s layout, K, V and indexer keys `KvCache`'s, so the state reads back as the
+  CPU engine's `SeqState` and a slot is the CPU engine's `KIND_NEMOCHONK` file, in both directions. A save at 64k cells reads
+  1.3 GiB back.
+- Rewind: a mark copies the GDP states and histories in VRAM (30 MiB), a rollback copies them back and truncates the caches,
+  and the server feeds the kept tokens of the window again. The earlier plan (run only the delta rule over inputs left on the
+  card) is not built: every block writes over the one set of intermediate buffers.
+- A call is marked failed before its first submission and cleared after its last. A failed sequence is not finished on the
+  CPU: it is reset, and the server replays from a saved session.
+- **One logical device.** The store is on the graph's device, as its own allocations; the server's Vulkan guard drops all of
+  it under pressure (S27-R046). The offload still opens its own device.
 
 ## Submissions and waits per token (estimate)
 The route of a MoE block depends on the block before it, and the store never holds every expert, so each of the 28 MoE blocks
@@ -93,15 +97,21 @@ Decode estimate 12-16 ms a token against 37 ms ([execution plans 6.9](execution-
 | 1 | Exact libm maths, GDP mixer graph | 6 shaders, ~600 lines Rust + tests | built; card tests passed |
 | 2 | Stream read/write, dense FFN, head: GDP blocks with a dense FFN or none (`BlockGraph`) | 2 shaders, ~500 lines | built; card tests passed |
 | 3a | MoE block with every expert on the host: router, latent projections, combine; a fence wait per routed block | 1 shader, ~400 lines | built; card tests passed |
-| 3b | Expert store on the graph's device: resident experts on the card, the others on the CPU at the same time | no shader, ~150 lines | built, unrun |
-| 4 | Attention block: caches on the card, LayerNorm, indexer, top-k, exact softmax | 4 shaders + 2 includes, ~600 lines Rust + tests | built, unrun |
-| 5 | Whole-model forward, chaining, slots, rewind, failure handling, selection | ~1,500 lines | |
+| 3b | Expert store on the graph's device: resident experts on the card, the others on the CPU at the same time | no shader, ~150 lines | built; card tests passed |
+| 4 | Attention block: caches on the card, LayerNorm, indexer, top-k, exact softmax | 4 shaders + 2 includes, ~600 lines Rust + tests | built; card tests passed |
+| 5 | Whole-model forward, chaining, slots, rewind, failure handling, selection | no shader, ~1,200 lines with tests | built, not run on a card |
 | 6 | Chunked prefill with long passes | GEMMs in the CPU's float order; may not be reachable with cooperative matrices (their sums differ) | |
 
-Left over from 3b, for stage 5: the hits' outputs are read back to the host before the weighted sum (up to 10 x 768 values a
-token in each of the 28 routed blocks of the real shape), and each routed block still ends in a fence wait; the flag and event round trip is not built.
-Left over from 4: the caches have a fixed room (4,096 cells unless asked for), they cannot be uploaded (slots, restore),
-tokens of a chunk are attended one dispatch after the other, and one invocation lists the selected cells.
+Left over after stage 5, all of it speed (sizes are estimates):
+- the hits' outputs are read back to the host before the weighted sum (up to 10 x 768 values in each of 28 routed blocks), and
+  each routed block ends in a fence wait (28 a token); combining on the card and the flag and event round trip are not built
+  (about 2 shaders and 400 lines);
+- a prompt uses the decode kernels 32 tokens at a time (stage 6, not sized);
+- the candidates of a step are not selected on the card: the server reads the 262,144 logits back (about 50 lines);
+- tokens of a chunk are attended one dispatch after the other, and one invocation lists the selected cells.
+
+Not in the graph at all: a `kv` other than `f32`, the router trace, the expert profile, expert counts in `/health`'s device
+counters, and `POST /v1/vram`.
 
 Open risks: subnormals (no denormal mode set; attention weights below the smallest normal are excluded, S27-R039); the double → float conversion is assumed to round to nearest; prefill cannot
 use cooperative matrices and keep the bits.

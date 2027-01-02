@@ -33,9 +33,11 @@ Items 1-22 are done (item 20 with no gain: S19-R196, off by default) (branches d
 
 The `IQ4_NL` id-kernel bug found by reading is reproduced and fixed (S24-R033).
 
-23. **Work item 10** `nemochonk` native device graph: test-only stages 1 to 4 (every kind of block and the head, experts
-    on the graph's device) pass on the card. Left: 5, the whole model with slots, rewind, failure handling and selection
-    (about 1,500 lines), and 6, chunked prefill (not sized). Nothing is timed. `research/nemochonk-device-graph.md`.
+23. **Work item 10** `nemochonk` native device graph: stages 1 to 4 pass on the card. Stage 5 (whole model, slots, rewind,
+    failure handling, opt-in server selection) is built, **not run on a card**: run
+    `crates/strata-vulkan/tests/nemochonk_whole.rs` (and its ignored real-file test) before setting
+    `STRATA_NEMOCHONK_GRAPH=1`. Left: 6, chunked prefill, and speed work (listed in `research/nemochonk-device-graph.md`).
+    Nothing is timed.
 
 ### Later, if needed
 
