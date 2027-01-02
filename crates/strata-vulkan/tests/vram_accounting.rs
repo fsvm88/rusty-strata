@@ -151,3 +151,29 @@ fn the_real_file_takes_no_more_of_the_card_than_the_load_says() {
     );
     assert!(took <= off.bytes());
 }
+
+// covers S19-R189: the total is the heap's, so that what other programs hold can be told from it
+#[test]
+fn the_memory_total_is_the_cards_not_the_budget_left_to_this_process() {
+    let Some((_, total)) = Vulkan::new().ok().and_then(|vk| vk.memory_budget_now()) else {
+        require::missing("vulkan", "no Vulkan device or no memory budget");
+        return;
+    };
+    let Some(card) = std::fs::read_dir("/sys/class/drm")
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .find_map(|e| {
+            std::fs::read_to_string(e.path().join("device/mem_info_vram_total"))
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+    else {
+        eprintln!("SKIP: no kernel figure for the card");
+        return;
+    };
+    assert!(total.abs_diff(card) <= DRIFT, "{total} of {card}");
+}

@@ -361,6 +361,9 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
 - **S19-R188 An allocation is checked again.** One that leaves the card below the floor is given back and refused.
   Untested: on a card.
 
+- **S19-R189 The card's total is the heap's size**, not the driver's budget, which RADV already reduces by other
+  programs. What they hold, which the grow margin watches, is the total less the free figure less this process's bytes.
+
 ## Real-file evidence
 
 - S19-R079 (informative) Real-file parity: teacher-forced greedy agreement with the CPU engine, per S19-R010.

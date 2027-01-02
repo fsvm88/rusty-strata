@@ -1005,9 +1005,10 @@ impl Vulkan {
         Some(number("mem_info_vram_total")?.saturating_sub(number("mem_info_vram_used")?))
     }
 
-    /// `(free, budget)` bytes of the heap this process allocates from, from `VK_EXT_memory_budget`, the free figure no
-    /// larger than the kernel's; `None` without the extension. On RADV the budget is the heap's total and the usage includes other processes, so
-    /// `budget - free - our_live_bytes` is what other programs hold (the governor's `held_by_others`).
+    /// `(free, total)` bytes of the heap this process allocates from: free from `VK_EXT_memory_budget`, no larger than
+    /// the kernel's figure, and the heap's size. `None` without the extension. So `total - free - our_live_bytes` is what
+    /// other programs hold (the governor's `held_by_others`). The driver's own `budget` is not the total: RADV already
+    /// takes the other programs off it.
     #[must_use]
     pub fn memory_budget_now(&self) -> Option<(u64, u64)> {
         if !self.memory_budget {
@@ -1023,10 +1024,9 @@ impl Vulkan {
             self.instance
                 .get_physical_device_memory_properties2(self.pdev, &mut p2);
         }
-        let budget = b.heap_budget[heap];
-        let driver = budget.saturating_sub(b.heap_usage[heap]);
+        let driver = b.heap_budget[heap].saturating_sub(b.heap_usage[heap]);
         let free = vram_gate::free_of(Some(driver), self.kernel_free()).unwrap_or(driver);
-        Some((free, budget))
+        Some((free, self.mem.memory_heaps[heap].size))
     }
 
     /// The alignment a storage-buffer binding offset must have (`min_storage_buffer_offset_alignment`).

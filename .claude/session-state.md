@@ -32,11 +32,8 @@ Only item 2 installs; later installs are the user's call.
 Ranked by effort, lowest first (the user's order; effort is a judgement). Re-ranked 2027-01-01. IDs: P and M in the
 execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
-Items 1-3 and 5 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
+Items 1-6 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
 
-4. **Lavapipe** (user: may be installed, `vulkan-swrast`): run the device code without the card. First check that the
-   engine still picks the real card with both drivers present.
-6. **P5** device top-K outside `qwen4exp`: build and measure.
 7. **Governor oddities:** `others_mib=18` while the desktop holds about 2,200 MiB; a lower `gpt-oss` reserve once gave a
    smaller pool; a refused `gpt-oss` grow leaves uneven layers.
 8. **Governor on a real file:** a shortage inside a request (evict and retry), and the give-back of S19-R188.
@@ -62,6 +59,7 @@ Items 1-3 and 5 are done (branches deleted; `50dba1d5` installed; decode cost in
 ### Later, if needed
 
 - Device/CPU layer split (S19-R071, R094).
+- Make the device tests pass on lavapipe (120 of 382 run fail: `research/vulkan-engines.md`). Not asked for.
 
 ### Not queued
 
