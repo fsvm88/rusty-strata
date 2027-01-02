@@ -15,7 +15,7 @@ use strata_engine::rope::{RopeScaling, rope_pair_cos_sin, rope_text_interleaved_
 use strata_engine::slotfile::Slot;
 use strata_gguf::{Dims, GgmlType, GgufSet};
 
-use crate::pooled::{Experts, LayerExperts, Routed, prepare_checked};
+use crate::pooled::{Experts, LayerExperts, Routed, TierPool, prepare_checked};
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, act_fmt_code, bytes_f32, d, err, f32s, matvec_rows,
     matvec_rows_prepared, need, pc, quantize_act_for, rmsnorm, silu_mul_flat, vec_f32, zero,
@@ -31,11 +31,12 @@ const CHUNK: usize = 128;
 /// The rows of the prompt chunk that starts at position `pos` when attention runs on the device. A chunk is one
 /// submission, and each of its rows scores against every earlier position, so a long prompt at [`CHUNK`] rows runs past
 /// the driver's job timeout (the card resets the queue). Measured on DeepSeek V2-Lite (RX 9070 XT), 128 rows took 0.23,
-/// 0.35 and 0.68 s at 1k, 2k and 4k tokens: about `1 + 0.0012 * pos` ms a row, held here to about 0.5 s.
+/// 0.35 and 0.68 s at 1k, 2k and 4k tokens: about `1 + 0.0012 * pos` ms a row, held here to 0.35 s by that model: in
+/// the server the longest was 0.83 s at 9k tokens with a 0.5 s budget (2027-01-02), 1.7 times the model.
 fn device_chunk_rows(pos: usize) -> usize {
-    const BUDGET_US: usize = 500_000;
+    const BUDGET_US: usize = 350_000;
     let row_us = 1000 + pos.saturating_mul(6) / 5;
-    (BUDGET_US / row_us).clamp(16, CHUNK)
+    (BUDGET_US / row_us).clamp(8, CHUNK)
 }
 
 fn load_mat_ex(
@@ -993,6 +994,31 @@ impl<'a> Deepseek2Vk<'a> {
         } else {
             None
         };
+        // planned now, filled last: what they may take is what the rest has left
+        let experts = if hp.n_expert > 0 {
+            let (e, ff) = (hp.n_embd, hp.n_ff_exp);
+            let tensors = (0..hp.n_layer)
+                .map(|il| {
+                    if il < hp.n_dense_lead {
+                        LayerExperts(Vec::new())
+                    } else {
+                        LayerExperts::gate_up_down(il, e, ff)
+                    }
+                })
+                .collect();
+            let experts = Experts::new(
+                set,
+                |set, t, expert| {
+                    prepare_checked(set, t, expert, "deepseek2", |ty| Role::Matrix.allowed(ty))
+                },
+                hp.n_expert,
+                tensors,
+                expert_budget,
+            )?;
+            Some(experts)
+        } else {
+            None
+        };
         let device_mla = if chunk_prefill
             && hp.indexer.is_none()
             && hp.n_head > 0
@@ -1029,120 +1055,112 @@ impl<'a> Deepseek2Vk<'a> {
                 .saturating_add(weight_elems)
                 .saturating_add(scratch_elems)
                 .saturating_mul(4);
-            if total_bytes <= (1usize << 30) {
-                let pipes = MlaPipes {
-                    cache_rows: mla_pipe(&vk, "ds2::cache_rows", 4, 24, None)?,
-                    prepare_q: mla_pipe(&vk, "ds2::prepare_q", 4, 16, None)?,
-                    absorb: mla_pipe(&vk, "ds2::absorb", 3, 16, Some(32))?,
-                    expand: mla_pipe(&vk, "ds2::expand", 3, 16, Some(32))?,
-                    score: mla_pipe(&vk, "ds2::attention_score", 4, 36, Some(32))?,
-                    softmax: mla_pipe(&vk, "ds2::attention_softmax", 1, 12, Some(32))?,
-                    value: mla_pipe(&vk, "ds2::attention_value", 4, 24, None)?,
-                    value_merge: mla_pipe(&vk, "ds2::attention_value_merge", 2, 8, None)?,
-                };
-                let lw_all = host_attn
-                    .as_ref()
-                    .ok_or_else(|| err("host attention weights missing for device MLA"))?;
-                let mut weights = Vec::with_capacity(hp.n_layer);
-                for lw in lw_all {
-                    let norm = vk.buffer((4 * hp.kv_lora) as u64)?;
-                    vk.upload(&norm, &f32s(&lw.kv_a_norm))?;
-                    let mut wk_vals = Vec::with_capacity(hp.n_head * hp.kv_lora * hp.nope);
-                    let mut tmpn = vec![0f32; hp.nope];
-                    for h in 0..hp.n_head {
-                        match &lw.wk_b {
-                            HostKeyB::Split(set) => {
-                                let m = set.get(h);
-                                for o in 0..hp.kv_lora {
-                                    m.row_into(o, &mut tmpn);
-                                    wk_vals.extend_from_slice(&tmpn);
+            let expert_bytes = experts.as_ref().map_or(0, TierPool::total_bytes);
+            if crate::plan::device_mla_fits(total_bytes as u64, vk.room_bytes_now(), expert_bytes) {
+                // a refusal here (another program took the room) leaves attention on the host
+                let build = || -> Result<DeviceMla, VkError> {
+                    let pipes = MlaPipes {
+                        cache_rows: mla_pipe(&vk, "ds2::cache_rows", 4, 24, None)?,
+                        prepare_q: mla_pipe(&vk, "ds2::prepare_q", 4, 16, None)?,
+                        absorb: mla_pipe(&vk, "ds2::absorb", 3, 16, Some(32))?,
+                        expand: mla_pipe(&vk, "ds2::expand", 3, 16, Some(32))?,
+                        score: mla_pipe(&vk, "ds2::attention_score", 4, 36, Some(32))?,
+                        softmax: mla_pipe(&vk, "ds2::attention_softmax", 1, 12, Some(32))?,
+                        value: mla_pipe(&vk, "ds2::attention_value", 4, 24, None)?,
+                        value_merge: mla_pipe(&vk, "ds2::attention_value_merge", 2, 8, None)?,
+                    };
+                    let lw_all = host_attn
+                        .as_ref()
+                        .ok_or_else(|| err("host attention weights missing for device MLA"))?;
+                    let mut weights = Vec::with_capacity(hp.n_layer);
+                    for lw in lw_all {
+                        let norm = vk.buffer((4 * hp.kv_lora) as u64)?;
+                        vk.upload(&norm, &f32s(&lw.kv_a_norm))?;
+                        let mut wk_vals = Vec::with_capacity(hp.n_head * hp.kv_lora * hp.nope);
+                        let mut tmpn = vec![0f32; hp.nope];
+                        for h in 0..hp.n_head {
+                            match &lw.wk_b {
+                                HostKeyB::Split(set) => {
+                                    let m = set.get(h);
+                                    for o in 0..hp.kv_lora {
+                                        m.row_into(o, &mut tmpn);
+                                        wk_vals.extend_from_slice(&tmpn);
+                                    }
+                                }
+                                HostKeyB::Legacy(v) => {
+                                    let at = h * hp.kv_lora * hp.nope;
+                                    wk_vals.extend_from_slice(&v[at..at + hp.kv_lora * hp.nope]);
                                 }
                             }
-                            HostKeyB::Legacy(v) => {
-                                let at = h * hp.kv_lora * hp.nope;
-                                wk_vals.extend_from_slice(&v[at..at + hp.kv_lora * hp.nope]);
+                        }
+                        let wk_b = vk.buffer((4 * wk_vals.len()) as u64)?;
+                        vk.upload(&wk_b, &f32s(&wk_vals))?;
+                        let mut wv_vals = Vec::with_capacity(hp.n_head * hp.v_dim * hp.kv_lora);
+                        let mut tmpk = vec![0f32; hp.kv_lora];
+                        for h in 0..hp.n_head {
+                            let m = lw.wv_b.get(h);
+                            for o in 0..hp.v_dim {
+                                m.row_into(o, &mut tmpk);
+                                wv_vals.extend_from_slice(&tmpk);
                             }
                         }
+                        let wv_b = vk.buffer((4 * wv_vals.len()) as u64)?;
+                        vk.upload(&wv_b, &f32s(&wv_vals))?;
+                        weights.push(MlaDevW {
+                            kv_a_norm: norm,
+                            wk_b,
+                            wv_b,
+                        });
                     }
-                    let wk_b = vk.buffer((4 * wk_vals.len()) as u64)?;
-                    vk.upload(&wk_b, &f32s(&wk_vals))?;
-                    let mut wv_vals = Vec::with_capacity(hp.n_head * hp.v_dim * hp.kv_lora);
-                    let mut tmpk = vec![0f32; hp.kv_lora];
-                    for h in 0..hp.n_head {
-                        let m = lw.wv_b.get(h);
-                        for o in 0..hp.v_dim {
-                            m.row_into(o, &mut tmpk);
-                            wv_vals.extend_from_slice(&tmpk);
-                        }
+                    let mut caches = Vec::with_capacity(hp.n_layer);
+                    for _ in 0..hp.n_layer {
+                        caches.push(vk.buffer((4 * max_ctx * w) as u64)?);
                     }
-                    let wv_b = vk.buffer((4 * wv_vals.len()) as u64)?;
-                    vk.upload(&wv_b, &f32s(&wv_vals))?;
-                    weights.push(MlaDevW {
-                        kv_a_norm: norm,
-                        wk_b,
-                        wv_b,
-                    });
+                    let b =
+                        |n: usize| -> Result<Buffer, VkError> { vk.buffer((4 * n.max(1)) as u64) };
+                    let pairs = CHUNK * hp.n_head;
+                    Ok(DeviceMla {
+                        pipes,
+                        weights,
+                        caches,
+                        qn: b(pairs * hp.nope)?,
+                        qpe: b(pairs * hp.rope)?,
+                        qa: b(pairs * hp.kv_lora)?,
+                        lat: b(pairs * hp.kv_lora)?,
+                        lat_part: b(32 * hp.n_head * hp.kv_lora)?,
+                        scores: b(pairs * max_ctx)?,
+                        rope_dev: b(CHUNK * hp.rope)?,
+                        rope_host: vk.host_buffer_mapped((4 * CHUNK * hp.rope) as u64)?,
+                        row_host: vk.host_readback_mapped((4 * hp.n_layer * w) as u64)?,
+                        max_ctx,
+                        nh: hp.n_head,
+                        nope: hp.nope,
+                        rp: hp.rope,
+                        kd: hp.nope + hp.rope,
+                        kl: hp.kv_lora,
+                        vd: hp.v_dim,
+                        w,
+                    })
+                };
+                match build() {
+                    Ok(mla) => Some(mla),
+                    Err(e) if e.out_of_memory() => {
+                        eprintln!(
+                            "strata: deepseek2: no video memory for device attention, it runs on the host: {e}"
+                        );
+                        None
+                    }
+                    Err(e) => return Err(e),
                 }
-                let mut caches = Vec::with_capacity(hp.n_layer);
-                for _ in 0..hp.n_layer {
-                    caches.push(vk.buffer((4 * max_ctx * w) as u64)?);
-                }
-                let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer((4 * n.max(1)) as u64) };
-                let pairs = CHUNK * hp.n_head;
-                Some(DeviceMla {
-                    pipes,
-                    weights,
-                    caches,
-                    qn: b(pairs * hp.nope)?,
-                    qpe: b(pairs * hp.rope)?,
-                    qa: b(pairs * hp.kv_lora)?,
-                    lat: b(pairs * hp.kv_lora)?,
-                    lat_part: b(32 * hp.n_head * hp.kv_lora)?,
-                    scores: b(pairs * max_ctx)?,
-                    rope_dev: b(CHUNK * hp.rope)?,
-                    rope_host: vk.host_buffer_mapped((4 * CHUNK * hp.rope) as u64)?,
-                    row_host: vk.host_readback_mapped((4 * hp.n_layer * w) as u64)?,
-                    max_ctx,
-                    nh: hp.n_head,
-                    nope: hp.nope,
-                    rp: hp.rope,
-                    kd: hp.nope + hp.rope,
-                    kl: hp.kv_lora,
-                    vd: hp.v_dim,
-                    w,
-                })
             } else {
                 None
             }
         } else {
             None
         };
-        // the experts last: what they may take is what the rest has left
-        let experts = if hp.n_expert > 0 {
-            let (e, ff) = (hp.n_embd, hp.n_ff_exp);
-            let tensors = (0..hp.n_layer)
-                .map(|il| {
-                    if il < hp.n_dense_lead {
-                        LayerExperts(Vec::new())
-                    } else {
-                        LayerExperts::gate_up_down(il, e, ff)
-                    }
-                })
-                .collect();
-            let experts = Experts::new(
-                set,
-                |set, t, expert| {
-                    prepare_checked(set, t, expert, "deepseek2", |ty| Role::Matrix.allowed(ty))
-                },
-                hp.n_expert,
-                tensors,
-                expert_budget,
-            )?;
+        if let Some(experts) = &experts {
             experts.fill_all(&vk, set)?;
-            Some(experts)
-        } else {
-            None
-        };
+        }
         let state = model.new_state();
         Ok(Self {
             experts,
@@ -3635,14 +3653,14 @@ mod chunk_budget_tests {
     #[test]
     fn a_device_chunk_shrinks_as_the_position_grows_and_stays_within_the_budget() {
         assert_eq!(device_chunk_rows(0), CHUNK);
-        assert_eq!(device_chunk_rows(2_000), CHUNK);
+        assert_eq!(device_chunk_rows(1_000), CHUNK);
         assert!(device_chunk_rows(4_096) < CHUNK);
         assert!(device_chunk_rows(12_000) <= 32);
-        assert_eq!(device_chunk_rows(1_000_000), 16);
-        // the modelled time of a chunk stays near the 0.5 s budget up to the largest context the path takes
-        for pos in (0..12_288).step_by(128) {
+        assert_eq!(device_chunk_rows(1_000_000), 8);
+        // the modelled time of a chunk stays within 0.35 s up to 32k (the card took up to 1.7 times the model)
+        for pos in (0..32_768).step_by(128) {
             let ms = device_chunk_rows(pos) as f64 * (1.0 + 0.0012 * pos as f64);
-            assert!(ms <= 500.0, "{pos}: {ms} ms");
+            assert!(ms <= 350.1, "{pos}: {ms} ms");
         }
     }
 }

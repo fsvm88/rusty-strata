@@ -63,6 +63,12 @@ the new reserve was not measured.
 Installed in `strata.service` (2027-01-01): the 35B `qwen4exp` loaded and answered with 14,499 MiB in use; four short
 requests decoded at 37.9 (cold), 62, 69 and 73 tok/s. There is no old-binary figure for the same requests.
 
+**Decode cost of the larger reserve** (2027-01-02, the service's config, one process, three alternating rounds of
+`POST /v1/vram`, 400 tokens): configured reserves of 1,024 / 1,536 / 2,048 MiB gave 59-63, 56-59 and 56-60 tok/s at hit
+rates 0.899, 0.881 and 0.861 (cache 6.9, 6.4, 5.9 GiB). So half a GiB of expert cache is worth about 2 tok/s here. The
+service lost about that (524 MiB) against the old build: **extrapolated, not measured**; the old build has no admission
+gate and was not run.
+
 ## Crash evidence
 Neither crash of 2027-01-01 is explained. The kernel logged `Not enough memory for command submission` and `Failed to
 pin framebuffer: -ENOMEM`, without saying which memory ran out; no OOM-killer or page allocation failure line. In the

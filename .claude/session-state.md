@@ -14,16 +14,11 @@ does not yet show the old stacks as freed).
 
 ## Branches and install
 
-`main` is pushed and matched `origin/main` on 2027-01-01, before this queue was written. It holds the governor (ADR 0066,
-0067), the Harmony split (S12a-R016) and cleanup 8 step 1; all passed full CI on the card.
-`feat/vram-gate`, `fix/harmony-channels`, `refactor/routed-gqa` (worktree `../rs-wt-gqa`) and `refactor/shared-vk-engine`
-are merged. The `hip60-*` opencode worktrees hold commits found nowhere else (retired backend): do not remove them
-without asking.
+`main` was pushed up to the queue commit (`580b2153`); later commits are local. The `hip60-*` opencode worktrees hold
+commits found nowhere else (retired backend): do not remove them without asking.
 
-`strata.service` runs `ba8eccd9`, installed 2027-01-01 (previous binary: `/usr/local/bin/strata.bak-2027-01-01`): the
-two later merges and the load-log fix are not installed.
-Checked after that install: it loads and answers, 14,499 MiB of the card in use, warm decode 62-73 tok/s on a 42-token
-prompt with 318 tokens out (first request cold at 37.9; no old-binary figure for the same request).
+`strata.service` runs `50dba1d5`, installed 2027-01-02 (previous binaries: `/usr/local/bin/strata.bak-ba8eccd9` with the
+governor, `strata.bak-2027-01-01` without it). It loads and answers with 1,024 MiB kept.
 
 ## Running the queue (user's goal, 2027-01-01)
 
@@ -37,15 +32,10 @@ Only item 2 installs; later installs are the user's call.
 Ranked by effort, lowest first (the user's order; effort is a judgement). Re-ranked 2027-01-01. IDs: P and M in the
 execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
-1. **Housekeeping:** delete the merged branches and `../rs-wt-gqa`.
-2. **Install** current `main` into `strata.service`.
-3. **Decode cost of the larger reserve:** same requests on the old binary (`/usr/local/bin/strata.bak-2027-01-01`) and on the
-   new one.
+Items 1-3 and 5 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
+
 4. **Lavapipe** (user: may be installed, `vulkan-swrast`): run the device code without the card. First check that the
    engine still picks the real card with both drivers present.
-5. **`deepseek2` device-attention cap** (user: raise it, by estimate). First guess 2.5 GiB, which covers V2-Lite at 32k
-   (2,425 MiB). The last raised-cap run at 16k reset the compute ring; submissions have since been bounded by chunk size,
-   untested past 7.5k. Run rising lengths on the card, and check what happens when the governor refuses the buffers.
 6. **P5** device top-K outside `qwen4exp`: build and measure.
 7. **Governor oddities:** `others_mib=18` while the desktop holds about 2,200 MiB; a lower `gpt-oss` reserve once gave a
    smaller pool; a refused `gpt-oss` grow leaves uneven layers.

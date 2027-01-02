@@ -25,6 +25,13 @@ to the HIP engines and are retired. `deepseek4` / `deepseek41` have a matvec off
 - **S24-R015 gpt-oss MXFP4 prompt chunks.** Grouped MXFP4 experts take prompt chunks and match the CPU within 2e-4.
 - **S24-R016 deepseek2 grouped prompt chunks.** Device MLA, routing and grouped experts take the prompt in chunks of up to 128
   rows.
+- **S24-R031 deepseek2 device attention buffers.** Up to 1 GiB of cache, weights and scratch go on the card as before;
+  up to 2.5 GiB only if every expert still fits beside them above the floor, else attention runs on the host. A refused
+  allocation there also leaves it on the host. The refusal path is untested. The paths also need every expert resident,
+  so at the margin one governor shrink puts the rest of a request on the host. A device prompt chunk is sized for
+  0.35 s a submission. Real V2-Lite (2027-01-02, 16 GB card, desktop in use): at a 12,300 context a 12,099-token prompt
+  took 155 s with the longest submission 0.77 s; 16,384 (1,325 MiB) does not fit beside the 10,296 MiB of experts, so
+  32k is out of reach on this card.
 - **S24-R017 lfm2moe on the device.** The whole model runs on the Vulkan device with the CPU engine's greedy tokens (synthetic
   file); non-f32 KV and `qwen4exp`-only options are refused.
 - **S24-R018 granitehybrid on the device.** As R017.

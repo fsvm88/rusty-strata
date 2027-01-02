@@ -3,6 +3,24 @@ use strata_engine::model::{LayerState, SeqState};
 
 use crate::engine::SNAP_ROWS;
 
+/// The device MLA buffers that need no look at the card.
+const MLA_ALWAYS: u64 = 1 << 30;
+/// The most the device MLA cache, weights and scratch may take (DeepSeek-Coder-V2-Lite at 32k needs 2,425 MiB).
+const MLA_CAP: u64 = 5 << 29;
+
+/// Whether `deepseek2` attention goes on the device, with `need` bytes of buffers. Up to 1 GiB it does, as before.
+/// Above that, only if every expert (`experts` bytes) still fits beside them in `room` (free above the floor) with the
+/// slack: the shader paths need all experts resident, so a larger cache must not push them off.
+pub(crate) fn device_mla_fits(need: u64, room: Option<u64>, experts: u64) -> bool {
+    need <= MLA_ALWAYS
+        || (need <= MLA_CAP
+            && room.is_some_and(|r| {
+                r >= need
+                    .saturating_add(experts)
+                    .saturating_add(crate::vram_gate::SLACK)
+            }))
+}
+
 /// The rewind points that a chunk of `rows` tokens leaves: one after each row but the last of a verify window, none for a longer chunk.
 pub(crate) fn snap_rows(rows: usize) -> usize {
     if rows <= SNAP_ROWS + 1 {
@@ -126,7 +144,10 @@ pub(crate) fn check_state(
 
 #[cfg(test)]
 mod tests {
-    use super::{StateShape, check_state, coop_rows, coop_splits, readbacks, rewind_to, snap_rows};
+    use super::{
+        StateShape, check_state, coop_rows, coop_splits, device_mla_fits, readbacks, rewind_to,
+        snap_rows,
+    };
     use crate::engine::SNAP_ROWS;
     use strata_engine::attention::{KvCache, KvFormat};
     use strata_engine::deltanet::LinearState;
@@ -230,5 +251,19 @@ mod tests {
             let e = check(pos, layers).unwrap_err();
             assert!(e.contains(says), "{e}");
         }
+    }
+
+    // covers S24-R031
+    #[test]
+    fn a_large_mla_cache_goes_on_the_card_only_beside_every_expert() {
+        const G: u64 = 1 << 30;
+        // small: as before, whatever the card says
+        assert!(device_mla_fits(G, None, 100 * G));
+        // large: needs room for itself, the experts and the slack
+        assert!(!device_mla_fits(2 * G, None, 0));
+        assert!(device_mla_fits(2 * G, Some(12 * G), 9 * G));
+        assert!(!device_mla_fits(2 * G, Some(11 * G), 9 * G));
+        // over the cap: never
+        assert!(!device_mla_fits(5 * G / 2 + 1, Some(100 * G), 0));
     }
 }
