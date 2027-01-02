@@ -11312,7 +11312,7 @@ impl<'a> Qwen4Vk<'a> {
 
     /// Counts the selected experts of one CPU-miss layer as cache hits (resident) or misses (adding the miss's stored
     /// bytes to `read_bytes`). `base` is the layer's first flat expert index. Unlike [`Self::touch_resident`] this
-    /// neither moves LRU ticks nor skips out-of-range ids; the CPU-miss paths of `run_token` rely on that.
+    /// does not move LRU ticks, counts every id, and adds the stored bytes on a miss.
     fn count_selected_lookups(&self, il: usize, base: usize, ids: &[usize]) {
         let mut c = self.cache.borrow_mut();
         for &id in ids {
