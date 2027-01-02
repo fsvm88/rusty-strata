@@ -1598,6 +1598,15 @@ impl Drop for HeldRecorder<'_> {
     }
 }
 
+/// Decodes the router's selected expert ids from the device's route readback (little-endian `u32` per slot).
+fn route_ids_of(raw: &[u8]) -> Vec<usize> {
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c) as usize)
+        .collect()
+}
+
 /// Checks that a CPU expert job returned one `e`-float output for each of its `slots` missing experts.
 fn check_miss_outputs(y_len: usize, slots: usize, e: usize) -> Result<(), VkError> {
     if y_len != slots * e {
@@ -4707,12 +4716,7 @@ impl<'a> Qwen4Vk<'a> {
                     std::hint::spin_loop();
                 }
                 let route_raw = self.sc.route_ids.read(0, hp.n_expert_used * 4)?;
-                let ids: Vec<usize> = route_raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| u32::from_le_bytes(*c) as usize)
-                    .collect();
+                let ids = route_ids_of(&route_raw);
                 self.count_routes(il, &ids);
                 let base = il * hp.n_expert;
                 let mut miss_mask = vec![false; hp.n_expert_used];
@@ -5015,12 +5019,7 @@ impl<'a> Qwen4Vk<'a> {
                 let cpu_k = self.cpu_experts.min(hp.n_expert_used);
                 let pool_here = cpu_k > 0 && self.cpu_layers[il].is_some();
                 let route_ids_raw = std::mem::take(&mut route_raw);
-                let ids: Vec<usize> = route_ids_raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| u32::from_le_bytes(*c) as usize)
-                    .collect();
+                let ids = route_ids_of(&route_ids_raw);
                 let mut cur_raw = Vec::new();
                 if pool_here {
                     let parts = [(&self.sc.cur, (e * 4) as u64)];
