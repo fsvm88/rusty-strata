@@ -30,8 +30,8 @@ raised). On top of it, whoever can give memory back does so and tries again.
    pool holds, not from its budget.
 
 ## Not done
-- What a pass allocates besides experts (per-token scratch in `deepseek2` and others) is not reserved at its start: it
-  relies on the 256 MiB above the floor, which is not measured. A refusal there fails the request; that the sequence is
+- What a pass allocates besides experts is not reserved at its start: it relies on the 256 MiB above the floor
+  (measured below). A refusal there fails the request; that the sequence is
   usable afterwards is **not verified**.
 - Dense models and `deepseek4` have nothing to give back: one that does not fit is refused at load (before ADR 0066 it
   loaded with a warning).
@@ -70,6 +70,12 @@ requests decoded at 37.9 (cold), 62, 69 and 73 tok/s. There is no old-binary fig
 rates 0.899, 0.881 and 0.861 (cache 6.9, 6.4, 5.9 GiB). So half a GiB of expert cache is worth about 2 tok/s here. The
 service lost about that (524 MiB) against the old build: **extrapolated, not measured**; the old build has no admission
 gate and was not run.
+
+**What a request allocates after the load** (2027-01-02, every real model that loads, a 1.7k-token prompt and 60
+tokens): 0 to 2 MiB, except `qwen3moe` 30B (115 MiB): within the 256 MiB slack, so nothing more is reserved for it.
+`qwen4exp` allocates its layer-major buffers for each long prompt, 1,032 MiB live at a 38,400-token prompt, which was
+8 MiB over its headroom and the slack (the run passed because the guard shrank the pool first); the headroom is now
+800 MiB. Longer contexts than 64k were not measured.
 
 ## Crash evidence
 Neither crash of 2027-01-01 is explained. The kernel logged `Not enough memory for command submission` and `Failed to

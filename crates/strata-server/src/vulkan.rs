@@ -44,12 +44,11 @@ pub(crate) fn kept_free(configured: u64) -> u64 {
 }
 
 /// Extra free device memory a governed `qwen4exp` load keeps above the configured reserve while layer-major prompt
-/// prefill is active (production width, 8k < context <= 128k): the macro-chunk residual buffer (cap 384 MiB) and the
-/// expert staging buffer (up to ~640 MiB for the widest Q6_K slot class on the 40 x 256 pack) are allocated for the
-/// prompt and would otherwise be placed in system memory (GTT) on a card filled to the reserve, which slows prefill.
-/// With the default 500 MiB reserve this leaves 1,268 MiB free at rest, so the prompt peak stays in VRAM even when
-/// another program on the desktop grows a little during the load.
-const QWEN4_PREFILL_RESERVE: u64 = 768 << 20;
+/// prefill is active (production width, 8k < context <= 128k). The prompt allocates, per macro chunk, the residual
+/// buffer (384 MiB) and the expert staging buffer (640 MiB for the widest Q6_K slot class on the 40 x 256 pack) and
+/// small ones: 1,032 MiB at most live on the real file with a 38k-token prompt at a 64k context (2027-01-02). The room
+/// above the floor is this and the floor's 256 MiB slack. Not measured above a 64k context.
+const QWEN4_PREFILL_RESERVE: u64 = 800 << 20;
 
 /// Headroom for the layer-major prefill's temporary device buffers ([`QWEN4_PREFILL_RESERVE`]); zero unless the model is
 /// a production-width `qwen4exp` in the context range where layer-major prefill runs (above 8k, where the chunk is at most

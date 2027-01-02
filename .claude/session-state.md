@@ -29,10 +29,8 @@ Only item 2 installs; later installs are the user's call.
 Ranked by effort, lowest first (the user's order; effort is a judgement). Re-ranked 2027-01-01. IDs: P and M in the
 execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
-Items 1-9 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
+Items 1-10 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
 
-10. **Governor margin:** measure a pass's own scratch against the 256 MiB above the floor, and reserve it if it does not
-    fit.
 11. **`gpt-oss` tool calls** in Harmony form are not parsed.
 12. **Refused files:** `gemma4` 26B head width 512 on Vulkan; Nemotron 3 Nano `Q5_1` on Vulkan; the Mixtral 8x7B file's
     one-tensor-per-expert layout on both engines.
