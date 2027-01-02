@@ -1,7 +1,7 @@
 # `nemochonk` native device graph: design (work item 10)
 
 State: **stages 1, 2 and 3a built, all test-only** ([S27](../specs/S27-nemochonk-hip.md) R028-R035). Stage 1's card tests
-pass; those of stages 2 and 3a have not been run. Everything else here is a plan. Figures are from the real `nemochonk-nano-q4` header or measurements named; the rest are
+passed before stage 2 refactored its code and are to be rerun; those of stages 2 and 3a have not been run. Everything else here is a plan. Figures are from the real `nemochonk-nano-q4` header or measurements named; the rest are
 estimates.
 
 ## Shape of the real file
@@ -88,7 +88,7 @@ Decode estimate 12-16 ms a token against 37 ms ([execution plans 6.9](execution-
 ## Stages
 | # | Content | Size (new code) | State |
 |---|---|---|---|
-| 1 | Exact libm maths, GDP mixer graph | 6 shaders, ~600 lines Rust + tests | built, card tests pass |
+| 1 | Exact libm maths, GDP mixer graph | 6 shaders, ~600 lines Rust + tests | built; card tests passed before the stage 2 refactor, to be rerun |
 | 2 | Stream read/write, dense FFN, head: GDP blocks with a dense FFN or none (`BlockGraph`) | 2 shaders, ~500 lines | built, unrun |
 | 3a | MoE block with every expert on the host: router, latent projections, combine; a fence wait per routed block | 1 shader, ~400 lines | built, unrun |
 | 3b | Expert store on the graph's device (hits on the card), flag/event round trip, miss rows beside the hits | ~2 shaders, ~600 lines; `experts.rs` rework (estimate) | |
