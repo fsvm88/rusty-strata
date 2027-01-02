@@ -1,0 +1,26 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+// The lightning indexer's score of every cell for one token (S27-R038), `indexer::score`'s bits: over the heads in order, the
+// positive part of `ops::dot` of the head's query and the cell's key, times the head's weight (the projection times `ws`).
+// Grid [ceil(cells / 64), 1, 1].
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint cells; uint heads; uint dim; uint token; float ws; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufQ { float iq[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufW { float iw[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufK { float key[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufS { float score[]; };
+#include "dot_f32.glsl"
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.cells) { return; }
+    precise float sum = 0.0;
+    for (uint h = 0u; h < pc.heads; ++h) {
+        precise float d;
+        DOT_F32(iq, (pc.token * pc.heads + h) * pc.dim, key, c * pc.dim, pc.dim, d)
+        precise float w = iw[pc.token * pc.heads + h] * pc.ws;
+        precise float m = (d > 0.0 ? d : 0.0) * w;
+        sum = sum + m;
+    }
+    score[c] = sum;
+}

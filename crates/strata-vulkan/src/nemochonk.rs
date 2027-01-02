@@ -13,7 +13,10 @@ use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, shader};
 
 mod graph;
 
-pub use graph::{BlockGraph, Experts, stream_probe};
+pub use graph::{
+    AttnState, BlockGraph, Experts, attend_probe, layer_norm_probe, score_probe, select_probe,
+    stream_probe,
+};
 
 /// Householder steps of the delta rule.
 const R: usize = 3;

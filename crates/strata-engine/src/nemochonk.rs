@@ -671,6 +671,42 @@ pub enum FfnParts<'m> {
     },
 }
 
+/// An attention block's weights, for a device form (S27-R037).
+#[doc(hidden)]
+pub struct AttnParts<'m> {
+    /// Queries.
+    pub q: Stored<'m>,
+    /// The one key head.
+    pub k: Stored<'m>,
+    /// The one value head.
+    pub v: Stored<'m>,
+    /// The output projection.
+    pub o: Stored<'m>,
+    /// The indexer's queries, of the input's LayerNorm.
+    pub q_b: Stored<'m>,
+    /// The indexer's keys.
+    pub idx_k: Stored<'m>,
+    /// The indexer's head weights.
+    pub proj: Stored<'m>,
+    /// `indexer.q_norm`, weight and bias.
+    pub q_norm: &'m [f32],
+    /// See [`Self::q_norm`].
+    pub q_norm_b: &'m [f32],
+    /// `indexer.k_norm`, weight and bias.
+    pub k_norm: &'m [f32],
+    /// See [`Self::k_norm`].
+    pub k_norm_b: &'m [f32],
+}
+
+/// The indexer's LayerNorm, the reference of a device form (S27-R038).
+#[doc(hidden)]
+#[must_use]
+pub fn layer_norm_reference(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
+    let mut out = vec![0f32; x.len()];
+    layer_norm(x, w, b, eps, &mut out);
+    out
+}
+
 /// What one block does around its mixer, for a device form (S27-R033).
 #[doc(hidden)]
 pub struct BlockParts<'m> {
@@ -1721,6 +1757,28 @@ impl<'a> NemoChonk<'a> {
                 .enumerate()
                 .for_each(group),
         }
+    }
+
+    /// Attention block `il`'s weights (S27-R037); `None` for another block or a folded matrix.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn attn_parts(&self, il: usize) -> Option<AttnParts<'_>> {
+        let Mixer::Attn(m) = &self.blocks.get(il)?.mixer else {
+            return None;
+        };
+        Some(AttnParts {
+            q: m.q.stored()?,
+            k: m.k.stored()?,
+            v: m.v.stored()?,
+            o: m.o.stored()?,
+            q_b: m.idx.q_b.stored()?,
+            idx_k: m.idx.k.stored()?,
+            proj: m.idx.proj.stored()?,
+            q_norm: &m.idx.q_norm,
+            q_norm_b: &m.idx.q_norm_b,
+            k_norm: &m.idx.k_norm,
+            k_norm_b: &m.idx.k_norm_b,
+        })
     }
 
     /// Block `il`'s vectors and dense matrices (S27-R033).

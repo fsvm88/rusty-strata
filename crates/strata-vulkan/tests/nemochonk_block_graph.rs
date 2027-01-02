@@ -1,14 +1,18 @@
-//! S27-R032..R034: whole GDP blocks and the output head on the device give the CPU engine's bits. Skips without a device,
+//! S27-R032..R039: whole blocks (GDP and attention, dense and routed) and the output head on the device give the CPU engine's bits. Skips without a device,
 //! `glslc` or double precision in shaders.
 #![allow(missing_docs)]
 use strata_testkit as common;
 
 use common::moe_engine::with_bytes;
+use strata_engine::attention::KvStore;
 use strata_engine::model::LayerState;
-use strata_engine::nemochonk::NemoChonk;
+use strata_engine::nemochonk::{NemoChonk, best_cells, layer_norm_reference};
 use strata_engine::offload::OffloadStats;
-use strata_engine::ops::{axpy, rms_norm_weighted};
-use strata_vulkan::nemochonk::{BlockGraph, stream_probe};
+use strata_engine::ops::{axpy, dot, rms_norm_weighted, softmax};
+use strata_gguf::Value;
+use strata_vulkan::nemochonk::{
+    BlockGraph, attend_probe, layer_norm_probe, score_probe, select_probe, stream_probe,
+};
 use strata_vulkan::topk::TopK;
 use strata_vulkan::{Vulkan, shader};
 
@@ -97,6 +101,17 @@ fn a_stream_kernels_at_the_real_width_have_the_cpu_bits() {
 /// The graph of `blocks` (and the head) against the CPU engine, chunk after chunk, with the states carried. With `store`
 /// experts at most in a store on the graph's device, the routed blocks run from it; its counters are returned.
 fn chain(bytes: &[u8], blocks: &[usize], head: bool, store: Option<u64>) -> Option<OffloadStats> {
+    chunked(bytes, blocks, head, store, &[1, 1, 2, 31, 32, 1])
+}
+
+/// [`chain`] with the chunks `chunks`.
+fn chunked(
+    bytes: &[u8],
+    blocks: &[usize],
+    head: bool,
+    store: Option<u64>,
+    chunks: &[usize],
+) -> Option<OffloadStats> {
     let mut stats = None;
     with_bytes(bytes, |set| {
         let m = NemoChonk::load(set).unwrap();
@@ -113,7 +128,7 @@ fn chain(bytes: &[u8], blocks: &[usize], head: bool, store: Option<u64>) -> Opti
         let mut st = m.new_state();
         let mut seed = 0x77 + blocks.len() as u64;
         let mut pos = 0;
-        for n in [1, 1, 2, 31, 32, 1] {
+        for &n in chunks {
             let mut streams = random(n * ns * e, 2.0, &mut seed);
             g.set_streams(&streams).unwrap();
             if store.is_some() {
@@ -125,22 +140,37 @@ fn chain(bytes: &[u8], blocks: &[usize], head: bool, store: Option<u64>) -> Opti
             let what = |s: &str| format!("blocks {blocks:?}, {n} tokens: {s}");
             for (i, &il) in blocks.iter().enumerate() {
                 m.block_reference(il, pos, &mut st.layers[il], &mut streams);
-                let LayerState::Linear(want) = &st.layers[il] else {
-                    panic!("block {il} has no recurrent state");
-                };
-                let got = g.state(i).unwrap();
-                bits(
-                    &got.conv,
-                    &want.conv,
-                    m.hp.conv_dim(),
-                    &what(&format!("history of block {il}")),
-                );
-                bits(
-                    &got.s,
-                    &want.s,
-                    m.hp.gdp_dk,
-                    &what(&format!("state of block {il}")),
-                );
+                match &st.layers[il] {
+                    LayerState::Linear(want) => {
+                        let got = g.state(i).unwrap();
+                        bits(
+                            &got.conv,
+                            &want.conv,
+                            m.hp.conv_dim(),
+                            &what(&format!("history of block {il}")),
+                        );
+                        bits(
+                            &got.s,
+                            &want.s,
+                            m.hp.gdp_dk,
+                            &what(&format!("state of block {il}")),
+                        );
+                    }
+                    LayerState::Attn(want) => {
+                        let got = g.attn_state(i).unwrap();
+                        let (KvStore::F32(k), KvStore::F32(v)) = (&want.k, &want.v) else {
+                            panic!("an F32 cache");
+                        };
+                        for (got, want, row, name) in [
+                            (&got.keys, k, m.hp.head_dim, "keys"),
+                            (&got.values, v, m.hp.head_dim, "values"),
+                            (&got.index, &want.index.raw, m.hp.idx_dim, "indexer keys"),
+                        ] {
+                            bits(got, want, row, &what(&format!("{name} of block {il}")));
+                        }
+                    }
+                    _ => panic!("block {il} has another state"),
+                }
             }
             bits(&g.streams().unwrap(), &streams, e, &what("streams"));
             if head {
@@ -289,7 +319,8 @@ fn e_what_the_block_graph_does_not_take_is_refused() {
         });
     };
     let dense = common::tiny_nemochonk_dense(3, 64);
-    refused(&dense, &[2], "attention");
+    let wide = common::tiny_nemochonk_mxfp4_with(3, &top_k(4096));
+    refused(&wide, &[2], "top_k");
     refused(&dense, &[9], "no block");
     refused(&common::tiny_nemochonk_q8(3), &[0], "multiple of 32");
     refused(&common::tiny_nemochonk_with(3, &[]), &[1], "Q8_0");
@@ -315,4 +346,198 @@ fn e_what_the_block_graph_does_not_take_is_refused() {
             assert!(e.to_string().contains("double precision"), "{e}");
         }
     });
+}
+
+fn top_k(k: u32) -> [(&'static str, Value); 1] {
+    [("attention.indexer.top_k", Value::U32(k))]
+}
+
+// covers S27-R037, S27-R039: an attention block whose tokens read every cell, with whole groups of eight and a tail
+#[test]
+fn l_an_attention_block_over_all_cells_has_the_cpu_bits() {
+    chunked(
+        &common::tiny_nemochonk_mxfp4_with(5, &top_k(64)),
+        &[2, 4],
+        false,
+        None,
+        &[1, 1, 2, 17, 32],
+    );
+}
+
+// covers S27-R038: a chunk whose tokens straddle top_k (cells 4 to 7 with a top_k of 4), then longer contexts
+#[test]
+fn m_an_attention_block_that_selects_its_cells_has_the_cpu_bits() {
+    chunked(
+        &common::tiny_nemochonk_dense_mxfp4(7, 64),
+        &[2],
+        false,
+        None,
+        &[3, 4, 1, 32, 1],
+    );
+    chunked(
+        &common::tiny_nemochonk_mxfp4_with(9, &top_k(16)),
+        &[4],
+        false,
+        None,
+        &[13, 7, 32, 32],
+    );
+}
+
+// covers S27-R037: every block of the model and the head, the experts from a store that holds part of them
+#[test]
+fn n_the_whole_model_has_the_cpu_bits() {
+    let Some(s) = chain(
+        &common::tiny_nemochonk_dense_mxfp4(13, 64),
+        &[0, 1, 2, 3, 4, 5],
+        true,
+        Some(4),
+    ) else {
+        return;
+    };
+    assert!(s.expert_hits > 0 && s.expert_misses > 0, "{s:?}");
+}
+
+// covers S27-R037
+#[test]
+fn o_a_run_that_passes_the_cache_is_refused_before_it_starts() {
+    with_bytes(&common::tiny_nemochonk_dense_mxfp4(5, 64), |set| {
+        let m = NemoChonk::load(set).unwrap();
+        let Some(vk) = device() else { return };
+        let mut g = BlockGraph::new_with_cells(vk, &m, &[2], false, 8).unwrap();
+        let mut host = |il: usize, a: &[f32], b: &[f32]| m.moe_host_reference(il, a, b);
+        let each = m.hp.n_stream * m.hp.n_embd;
+        g.set_streams(&vec![0.5; 5 * each]).unwrap();
+        g.run_with(&mut host).unwrap();
+        let before = g.streams().unwrap();
+        let e = g.run_with(&mut host).unwrap_err();
+        assert!(e.to_string().contains("pass the cache"), "{e}");
+        assert_eq!(g.streams().unwrap(), before);
+        g.set_streams(&vec![0.5; 3 * each]).unwrap();
+        g.run_with(&mut host).unwrap();
+        assert_eq!(g.attn_state(0).unwrap().keys.len(), 8 * m.hp.head_dim);
+        assert!(g.state(0).is_err(), "no recurrent state");
+    });
+}
+
+// covers S27-R038: the LayerNorm at the real widths (the input's 3072, the indexer key's 128)
+#[test]
+fn p_layer_norm_at_the_real_widths_has_the_cpu_bits() {
+    let Some(vk) = device() else { return };
+    let mut seed = 0x1a7e;
+    for n in [128usize, 3072] {
+        let x = random(32 * n, 3.0, &mut seed);
+        let w = random(n, 2.0, &mut seed);
+        let b = random(n, 0.5, &mut seed);
+        let got = layer_norm_probe(&vk, &x, (&w, &b, 1e-6)).unwrap();
+        let want: Vec<f32> = x
+            .chunks(n)
+            .flat_map(|x| layer_norm_reference(x, &w, &b, 1e-6))
+            .collect();
+        bits(&got, &want, n, &format!("layer norm of {n}"));
+    }
+}
+
+// covers S27-R038: the scores at the real shape (4 heads of 128)
+#[test]
+fn q_indexer_scores_at_the_real_shape_have_the_cpu_bits() {
+    let Some(vk) = device() else { return };
+    let (heads, dim, cells) = (4usize, 128usize, 3001usize);
+    let mut seed = 0x5c0;
+    let iq = random(heads * dim, 2.0, &mut seed);
+    let iw = random(heads, 3.0, &mut seed);
+    let keys = random(cells * dim, 2.0, &mut seed);
+    let ws = 1.0 / ((dim * heads) as f32).sqrt();
+    let want: Vec<f32> = keys
+        .chunks(dim)
+        .map(|key| {
+            let mut sum = 0f32;
+            for (q, &w) in iq.chunks(dim).zip(&iw) {
+                sum += dot(q, key).max(0.0) * (w * ws);
+            }
+            sum
+        })
+        .collect();
+    let got = score_probe(&vk, &iq, &iw, &keys).unwrap();
+    bits(&got, &want, 1, "indexer scores");
+}
+
+// covers S27-R038: ties, both zeros, NaNs, infinities and negative scores
+#[test]
+fn r_the_selection_is_that_of_best_cells() {
+    let Some(vk) = device() else { return };
+    let mut seed = 0x7137;
+    let odd = [
+        0.0,
+        -0.0,
+        f32::NAN,
+        -f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1.5,
+        -1.5,
+    ];
+    let mixed: Vec<f32> = (0..700).map(|i| odd[(i * 7 + i / 9) % odd.len()]).collect();
+    // few distinct values, so that the k-th best is a large tie
+    let ties: Vec<f32> = random(70_000, 4.0, &mut seed)
+        .iter()
+        .map(|v| v.round())
+        .collect();
+    let plain = random(5000, 1.0, &mut seed);
+    for scores in [mixed, ties, plain, vec![0.25; 900]] {
+        let n = scores.len();
+        for k in [1, 5, 255, 256, 257, n / 2, n - 1, 2048] {
+            if k >= n {
+                continue;
+            }
+            let want: Vec<u32> = best_cells(&scores, k).iter().map(|&c| c as u32).collect();
+            assert_eq!(select_probe(&vk, &scores, k).unwrap(), want, "{k} of {n}");
+        }
+    }
+}
+
+// covers S27-R039: 16 heads of 256 over 2,048 chosen cells, and over short caches with a tail
+#[test]
+fn s_the_attention_at_the_real_shape_has_the_cpu_bits() {
+    let Some(vk) = device() else { return };
+    let (heads, hd, cells) = (16usize, 256usize, 2600usize);
+    let mut seed = 0xa77e;
+    // scores spread over some tens, well inside the range without subnormal weights
+    let q = random(heads * hd, 12.0, &mut seed);
+    let k = random(cells * hd, 1.0, &mut seed);
+    let v = random(cells * hd, 2.0, &mut seed);
+    let chosen: Vec<u32> = (0..cells as u32)
+        .filter(|c| c % 5 != 3)
+        .take(2048)
+        .collect();
+    assert_eq!(chosen.len(), 2048);
+    let scale = 1.0 / (hd as f32).sqrt();
+    let check = |list: Option<&[u32]>, cells: usize| {
+        let read: Vec<usize> = list.map_or_else(
+            || (0..cells).collect(),
+            |l| l.iter().map(|&c| c as usize).collect(),
+        );
+        let mut want = vec![0f32; heads * hd];
+        for (q, out) in q.chunks(hd).zip(want.chunks_mut(hd)) {
+            let mut s: Vec<f32> = read
+                .iter()
+                .map(|&p| dot(q, &k[p * hd..(p + 1) * hd]) * scale)
+                .collect();
+            softmax(&mut s);
+            for (&p, &w) in read.iter().zip(&s) {
+                axpy(out, &v[p * hd..(p + 1) * hd], w);
+            }
+        }
+        let (k, v) = (&k[..cells * hd], &v[..cells * hd]);
+        let got = attend_probe(&vk, (&q, k, v), list, (heads, hd)).unwrap();
+        bits(
+            &got,
+            &want,
+            hd,
+            &format!("attention over {} cells", read.len()),
+        );
+    };
+    check(Some(&chosen), cells);
+    for n in [1, 7, 8, 9, 100, 2048] {
+        check(None, n);
+    }
 }

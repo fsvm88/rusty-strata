@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+// LayerNorm with weight and bias of rows of `n` values, with the CPU engine's bits (S27-R038): the mean and the variance are
+// `f32` sums element after element, which only one invocation can take. One workgroup per row: grid [1, rows, 1].
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint n; float eps; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufB { float b[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufO { float o[]; };
+#include "exact.glsl"
+
+shared float mean;
+shared float s;
+
+void main() {
+    const uint id = gl_LocalInvocationID.x;
+    const uint base = gl_WorkGroupID.y * pc.n;
+    if (id == 0u) {
+        precise float sum = x[base];
+        for (uint i = 1u; i < pc.n; ++i) { sum = sum + x[base + i]; }
+        mean = div_exact(sum, float(pc.n));
+        precise float first = x[base] - mean;
+        precise float dev = first * first;
+        for (uint i = 1u; i < pc.n; ++i) {
+            precise float d = x[base + i] - mean;
+            precise float sq = d * d;
+            dev = dev + sq;
+        }
+        precise float v = div_exact(dev, float(pc.n)) + pc.eps;
+        s = div_exact(1.0, sqrt_exact(v));
+    }
+    barrier();
+    for (uint i = id; i < pc.n; i += 64u) {
+        precise float d = x[base + i] - mean;
+        precise float scaled = d * s;
+        precise float weighted = scaled * w[i];
+        precise float y = weighted + b[i];
+        o[base + i] = y;
+    }
+}

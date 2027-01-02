@@ -1,5 +1,5 @@
-//! Whole GDP blocks and the output head (spec S27-R032..R035): stream read, mixer, stream write, dense or routed FFN, and
-//! `output_norm`, output product and top-K. Streams are the CPU engine's `[token][stream][n_embd]`. Without routed blocks a
+//! Whole blocks and the output head (spec S27-R032..R039): stream read, GDP or attention mixer, stream write, dense or routed
+//! FFN, and `output_norm`, output product and top-K. Streams are the CPU engine's `[token][stream][n_embd]`. Without routed blocks a
 //! run is one submission; a routed block ends a submission, because the host selects and computes its experts.
 
 use std::sync::Arc;
@@ -16,6 +16,14 @@ use super::{
 use crate::experts::Store;
 use crate::topk::{Top, TopK};
 use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan};
+use attn::{Attn, AttnDims, AttnPipes, AttnScratch, AttnShared};
+
+mod attn;
+
+pub use attn::{AttnState, attend_probe, layer_norm_probe, score_probe, select_probe};
+
+/// The cells [`BlockGraph::new`] makes the attention caches for.
+const CELLS: usize = 4096;
 
 /// The most streams `stream_write` holds.
 const STREAMS_MAX: usize = 8;
@@ -175,9 +183,14 @@ enum Ffn {
     Moe(Box<Moe>),
 }
 
+enum Mixer {
+    Gdp(Box<GdpWeights>),
+    Attn(Box<Attn>),
+}
+
 struct Block {
     hc: Hc,
-    mixer: GdpWeights,
+    mixer: Mixer,
     ffn: Ffn,
 }
 
@@ -239,6 +252,7 @@ impl Drop for GraphStore {
 /// Some blocks of a `nemochonk` model and its head on the device. Field order: every buffer goes before the device.
 pub struct BlockGraph {
     experts: Option<GraphStore>,
+    attn: Option<AttnShared>,
     pipes: Pipes,
     streams_pipes: StreamPipes,
     blocks: Vec<Block>,
@@ -272,6 +286,20 @@ impl BlockGraph {
         blocks: &[usize],
         head: bool,
     ) -> Result<Self, VkError> {
+        Self::new_with_cells(vk, model, blocks, head, CELLS)
+    }
+
+    /// [`Self::new`] with attention caches of `cells` cells (S27-R037).
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn new_with_cells(
+        vk: Vulkan,
+        model: &NemoChonk<'_>,
+        blocks: &[usize],
+        head: bool,
+        cells: usize,
+    ) -> Result<Self, VkError> {
         let dims = Dims::of(&model.hp);
         check_dims(&vk, &dims)?;
         let (e, ns) = (dims.e, model.hp.n_stream);
@@ -283,19 +311,10 @@ impl BlockGraph {
         let mut held = Vec::with_capacity(blocks.len());
         let mut hidden = 0;
         let mut routed = false;
+        let mut attn_dims = None;
         for &il in blocks {
-            let (Some(parts), gdp) = (model.block_parts(il), model.gdp_block(il)) else {
+            let Some(parts) = model.block_parts(il) else {
                 return Err(VkError::new(format!("there is no block {il}")));
-            };
-            let Some(gdp) = gdp else {
-                return Err(VkError::new(format!(
-                    "block {il}: {} mixer is not in the graph",
-                    if parts.gdp {
-                        "a GDP block with a folded"
-                    } else {
-                        "an attention"
-                    }
-                )));
             };
             let dense = |vk: &Vulkan,
                          hidden: &mut usize,
@@ -353,9 +372,19 @@ impl BlockGraph {
                     }))
                 }
             };
+            let folded = || VkError::new(format!("block {il}: a folded mixer is not in the graph"));
+            let mixer = if parts.gdp {
+                let gdp = model.gdp_block(il).ok_or_else(folded)?;
+                Mixer::Gdp(Box::new(GdpWeights::new(&vk, &gdp, &dims)?))
+            } else {
+                let a = model.attn_parts(il).ok_or_else(folded)?;
+                let d = AttnDims::of(model, cells)?;
+                attn_dims = Some(d);
+                Mixer::Attn(Box::new(Attn::new(&vk, &a, &d, e)?))
+            };
             held.push(Block {
                 hc: Hc::new(&vk, &parts.hc, ns, e)?,
-                mixer: GdpWeights::new(&vk, &gdp, &dims)?,
+                mixer,
                 ffn,
             });
         }
@@ -407,12 +436,21 @@ impl BlockGraph {
         } else {
             None
         };
+        let attn = match attn_dims {
+            Some(d) => Some(AttnShared {
+                pipes: AttnPipes::new(&vk)?,
+                s: AttnScratch::new(&vk, &d, e)?,
+                dims: d,
+            }),
+            None => None,
+        };
         #[allow(
             clippy::arc_with_non_send_sync,
             reason = "shared with the expert store of this graph only"
         )]
         Ok(Self {
             experts: None,
+            attn,
             streams: floats_of(BATCH_MAX * ns * e)?,
             cur: floats_of(BATCH_MAX * e)?,
             ffn_out: floats_of(BATCH_MAX * e)?,
@@ -518,7 +556,7 @@ impl BlockGraph {
     /// # Errors
     /// [`VkError`] for no such block or a device failure.
     pub fn state(&self, i: usize) -> Result<LinearState, VkError> {
-        self.block(i)?.mixer.state(&self.vk, &self.dims)
+        self.gdp(i)?.state(&self.vk, &self.dims)
     }
 
     /// Puts a state into the `i`-th block of the graph.
@@ -526,7 +564,16 @@ impl BlockGraph {
     /// # Errors
     /// [`VkError`] for no such block, a state of another shape or a device failure.
     pub fn set_state(&mut self, i: usize, st: &LinearState) -> Result<(), VkError> {
-        self.block(i)?.mixer.set_state(&self.vk, &self.dims, st)
+        self.gdp(i)?.set_state(&self.vk, &self.dims, st)
+    }
+
+    fn gdp(&self, i: usize) -> Result<&GdpWeights, VkError> {
+        match &self.block(i)?.mixer {
+            Mixer::Gdp(w) => Ok(w),
+            Mixer::Attn(_) => Err(VkError::new(format!(
+                "block {i} of the graph has no recurrent state"
+            ))),
+        }
     }
 
     fn block(&self, i: usize) -> Result<&Block, VkError> {
@@ -593,13 +640,16 @@ impl BlockGraph {
         if self.n == 0 {
             return Err(VkError::new("no tokens".into()));
         }
+        self.check_cells()?;
         let mut rec = self.vk.record()?;
         let done = self
             .record(&mut rec, experts)
             .and_then(|()| self.vk.finish(&rec))
             .and_then(|()| self.vk.submit(&rec));
         self.vk.free_recorder(rec);
-        done
+        done?;
+        self.advance_cells();
+        Ok(())
     }
 
     /// `RMSNorm` read of the streams with `read` and `norm`, then quantised into the products' input.
@@ -711,7 +761,10 @@ impl BlockGraph {
                 vk.barrier(rec);
             }
             self.record_read(rec, &b.hc.read, &b.hc.norm)?;
-            record_mixer(vk, &self.pipes, rec, &b.mixer, &self.s, &self.dims, n)?;
+            match &b.mixer {
+                Mixer::Gdp(w) => record_mixer(vk, &self.pipes, rec, w, &self.s, &self.dims, n)?,
+                Mixer::Attn(a) => self.record_attention(rec, a)?,
+            }
             self.record_write(rec, &b.hc, &self.s.out, None)?;
             match &b.ffn {
                 Ffn::None => {}

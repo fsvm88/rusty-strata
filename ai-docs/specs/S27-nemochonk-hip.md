@@ -378,3 +378,16 @@ are GLSL (an ADR 0061 exception: they need `shaderFloat64`, and rust-gpu's capab
   each side computed. Expert stacks the store does not take (not MXFP4, a latent width that is not a multiple of 32) are all
   computed on the CPU. Not built: the hits' outputs still come back through the host before the weighted sum, and each routed
   block still ends in a fence wait (no flag and event round trip).
+- **S27-R037 Attention blocks.** `BlockGraph` also runs an attention block, with either kind of FFN. The keys, values and
+  LayerNormed indexer keys stay on the card in `f32`, `KvCache`'s layout, in buffers of a fixed number of cells
+  (`new_with_cells`; `new` takes 4,096); a run that would pass them is refused before anything is recorded. A run appends all
+  its tokens' cells, then token `t` reads the cells up to its own. Streams, keys, values and indexer keys have the CPU
+  engine's bits.
+- **S27-R038 Indexer and selection.** Once a token sees more cells than `indexer.top_k` (decided per token), the card takes
+  the LayerNorms, the query and head-weight products and one score per cell (`ops::dot`'s order, positive parts times
+  weights, summed head by head), and chooses the cells `best_cells` gives: the `top_k` best, ties to the lower cell, NaN
+  below every number, `-0.0` equal to `0.0`, listed in ascending order.
+- **S27-R039 Exact attention.** Per head, over the chosen cells in order: `ops::dot` times `1/sqrt(head_dim)`,
+  `ops::softmax` (ggml's `expf` in whole groups of eight, libm's in the tail, an `f64` sum, its reciprocal as `f32`), then
+  the value rows summed unfused in cell order. **Not covered:** weights whose exponential is subnormal (a score about 87 or
+  more below the head's best): the shaders set no denormal mode. `indexer.top_k` above 2,048 is refused.

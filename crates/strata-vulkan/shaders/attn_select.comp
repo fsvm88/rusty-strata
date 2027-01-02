@@ -1,0 +1,63 @@
+#version 450
+// The cells of the `k` best scores in ascending order (S27-R038), `best_cells`' choice: ties to the lower cell, a NaN below every
+// number, -0 equal to 0. Four passes over the cells, one byte of the key a pass, find the key of the `k`-th best; one
+// invocation then lists the cells. `cells > k >= 1`. Grid [1, 1, 1].
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint cells; uint k; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufS { uint score[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufC { uint chosen[]; };
+
+shared uint hist[256];
+shared uint prefix;
+shared uint rest;
+
+// smaller is better: the score's bits in descending order of value
+uint key_of(uint c) {
+    uint bits = score[c];
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) { return 0xFFFFFFFFu; }
+    if (bits == 0x80000000u) { bits = 0u; }
+    return (bits >> 31u) == 1u ? bits : ~(bits | 0x80000000u);
+}
+
+void main() {
+    const uint id = gl_LocalInvocationID.x;
+    if (id == 0u) {
+        prefix = 0u;
+        rest = pc.k;
+    }
+    for (uint p = 0u; p < 4u; ++p) {
+        const uint shift = 24u - 8u * p;
+        barrier();
+        hist[id] = 0u;
+        barrier();
+        for (uint c = id; c < pc.cells; c += 256u) {
+            const uint key = key_of(c);
+            if (p == 0u || (key >> (shift + 8u)) == prefix) { atomicAdd(hist[(key >> shift) & 255u], 1u); }
+        }
+        barrier();
+        if (id == 0u) {
+            for (uint b = 0u; b < 256u; ++b) {
+                if (hist[b] < rest) {
+                    rest -= hist[b];
+                } else {
+                    prefix = (prefix << 8u) | b;
+                    break;
+                }
+            }
+        }
+    }
+    barrier();
+    if (id != 0u) { return; }
+    // `prefix` is the k-th best key, and `rest` of the cells that have it are among the k
+    uint at = 0u;
+    uint ties = rest;
+    for (uint c = 0u; c < pc.cells && at < pc.k; ++c) {
+        const uint key = key_of(c);
+        if (key < prefix) {
+            chosen[at++] = c;
+        } else if (key == prefix && ties > 0u) {
+            ties -= 1u;
+            chosen[at++] = c;
+        }
+    }
+}
