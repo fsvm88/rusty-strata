@@ -35,10 +35,11 @@ The `IQ4_NL` id-kernel bug found by reading is reproduced and fixed (S24-R033).
 
 20. **Work item 8** (user: do it, in this order) the CPU computes missed experts. M6 found a CPU expert (680-790 us)
     slower than loading it (about 560 us): measure again before and after.
-23. **Work item 10** `nemochonk` native device graph: test-only stages 1, 2 and 3a (GDP blocks, head, routed blocks
-    with experts on the CPU) pass on the card. Left: 3b (expert store on the graph's device, about 600 lines), 4
-    attention (about 900), 5 whole model and selection (about 1,500), 6 chunked prefill (not sized).
-    `research/nemochonk-device-graph.md`.
+23. **Work item 10** `nemochonk` native device graph: test-only stages 1, 2 and 3a pass on the card. 3b (expert store on
+    the graph's device) and 4 (attention) are built but **not run on a card**: run
+    `cargo test -p strata-vulkan --test nemochonk_block_graph -- --test-threads=1`, and for the shared
+    `experts.rs` `--test nemochonk_expert_cache_vk`, `--test nemochonk_offload`, `--lib offload_fault_tests`. Left: 5 whole
+    model and selection (about 1,500 lines), 6 chunked prefill (not sized). `research/nemochonk-device-graph.md`.
 
 ### Later, if needed
 

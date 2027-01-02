@@ -41,9 +41,9 @@ skipped Vulkan (S19-R117). The Vulkan engines share one request path (`device_se
 
 `nemochonk` is different: the CPU engine runs it and the card takes the dense `Q8_0` matvecs and an expert store
 (`offload_device.rs`). The device is tried again at every load (S27-R011). `strata-vulkan/src/nemochonk.rs` holds the first
-stages of its device graph (the GDP mixer; whole GDP blocks with a dense or routed FFN, experts on the host, and the head,
-not yet run on a card; test-only;
-[design](research/nemochonk-device-graph.md)).
+stages of its device graph, test-only: every kind of block and the head, with the routed experts on the host or from an
+expert store on the graph's own device (`nemochonk/graph.rs`, `graph/attn.rs`). Stages 1 to 3a have passed on a card; 3b
+and 4 have not been run on one ([design](research/nemochonk-device-graph.md)).
 
 VRAM policy (ADR 0056, 0063): the governor (`vram_governor.rs`) sizes the `qwen4exp` expert cache, the `nemochonk` expert
 store and the other engines' expert pools around `device.vram_reserve_mib`. It grows and shrinks between requests; inside one it only shrinks, before a decode step or a
