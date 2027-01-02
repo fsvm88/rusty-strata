@@ -4,11 +4,15 @@
 //! them is data and is carried as data here ([`QkStep`], [`RopeKind`], [`ChunkShape`]); each engine keeps its own layer
 //! and its own public type.
 
-use crate::pooled::{ExpertW, Routed};
+use strata_engine::model::SeqState;
+use strata_gguf::GgufSet;
+
+use crate::pooled::{ExpertW, Experts, Routed};
 use crate::qwen35::{
-    ActScratch, Dev, Mat, PAD_ROWS, d, err, matvec_rows, matvec_rows_shared, need, pc, rmsnorm,
-    silu_mul_flat, zero,
+    ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_rows, matvec_rows_shared, need, pc,
+    rmsnorm, rope_pairs, silu_mul_flat, zero,
 };
+use crate::seq::{AttnKv, Head, download_attn, install_attn, submit_with, validate_tokens};
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 /// The step between the Q/K/V projections and RoPE. Its weights are in [`AttnWeights`]; they are kept there rather than
@@ -763,5 +767,309 @@ impl RoutedLayer {
             ]),
             [(e as u32).div_ceil(64).max(1), t as u32, 1],
         )
+    }
+}
+
+/// The per-architecture numbers the shared engine needs. Each public type fills this from its hyper-parameters.
+pub(crate) struct Dims {
+    /// The architecture's name in error texts (`"qwen3"` for `qwen3moe` and dense `qwen3`).
+    pub(crate) label: &'static str,
+    /// Rows per chunk before padding.
+    pub(crate) chunk: usize,
+    pub(crate) e: usize,
+    pub(crate) hd: usize,
+    pub(crate) n_head_kv: usize,
+    pub(crate) n_vocab: usize,
+    pub(crate) n_expert: usize,
+    pub(crate) n_expert_used: usize,
+    pub(crate) eps: f32,
+    pub(crate) rope_base: f32,
+}
+
+/// The state the three routed GQA engines share: the layers, the routed experts (`None` for dense `qwen3`), the
+/// pipelines, the head, the chunk buffers and the sequence position. A public type owns one of these next to its model
+/// and its Vulkan device. The device is passed in by the public type, which declares it last so that it outlives every
+/// buffer here.
+pub(crate) struct RoutedGqaVk<'a> {
+    pub(crate) set: &'a GgufSet,
+    pub(crate) dims: Dims,
+    pub(crate) layers: Vec<RoutedLayer>,
+    pub(crate) experts: Option<Experts>,
+    pub(crate) pipes: Pipes,
+    pub(crate) head: Head,
+    pub(crate) max_ctx: usize,
+    pub(crate) pos: usize,
+    /// The hidden rows of the chunk in flight: uploaded once per call, updated in place by every layer, read by the head.
+    pub(crate) hidden: Buffer,
+    /// The RoPE table of the chunk in flight (`head_dim` values per row), the same for every layer.
+    pub(crate) rope: Buffer,
+}
+
+impl RoutedGqaVk<'_> {
+    /// Clears every layer's KV cache and the position.
+    pub(crate) fn reset(&mut self, vk: &Vulkan) -> Result<(), VkError> {
+        for layer in &mut self.layers {
+            layer.reset(vk)?;
+        }
+        self.pos = 0;
+        Ok(())
+    }
+
+    pub(crate) fn positions(&self) -> usize {
+        self.pos
+    }
+
+    pub(crate) fn n_layer(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// KV bytes the sequence holds at its current position (f32 cells).
+    pub(crate) fn kv_bytes(&self) -> usize {
+        self.pos * self.dims.n_head_kv * self.dims.hd * 2 * 4 * self.layers.len()
+    }
+
+    /// A lower bound of the slot-file size at the current position (without ids or logits).
+    pub(crate) fn slot_bytes_estimate(&self) -> usize {
+        let width = self.dims.n_head_kv * self.dims.hd;
+        1024 + self.pos * 4 + 8 * self.pos * width * self.layers.len()
+    }
+
+    /// The experts with the device and the file, for [`crate::ExpertTier`]; `None` for dense `qwen3`.
+    pub(crate) fn pooled_parts<'s>(
+        &'s self,
+        vk: &'s Vulkan,
+    ) -> Option<(&'s Vulkan, &'s GgufSet, &'s Experts)> {
+        self.experts.as_ref().map(|x| (vk, self.set, x))
+    }
+
+    fn validate_tokens(&self, tokens: &[u32]) -> Result<(), VkError> {
+        validate_tokens(tokens, self.dims.n_vocab, self.pos, self.max_ctx)
+    }
+
+    /// Checks a chunk of `t` rows and returns the bytes of its embedding rows `x` (for `hidden`) and of the RoPE table
+    /// of positions `pos..pos + t` (for `rope`). Nothing is uploaded here: [`Self::run_chunk`] records the copies in its
+    /// first submission. Every layer has the same head size and RoPE base, so one table serves them all.
+    fn row_bytes(&self, x: &[f32], t: usize) -> Result<(Vec<u8>, Vec<u8>), VkError> {
+        let (e, hd, chunk) = (self.dims.e, self.dims.hd, self.dims.chunk);
+        if t == 0 || t > chunk {
+            return Err(err(format!("a chunk holds 1..={chunk} tokens, not {t}")));
+        }
+        if x.len() != t * e {
+            return Err(err(format!(
+                "input has {} values, expected {}",
+                x.len(),
+                t * e
+            )));
+        }
+        if self.pos + t > self.max_ctx {
+            return Err(err(format!(
+                "{} + {} tokens leave the context of {} cells",
+                self.pos, t, self.max_ctx
+            )));
+        }
+        let mut table = Vec::with_capacity(t * hd);
+        for i in 0..t {
+            table.extend_from_slice(&rope_pairs(
+                hd,
+                (self.pos + i) as u32,
+                self.dims.rope_base,
+                None,
+            ));
+        }
+        Ok((f32s(x), f32s(&table)))
+    }
+
+    /// Feeds one token and returns its logits, or `None` when the head did not run (the caller words that error).
+    pub(crate) fn step(
+        &mut self,
+        vk: &Vulkan,
+        token: u32,
+        embed: impl FnMut(u32) -> Result<Vec<f32>, VkError>,
+    ) -> Result<Option<Vec<f32>>, VkError> {
+        self.prefill_rows(vk, &[token], embed, 1)
+    }
+
+    /// Feeds a prompt and returns the logits after its last token, or `None` when no head ran.
+    pub(crate) fn prefill(
+        &mut self,
+        vk: &Vulkan,
+        tokens: &[u32],
+        embed: impl FnMut(u32) -> Result<Vec<f32>, VkError>,
+    ) -> Result<Option<Vec<f32>>, VkError> {
+        let chunk = self.dims.chunk;
+        self.prefill_rows(vk, tokens, embed, chunk)
+    }
+
+    /// Validates `tokens`, then runs them in pieces of `piece` rows. Only the last piece feeds the head, and its last row
+    /// holds the logits' token. `step` is one token, which is a piece of one.
+    fn prefill_rows(
+        &mut self,
+        vk: &Vulkan,
+        tokens: &[u32],
+        mut embed: impl FnMut(u32) -> Result<Vec<f32>, VkError>,
+        piece: usize,
+    ) -> Result<Option<Vec<f32>>, VkError> {
+        self.validate_tokens(tokens)?;
+        let e = self.dims.e;
+        let mut logits = None;
+        let mut parts = tokens.chunks(piece).peekable();
+        while let Some(part) = parts.next() {
+            let t = part.len();
+            let mut x = Vec::with_capacity(t * e);
+            for &token in part {
+                let row = embed(token)?;
+                x.extend_from_slice(&row);
+            }
+            let rows = self.row_bytes(&x, t)?;
+            let head = parts.peek().is_none().then(|| ((t - 1) * e * 4) as u64);
+            logits = self.run_chunk(vk, t, head, &rows)?;
+        }
+        Ok(logits)
+    }
+
+    /// Runs every layer over the `t` rows whose bytes `rows` came from [`Self::row_bytes`]; the output stays in `hidden`.
+    /// With `head`, the head then runs over the row at that byte offset and its logits are returned.
+    ///
+    /// A dense model's layers and head go into one submission, which first copies `rows` in: nothing is read back
+    /// between them, and the scratch buffers are per layer. A routed model takes one host wait per layer (ADR 0064,
+    /// step A): the prefix of layer 0 is submitted first, with the copy of `rows` ahead of it; each layer's expert
+    /// batches then run on its host-read route ids, and the last batch of a layer also records the next layer's prefix,
+    /// or the head after the last layer. Either way `pos` advances only after the submission it depends on has finished.
+    fn run_chunk(
+        &mut self,
+        vk: &Vulkan,
+        t: usize,
+        head: Option<u64>,
+        rows: &(Vec<u8>, Vec<u8>),
+    ) -> Result<Option<Vec<f32>>, VkError> {
+        let dev = Dev {
+            vk,
+            pipes: &self.pipes,
+        };
+        let upload = [
+            (&self.hidden, 0u64, rows.0.as_slice()),
+            (&self.rope, 0u64, rows.1.as_slice()),
+        ];
+        if self.experts.is_none() {
+            let mut rec = vk.record()?;
+            let res = vk
+                .record_upload(&mut rec, &upload)
+                .and_then(|()| self.record_dense(&dev, &mut rec, t, head))
+                .and_then(|()| vk.finish(&rec))
+                .and_then(|()| vk.submit(&rec));
+            vk.free_recorder(rec);
+            res?;
+            for layer in &mut self.layers {
+                layer.pos += t;
+            }
+            self.pos += t;
+            return match head {
+                Some(_) => Ok(Some(self.head.read_logits()?)),
+                None => Ok(None),
+            };
+        }
+        let n = self.layers.len();
+        if n == 0 {
+            return Err(err("the model has no layers"));
+        }
+        let Some(experts) = self.experts.as_ref() else {
+            return Err(err(format!(
+                "routed {} layer has no experts",
+                self.dims.label
+            )));
+        };
+        let k = self.dims.n_expert_used;
+        let n_expert = self.dims.n_expert;
+        let eps = self.dims.eps;
+        let (hidden, rope, head_unit) = (&self.hidden, &self.rope, &self.head);
+        submit_with(vk, |rec| {
+            vk.record_upload(rec, &upload)?;
+            self.layers[0].record_prefix(&dev, rec, t, hidden, rope)
+        })?;
+        for il in 0..n {
+            let ids = self.layers[il].read_route_ids(t)?;
+            let routed = Routed::new(&ids, k, n_expert)?;
+            self.layers[il]
+                .cs
+                .expert_idx
+                .write(0, &routed.index_bytes(k))?;
+            let next = il + 1;
+            let mut chained = false;
+            let layers = &self.layers;
+            experts.run_batches(vk, self.set, il, &routed, |held, last| {
+                chained |= last;
+                submit_with(vk, |rec| {
+                    layers[il].record_moe_routed(&dev, rec, &routed, held, t, last, hidden)?;
+                    if !last {
+                        Ok(())
+                    } else if next < n {
+                        layers[next].record_prefix(&dev, rec, t, hidden, rope)
+                    } else if let Some(offset) = head {
+                        head_unit.record_rows(&dev, rec, hidden, offset, eps)
+                    } else {
+                        Ok(())
+                    }
+                })
+            })?;
+            if !chained {
+                return Err(err("no expert batch ran for a layer"));
+            }
+        }
+        let logits = match head {
+            Some(_) => Some(self.head.read_logits()?),
+            None => None,
+        };
+        for layer in &mut self.layers {
+            layer.pos += t;
+        }
+        self.pos += t;
+        Ok(logits)
+    }
+
+    /// Records every layer of a dense model over `t` rows, then the head over the row at byte offset `head`, if any.
+    /// Every layer's `pos` is still the chunk's first position here: it advances only after the submission.
+    fn record_dense(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
+        head: Option<u64>,
+    ) -> Result<(), VkError> {
+        for layer in &self.layers {
+            layer.record_layer(dev, rec, t, &self.hidden, &self.rope)?;
+        }
+        match head {
+            Some(offset) => self
+                .head
+                .record_rows(dev, rec, &self.hidden, offset, self.dims.eps),
+            None => Ok(()),
+        }
+    }
+
+    fn attn_kv(&self) -> Vec<AttnKv<'_>> {
+        let width = self.dims.n_head_kv * self.dims.hd;
+        self.layers
+            .iter()
+            .map(|l| AttnKv {
+                kc: &l.cs.kc,
+                vc: &l.cs.vc,
+                width,
+            })
+            .collect()
+    }
+
+    /// The sequence as the CPU engine's state: one f32 KV cache per layer.
+    pub(crate) fn state(&self, vk: &Vulkan) -> Result<SeqState, VkError> {
+        download_attn(vk, &self.attn_kv(), self.pos)
+    }
+
+    /// Replaces the sequence with `st`; every layer must be an attention cache of `pos` whole f32 rows.
+    pub(crate) fn install_state(&mut self, vk: &Vulkan, st: &SeqState) -> Result<(), VkError> {
+        let pos = install_attn(vk, &self.attn_kv(), st, self.max_ctx)?;
+        for layer in &mut self.layers {
+            layer.pos = pos;
+        }
+        self.pos = pos;
+        Ok(())
     }
 }

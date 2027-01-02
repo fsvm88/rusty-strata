@@ -553,6 +553,9 @@ macro_rules! chunked_engine {
 /// [`DeviceTopK`] of an engine whose head ends in a [`crate::topk::TopOut`] at `self.$top`.
 macro_rules! top_impl {
     ($ty:ident) => {};
+    ($ty:ident, core.head.top) => {
+        top_impl!(@ $ty, core.head.top, core.head.logits);
+    };
     ($ty:ident, head.top) => {
         top_impl!(@ $ty, head.top, head.logits);
     };
@@ -575,9 +578,9 @@ macro_rules! top_impl {
 }
 
 chunked_engine!(Qwen35Vk, encode_qwen35, device, recurrent_usage; pooled expert_tier_mut; top top);
-chunked_engine!(Qwen3Vk, encode_qwen3, device; pooled expert_tier_mut; top head.top);
-chunked_engine!(Qwen2Vk, encode_qwen2, device; pooled expert_tier_mut; top head.top);
-chunked_engine!(MixtralVk, encode_mixtral, device; pooled expert_tier_mut; top head.top);
+chunked_engine!(Qwen3Vk, encode_qwen3, device; pooled expert_tier_mut; top core.head.top);
+chunked_engine!(Qwen2Vk, encode_qwen2, device; pooled expert_tier_mut; top core.head.top);
+chunked_engine!(MixtralVk, encode_mixtral, device; pooled expert_tier_mut; top core.head.top);
 chunked_engine!(GptOssVk, encode_gptoss, device; pooled expert_tier_mut; top head.top);
 chunked_engine!(Deepseek2Vk, encode_deepseek2, host; pooled expert_tier_mut);
 chunked_engine!(Deepseek4Vk, encode_deepseek4, host);

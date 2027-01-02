@@ -11,15 +11,13 @@ use strata_engine::rope::RopeScalingType;
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
-use crate::pooled::{Experts, LayerExperts, Routed, prepare_checked};
-use crate::qwen35::{ActScratch, Dev, Mat, PAD_ROWS, Pipes, err, f32s, rope_pairs, vec_f32};
+use crate::pooled::{Experts, LayerExperts, prepare_checked};
+use crate::qwen35::{ActScratch, Mat, PAD_ROWS, Pipes, err, vec_f32};
 use crate::routed_gqa::{
-    AttnWeights, ChunkScratch, ChunkShape, Ffn, QkStep, RopeKind, RoutedFfn, RoutedLayer, SharedFfn,
+    AttnWeights, ChunkScratch, ChunkShape, Dims, Ffn, QkStep, RopeKind, RoutedFfn, RoutedGqaVk,
+    RoutedLayer, SharedFfn,
 };
-use crate::seq::{
-    AttnKv, Head, MatShape, Role, download_attn, install_attn, load_role, submit_with,
-    validate_tokens,
-};
+use crate::seq::{Head, MatShape, Role, load_role};
 use crate::weights::WKind;
 use crate::{Buffer, VkError, Vulkan};
 
@@ -154,17 +152,7 @@ fn load_layer(
 pub struct Qwen2Vk<'a> {
     model: Qwen2Moe<'a>,
     id: String,
-    layers: Vec<RoutedLayer>,
-    experts: Experts,
-    set: &'a GgufSet,
-    pipes: Pipes,
-    pub(crate) head: Head,
-    max_ctx: usize,
-    pos: usize,
-    /// The hidden rows of the chunk in flight: uploaded once per call, updated in place by every layer, read by the head.
-    hidden: Buffer,
-    /// The RoPE table of the chunk in flight (`head_dim` values per row), the same for every layer.
-    rope: Buffer,
+    pub(crate) core: RoutedGqaVk<'a>,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
     pub(crate) vk: Vulkan,
 }
@@ -232,31 +220,46 @@ impl<'a> Qwen2Vk<'a> {
         )?;
         experts.fill_all(&vk, set)?;
         let id = set.model_id().to_string();
+        let dims = Dims {
+            label: "qwen2",
+            chunk: CHUNK2,
+            e,
+            hd: hp.head_dim,
+            n_head_kv: hp.n_head_kv,
+            n_vocab: hp.n_vocab,
+            n_expert: hp.n_expert,
+            n_expert_used: hp.n_expert_used,
+            eps: hp.eps,
+            rope_base: hp.rope_base,
+        };
         Ok(Self {
             model,
             id,
-            layers,
-            experts,
-            set,
-            pipes,
-            head,
-            max_ctx,
-            pos: 0,
-            hidden,
-            rope,
+            core: RoutedGqaVk {
+                set,
+                dims,
+                layers,
+                experts: Some(experts),
+                pipes,
+                head,
+                max_ctx,
+                pos: 0,
+                hidden,
+                rope,
+            },
             vk,
         })
     }
 
     /// What [`crate::ExpertTier`] works on.
     pub(crate) fn pooled_parts(&self) -> Option<(&Vulkan, &GgufSet, &Experts)> {
-        Some((&self.vk, self.set, &self.experts))
+        self.core.pooled_parts(&self.vk)
     }
 
     /// Tokens already run in the current sequence.
     #[must_use]
     pub fn positions(&self) -> usize {
-        self.pos
+        self.core.positions()
     }
 
     /// The model fingerprint stored in slot files.
@@ -274,7 +277,7 @@ impl<'a> Qwen2Vk<'a> {
     /// Number of transformer layers.
     #[must_use]
     pub fn n_layer(&self) -> usize {
-        self.layers.len()
+        self.core.n_layer()
     }
 
     /// Routed experts per layer.
@@ -292,14 +295,13 @@ impl<'a> Qwen2Vk<'a> {
     /// KV bytes the sequence holds at its current position (f32 cells).
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
-        self.pos * self.model.hp.n_head_kv * self.model.hp.head_dim * 2 * 4 * self.layers.len()
+        self.core.kv_bytes()
     }
 
     /// A lower bound of the slot-file size at the current position (without ids or logits).
     #[must_use]
     pub fn slot_bytes_estimate(&self) -> usize {
-        let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
-        1024 + self.pos * 4 + 8 * self.pos * width * self.layers.len()
+        self.core.slot_bytes_estimate()
     }
 
     /// Starts a new sequence: clears every layer's KV cache and the position.
@@ -307,120 +309,7 @@ impl<'a> Qwen2Vk<'a> {
     /// # Errors
     /// [`VkError`] when a clear fails.
     pub fn reset(&mut self) -> Result<(), VkError> {
-        for layer in &mut self.layers {
-            layer.reset(&self.vk)?;
-        }
-        self.pos = 0;
-        Ok(())
-    }
-
-    fn validate_tokens(&self, tokens: &[u32]) -> Result<(), VkError> {
-        validate_tokens(tokens, self.model.hp.n_vocab, self.pos, self.max_ctx)
-    }
-
-    /// Checks a chunk of `t` rows and returns the bytes of its embedding rows `x` (for `hidden`) and of the RoPE table
-    /// of positions `pos..pos + t` (for `rope`). Nothing is uploaded here: [`Self::run_chunk`] records the copies in its
-    /// first submission. Every layer has the same head size and RoPE base, so one table serves them all.
-    fn row_bytes(&self, x: &[f32], t: usize) -> Result<(Vec<u8>, Vec<u8>), VkError> {
-        let (e, hd) = (self.model.hp.n_embd, self.model.hp.head_dim);
-        if t == 0 || t > CHUNK2 {
-            return Err(err(format!("a chunk holds 1..={CHUNK2} tokens, not {t}")));
-        }
-        if x.len() != t * e {
-            return Err(err(format!(
-                "input has {} values, expected {}",
-                x.len(),
-                t * e
-            )));
-        }
-        if self.pos + t > self.max_ctx {
-            return Err(err(format!(
-                "{} + {} tokens leave the context of {} cells",
-                self.pos, t, self.max_ctx
-            )));
-        }
-        let mut table = Vec::with_capacity(t * hd);
-        for i in 0..t {
-            table.extend_from_slice(&rope_pairs(
-                hd,
-                (self.pos + i) as u32,
-                self.model.hp.rope_base,
-                None,
-            ));
-        }
-        Ok((f32s(x), f32s(&table)))
-    }
-
-    /// Runs every layer over the `t` rows whose bytes `rows` came from [`Self::row_bytes`] (the output stays in
-    /// `hidden`), with one host wait per layer (ADR 0064, step A). The prefix of layer 0 is submitted first, and the
-    /// copy of `rows` is recorded ahead of it. Each layer's expert batches then run on the host-read route ids; the last
-    /// batch of a layer also records the prefix of the next layer, and after the last layer the head over row `head`
-    /// (when given), so that submission is the layer's only wait. Returns the logits when `head` is given. Positions
-    /// advance only once every submission has finished.
-    fn run_chunk(
-        &mut self,
-        t: usize,
-        head: Option<u64>,
-        rows: &(Vec<u8>, Vec<u8>),
-    ) -> Result<Option<Vec<f32>>, VkError> {
-        let n = self.layers.len();
-        if n == 0 {
-            return Err(err("the model has no layers"));
-        }
-        let k = self.model.hp.n_expert_used;
-        let n_expert = self.model.hp.n_expert;
-        let eps = self.model.hp.eps;
-        let dev = Dev {
-            vk: &self.vk,
-            pipes: &self.pipes,
-        };
-        let (hidden, rope, head_unit) = (&self.hidden, &self.rope, &self.head);
-        let upload = [
-            (hidden, 0u64, rows.0.as_slice()),
-            (rope, 0u64, rows.1.as_slice()),
-        ];
-        submit_with(&self.vk, |rec| {
-            self.vk.record_upload(rec, &upload)?;
-            self.layers[0].record_prefix(&dev, rec, t, hidden, rope)
-        })?;
-        for il in 0..n {
-            let ids = self.layers[il].read_route_ids(t)?;
-            let routed = Routed::new(&ids, k, n_expert)?;
-            self.layers[il]
-                .cs
-                .expert_idx
-                .write(0, &routed.index_bytes(k))?;
-            let next = il + 1;
-            let mut chained = false;
-            let (layers, experts) = (&self.layers, &self.experts);
-            experts.run_batches(&self.vk, self.set, il, &routed, |held, last| {
-                chained |= last;
-                submit_with(&self.vk, |rec| {
-                    layers[il].record_moe_routed(&dev, rec, &routed, held, t, last, hidden)?;
-                    if !last {
-                        Ok(())
-                    } else if next < n {
-                        layers[next].record_prefix(&dev, rec, t, hidden, rope)
-                    } else if let Some(offset) = head {
-                        head_unit.record_rows(&dev, rec, hidden, offset, eps)
-                    } else {
-                        Ok(())
-                    }
-                })
-            })?;
-            if !chained {
-                return Err(err("no expert batch ran for a layer"));
-            }
-        }
-        let logits = match head {
-            Some(_) => Some(self.head.read_logits()?),
-            None => None,
-        };
-        for layer in &mut self.layers {
-            layer.pos += t;
-        }
-        self.pos += t;
-        Ok(logits)
+        self.core.reset(&self.vk)
     }
 
     /// Feeds one token and returns its logits (`n_vocab` values).
@@ -428,13 +317,10 @@ impl<'a> Qwen2Vk<'a> {
     /// # Errors
     /// [`VkError`] for an out-of-vocabulary token, a full context, or a device failure.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
-        self.validate_tokens(&[token])?;
-        let x = self
-            .model
-            .embed(token)
-            .map_err(|e| err(format!("embed: {e}")))?;
-        let rows = self.row_bytes(&x, 1)?;
-        self.run_chunk(1, Some(0), &rows)?
+        self.core
+            .step(&self.vk, token, |t| {
+                self.model.embed(t).map_err(|e| err(format!("embed: {e}")))
+            })?
             .ok_or_else(|| err("the head did not run"))
     }
 
@@ -443,26 +329,11 @@ impl<'a> Qwen2Vk<'a> {
     /// # Errors
     /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
-        self.validate_tokens(tokens)?;
-        let e = self.model.hp.n_embd;
-        let mut logits = None;
-        for (i, part) in tokens.chunks(CHUNK2).enumerate() {
-            let t = part.len();
-            let mut x = Vec::with_capacity(t * e);
-            for &token in part {
-                let row = self
-                    .model
-                    .embed(token)
-                    .map_err(|e| err(format!("embed: {e}")))?;
-                x.extend_from_slice(&row);
-            }
-            let rows = self.row_bytes(&x, t)?;
-            // only the last chunk feeds the head: its last row holds the logits' token
-            let last_chunk = i * CHUNK2 + t == tokens.len();
-            let head = last_chunk.then(|| ((t - 1) * e * 4) as u64);
-            logits = self.run_chunk(t, head, &rows)?;
-        }
-        logits.ok_or_else(|| err("no tokens to run"))
+        self.core
+            .prefill(&self.vk, tokens, |t| {
+                self.model.embed(t).map_err(|e| err(format!("embed: {e}")))
+            })?
+            .ok_or_else(|| err("no tokens to run"))
     }
 
     /// The sequence as the CPU engine's state: one f32 KV cache per layer.
@@ -470,7 +341,7 @@ impl<'a> Qwen2Vk<'a> {
     /// # Errors
     /// [`VkError`] on a readback failure.
     pub fn state(&self) -> Result<SeqState, VkError> {
-        download_attn(&self.vk, &self.attn_kv(), self.pos)
+        self.core.state(&self.vk)
     }
 
     /// Replaces the sequence with `st`; every layer must be an attention cache of `pos` whole f32 rows.
@@ -478,24 +349,7 @@ impl<'a> Qwen2Vk<'a> {
     /// # Errors
     /// [`VkError`] for a state that does not fit this model or an upload failure.
     pub fn install_state(&mut self, st: &SeqState) -> Result<(), VkError> {
-        let pos = install_attn(&self.vk, &self.attn_kv(), st, self.max_ctx)?;
-        for layer in &mut self.layers {
-            layer.pos = pos;
-        }
-        self.pos = pos;
-        Ok(())
-    }
-
-    fn attn_kv(&self) -> Vec<AttnKv<'_>> {
-        let width = self.model.hp.n_head_kv * self.model.hp.head_dim;
-        self.layers
-            .iter()
-            .map(|l| AttnKv {
-                kc: &l.cs.kc,
-                vc: &l.cs.vc,
-                width,
-            })
-            .collect()
+        self.core.install_state(&self.vk, st)
     }
 
     /// The session as a `qwen2` slot file (the CPU engine's own kind).
