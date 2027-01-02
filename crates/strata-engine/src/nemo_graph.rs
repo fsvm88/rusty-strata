@@ -321,11 +321,21 @@ impl Sequence {
         self.failed = true;
     }
 
+    /// A copy back that succeeded ends the failure marked for its length.
+    pub fn resume(&mut self) {
+        self.failed = false;
+    }
+
     /// The card holds a whole state of `pos` tokens again (`0`: a reset).
     pub fn restart(&mut self, pos: usize) {
         self.pos = pos;
         self.mark = None;
         self.failed = false;
+    }
+
+    /// Drops the rewind point, before the card's copy is written over.
+    pub fn forget_mark(&mut self) {
+        self.mark = None;
     }
 
     /// Notes the rewind point, once the card has its copy.

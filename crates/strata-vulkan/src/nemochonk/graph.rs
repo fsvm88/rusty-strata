@@ -228,7 +228,21 @@ struct Head {
     logits: Buffer,
     /// The last token's row, where the top-K kernel reads it.
     last: Buffer,
+    /// The last token's streams, for [`HeadRows::Last`].
+    input: Buffer,
     topk: TopK,
+}
+
+/// Which tokens of a run the head computes logits for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeadRows {
+    /// Every token.
+    #[default]
+    All,
+    /// The last one.
+    Last,
+    /// None: the blocks only.
+    None,
 }
 
 /// The dense FFNs' buffers, sized for the widest one.
@@ -272,6 +286,9 @@ pub struct BlockGraph {
     n: usize,
     /// Candidates the head selects in the submission (0: none).
     top: usize,
+    head_rows: HeadRows,
+    /// The rewind copy of each GDP block's state and history, once [`Self::enable_rewind`] made it.
+    copies: Option<Vec<Option<(Buffer, Buffer)>>>,
     vk: Arc<Vulkan>,
 }
 
@@ -403,6 +420,7 @@ impl BlockGraph {
                 output: matrix(&vk, parts.output, vocab, e, "output")?,
                 logits: floats_of(BATCH_MAX * vocab)?,
                 last: floats_of(vocab)?,
+                input: floats_of(ns * e)?,
                 topk: TopK::new(&vk, vocab)?,
             })
         } else {
@@ -465,6 +483,8 @@ impl BlockGraph {
             ns,
             n: 0,
             top: 0,
+            head_rows: HeadRows::All,
+            copies: None,
             vk: Arc::new(vk),
         })
     }
@@ -582,6 +602,145 @@ impl BlockGraph {
             .ok_or_else(|| VkError::new(format!("the graph has no block {i}")))
     }
 
+    /// Makes the buffers of [`Self::mark`]: a second state and history for every GDP block.
+    ///
+    /// # Errors
+    /// [`VkError`] when the card has no room.
+    pub fn enable_rewind(&mut self) -> Result<(), VkError> {
+        let mut copies = Vec::with_capacity(self.blocks.len());
+        for b in &self.blocks {
+            copies.push(match &b.mixer {
+                Mixer::Gdp(w) => Some((
+                    self.vk.buffer(w.state_bytes(&self.dims))?,
+                    self.vk.buffer(w.history_bytes(&self.dims))?,
+                )),
+                Mixer::Attn(_) => None,
+            });
+        }
+        self.copies = Some(copies);
+        Ok(())
+    }
+
+    /// Copies the GDP states and histories to the second buffers (`back`: from them), in one submission (S27-R043).
+    ///
+    /// # Errors
+    /// [`VkError`] without [`Self::enable_rewind`] or on a device failure.
+    fn copy_states(&self, back: bool) -> Result<(), VkError> {
+        let Some(copies) = &self.copies else {
+            return Err(VkError::new("no rewind buffers".into()));
+        };
+        let mut rec = self.vk.record()?;
+        let mut any = false;
+        for (b, copy) in self.blocks.iter().zip(copies) {
+            let (Mixer::Gdp(w), Some((state, history))) = (&b.mixer, copy) else {
+                continue;
+            };
+            for (live, held, size) in [
+                (&w.state, state, w.state_bytes(&self.dims)),
+                (&w.hist, history, w.history_bytes(&self.dims)),
+            ] {
+                let (from, to) = if back { (held, live) } else { (live, held) };
+                self.vk
+                    .copy_range(&mut rec, Bind::all(from), Bind::all(to), size);
+                any = true;
+            }
+        }
+        let done = if any {
+            self.vk.barrier(&mut rec);
+            self.vk.finish(&rec).and_then(|()| self.vk.submit(&rec))
+        } else {
+            Ok(())
+        };
+        self.vk.free_recorder(rec);
+        done
+    }
+
+    /// Notes the GDP states as they are, for [`Self::rollback`].
+    ///
+    /// # Errors
+    /// [`VkError`] without [`Self::enable_rewind`] or on a device failure.
+    pub fn mark(&self) -> Result<(), VkError> {
+        self.copy_states(false)
+    }
+
+    /// Puts the GDP states of the last [`Self::mark`] back and truncates the caches to `cells` cells, those held then.
+    ///
+    /// # Errors
+    /// As [`Self::mark`]; after one the state is not to be trusted.
+    pub fn rollback(&mut self, cells: usize) -> Result<(), VkError> {
+        self.copy_states(true)?;
+        for b in &mut self.blocks {
+            if let Mixer::Attn(a) = &mut b.mixer {
+                a.len = a.len.min(cells);
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero states and empty caches.
+    ///
+    /// # Errors
+    /// [`VkError`] on a device failure.
+    pub fn reset(&mut self) -> Result<(), VkError> {
+        let d = self.dims;
+        for b in &mut self.blocks {
+            match &mut b.mixer {
+                Mixer::Gdp(w) => w.set_state(
+                    &self.vk,
+                    &d,
+                    &LinearState {
+                        conv: vec![0.0; (d.kernel - 1) * d.conv_dim()],
+                        s: vec![0.0; d.h * d.dv * d.dk],
+                    },
+                )?,
+                Mixer::Attn(a) => a.len = 0,
+            }
+        }
+        self.n = 0;
+        Ok(())
+    }
+
+    /// The device the graph is on.
+    #[must_use]
+    pub fn vulkan(&self) -> &Vulkan {
+        &self.vk
+    }
+
+    /// The store's bytes on the card now (0: not allocated) and of the experts in it.
+    #[must_use]
+    pub fn store_bytes(&self) -> (u64, u64) {
+        let Some(x) = &self.experts else {
+            return (0, 0);
+        };
+        x.store.size().map_or((0, 0), |s| {
+            (
+                s.bytes(),
+                x.counters.stats().experts_resident * s.per_expert,
+            )
+        })
+    }
+
+    /// Gives the store's memory back; the CPU computes the experts until [`Self::allow_store`]. Returns the bytes freed.
+    pub fn drop_store(&mut self) -> u64 {
+        let Some(x) = &mut self.experts else {
+            return 0;
+        };
+        let held = x.store.size().map_or(0, |s| s.bytes());
+        x.counters.set_store(StoreState::Dropped);
+        x.store.release(&x.counters);
+        held
+    }
+
+    /// Lets a dropped store be allocated again, of at most `budget` bytes, at the next routed block.
+    pub fn allow_store(&mut self, budget: u64) {
+        if let Some(x) = &mut self.experts
+            && x.store.size().is_none()
+        {
+            x.store.set_budget(budget);
+            let _ = x.counters.turn_store(StoreState::Dropped, StoreState::On);
+        }
+    }
+
     /// The logits of the last run's tokens, `[token][n_vocab]`.
     ///
     /// # Errors
@@ -591,7 +750,23 @@ impl BlockGraph {
             .head
             .as_ref()
             .ok_or_else(|| VkError::new("no head".into()))?;
-        self.rows(&head.logits, head.output.rows)
+        let n = match self.head_rows {
+            HeadRows::All => self.n,
+            HeadRows::Last => self.n.min(1),
+            HeadRows::None => 0,
+        };
+        if n == 0 {
+            return Err(VkError::new("no logits of the last run".into()));
+        }
+        Ok(floats(&self.vk.download(
+            &head.logits,
+            (n * head.output.rows * 4) as u64,
+        )?))
+    }
+
+    /// Which tokens of the following runs the head computes (every one, unless set).
+    pub fn set_head_rows(&mut self, rows: HeadRows) {
+        self.head_rows = rows;
     }
 
     /// Asks every following run to select the `k` largest logits of its last token (0: none).
@@ -654,11 +829,23 @@ impl BlockGraph {
 
     /// `RMSNorm` read of the streams with `read` and `norm`, then quantised into the products' input.
     fn record_read(&self, rec: &mut Recorder, read: &Buffer, norm: &Buffer) -> Result<(), VkError> {
-        let (vk, e, n) = (&self.vk, self.dims.e, self.n);
+        self.record_read_of(rec, &self.streams, read, norm, self.n)
+    }
+
+    /// [`Self::record_read`] of `n` tokens' streams in `streams`.
+    fn record_read_of(
+        &self,
+        rec: &mut Recorder,
+        streams: &Buffer,
+        read: &Buffer,
+        norm: &Buffer,
+        n: usize,
+    ) -> Result<(), VkError> {
+        let (vk, e) = (&self.vk, self.dims.e);
         self.streams_pipes.read(
             vk,
             rec,
-            (&self.streams, read, norm, &self.cur),
+            (streams, read, norm, &self.cur),
             (e, self.ns, n),
             (false, false),
             self.dims.eps,
@@ -844,8 +1031,25 @@ impl BlockGraph {
     }
 
     fn record_head(&self, rec: &mut Recorder, h: &Head) -> Result<(), VkError> {
-        let (vk, n) = (&self.vk, self.n);
-        self.record_read(rec, &h.read, &h.norm)?;
+        let vk = &self.vk;
+        let n = match self.head_rows {
+            HeadRows::All => self.n,
+            HeadRows::Last => 1,
+            HeadRows::None => return Ok(()),
+        };
+        if n == self.n {
+            self.record_read(rec, &h.read, &h.norm)?;
+        } else {
+            let each = (self.ns * self.dims.e * 4) as u64;
+            vk.copy_range(
+                rec,
+                Bind::range(&self.streams, (self.n - 1) as u64 * each, each),
+                Bind::all(&h.input),
+                each,
+            );
+            vk.barrier(rec);
+            self.record_read_of(rec, &h.input, &h.read, &h.norm, n)?;
+        }
         self.pipes
             .product(vk, rec, &h.output, &self.s.x, &h.logits, n)?;
         vk.barrier(rec);

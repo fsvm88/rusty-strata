@@ -310,6 +310,40 @@ impl BlockGraph {
         })
     }
 
+    /// Puts a cache into the `i`-th block of the graph, replacing what it held (S27-R042).
+    ///
+    /// # Errors
+    /// [`VkError`] for a block without one, rows of another shape or more cells than it has room for, and on a device failure.
+    pub fn set_attn_state(
+        &mut self,
+        i: usize,
+        (keys, values, index): (&[f32], &[f32], &[f32]),
+    ) -> Result<(), VkError> {
+        let (Some(x), Some(b)) = (&self.attn, self.blocks.get_mut(i)) else {
+            return Err(VkError::new(format!("block {i} of the graph has no cache")));
+        };
+        let Mixer::Attn(a) = &mut b.mixer else {
+            return Err(VkError::new(format!("block {i} of the graph has no cache")));
+        };
+        let (hd, id) = (x.dims.hd, x.dims.idx_dim);
+        let cells = keys.len() / hd.max(1);
+        if cells > x.dims.cells
+            || keys.len() != cells * hd
+            || values.len() != cells * hd
+            || index.len() != cells * id
+        {
+            return Err(VkError::new("a cache of another shape".into()));
+        }
+        a.len = 0;
+        if cells > 0 {
+            for (rows, to) in [(keys, &a.keys), (values, &a.values), (index, &a.index)] {
+                self.vk.upload(to, &super::bytes(rows))?;
+            }
+        }
+        a.len = cells;
+        Ok(())
+    }
+
     /// Refuses a run that would pass the caches' room.
     pub(super) fn check_cells(&self) -> Result<(), VkError> {
         let Some(x) = &self.attn else { return Ok(()) };

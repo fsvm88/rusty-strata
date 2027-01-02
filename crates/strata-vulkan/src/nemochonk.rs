@@ -12,11 +12,13 @@ use crate::offload::repack;
 use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, shader};
 
 mod graph;
+mod seq;
 
 pub use graph::{
-    AttnState, BlockGraph, Experts, attend_probe, layer_norm_probe, score_probe, select_probe,
-    stream_probe,
+    AttnState, BlockGraph, Experts, HeadRows, attend_probe, layer_norm_probe, score_probe,
+    select_probe, stream_probe,
 };
+pub use seq::{NemoOptions, NemoVk};
 
 /// Householder steps of the delta rule.
 const R: usize = 3;
@@ -275,6 +277,14 @@ impl Pipes {
 }
 
 impl GdpWeights {
+    fn state_bytes(&self, d: &Dims) -> u64 {
+        (d.h * d.dv * d.dk * 4) as u64
+    }
+
+    fn history_bytes(&self, d: &Dims) -> u64 {
+        ((d.kernel - 1) * d.conv_dim() * 4) as u64
+    }
+
     /// The block's weights on `vk`, with a zero state. `d` has passed [`check_dims`].
     fn new(vk: &Vulkan, b: &GdpBlock<'_>, d: &Dims) -> Result<Self, VkError> {
         let (h, dk, dv, e) = (d.h, d.dk, d.dv, d.e);

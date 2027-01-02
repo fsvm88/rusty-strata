@@ -12,6 +12,7 @@ crates/strata-cli/tests/download.rs     flock(2) in a test
 crates/strata-engine/src/spin_pool.rs   the spinning pool erases the lifetime of the running region's closure and shares it through a claim word (every unsafe item has a SAFETY comment)
 crates/strata-vulkan/src/lib.rs   the native Vulkan layer calls the API through ash (loader, instance, device, buffers, pipelines, command buffers; every unsafe block has a SAFETY comment)
 crates/strata-vulkan/src/experts.rs   `unsafe impl Send` for the offload's Vulkan handles, only reached through the `Mutex` around them (`MatvecOffload` needs `Send + Sync`; SAFETY comment at the impl)
+crates/strata-vulkan/src/nemochonk/seq.rs   `unsafe impl Send` for the whole-model graph engine: all clones of its `Arc<Vulkan>` move with it (SAFETY comment at the impl)
 crates/strata-vulkan/src/offload.rs   `unsafe impl Send` for the offload's Vulkan handles, only reached through the `Mutex` around them (`MatvecOffload` needs `Send + Sync`; SAFETY comment at the impl)
 crates/strata-vulkan/shaders/rust/src/qsa_select.rs   the QSA radix-select histogram's workgroup atomic add (index bounded by HISTS * 256; SAFETY comment at the block)
 crates/strata-vulkan/shaders/rust/src/topk.rs         # atomics on the workgroup's own shared words (device top-K, S05-R014)

@@ -980,6 +980,11 @@ impl Vulkan {
         self.float64
     }
 
+    /// The free memory every allocation has to leave (ADR 0066).
+    pub(crate) fn floor_bytes(&self) -> u64 {
+        self.floor.get()
+    }
+
     /// Whether the device enables `bufferDeviceAddress` (`GL_EXT_buffer_reference` slot-indexed kernels).
     #[must_use]
     pub fn buffer_device_address(&self) -> bool {

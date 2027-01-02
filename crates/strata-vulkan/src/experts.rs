@@ -203,6 +203,11 @@ impl Store {
         })
     }
 
+    /// The most bytes a store allocated from now on takes.
+    pub(crate) fn set_budget(&mut self, budget: u64) {
+        self.budget = budget;
+    }
+
     pub(crate) fn size(&self) -> Option<StoreSize> {
         self.slots.as_ref().map(|s| s.size)
     }
