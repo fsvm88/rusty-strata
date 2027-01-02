@@ -33,7 +33,7 @@ Effort is a judgement of code size and risk. Gains are estimates until the "Resu
 | 3 | `qwen4exp`: large layer-major prefill above 16k context | few lines, unknown constraint | the daily driver | 2-5x long prompts (5x seen between 64k and 16k context) | **done** (limit 65,536, governor headroom with it): see below |
 | 4 | Keep the hidden row and rope tables on the card between layers | small per engine | `qwen3`, `qwen2moe`, Mixtral, `qwen35` | 30-60% decode | **done** for `qwen3`, `qwen2moe`, Mixtral, `qwen35`: see below |
 | 5 | One command buffer per token, routing on the card | medium per engine | the same, resident files | to within barriers of the floor | **done for dense files only** (`qwen3`, `qwen35`): see below. Routed models and `lfm2`/`granite`/`gemma4`/`nemotron`: one wait per routed layer, routing on the host (ADR 0064 step A); routing on the card not started |
-| 6 | Chunked prefill (scan shaders, chunk router and combine) | large | `lfm2`, `granite`, `gemma4`, `nemotron` | 10x or more prompt speed | `gemma4`, `lfm2`, `granite` written (S19-R192), **not run on a card, not measured**; `nemotron` not yet |
+| 6 | Chunked prefill (scan shaders, chunk router and combine) | large | `lfm2`, `granite`, `gemma4`, `nemotron` | 10x or more prompt speed | written for all four, 64-row pieces (S19-R192); **not run on a card, not measured** |
 | 7 | Tiled k-quant prompt GEMM and large chunks | large | `qwen3`, `qwen2moe`, `qwen35` | 3x or more prompt speed | |
 | 8 | CPU computes missed experts behind a flag and event | large | `qwen3moe` | unknown, measure first | |
 | 9 | `bailingmoe3` device graph | rewrite | Ling | 55 ms to a few ms | **built, not run on a card**: one wait per routed layer (S19-R192); ADR 0064 step B (one submission a token), command-buffer reuse and chunked prompts not started |
@@ -393,7 +393,7 @@ read all experts (10 GB) for 64 tokens. The target is chunks of 512+ and a tiled
 ### 6.7 Convolution and SSM hybrids: `lfm2`, `granitehybrid`, `nemotron_h_moe`
 
 Current: 1 submit per dense layer, 3 per MoE layer, and **prefill is a loop of single tokens** (T x all of that). Prompt
-speed equals decode speed.
+speed equals decode speed. (Item 6 has since given prefill 64-row pieces, S19-R192; not run on a card.)
 
 Target: 5.1 for decode (one submit; state buffers stay on the card as now); 5.3 for prefill. Missing kernels: the
 conv and Mamba2 scan taking a token count `t` (they update state in place for one token), a router and combine over `t`

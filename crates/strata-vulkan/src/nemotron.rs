@@ -4,7 +4,8 @@
 //! latent down/up projections, squared-ReLU experts without a gate and a shared squared-ReLU expert. The Mamba2
 //! convolution, selective state scan, grouped RMS norm, squared-ReLU and sigmoid router are new rust-gpu kernels in
 //! `shaders/rust/src/nemotron.rs`; the attention uses the shared `gptoss::attention_sink_window` with a `-inf` sink and
-//! `rope::rope_norm` for the interleaved rotation. One token at a time for now; slots use the CPU engine's
+//! `rope::rope_norm` for the interleaved rotation. A token is one row; a prompt goes in pieces of up to 64 rows
+//! (S19-R192), with the `_t` forms of the Mamba2 and router kernels. Slots use the CPU engine's
 //! `nemotron_h_moe` kind (`Slot::encode_nemotron_h`). Matrix kinds: F32/F16/BF16, Q8_0, Q5_0 repack and
 //! Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (Q5_1 has no kernel and is uploaded as f32: the real Nemotron-3-Nano file's shared expert).
 
@@ -15,7 +16,9 @@ use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
-use crate::hybrid::{Batch, RouteBufs, RoutedRow, RowParts};
+use crate::hybrid::{
+    Batch, ROW_CHUNK, ROW_SLOTS, RouteBufs, RoutedRow, RowParts, for_experts, in_pieces,
+};
 use crate::mamba_row::{AttnW, Mamba2Row, MambaParts, MambaW};
 use crate::pooled::{Experts, LayerExperts, prepare_checked};
 use crate::qwen35::{ActScratch, Dev, Mat, Pipes, d, err, f32s, need, pc, rmsnorm, vec_f32, zero};
@@ -120,7 +123,9 @@ impl Work {
         ne: usize,
         k: usize,
     ) -> Result<Self, VkError> {
-        let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer((4 * n.max(1)) as u64) };
+        // every buffer but `zero` holds the rows of a piece, shared by the layers
+        let b =
+            |n: usize| -> Result<Buffer, VkError> { vk.buffer((4 * ROW_SLOTS * n.max(1)) as u64) };
         let max_zero = e.max(shape.conv_dim()).max(moe_e);
         Ok(Self {
             x: b(e)?,
@@ -143,7 +148,7 @@ impl Work {
             router_logits: b(ne)?,
             probs: b(ne)?,
             route_ids: b(k.max(1))?,
-            route: RouteBufs::new(vk, 1, moe_e, k)?,
+            route: RouteBufs::new(vk, ROW_SLOTS, moe_e, k)?,
             wts: b(k.max(1))?,
             down_all: b(k.max(1) * moe_e)?,
             zero: zero(vk, (4 * max_zero) as u64)?,
@@ -299,7 +304,7 @@ impl<'a> NemotronVk<'a> {
             .max(shape.conv_dim())
             .max(shape.d_inner)
             .max(moe_e);
-        let scratch = ActScratch::new(&vk, max_cols, 1)?;
+        let scratch = ActScratch::new(&vk, max_cols, ROW_SLOTS)?;
         let work = Work::new(
             &vk,
             e,
@@ -311,7 +316,7 @@ impl<'a> NemotronVk<'a> {
             hp.n_expert,
             hp.n_expert_used.max(1),
         )?;
-        let cs = zero(&vk, (4 * hp.n_rot.max(1)) as u64)?;
+        let cs = zero(&vk, (4 * ROW_SLOTS * hp.n_rot.max(1)) as u64)?;
         let neg_sinks = if nh > 0 {
             let b = vk.buffer((4 * nh) as u64)?;
             vk.upload(&b, &f32s(&vec![f32::NEG_INFINITY; nh]))?;
@@ -425,10 +430,10 @@ impl<'a> NemotronVk<'a> {
         self.model.hp.n_expert
     }
 
-    /// Tokens one batched prefill piece takes (sequential token loop for now).
+    /// Tokens one prefill piece takes (S19-R192).
     #[must_use]
     pub fn chunk_rows(&self) -> usize {
-        1
+        ROW_CHUNK
     }
 
     /// Device bytes of the sequence state: attention f32 KV cells at the current position plus the fixed Mamba2
@@ -498,6 +503,10 @@ impl<'a> NemotronVk<'a> {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, weights, both row buffers and the row count are all in scope"
+    )]
     fn relu_ffn(
         &self,
         dev: &Dev,
@@ -505,31 +514,38 @@ impl<'a> NemotronVk<'a> {
         f: &ReluW,
         input: &Buffer,
         out: &Buffer,
+        t: usize,
     ) -> Result<(), VkError> {
-        self.mv(dev, rec, &f.up, input, Bind::all(&self.work.hid), 1)?;
-        self.relu_sq(dev, rec, &self.work.hid, f.width)?;
-        self.mv(dev, rec, &f.down, &self.work.hid, Bind::all(out), 1)
+        self.mv(dev, rec, &f.up, input, Bind::all(&self.work.hid), t)?;
+        self.relu_sq(dev, rec, &self.work.hid, t * f.width)?;
+        self.mv(dev, rec, &f.down, &self.work.hid, Bind::all(out), t)
     }
 
-    /// Runs one token with one host wait per routed layer (ADR 0064, step A). The embedding and the rope table are copied in by
-    /// the first submission, which also runs the first span (blocks up to the first routed layer's prefix). Each routed layer's
-    /// expert batches run on its host-read route ids: every batch but the last is a submission of its own, and the last
-    /// also records the shared expert, the residual add and the next span, or the head after the last layer. Position
-    /// advances only after the last submission has finished.
-    fn run_token(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, VkError> {
+    /// Runs `tokens` (at most [`ROW_CHUNK`]) with one host wait per routed layer (ADR 0064, step A). The embeddings and
+    /// the rope table are copied in by the first submission, which also runs the first span (blocks up to the first routed
+    /// layer's prefix). Each routed layer's expert batches run on its host-read route ids: every batch but the last is a
+    /// submission of its own, and the last also records the shared expert, the residual add and the next span, or the head
+    /// after the last layer. Position advances only after the last submission has finished.
+    fn run_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, VkError> {
         let hp = self.model.hp.clone();
-        let x = self
-            .model
-            .embed(token)
-            .map_err(|e| err(format!("embed: {e}")))?;
-        let pos = self.pos;
-        let xb = f32s(&x);
-        let mut table_bytes = Vec::new();
-        if hp.rope {
-            let cs = rope_pair_cos_sin(hp.n_rot, pos as u32, &self.rope_scaling, None);
-            let table: Vec<f32> = cs.iter().flat_map(|&(c, s)| [c, s]).collect();
-            table_bytes = f32s(&table);
+        let (t, pos) = (tokens.len(), self.pos);
+        let mut x = Vec::with_capacity(t * hp.n_embd);
+        for &token in tokens {
+            x.extend(
+                self.model
+                    .embed(token)
+                    .map_err(|e| err(format!("embed: {e}")))?,
+            );
         }
+        let xb = f32s(&x);
+        let mut table = Vec::new();
+        if hp.rope {
+            for at in pos..pos + t {
+                let cs = rope_pair_cos_sin(hp.n_rot, at as u32, &self.rope_scaling, None);
+                table.extend(cs.iter().flat_map(|&(c, s)| [c, s]));
+            }
+        }
+        let table_bytes = f32s(&table);
         let mut parts: Vec<(&Buffer, u64, &[u8])> = vec![(&self.work.x, 0, xb.as_slice())];
         if hp.rope {
             parts.push((&self.cs, 0, table_bytes.as_slice()));
@@ -538,13 +554,13 @@ impl<'a> NemotronVk<'a> {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        self.run_layers(&dev, pos, 1, want_logits, &parts)?;
+        self.run_layers(&dev, pos, t, want_logits, &parts)?;
         let logits = if want_logits {
             self.head.read_logits()?
         } else {
             Vec::new()
         };
-        self.pos += 1;
+        self.pos += t;
         Ok(logits)
     }
 
@@ -554,20 +570,17 @@ impl<'a> NemotronVk<'a> {
     /// [`VkError`] for an out-of-vocabulary token, a full context, or a device failure.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(&[token])?;
-        self.run_token(token, true)
+        self.run_rows(&[token], true)
     }
 
-    /// Feeds a prompt sequentially and returns the logits after its last token.
+    /// Feeds a prompt in pieces and returns the logits after its last token.
     ///
     /// # Errors
-    /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure.
+    /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure. A failed
+    /// piece leaves the recurrent state of the layers already run behind the position.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
-        let mut last = Vec::new();
-        for (i, &token) in tokens.iter().enumerate() {
-            last = self.run_token(token, i + 1 == tokens.len())?;
-        }
-        Ok(last)
+        in_pieces(tokens, |part, last| self.run_rows(part, last))
     }
 
     /// The sequence as the CPU engine's state: recurrent states for Mamba2 layers, attention caches for attention
@@ -643,8 +656,8 @@ impl RoutedRow for NemotronVk<'_> {
         }
     }
 
-    /// Records layer `il` at `pos` over the row in `x`: the block's mixer or dense FFN, with its residual add writing `x`;
-    /// or a routed layer's router and route ids, copied to `route_host` for the host to read once this submission has
+    /// Records layer `il` over the `t` rows in `x`, the first at `pos`: the block's mixer or dense FFN, with its residual add writing `x`;
+    /// or a routed layer's router and route ids, copied to `route.host` for the host to read once this submission has
     /// finished. Returns whether the layer is routed. Nothing is submitted here.
     fn record_block(
         &self,
@@ -652,7 +665,7 @@ impl RoutedRow for NemotronVk<'_> {
         rec: &mut Recorder,
         il: usize,
         pos: usize,
-        _t: usize,
+        t: usize,
     ) -> Result<bool, VkError> {
         let hp = &self.model.hp;
         let (e, eps) = (hp.n_embd, hp.eps);
@@ -665,7 +678,7 @@ impl RoutedRow for NemotronVk<'_> {
             &layer.norm,
             &self.work.norm,
             e,
-            1,
+            t,
             eps,
         )?;
         match &layer.block {
@@ -676,59 +689,44 @@ impl RoutedRow for NemotronVk<'_> {
                     &m.ssm_in,
                     &self.work.norm,
                     Bind::all(&self.work.zxbcdt),
-                    1,
+                    t,
                 )?;
-                self.mamba_step(dev, rec, m, 1, eps)?;
-                self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x, 1)?;
+                self.mamba_step(dev, rec, m, t, eps)?;
+                self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x, t)?;
                 Ok(false)
             }
             Block::Attn(a) => {
-                self.attn_step(dev, rec, a, pos, 1)?;
-                self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x, 1)?;
+                self.attn_step(dev, rec, a, pos, t)?;
+                self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x, t)?;
                 Ok(false)
             }
             Block::Dense(f) => {
-                self.relu_ffn(dev, rec, f, &self.work.norm, &self.work.out)?;
-                self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x, 1)?;
+                self.relu_ffn(dev, rec, f, &self.work.norm, &self.work.out, t)?;
+                self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x, t)?;
                 Ok(false)
             }
             Block::Moe(m) => {
-                self.mv(
-                    dev,
-                    rec,
-                    &m.router,
-                    &self.work.norm,
-                    Bind::all(&self.work.router_logits),
-                    1,
-                )?;
-                let route = need(&dev.pipes.route_sigmoid, "nemotron route_sigmoid")?;
-                d(
-                    dev.vk,
-                    rec,
-                    route,
-                    &[
-                        Bind::all(&self.work.router_logits),
-                        Bind::all(&m.bias),
-                        Bind::all(&self.work.probs),
-                        Bind::all(&self.work.route_ids),
-                        Bind::all(&self.work.wts),
-                    ],
-                    &pc(&[
-                        hp.n_expert as u32,
-                        hp.n_expert_used as u32,
-                        u32::from(hp.weights_norm),
-                        hp.weights_scale.to_bits(),
-                    ]),
-                    [1, 1, 1],
-                )?;
-                let bytes = (4 * hp.n_expert_used) as u64;
-                dev.vk.copy_range(
-                    rec,
-                    Bind::range(&self.work.route_ids, 0, bytes),
-                    Bind::range(self.work.route.host.buffer(), 0, bytes),
-                    bytes,
-                );
-                dev.vk.barrier(rec);
+                let w = &self.work;
+                self.mv(dev, rec, &m.router, &w.norm, Bind::all(&w.router_logits), t)?;
+                let route = if t == 1 {
+                    need(&dev.pipes.route_sigmoid, "nemotron route_sigmoid")?
+                } else {
+                    need(&dev.pipes.route_sigmoid_t, "nemotron route_sigmoid_t")?
+                };
+                let binds = [
+                    Bind::all(&w.router_logits),
+                    Bind::all(&m.bias),
+                    Bind::all(&w.probs),
+                    Bind::all(&w.route_ids),
+                    Bind::all(&w.wts),
+                ];
+                let push = pc(&[
+                    hp.n_expert as u32,
+                    hp.n_expert_used as u32,
+                    u32::from(hp.weights_norm),
+                    hp.weights_scale.to_bits(),
+                ]);
+                self.record_route(dev, rec, route, &binds, &push, &w.route_ids, t)?;
                 Ok(true)
             }
         }
@@ -741,78 +739,45 @@ impl RoutedRow for NemotronVk<'_> {
         il: usize,
         batch: &Batch<'_>,
     ) -> Result<(), VkError> {
-        let Batch {
-            ids,
-            held,
-            first,
-            last,
-            ..
-        } = *batch;
         let hp = &self.model.hp;
         let (e, nff) = (hp.n_embd, hp.n_ff_exp);
         let moe_e = if hp.moe_latent > 0 { hp.moe_latent } else { e };
+        let t = batch.t;
         let Block::Moe(m) = &self.layers[il].block else {
             return Err(err("a routed layer has no router"));
         };
+        let w = &self.work;
         let lat: &Buffer = if m.latent_down.is_some() {
-            &self.work.lat
+            &w.lat
         } else {
-            &self.work.norm
+            &w.norm
         };
-        if let (true, Some(down)) = (first, &m.latent_down) {
-            self.mv(
-                dev,
-                rec,
-                down,
-                &self.work.norm,
-                Bind::all(&self.work.lat),
-                1,
-            )?;
+        if let (true, Some(down)) = (batch.first, &m.latent_down) {
+            self.mv(dev, rec, down, &w.norm, Bind::all(&w.lat), t)?;
         }
-        for &(id, ex) in held {
-            let slot = ids
-                .iter()
-                .position(|&i| i == id)
-                .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
-            self.mv(dev, rec, &ex.mats[0], lat, Bind::all(&self.work.hid), 1)?;
-            self.relu_sq(dev, rec, &self.work.hid, nff)?;
-            self.mv(
-                dev,
-                rec,
-                &ex.mats[1],
-                &self.work.hid,
-                Bind::range(
-                    &self.work.down_all,
-                    (slot * moe_e * 4) as u64,
-                    (moe_e * 4) as u64,
-                ),
-                1,
-            )?;
-        }
-        if last {
+        for_experts(
+            &self.parts(),
+            dev,
+            rec,
+            batch,
+            lat,
+            moe_e,
+            |rec, _, ex, x, y, n| {
+                self.mv(dev, rec, &ex.mats[0], x, Bind::all(&w.hid), n)?;
+                self.relu_sq(dev, rec, &w.hid, n * nff)?;
+                self.mv(dev, rec, &ex.mats[1], &w.hid, y, n)
+            },
+        )?;
+        if batch.last {
             if let Some(up) = &m.latent_up {
-                self.combine(dev, rec, &self.work.routed, moe_e, 1)?;
-                self.mv(
-                    dev,
-                    rec,
-                    up,
-                    &self.work.routed,
-                    Bind::all(&self.work.out),
-                    1,
-                )?;
+                self.combine(dev, rec, &w.routed, moe_e, t)?;
+                self.mv(dev, rec, up, &w.routed, Bind::all(&w.out), t)?;
             } else {
-                self.combine(dev, rec, &self.work.out, e, 1)?;
+                self.combine(dev, rec, &w.out, e, t)?;
             }
-            self.relu_ffn(dev, rec, &m.shared, &self.work.norm, &self.work.tmp)?;
-            self.add(
-                dev,
-                rec,
-                &self.work.out,
-                &self.work.tmp,
-                &self.work.combined,
-                1,
-            )?;
-            self.add(dev, rec, &self.work.combined, &self.work.x, &self.work.x, 1)?;
+            self.relu_ffn(dev, rec, &m.shared, &w.norm, &w.tmp, t)?;
+            self.add(dev, rec, &w.out, &w.tmp, &w.combined, t)?;
+            self.add(dev, rec, &w.combined, &w.x, &w.x, t)?;
         }
         Ok(())
     }
@@ -866,6 +831,23 @@ mod tests {
             .map(|&t| model.forward(&mut st, t).unwrap())
             .collect()
     }
+
+    crate::hybrid::chunk_tests!(nemotron_chunks, NemotronVk, model_bytes(), true);
+    crate::hybrid::chunk_tests!(
+        nemotron_q8_chunks,
+        NemotronVk,
+        testkit::tiny_nemotron_h_q8(11),
+        true
+    );
+    crate::hybrid::chunk_tests!(
+        nemotron_rope_chunks,
+        NemotronVk,
+        testkit::tiny_nemotron_h_with(
+            11,
+            &[("rope.scaling.finetuned", strata_gguf::Value::Bool(true))]
+        ),
+        true
+    );
 
     #[test]
     fn synthetic_nemotron_refuses_a_state_that_does_not_fit_and_keeps_its_own() {

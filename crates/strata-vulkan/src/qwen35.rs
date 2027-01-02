@@ -185,6 +185,7 @@ pub(crate) struct Pipes {
     pub(crate) mamba2_conv_t: Option<Pipeline>,
     pub(crate) mamba2_scan_t: Option<Pipeline>,
     pub(crate) group_rms_norm_t: Option<Pipeline>,
+    pub(crate) route_sigmoid_t: Option<Pipeline>,
     pub(crate) q8_ids: Option<Pipeline>,
     pub(crate) q8_ids_rows: Option<Pipeline>,
     pub(crate) kquant_ids: Option<Pipeline>,
@@ -288,6 +289,7 @@ impl Pipes {
             mamba2_conv_t: opt_rust(vk, attn, "nemotron::mamba2_conv_t", 5, 20, None)?,
             mamba2_scan_t: opt_rust(vk, attn, "nemotron::mamba2_scan_t", 7, 28, None)?,
             group_rms_norm_t: opt_rust(vk, attn, "nemotron::group_rms_norm_t", 3, 16, None)?,
+            route_sigmoid_t: opt_rust(vk, moe, "nemotron::route_sigmoid_t", 5, 16, None)?,
             q8_ids: opt(
                 vk,
                 moe && vk.buffer_device_address(),
