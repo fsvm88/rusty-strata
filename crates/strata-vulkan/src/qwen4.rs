@@ -1598,6 +1598,16 @@ impl Drop for HeldRecorder<'_> {
     }
 }
 
+/// Checks that a CPU expert job returned one `e`-float output for each of its `slots` missing experts.
+fn check_miss_outputs(y_len: usize, slots: usize, e: usize) -> Result<(), VkError> {
+    if y_len != slots * e {
+        return Err(VkError::new(format!(
+            "CPU expert job returned {y_len} values for {slots} missing slots of {e}"
+        )));
+    }
+    Ok(())
+}
+
 /// KV splits of a long f32 decode attention: 0 keeps the single-workgroup kernel (short context).
 fn attn_splits(n: u32) -> u32 {
     if n < 1024 { 0 } else { (n / 512).clamp(2, 32) }
@@ -4273,17 +4283,8 @@ impl<'a> Qwen4Vk<'a> {
         let built = (|| -> Result<(), VkError> {
             if let Some((ev, slots)) = join {
                 self.vk.wait_host_event(&mut rec, ev);
-                let len = (e * 4) as u64;
                 let miss = self.miss_stage.borrow();
-                for &slot in slots {
-                    let off = (slot * e * 4) as u64;
-                    self.vk.copy_range(
-                        &mut rec,
-                        Bind::range(miss.buffer(), off, len),
-                        Bind::range(&self.sc.down_out, off, len),
-                        len,
-                    );
-                }
+                self.copy_miss_slots(&mut rec, miss.buffer(), slots, e);
             }
             self.vk.barrier(&mut rec);
             if il > 0 && !self.fuses_moe_combine(il - 1, hp) {
@@ -4448,6 +4449,32 @@ impl<'a> Qwen4Vk<'a> {
         )
     }
 
+    /// Records the copy of each CPU-missed slot's `e` floats from the host-visible `stage` into `down_out`, at the slot's
+    /// offset. Shared by the pipelined and plain decode paths; the event wait and barriers stay with the callers.
+    fn copy_miss_slots(&self, rec: &mut Recorder, stage: &Buffer, slots: &[usize], e: usize) {
+        let len = (e * 4) as u64;
+        for &slot in slots {
+            let off = (slot * e * 4) as u64;
+            self.vk.copy_range(
+                rec,
+                Bind::range(stage, off, len),
+                Bind::range(&self.sc.down_out, off, len),
+                len,
+            );
+        }
+    }
+
+    /// Writes each missed slot's `e` floats of `y_bytes` (the CPU job's outputs, in slot order) into the host-visible
+    /// `miss_stage` at the slot's offset. The caller publishes them with a release fence and the layer's event.
+    fn stage_miss_outputs(&self, y_bytes: &[u8], slots: &[usize], e: usize) -> Result<(), VkError> {
+        let mut stage = self.miss_stage.borrow_mut();
+        for (k, &slot) in slots.iter().enumerate() {
+            let src = &y_bytes[k * e * 4..(k + 1) * e * 4];
+            stage.write(slot * e * 4, src)?;
+        }
+        Ok(())
+    }
+
     /// Records the output head's projection into `logits`: the head HC norm (which folds the last layer's combine when
     /// that is fused), then the vocabulary product (Q8_0 through the quantised activation when eligible). Shared by the
     /// pipelined and the plain decode paths; the standalone last-layer combine stays with the callers.
@@ -4534,17 +4561,8 @@ impl<'a> Qwen4Vk<'a> {
         let built = (|| -> Result<(), VkError> {
             if let Some((ev, slots)) = join {
                 self.vk.wait_host_event(&mut rec, ev);
-                let len = (e * 4) as u64;
                 let miss = self.miss_stage.borrow();
-                for &slot in slots {
-                    let off = (slot * e * 4) as u64;
-                    self.vk.copy_range(
-                        &mut rec,
-                        Bind::range(miss.buffer(), off, len),
-                        Bind::range(&self.sc.down_out, off, len),
-                        len,
-                    );
-                }
+                self.copy_miss_slots(&mut rec, miss.buffer(), slots, e);
             }
             self.vk.barrier(&mut rec);
             let last = hp.n_layer - 1;
@@ -4827,21 +4845,9 @@ impl<'a> Qwen4Vk<'a> {
                         job.wait()
                             .ok_or_else(|| VkError::new("CPU expert job panicked".into()))?
                     };
-                    if y.len() != miss_slots.len() * e {
-                        return Err(VkError::new(format!(
-                            "CPU expert job returned {} values for {} missing slots of {e}",
-                            y.len(),
-                            miss_slots.len()
-                        )));
-                    }
+                    check_miss_outputs(y.len(), miss_slots.len(), e)?;
                     let y_bytes = f32s(&y);
-                    {
-                        let mut stage = self.miss_stage.borrow_mut();
-                        for (k, &slot) in miss_slots.iter().enumerate() {
-                            let src = &y_bytes[k * e * 4..(k + 1) * e * 4];
-                            stage.write(slot * e * 4, src)?;
-                        }
-                    }
+                    self.stage_miss_outputs(&y_bytes, &miss_slots, e)?;
                     std::sync::atomic::fence(Ordering::Release);
                     self.vk.set_event(&self.layer_events[il])?;
                     used_events.push(il);
@@ -5190,17 +5196,8 @@ impl<'a> Qwen4Vk<'a> {
                         built?;
                         self.vk.barrier(&mut re);
                         self.vk.wait_host_event(&mut re, &self.join_event);
-                        let len = (e * 4) as u64;
                         let stage = self.miss_stage.borrow();
-                        for &slot in &miss_slots {
-                            let off = (slot * e * 4) as u64;
-                            self.vk.copy_range(
-                                &mut re,
-                                Bind::range(stage.buffer(), off, len),
-                                Bind::range(&self.sc.down_out, off, len),
-                                len,
-                            );
-                        }
+                        self.copy_miss_slots(&mut re, stage.buffer(), &miss_slots, e);
                         drop(stage);
                         self.vk.barrier(&mut re);
                         if !self.fuses_moe_combine(il, &hp) {
@@ -5252,23 +5249,12 @@ impl<'a> Qwen4Vk<'a> {
                             return Err(VkError::new("CPU expert job panicked".into()));
                         }
                     };
-                    if y.len() != miss_slots.len() * e {
-                        return Err(VkError::new(format!(
-                            "CPU expert job returned {} values for {} missing slots of {e}",
-                            y.len(),
-                            miss_slots.len()
-                        )));
-                    }
+                    check_miss_outputs(y.len(), miss_slots.len(), e)?;
                     let y_bytes = f32s(&y);
                     let published = (|| -> Result<(), VkError> {
                         // The mapped host buffer is HOST_COHERENT (no flush needed); the event wait carries the
                         // HOST_WRITE -> SHADER_READ/TRANSFER_READ dependency.
-                        let mut stage = self.miss_stage.borrow_mut();
-                        for (k, &slot) in miss_slots.iter().enumerate() {
-                            let src = &y_bytes[k * e * 4..(k + 1) * e * 4];
-                            stage.write(slot * e * 4, src)?;
-                        }
-                        drop(stage);
+                        self.stage_miss_outputs(&y_bytes, &miss_slots, e)?;
                         std::sync::atomic::fence(Ordering::Release);
                         self.vk.set_event(&self.join_event)
                     })();
@@ -5370,13 +5356,7 @@ impl<'a> Qwen4Vk<'a> {
                         (Err(e), _) => return Err(e),
                         (_, Err(e)) => return Err(e),
                     };
-                    if y.len() != miss_slots.len() * e {
-                        return Err(VkError::new(format!(
-                            "CPU expert job returned {} values for {} missing slots of {e}",
-                            y.len(),
-                            miss_slots.len()
-                        )));
-                    }
+                    check_miss_outputs(y.len(), miss_slots.len(), e)?;
                     let y_bytes = f32s(&y);
                     self.vk.reserve_upload_staging(y_bytes.len() as u64)?;
                     self.vk
