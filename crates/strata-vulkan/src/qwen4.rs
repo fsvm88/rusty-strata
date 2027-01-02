@@ -4448,6 +4448,79 @@ impl<'a> Qwen4Vk<'a> {
         )
     }
 
+    /// Records the output head's projection into `logits`: the head HC norm (which folds the last layer's combine when
+    /// that is fused), then the vocabulary product (Q8_0 through the quantised activation when eligible). Shared by the
+    /// pipelined and the plain decode paths; the standalone last-layer combine stays with the callers.
+    fn record_head_logits(&self, rec: &mut Recorder, hp: &Hp4) -> Result<(), VkError> {
+        let (e, hc, he, rank, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.hc_rank, hp.eps);
+        let inv = 1.0f32 / hc as f32;
+        let out_ref = self.w.output.as_ref();
+        let head_q8 = self.cpu.hp.n_embd >= 1024
+            && e.is_multiple_of(64)
+            && out_ref.kind == WKind::Q8_0
+            && out_ref.cols == e;
+        let head_fused = self
+            .w
+            .layers
+            .last()
+            .is_some_and(|l| self.hc_fused_ok(l, hp));
+        self.hc_norm_read(
+            rec,
+            &self.w.head.norm,
+            &self.w.head.down,
+            &self.w.head.up,
+            None,
+            e,
+            hc,
+            he,
+            rank,
+            eps,
+            inv,
+            if head_q8 {
+                Some((&self.sc.act_q2, &self.sc.act_d2))
+            } else {
+                None
+            },
+            false,
+            Some((&self.sc.ffn, &self.sc.inject_f, head_fused)),
+            if head_fused && self.fuses_moe_combine(hp.n_layer - 1, hp) {
+                Some(self.moe_combine_view(hp.n_layer - 1, hp))
+            } else {
+                None
+            },
+        )?;
+        if head_q8 {
+            self.mv_ref_preq(
+                rec,
+                &out_ref,
+                Bind::all(&self.sc.logits),
+                &self.sc.act_q2,
+                &self.sc.act_d2,
+                ActFmt::Q8_0,
+                true,
+            )?;
+        } else {
+            self.mv(
+                rec,
+                &self.w.output,
+                &self.sc.cur,
+                Bind::all(&self.sc.logits),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Records the copy of the residual streams into the host-visible `residual_host` (`he` floats), then a barrier.
+    fn record_residual_out(&self, rec: &mut Recorder, he: usize) {
+        self.vk.copy_range(
+            rec,
+            Bind::all(&self.sc.res),
+            Bind::all(self.residual_host.buffer()),
+            (he * 4) as u64,
+        );
+        self.vk.barrier(rec);
+    }
+
     /// Records the output head of the pipelined decode path, with the same optional event wait / CPU-miss copy and
     /// standalone combine of the last layer as [`Self::record_pipeline_layer`].
     fn record_pipeline_head(
@@ -4456,7 +4529,7 @@ impl<'a> Qwen4Vk<'a> {
         want_residual: bool,
         join: Option<(&Signal, &[usize])>,
     ) -> Result<Recorder, VkError> {
-        let (e, hc, he, rank, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.hc_rank, hp.eps);
+        let (e, he) = (hp.n_embd, hp.n_embd * hp.hc);
         let mut rec = self.vk.record()?;
         let built = (|| -> Result<(), VkError> {
             if let Some((ev, slots)) = join {
@@ -4478,69 +4551,10 @@ impl<'a> Qwen4Vk<'a> {
             if !self.fuses_moe_combine(last, hp) {
                 self.moe_combine(&mut rec, last, hp)?;
             }
-            let inv = 1.0f32 / hc as f32;
-            let out_ref = self.w.output.as_ref();
-            let head_q8 = self.cpu.hp.n_embd >= 1024
-                && e.is_multiple_of(64)
-                && out_ref.kind == WKind::Q8_0
-                && out_ref.cols == e;
-            let head_fused = self
-                .w
-                .layers
-                .last()
-                .is_some_and(|l| self.hc_fused_ok(l, hp));
-            self.hc_norm_read(
-                &mut rec,
-                &self.w.head.norm,
-                &self.w.head.down,
-                &self.w.head.up,
-                None,
-                e,
-                hc,
-                he,
-                rank,
-                eps,
-                inv,
-                if head_q8 {
-                    Some((&self.sc.act_q2, &self.sc.act_d2))
-                } else {
-                    None
-                },
-                false,
-                Some((&self.sc.ffn, &self.sc.inject_f, head_fused)),
-                if head_fused && self.fuses_moe_combine(last, hp) {
-                    Some(self.moe_combine_view(last, hp))
-                } else {
-                    None
-                },
-            )?;
-            if head_q8 {
-                self.mv_ref_preq(
-                    &mut rec,
-                    &out_ref,
-                    Bind::all(&self.sc.logits),
-                    &self.sc.act_q2,
-                    &self.sc.act_d2,
-                    ActFmt::Q8_0,
-                    true,
-                )?;
-            } else {
-                self.mv(
-                    &mut rec,
-                    &self.w.output,
-                    &self.sc.cur,
-                    Bind::all(&self.sc.logits),
-                )?;
-            }
+            self.record_head_logits(&mut rec, hp)?;
             self.record_row_out(&mut rec, hp.n_vocab)?;
             if want_residual {
-                self.vk.copy_range(
-                    &mut rec,
-                    Bind::all(&self.sc.res),
-                    Bind::all(self.residual_host.buffer()),
-                    (he * 4) as u64,
-                );
-                self.vk.barrier(&mut rec);
+                self.record_residual_out(&mut rec, he);
             }
             self.vk.finish(&rec)
         })();
@@ -4910,7 +4924,7 @@ impl<'a> Qwen4Vk<'a> {
         want_residual: bool,
     ) -> Result<LogitsAndResidual, VkError> {
         let hp = self.cpu.hp.clone();
-        let (e, hc, he, rank, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.hc_rank, hp.eps);
+        let (e, hc, he, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.eps);
         if token as usize >= hp.n_vocab {
             return Err(VkError::new(format!("token {token} out of vocabulary")));
         }
@@ -5618,72 +5632,11 @@ impl<'a> Qwen4Vk<'a> {
             rec = last.ok_or_else(|| VkError::new("no layers to run".into()))?;
         }
         if want_logits {
-            let inv = 1.0f32 / hc as f32;
-            let out_ref = self.w.output.as_ref();
-            let head_q8 = self.cpu.hp.n_embd >= 1024
-                && e.is_multiple_of(64)
-                && out_ref.kind == WKind::Q8_0
-                && out_ref.cols == e;
-            let head_fused = self
-                .w
-                .layers
-                .last()
-                .is_some_and(|l| self.hc_fused_ok(l, &hp));
-            self.hc_norm_read(
-                &mut rec,
-                &self.w.head.norm,
-                &self.w.head.down,
-                &self.w.head.up,
-                None,
-                e,
-                hc,
-                he,
-                rank,
-                eps,
-                inv,
-                if head_q8 {
-                    Some((&self.sc.act_q2, &self.sc.act_d2))
-                } else {
-                    None
-                },
-                false,
-                Some((&self.sc.ffn, &self.sc.inject_f, head_fused)),
-                if head_fused && self.fuses_moe_combine(hp.n_layer - 1, &hp) {
-                    Some(self.moe_combine_view(hp.n_layer - 1, &hp))
-                } else {
-                    None
-                },
-            )?;
-            if head_q8 {
-                self.mv_ref_preq(
-                    &mut rec,
-                    &out_ref,
-                    Bind::all(&self.sc.logits),
-                    &self.sc.act_q2,
-                    &self.sc.act_d2,
-                    ActFmt::Q8_0,
-                    true,
-                )?;
-            } else {
-                self.mv(
-                    &mut rec,
-                    &self.w.output,
-                    &self.sc.cur,
-                    Bind::all(&self.sc.logits),
-                )?;
-            }
-        }
-        if want_logits {
+            self.record_head_logits(&mut rec, &hp)?;
             self.record_row_out(&mut rec, hp.n_vocab)?;
         }
         if want_residual {
-            self.vk.copy_range(
-                &mut rec,
-                Bind::all(&self.sc.res),
-                Bind::all(self.residual_host.buffer()),
-                (he * 4) as u64,
-            );
-            self.vk.barrier(&mut rec);
+            self.record_residual_out(&mut rec, he);
         }
         self.vk.finish(&rec)?;
         self.vk.submit(&rec)?;
