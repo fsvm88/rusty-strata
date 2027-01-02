@@ -420,7 +420,8 @@ are GLSL (an ADR 0061 exception: they need `shaderFloat64`, and rust-gpu's capab
   the graph. With the variable unset (or anything but `1`), and always under `auto` and `cpu`, nothing changes: the matvec
   offload of R009 serves as before. With the graph, refused by name: `--kv` other than `f32`, `--mtp`, `--mtp-draft-vocab`,
   `device.kv_resident`, the expert profile, adaptive-tier and segment keys, and a rope scaling.
-  `device.vram_governor` (default on) keeps R046. No router trace is written.
+  `device.vram_governor` (default on, off with `device.expert_cache_mib = 0`) keeps R046; without it there is a store only for a
+  given `device.expert_cache_mib`, as in R018. No router trace is written.
 - **S27-R046 The store gives memory back.** With the governor on, the server's Vulkan guard treats the graph's expert store as
   its expert pool: inside a request and between requests a shortage of the reserve drops the whole store (the CPU then computes
   the experts, same bits), and it may be allocated again when the governor grows the pool.

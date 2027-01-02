@@ -292,7 +292,9 @@ impl VulkanBackedEngine {
         let lfm2vk = arch == Arch::Lfm2Moe;
         let granitevk = arch == Arch::Granitehybrid;
         let bailingvk = arch == Arch::Bailingmoe3;
+        let graphvk = arch == Arch::Nemochonk && crate::device::nemochonk_graph_on();
         let ok = arch == Arch::Qwen4Exp
+            || graphvk
             || (arch == Arch::Qwen35 && folded)
             || qwen35vk
             || qwen3vk
@@ -323,7 +325,8 @@ impl VulkanBackedEngine {
             || nemotronvk
             || lfm2vk
             || granitevk
-            || bailingvk)
+            || bailingvk
+            || graphvk)
             && !matches!(options.kv, strata_vulkan::KvKind::F32)
         {
             return Err(Refusal::Option(
@@ -734,8 +737,11 @@ impl VulkanBackedEngine {
     }
 
     fn build(&self) -> Result<Live, Refusal> {
-        self.plan_memory()?;
-        self.warn_if_too_big();
+        // the graph plans its own memory (S27-R040)
+        if self.arch != Arch::Nemochonk {
+            self.plan_memory()?;
+            self.warn_if_too_big();
+        }
         let qwen35vk = self.arch == Arch::Qwen35Moe
             || (self.arch == Arch::Qwen35 && !strata_engine::hadamard::is_folded(self.set));
         let eng = if self.arch == Arch::Qwen4Exp {
@@ -766,6 +772,8 @@ impl VulkanBackedEngine {
             self.build_granite()?
         } else if self.arch == Arch::Bailingmoe3 {
             self.build_bailing()?
+        } else if self.arch == Arch::Nemochonk {
+            self.build_nemochonk()?
         } else {
             self.build_bonsai()?
         };
@@ -1138,6 +1146,31 @@ impl VulkanBackedEngine {
         self.build_pooled(|budget| BailingVk::open_pooled(self.set, self.context, budget))
     }
 
+    /// The `nemochonk` device graph (S27-R045), under `STRATA_NEMOCHONK_GRAPH` only.
+    #[inline(never)]
+    fn build_nemochonk(&self) -> Result<Box<dyn VkEngine>, Refusal> {
+        let mib = |m: u64| m.saturating_mul(1 << 20);
+        // without the governor nothing gives the store's memory back, so an unset size is then no store (S27-R018)
+        let expert_cache = self
+            .options
+            .expert_cache_mib
+            .map(mib)
+            .or_else(|| (!self.options.vram_governor).then_some(0));
+        let options = strata_vulkan::nemochonk::NemoOptions {
+            expert_cache,
+            reserve: mib(self.options.vram_reserve_mib),
+            budget: self.options.vram_budget_mib.map(mib),
+        };
+        let eng = strata_vulkan::nemochonk::NemoVk::open(self.set, self.context, options)
+            .map_err(refusal)?;
+        tracing::info!(
+            target: "strata::device",
+            planned_mib = eng.planned_bytes() >> 20,
+            "nemochonk device graph: weights, state and caches on the card, routed experts in what is left"
+        );
+        Ok(Box::new(eng))
+    }
+
     #[inline(never)]
     fn build_bonsai(&self) -> Result<Box<dyn VkEngine>, Refusal> {
         let mut eng =
@@ -1427,7 +1460,8 @@ impl Engine for VulkanBackedEngine {
         })
     }
     fn governs_vram(&self) -> bool {
-        (self.arch == Arch::Qwen4Exp || has_expert_pool(self.arch)) && self.options.vram_governor
+        (self.arch == Arch::Qwen4Exp || self.arch == Arch::Nemochonk || has_expert_pool(self.arch))
+            && self.options.vram_governor
     }
     fn governor_tick(&self) {
         if !self.governs_vram() {

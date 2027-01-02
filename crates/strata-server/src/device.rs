@@ -359,6 +359,72 @@ fn on_the_cpu(skipped: Vec<Skipped>) -> Choice {
     }
 }
 
+/// Whether `STRATA_NEMOCHONK_GRAPH` is `1` (S27-R045).
+pub(crate) fn nemochonk_graph_on() -> bool {
+    strata_gguf::switch::number::<u8>("STRATA_NEMOCHONK_GRAPH") == Some(1)
+}
+
+/// Whether the native graph serves this request: the switch is `on`, the device is an explicit `vulkan` and the file is a
+/// `nemochonk` one (S27-R045).
+pub(crate) fn graph_takes(on: bool, kind: DeviceKind, path: &Path) -> bool {
+    on && kind == DeviceKind::Vulkan
+        && GgufSet::open(path).is_ok_and(|s| {
+            s.get_str("general.architecture") == Some(strata_engine::nemochonk::ARCH)
+        })
+}
+
+/// What the graph does not have, refused by name (S27-R045).
+fn graph_refusals(req: &DeviceRequest<'_>) -> Result<(), Refusal> {
+    if req.kv != KvFormat::F32 {
+        return Err(Refusal::Option(format!(
+            "a KV format other than f32 ({:?}) for nemochonk with STRATA_NEMOCHONK_GRAPH",
+            req.kv
+        )));
+    }
+    if req.rope_scaling {
+        return Err(Refusal::RopeScaling);
+    }
+    for (set, key) in [
+        (req.mtp_path.is_some(), "--mtp"),
+        (req.mtp_draft_vocab.is_some(), "--mtp-draft-vocab"),
+        (req.kv_resident.is_some(), "device.kv_resident"),
+        (req.expert_profile.is_some(), "device.expert_profile"),
+        (
+            req.expert_profile_save.is_some(),
+            "device.expert_profile_save",
+        ),
+        (
+            req.expert_profile_save_every.is_some(),
+            "device.expert_profile_save_every",
+        ),
+        (
+            req.expert_adapt_every.is_some(),
+            "device.expert_adapt_every",
+        ),
+        (
+            req.expert_adapt_max_swaps.is_some(),
+            "device.expert_adapt_max_swaps",
+        ),
+        (
+            req.expert_segment_mib.is_some(),
+            "device.expert_segment_mib",
+        ),
+    ] {
+        if set {
+            return Err(Refusal::Option(format!(
+                "{key} for nemochonk with STRATA_NEMOCHONK_GRAPH (the graph does not have it, S27-R045)"
+            )));
+        }
+    }
+    if req.vram_governor == Some(true) && req.expert_cache_mib == Some(0) {
+        return Err(Refusal::Option(
+            "device.vram_governor = true for nemochonk with device.expert_cache_mib = 0 (there is no store to give back)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// 0 is a `nemochonk` expert store switched off (S27-R018). The engines here have none: with it they would run with a cache of
 /// nothing.
 fn refuse_no_cache(req: &DeviceRequest<'_>) -> Result<(), Refusal> {
@@ -403,7 +469,13 @@ fn vulkan_attempt(
     req: &DeviceRequest<'_>,
     probe: Probe,
 ) -> Result<(Arc<dyn Engine>, String), Refusal> {
-    refuse_no_cache(req)?;
+    // S27-R045: the graph has its own options; the offload path never comes here
+    let graph = graph_takes(nemochonk_graph_on(), req.kind, req.path);
+    if graph {
+        graph_refusals(req)?;
+    } else {
+        refuse_no_cache(req)?;
+    }
     if !matches!(
         req.kv,
         KvFormat::F32 | KvFormat::F16 | KvFormat::Int8 | KvFormat::Q4 | KvFormat::K8V4
@@ -479,7 +551,8 @@ fn vulkan_attempt(
         return Err(refuse("--mtp", "the MTP head comes from the main file"));
     }
     // the engines whose experts sit in a resizable pool (ADR 0063)
-    let pooled = has_expert_pool(arch);
+    // the graph's governor follows the offload's rule: on unless set off, and not without a store
+    let pooled = has_expert_pool(arch) || (graph && req.expert_cache_mib != Some(0));
     if req.vram_governor == Some(true) && !qwen4 && !pooled {
         return Err(refuse(
             "device.vram_governor",
@@ -538,7 +611,7 @@ fn vulkan_attempt(
                 "only qwen4exp preloads an expert profile on Vulkan",
             ));
         }
-        if req.expert_cache_mib.is_some() && !pooled {
+        if req.expert_cache_mib.is_some() && !pooled && !graph {
             return Err(refuse(
                 "device.expert_cache_mib",
                 "only qwen4exp has an expert cache on Vulkan",
@@ -597,32 +670,34 @@ fn vulkan_attempt(
             "the Vulkan engine takes no --mtp path (the head comes from the main file)",
         ));
     }
-    if req.vram_budget_mib.is_some() && !qwen4 && !pooled {
+    if req.vram_budget_mib.is_some() && !qwen4 && !pooled && !graph {
         return Err(refuse(
             "device.vram_budget_mib",
             "only the qwen4exp expert cache honours a device-memory cap on Vulkan",
         ));
     }
-    if !matches!(
-        arch,
-        Arch::Qwen3Moe
-            | Arch::Qwen3
-            | Arch::Qwen2Moe
-            | Arch::Mixtral
-            | Arch::GptOss
-            | Arch::Deepseek2
-            | Arch::Deepseek32
-            | Arch::Deepseek4
-            | Arch::Deepseek41
-            | Arch::Gemma4
-            | Arch::NemotronHMoe
-            | Arch::Lfm2Moe
-            | Arch::Granitehybrid
-            | Arch::Bailingmoe3
-            | Arch::Qwen35Moe
-            | Arch::Qwen35
-            | Arch::Qwen4Exp
-    ) {
+    if !graph
+        && !matches!(
+            arch,
+            Arch::Qwen3Moe
+                | Arch::Qwen3
+                | Arch::Qwen2Moe
+                | Arch::Mixtral
+                | Arch::GptOss
+                | Arch::Deepseek2
+                | Arch::Deepseek32
+                | Arch::Deepseek4
+                | Arch::Deepseek41
+                | Arch::Gemma4
+                | Arch::NemotronHMoe
+                | Arch::Lfm2Moe
+                | Arch::Granitehybrid
+                | Arch::Bailingmoe3
+                | Arch::Qwen35Moe
+                | Arch::Qwen35
+                | Arch::Qwen4Exp
+        )
+    {
         return Err(Refusal::Architecture(format!(
             "{} has no Vulkan path; the Vulkan engine runs dense Hadamard-folded qwen35, qwen35moe/dense qwen35, qwen3moe/dense qwen3, qwen2moe, mixtral, gpt-oss, deepseek2/deepseek32, deepseek4/deepseek41, gemma4, nemotron_h_moe, lfm2moe, granitehybrid, bailingmoe3 and qwen4exp (ADR 0047, ADR 0061)",
             arch.name()
@@ -717,5 +792,23 @@ mod save_interval_tests {
                 other => panic!("{minutes}: {other:?}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod graph_selection_tests {
+    use super::*;
+
+    // covers S27-R045: only the switch with an explicit vulkan on a nemochonk file
+    #[test]
+    fn the_graph_is_opt_in_and_explicit() {
+        let path =
+            std::env::temp_dir().join(format!("strata-graph-select-{}.gguf", std::process::id()));
+        std::fs::write(&path, strata_testkit::tiny_nemochonk_mxfp4(5)).unwrap();
+        assert!(graph_takes(true, DeviceKind::Vulkan, &path));
+        assert!(!graph_takes(false, DeviceKind::Vulkan, &path));
+        assert!(!graph_takes(true, DeviceKind::Auto, &path));
+        assert!(!graph_takes(true, DeviceKind::Cpu, &path));
+        std::fs::remove_file(&path).unwrap();
     }
 }

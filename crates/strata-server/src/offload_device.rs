@@ -41,6 +41,10 @@ fn takes(path: &std::path::Path) -> bool {
 /// # Errors
 /// An option the offload path does not have, a bad profile, or a build without that device.
 pub fn for_request(req: &DeviceRequest<'_>) -> Result<Option<Offload>, Refusal> {
+    // S27-R045: the native graph, not the offload
+    if crate::device::graph_takes(crate::device::nemochonk_graph_on(), req.kind, req.path) {
+        return Ok(None);
+    }
     if req.kind != DeviceKind::Vulkan {
         // Preserve the old no-probe path for CPU/auto unless a profile key needs a named refusal.
         if req.kind != DeviceKind::Auto && profile_requested(req) && takes(req.path) {

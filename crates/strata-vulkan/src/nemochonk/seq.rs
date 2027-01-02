@@ -438,8 +438,9 @@ impl ExpertTier for NemoVk {
         if budget < self.graph.store_bytes().0 {
             return Ok((self.graph.drop_store(), 0));
         }
+        // a store that may come back is sized by the free memory then, not by the governor's step
         if budget > 0 {
-            self.graph.allow_store(budget.min(self.store_cap));
+            self.graph.allow_store(self.store_cap);
         }
         Ok((0, 0))
     }

@@ -734,10 +734,9 @@ impl BlockGraph {
     /// Lets a dropped store be allocated again, of at most `budget` bytes, at the next routed block.
     pub fn allow_store(&mut self, budget: u64) {
         if let Some(x) = &mut self.experts
-            && x.store.size().is_none()
+            && x.counters.turn_store(StoreState::Dropped, StoreState::On)
         {
             x.store.set_budget(budget);
-            let _ = x.counters.turn_store(StoreState::Dropped, StoreState::On);
         }
     }
 
