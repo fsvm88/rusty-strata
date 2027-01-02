@@ -1,6 +1,6 @@
 //! S27-R032: `stream_read` takes its f64 sum of squares in 64 lanes, and keeps the CPU's serial sum's bits when the lanes' sum falls in the
-//! same f32 mean. The serial path (`force_serial`, the CPU order on the device) is the oracle: the same rows must give the same bits
-//! either way. Skips without a device, `glslc` or double precision in shaders.
+//! same f32 mean. The serial path (`force_serial`, the CPU order on the device) and the fast path must both give the CPU reference's bits
+//! (`cpu_read`). Skips without a device, `glslc` or double precision in shaders.
 #![allow(missing_docs)]
 use strata_testkit as common;
 
@@ -39,6 +39,41 @@ fn values(seed: &mut u64, len: usize, wide: bool) -> Vec<f32> {
         .collect()
 }
 
+/// The CPU's read for `tokens` tokens, as `ops::rms_norm_weighted` does it: row sums in f32, the f32 squares added in f64 in order,
+/// `mean = (sum / n) as f32`, `1 / sqrt(mean + eps)`, then `(v * s) * norm`. Independent of the device; the plain mean is the one
+/// `strata-reference`'s `rms_scale` takes (it differed from the shader's corrected mean in 0 of 2 million random sums).
+fn cpu_read(
+    x: &[f32],
+    w: &[f32],
+    norm: &[f32],
+    (e, k, tokens): (usize, usize, usize),
+    (first, own): (bool, bool),
+    eps: f32,
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(tokens * e);
+    for t in 0..tokens {
+        let wbase = if own { t * k } else { 0 };
+        let v: Vec<f32> = (0..e)
+            .map(|i| {
+                let mut sum = 0.0f32;
+                for r in 0..k {
+                    let m = x[t * k * e + r * e + i] * w[wbase + r];
+                    sum = if r == 0 && first { m } else { sum + m };
+                }
+                sum
+            })
+            .collect();
+        let mut total = 0.0f64;
+        for &y in &v {
+            total += f64::from(y * y);
+        }
+        let mean = (total / e as f64) as f32;
+        let s = 1.0f32 / (mean + eps).sqrt();
+        out.extend(v.iter().zip(norm).map(|(&y, &g)| (y * s) * g));
+    }
+    out
+}
+
 #[test]
 fn lane_sum_matches_serial_bits() {
     let Some(vk) = device() else { return };
@@ -71,12 +106,16 @@ fn lane_sum_matches_serial_bits() {
                             true,
                         )
                         .expect("serial path");
-                        let fb: Vec<u32> = fast.iter().map(|v| v.to_bits()).collect();
-                        let sb: Vec<u32> = serial.iter().map(|v| v.to_bits()).collect();
+                        let cpu = cpu_read(&x, &w, &norm, (e, k, tokens), (first, own), eps);
+                        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
+                        let (fb, sb, cb) = (bits(&fast), bits(&serial), bits(&cpu));
+                        let case =
+                            format!("e={e} k={k} first={first} own={own} wide={wide} eps={eps}");
                         assert_eq!(
-                            fb, sb,
-                            "e={e} k={k} first={first} own={own} wide={wide} eps={eps}: lane sum differs from the serial sum"
+                            sb, cb,
+                            "{case}: the serial path differs from the CPU reference"
                         );
+                        assert_eq!(fb, sb, "{case}: the lane sum differs from the serial sum");
                     }
                 }
             }

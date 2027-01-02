@@ -32,7 +32,8 @@ float group8(uint i) {
     precise float d = s[i + 3u] + s[i + 7u];
     precise float ab = a + b;
     precise float cd = c + d;
-    return ab + cd;
+    precise float group = ab + cd;
+    return group;
 }
 
 void main() {

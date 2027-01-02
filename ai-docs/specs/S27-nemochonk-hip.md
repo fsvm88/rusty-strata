@@ -354,13 +354,14 @@ are GLSL (an ADR 0061 exception: they need `shaderFloat64`, and rust-gpu's capab
   `stream[o] = sum_i mix[o,i] stream[i] + write[o] update`, both with the CPU engine's bits: the sum starts at `+0.0` and adds
   stream by stream, unfused; the sum of the `f32` squares is taken in `f64` element by element in order. Checked at
   `n_embd` 3072 on its own (`strata_vulkan::nemochonk::stream_probe`).
-  Speed (unmeasured, untested on a device): the `f64` sum is taken in 64 lanes, and the CPU's serial sum is reproduced only when
-  the lane sums fall in the same `f32` mean (`mean_bracket`, `exact.glsl`; margin `(4n + 64) 2^-53`). Otherwise the serial sum is
-  taken as before (`force_serial` forces it; `strata_vulkan::nemochonk::stream_read_probe`, `tests/nemochonk_stream_read.rs`).
-  The same bracket in `attn_attend` (`inv_bracket`) takes its `1/sum` from 64 lanes. A CPU mirror of the arithmetic accepted every
-  random case tried (20000 per shader, no serial fallback seen); the fallback rate the bounds predict is about 1 in 10^4 calls at
-  n ≈ 4000. Not run on a device: the bit parity of the new path is unverified until `nemochonk_stream_read`, `nemochonk_block_graph`
-  and `nemochonk_whole` run on the card.
+  Speed (unmeasured, untested on a device): the `f64` sum is taken in 64 lanes. Its `f32` mean is used only when both ends of a
+  bracket on the lane total (`(4n + 64) 2^-53` either side) round to the same `f32`, which then is the CPU's mean
+  (`mean_bracket`, `exact.glsl`). Otherwise the serial sum is taken as before (`force_serial` forces it; `strata_vulkan::nemochonk::stream_read_probe`, `tests/nemochonk_stream_read.rs`).
+  The same bracket in `attn_attend` (`inv_bracket`) takes its `1/sum` from 64 lanes. A CPU mirror of the arithmetic (not the
+  device) gave no wrong result: 200k sums placed next to a float rounding boundary, per bracket, with the bound's worst-case
+  perturbation; with the bound removed (`b = 0`) the same test gives wrong results, so the test can fail. Random sums fall back
+  about 4 times in 10^5 at n ≈ 4000 (the bracket's width over the float spacing). Not run on a device: the bit parity of the new
+  path is unverified until `nemochonk_stream_read`, `nemochonk_block_graph` and `nemochonk_whole` run on the card.
 - **S27-R033 Dense blocks and head.** `strata_vulkan::nemochonk::BlockGraph` runs a list of GDP blocks (with a dense FFN or
   none; routed FFNs S27-R035, attention blocks S27-R037) and optionally the output head over 1 to 32 tokens in one submission. Streams, recurrent state, convolution history
   and logits have the CPU engine's bits, chunk after chunk. The head can select the top-K of the last token's logits in the
