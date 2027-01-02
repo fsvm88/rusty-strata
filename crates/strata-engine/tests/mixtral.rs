@@ -9,7 +9,7 @@ use common::moe_trio;
 use common::{MixtralOpts, N_VOCAB};
 use strata_engine::arch::{Arch, ArchError};
 use strata_engine::linear::Matrix;
-use strata_engine::mixtral::{Mixtral, MixtralHparams};
+use strata_engine::mixtral::{Mixtral, MixtralHparams, is_routed_expert_tensor, per_expert_name};
 use strata_engine::model::ModelError;
 use strata_engine::moe::{ExpertSet, RoutedMoe, moe_forward_routed_with, top_k};
 use strata_gguf::{GgmlType, GgufSet, Value};
@@ -652,4 +652,62 @@ fn a_malformed_expert_count_is_the_moe_family_and_its_load_names_the_key() {
 #[test]
 fn a_batch_pass_notes_its_embed_layers_and_head_time_and_a_refused_pass_notes_none() {
     moe_engine::batch_pass_notes_its_phases::<MixtralArch>(&common::tiny_mixtral_bytes(5));
+}
+
+// covers S17d-R018
+#[test]
+fn routed_expert_tensors_are_told_from_fixed_ones_in_both_layouts() {
+    for name in [
+        "blk.3.ffn_gate_exps.weight",
+        "blk.0.ffn_down_exps.bias",
+        "blk.3.ffn_gate.7.weight",
+        "blk.31.ffn_up.0.weight",
+        "blk.0.ffn_down.255.weight",
+    ] {
+        assert!(is_routed_expert_tensor(name), "{name}");
+    }
+    for name in [
+        "blk.0.ffn_gate.weight",
+        "blk.0.ffn_down.weight",
+        "blk.0.ffn_gate_inp.weight",
+        "blk.0.ffn_gate_shexp.weight",
+        "blk.0.attn_q.weight",
+        "token_embd.weight",
+        "output.weight",
+    ] {
+        assert!(!is_routed_expert_tensor(name), "{name}");
+    }
+    assert_eq!(
+        per_expert_name("blk.2.ffn_up_exps.weight", 5).as_deref(),
+        Some("blk.2.ffn_up.5.weight")
+    );
+    assert_eq!(per_expert_name("blk.2.ffn_gate_inp.weight", 5), None);
+}
+
+// covers S17d-R014, S17d-R015
+/// The device parity fixture itself, on the CPU: it loads, its logits are finite, and its per-expert file is the
+/// stacked file bit for bit.
+#[test]
+fn the_q2_k_device_fixture_runs_and_both_layouts_agree() {
+    use common::device::fixture::{Cfg, write};
+    let mut cfg = Cfg::mixtral_q2k(3);
+    let tokens = [7u32, 19, 3, 42];
+    let logits = |cfg: &Cfg| -> Vec<Vec<f32>> {
+        with_model(&write(cfg), |m| {
+            let mut st = m.new_state();
+            tokens
+                .iter()
+                .map(|&t| m.forward(&mut st, t).unwrap())
+                .collect()
+        })
+    };
+    let split = logits(&cfg);
+    cfg.per_expert = false;
+    let stacked = logits(&cfg);
+    assert_eq!(split, stacked);
+    for row in &split {
+        assert!(row.iter().all(|v| v.is_finite()));
+        let max = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(max > 1e-3 && max < 1e4, "logit scale {max}");
+    }
 }

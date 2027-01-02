@@ -69,6 +69,9 @@ pub struct Cfg {
     /// Write the dense `qwen3` sibling of `Family::Qwen3Moe` (S17-R008): no router and no experts, a dense SwiGLU FFN of
     /// width `nff` in every layer (`ne` and `k` are not written).
     pub dense: bool,
+    /// Write each routed expert stack as one tensor per expert (`blk.N.ffn_{gate,up,down}.E.weight`, S17d-R013) with the
+    /// stack's bytes, so the model is the same.
+    pub per_expert: bool,
 }
 
 impl Cfg {
@@ -98,7 +101,31 @@ impl Cfg {
             seed,
             extra_meta: Vec::new(),
             dense: false,
+            per_expert: false,
         }
+    }
+
+    /// The tensor types of the real `Mixtral-8x7B-Instruct-v0.1` Q2_K file, at the [`Self::base`] widths: Q2_K experts,
+    /// query projection and embedding, Q8_0 key and value, Q3_K output projection, F16 router, Q6_K head, one tensor per
+    /// expert, no biases.
+    #[must_use]
+    pub fn mixtral_q2k(seed: u64) -> Self {
+        let mut c = Self::base(Family::Mixtral, seed);
+        c.weight = GgmlType::Q2K;
+        c.embed = GgmlType::Q2K;
+        c.router = GgmlType::F16;
+        c.per_expert = true;
+        c.overrides.push(("output.weight".into(), GgmlType::Q6K));
+        for il in 0..c.n_layer {
+            for (name, ty) in [
+                ("attn_k", GgmlType::Q8_0),
+                ("attn_v", GgmlType::Q8_0),
+                ("attn_output", GgmlType::Q3K),
+            ] {
+                c.overrides.push((format!("blk.{il}.{name}.weight"), ty));
+            }
+        }
+        c
     }
 }
 
@@ -231,8 +258,8 @@ fn blocks_q6k(r: &mut Rng, n: usize) -> Vec<u8> {
 }
 
 /// Random Q2_K blocks (84 bytes, 256 values). Unlike Q4_K/Q5_K the block's super-scales are at its end: `d` at byte 80
-/// and `dmin` at 82, both small as in [`blocks`], so a value is at most `15 * 3 * d`. The device has no Q2_K kernel
-/// (the CPU reads it, S01-R026); this builder exists so a fixture of any type the CPU reads can be written.
+/// and `dmin` at 82, both small as in [`blocks`], so a value is at most `15 * 3 * d`. The CPU reads it
+/// (S01-R026) and so does the Mixtral device engine (S17d-R017).
 fn blocks_q2k(r: &mut Rng, n: usize) -> Vec<u8> {
     assert!(
         n.is_multiple_of(256),
@@ -301,6 +328,27 @@ impl Writer {
             data: f32_data(r, n as usize, scale, 0.0),
         });
     }
+}
+
+/// Each `_exps` stack as one 2-D tensor per expert, the bytes split at the expert boundaries.
+fn split_experts(tensors: Vec<TensorSpec>) -> Vec<TensorSpec> {
+    let mut out = Vec::new();
+    for t in tensors {
+        let (Some(stem), 3) = (t.name.strip_suffix("_exps.weight"), t.dims.len()) else {
+            out.push(t);
+            continue;
+        };
+        let per = t.data.len() / t.dims[2] as usize;
+        for (ex, data) in t.data.chunks(per).enumerate() {
+            out.push(TensorSpec {
+                name: format!("{stem}.{ex}.weight"),
+                dims: t.dims[..2].to_vec(),
+                ty: t.ty,
+                data: data.to_vec(),
+            });
+        }
+    }
+    out
 }
 
 /// Writes the GGUF bytes of `c`.
@@ -440,6 +488,9 @@ pub fn write(c: &Cfg) -> Vec<u8> {
             let sd = ov(&t("ffn_down_shexp.weight"), c.weight);
             w.tensor(&mut r, &t("ffn_down_shexp.weight"), &[nsh, e], sd, 0.25);
         }
+    }
+    if c.per_expert {
+        w.tensors = split_experts(w.tensors);
     }
     write_gguf(&w.kv, &w.tensors, 32)
 }

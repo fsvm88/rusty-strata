@@ -126,6 +126,30 @@ impl MixtralHparams {
     }
 }
 
+/// The per-expert name of expert `ex` of the stack `blk.N.ffn_X_exps.weight` (the old llama.cpp Mixtral layout,
+/// S17d-R013): `blk.N.ffn_X.E.weight`. `None` for a name that is not such a stack.
+#[must_use]
+pub fn per_expert_name(stacked: &str, ex: usize) -> Option<String> {
+    let stem = stacked.strip_suffix("_exps.weight")?;
+    Some(format!("{stem}.{ex}.weight"))
+}
+
+/// Whether `name` holds routed-expert weights in either layout: an `_exps` tensor, or one expert's
+/// `ffn_{gate,up,down}.E.{weight,bias,scale}` (S17d-R018). The memory budgets count these apart from the fixed weights.
+#[must_use]
+pub fn is_routed_expert_tensor(name: &str) -> bool {
+    if name.contains("_exps.") {
+        return true;
+    }
+    let mut parts = name.rsplit('.').skip(1);
+    let (Some(ex), Some(stem)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    matches!(stem, "ffn_gate" | "ffn_up" | "ffn_down")
+        && !ex.is_empty()
+        && ex.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The routed half of a Mixtral layer in either file layout (S17d-R013): the stacks `ffn_{gate,up,down}_exps.weight` (the
 /// default, [`load_routed`]), or one tensor per expert `ffn_{gate,up,down}.E.weight`, each kept as its own slice of the file.
 /// The per-expert layout is read when `ffn_gate.0.weight` is present; a file with both layouts is refused.
@@ -158,11 +182,9 @@ fn load_routed_mixtral<'a>(
         let mut ty: Option<GgmlType> = None;
         let mut blocks = Vec::with_capacity(ne);
         for ex in 0..ne {
-            let v = set.view(
-                &t(&format!("{stem}.{ex}.weight")),
-                &[cols, rows],
-                strata_gguf::Dims::Padded,
-            )?;
+            let name = per_expert_name(&t(&format!("{stem}_exps.weight")), ex)
+                .ok_or_else(|| ModelError::Hparam(format!("{stem}: no experts")))?;
+            let v = set.view(&name, &[cols, rows], strata_gguf::Dims::Padded)?;
             if *ty.get_or_insert(v.ty) != v.ty {
                 return Err(ModelError::Unsupported(format!(
                     "{stem}: the experts have different types"
