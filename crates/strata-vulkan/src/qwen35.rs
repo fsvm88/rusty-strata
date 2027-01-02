@@ -1099,6 +1099,20 @@ pub(crate) fn quantize_act_for(
     quantize_act_rows(dev, scratch, rec, x, cols, rows, f)
 }
 
+/// [`quantize_act_for`] without the barrier after it.
+pub(crate) fn quantize_act_unsynced_for(
+    dev: &Dev,
+    scratch: &ActScratch,
+    rec: &mut Recorder,
+    x: Bind<'_>,
+    cols: usize,
+    rows: usize,
+    fmt: u8,
+) -> Result<(), VkError> {
+    let f = if fmt == 0 { ActFmt::Q8_0 } else { ActFmt::Q8K };
+    quantize_act_dispatch(dev, scratch, rec, x, cols, rows, f)
+}
+
 /// Single-token matvec for a quantised matrix whose input is already in `scratch.q`/`scratch.d` (one row).
 pub(crate) fn matvec_rows_prepared(
     dev: &Dev,

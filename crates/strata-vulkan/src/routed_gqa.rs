@@ -4,8 +4,9 @@
 //! them is data and is carried as data here ([`QkStep`], [`RopeKind`], [`ChunkShape`]); each engine keeps its own layer
 //! and its own public type.
 //!
-//! One token of a routed model whose experts are all resident is routed on the card, in one submission (ADR 0064,
-//! step B; S19-R191): the expert kernels read the router's ids and the experts' addresses from [`CardRoute`].
+//! One token reads its k-quant experts through their device addresses, with one kernel whoever chose them (ADR 0064,
+//! step B; S19-R191): the host, or, when every expert is resident and the whole token is one submission, the router on
+//! the card. The addresses are in [`CardRoute`].
 
 use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
@@ -14,7 +15,8 @@ use crate::expert_pool::ExpertPool;
 use crate::pooled::{ExpertW, Experts, Routed};
 use crate::qwen35::{
     ActScratch, Dev, Mat, PAD_ROWS, Pipes, act_fmt_code, d, err, f32s, matvec_joined, matvec_rows,
-    matvec_rows_shared, need, pc, quantize_act_for, rmsnorm, rope_pairs, silu_mul_flat, zero,
+    matvec_rows_shared, need, pc, quantize_act_for, quantize_act_unsynced_for, rmsnorm, rope_pairs,
+    silu_mul_flat, zero,
 };
 use crate::seq::{AttnKv, Head, download_attn, install_attn, submit_with, validate_tokens};
 use crate::weights::WKind;
@@ -681,12 +683,16 @@ impl RoutedLayer {
     /// The experts of one batch for a single token. They all read `norm2`, so gate and up share one quantisation, and
     /// each choice has its own scratch and writes its own row of `down_all`: one barrier a stage instead of several an
     /// expert. The same bits as the chunk path.
+    ///
+    /// With `card` (the card route and this layer's index), a k-quant is read by the id kernel, as the token routed on
+    /// the card reads it, so the pool's size does not choose the kernel. [`CardRoute::bind_held`] has run for `held`.
     fn record_one_token_experts(
         &self,
         dev: &Dev,
         rec: &mut Recorder,
         routed: &Routed,
         held: &[(usize, &ExpertW)],
+        card: Option<(&CardRoute, usize)>,
     ) -> Result<(), VkError> {
         let r = self.routed()?;
         let cs = &self.cs;
@@ -702,11 +708,35 @@ impl RoutedLayer {
                 .ok_or_else(|| VkError::new("more routed experts than choices".into()))?;
             picked.push((choice, ex, lane));
         }
-        let gate_up: Vec<(&Mat, &Buffer)> = picked
-            .iter()
-            .flat_map(|&(_, ex, lane)| [(&ex.mats[0], &lane.g), (&ex.mats[1], &lane.u)])
-            .collect();
+        // the shape of a matrix the id kernel reads here: a k-quant, since `Q8_0` is exact in either kernel
+        let by_id = |m: &Mat| {
+            card.and(IdMat::of(m))
+                .filter(|s| matches!(s.kind, WKind::Quant(_)))
+        };
+        let n_expert = r.n_expert;
+
+        let mut gate_up: Vec<(&Mat, &Buffer)> = Vec::new();
+        let mut gate_up_ids = Vec::new();
+        for &(choice, ex, lane) in &picked {
+            for (matrix, y) in [(0, &lane.g), (1, &lane.u)] {
+                match by_id(&ex.mats[matrix]) {
+                    Some(mat) => gate_up_ids.push((choice, mat, matrix, y)),
+                    None => gate_up.push((&ex.mats[matrix], y)),
+                }
+            }
+        }
         matvec_rows_shared(dev, &self.scratch, rec, &gate_up, &cs.norm2, 1)?;
+        if let (Some((card, il)), Some(&(_, first, _, _))) = (card, gate_up_ids.first()) {
+            // every k-quant reads the same activation format
+            let x = Bind::all(&cs.norm2);
+            quantize_act_for(dev, &self.scratch, rec, x, first.cols, 1, first.fmt)?;
+            for (choice, mat, matrix, y) in gate_up_ids {
+                let y = Bind::all(y);
+                let p = host_routed_product(card, n_expert, il, choice, mat, matrix, y)?;
+                dispatch_ids(dev, rec, &self.scratch, card, p)?;
+            }
+            dev.vk.barrier(rec);
+        }
         for &(_, _, lane) in &picked {
             dev.vk.dispatch(
                 rec,
@@ -718,20 +748,36 @@ impl RoutedLayer {
         }
         dev.vk.barrier(rec);
         let row = 4 * e as u64;
-        let downs: Vec<(&ActScratch, &Mat, &Buffer, Bind<'_>)> = picked
-            .iter()
-            .map(|&(choice, ex, lane)| {
-                let out = Bind::range(&cs.down_all, choice as u64 * row, row);
-                (&lane.scratch, &ex.mats[2], &lane.act, out)
-            })
-            .collect();
-        matvec_joined(dev, rec, &downs)
+        let mut downs: Vec<(&ActScratch, &Mat, &Buffer, Bind<'_>)> = Vec::new();
+        let mut down_ids = Vec::new();
+        for &(choice, ex, lane) in &picked {
+            let out = Bind::range(&cs.down_all, choice as u64 * row, row);
+            match by_id(&ex.mats[2]) {
+                Some(mat) => down_ids.push((choice, mat, lane, out)),
+                None => downs.push((&lane.scratch, &ex.mats[2], &lane.act, out)),
+            }
+        }
+        matvec_joined(dev, rec, &downs)?;
+        let Some((card, il)) = card.filter(|_| !down_ids.is_empty()) else {
+            return Ok(());
+        };
+        for &(_, mat, lane, _) in &down_ids {
+            let x = Bind::all(&lane.act);
+            quantize_act_unsynced_for(dev, &lane.scratch, rec, x, mat.cols, 1, mat.fmt)?;
+        }
+        dev.vk.barrier(rec);
+        for (choice, mat, lane, out) in down_ids {
+            let p = host_routed_product(card, n_expert, il, choice, mat, 2, out)?;
+            dispatch_ids(dev, rec, &lane.scratch, card, p)?;
+        }
+        dev.vk.barrier(rec);
+        Ok(())
     }
 
     /// The experts of one batch of a routed chunk, and the combine step with the last one (which writes `hidden`).
     #[allow(
         clippy::too_many_arguments,
-        reason = "device, recorder, routes, batch, row count, last flag and the hidden buffer are all in scope"
+        reason = "device, recorder, routes, batch, row count, last flag, card route and hidden buffer are all in scope"
     )]
     pub(crate) fn record_moe_routed(
         &self,
@@ -741,6 +787,7 @@ impl RoutedLayer {
         held: &[(usize, &ExpertW)],
         t: usize,
         last: bool,
+        card: Option<(&CardRoute, usize)>,
         hidden: &Buffer,
     ) -> Result<(), VkError> {
         let r = self.routed()?;
@@ -749,7 +796,7 @@ impl RoutedLayer {
         let total_uses = routed.uses();
         let rows = need(&dev.pipes.rows, "rows gather_scatter")?;
         if t == 1 {
-            self.record_one_token_experts(dev, rec, routed, held)?;
+            self.record_one_token_experts(dev, rec, routed, held, card)?;
         }
         for &(id, ex) in held.iter().filter(|_| t > 1) {
             let (cursor, n_rows) = routed.span(id);
@@ -891,13 +938,64 @@ impl IdMat {
 /// Gate, up and down of each layer.
 type IdLayers = Vec<[IdMat; 3]>;
 
-/// What routing on the card needs besides the pool: the device address of every expert matrix (`uvec2` at
-/// `(layer * n_expert + expert) * 3 + matrix`). It is valid for one pool generation.
+/// What the id-indexed expert kernels read besides the weights: the device address of every expert matrix (`uvec2` at
+/// `(layer * n_expert + expert) * 3 + matrix`) and, for a token routed on the host, its expert ids. Both are written by
+/// the host into mapped buffers, between submissions. A routed engine has it from open on, or never.
 pub(crate) struct CardRoute {
-    generation: u64,
-    table: Buffer,
-    /// `None` when the experts cannot be selected on the card; the table is not filled then.
-    layers: Option<IdLayers>,
+    table: HostBuffer,
+    /// One buffer of one id per routed choice, for the host-routed token.
+    ids: Vec<HostBuffer>,
+    /// The layers [`address_table`] found in the pool generation it last filled `table` from (`None` inside: the
+    /// experts cannot be selected on the card).
+    full: Option<(u64, Option<IdLayers>)>,
+}
+
+impl CardRoute {
+    /// `None` without buffer device addresses or the id kernels.
+    pub(crate) fn new(
+        vk: &Vulkan,
+        pipes: &Pipes,
+        n_layer: usize,
+        n_expert: usize,
+        k: usize,
+    ) -> Result<Option<Self>, VkError> {
+        if !vk.buffer_device_address()
+            || pipes.q8_ids_rows.is_none()
+            || pipes.kquant_ids_rows.is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            table: vk.device_buffer_mapped((n_layer * n_expert * 3 * 8).max(8) as u64)?,
+            ids: (0..k)
+                .map(|_| vk.device_buffer_mapped(4))
+                .collect::<Result<_, _>>()?,
+            full: None,
+        }))
+    }
+
+    /// Writes the ids and the addresses of the experts a host-routed token of layer `il` is about to run.
+    fn bind_held(
+        &mut self,
+        il: usize,
+        n_expert: usize,
+        routed: &Routed,
+        held: &[(usize, &ExpertW)],
+    ) -> Result<(), VkError> {
+        for &(id, ex) in held {
+            // an expert without exactly one choice is refused when the batch is recorded
+            let Some(slot) = routed.choice_of(id).and_then(|c| self.ids.get_mut(c)) else {
+                continue;
+            };
+            slot.write(0, &(id as u32).to_le_bytes())?;
+            for (matrix, m) in ex.mats.iter().enumerate() {
+                let at = ((il * n_expert + id) * 3 + matrix) * 8;
+                self.table
+                    .write(at, &m.buf.device_address().to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The layers and the address table of a full pool, or `None` when a layer has experts of a type without an id kernel,
@@ -928,78 +1026,94 @@ fn address_table(pool: &ExpertPool<ExpertW>, n_layer: usize) -> Option<(IdLayers
     Some((layers, table))
 }
 
-/// The buffers of one id-indexed expert product, `y[slot][row]` of the expert `ids[slot]` over the `k` slots of one
-/// token.
+/// One id-indexed expert matrix over `k` slots of one token: `y[slot][row]` of the expert `ids[slot]`.
 struct IdsProduct<'a> {
     mat: IdMat,
     /// The table entry of expert 0 of this layer and matrix.
     base: usize,
-    /// Row `slot` of `x` feeds slot `slot`; otherwise the one row of `x` feeds every slot.
+    /// Slot `slot` reads activation row `slot`; otherwise every slot reads the one row.
     per_slot: bool,
-    x: &'a Buffer,
-    y: &'a Buffer,
+    ids: &'a Buffer,
+    y: Bind<'a>,
+    k: usize,
+}
+
+/// Records `p` over the activation already quantised in `scratch`. No barrier: products with separate outputs overlap.
+fn dispatch_ids(
+    dev: &Dev,
+    rec: &mut Recorder,
+    scratch: &ActScratch,
+    card: &CardRoute,
+    p: IdsProduct<'_>,
+) -> Result<(), VkError> {
+    let m = p.mat;
+    // one token of `k` slots: the grid of the row-batched kernels
+    let grid = [p.k as u32, (m.rows as u32).div_ceil(8).max(1), 1];
+    let binds = [
+        Bind::all(p.ids),
+        Bind::all(card.table.buffer()),
+        Bind::all(&scratch.q),
+        Bind::all(&scratch.d),
+        p.y,
+        Bind::all(&dev.pipes.kvt),
+    ];
+    match m.kind {
+        WKind::Q8_0 => dev.vk.dispatch(
+            rec,
+            need(&dev.pipes.q8_ids_rows, "matvec_q8_0_rows_ids")?,
+            &binds[..5],
+            &pc(&[
+                m.rows as u32,
+                (m.cols / 32) as u32,
+                p.base as u32,
+                u32::from(p.per_slot),
+                p.k as u32,
+            ]),
+            grid,
+        ),
+        WKind::Quant(kind) => dev.vk.dispatch(
+            rec,
+            need(&dev.pipes.kquant_ids_rows, "kquant_matvec_rows_ids")?,
+            &binds,
+            &pc(&[
+                m.rows as u32,
+                m.cols as u32,
+                kind | if p.per_slot { 0x100 } else { 0 },
+                p.base as u32,
+                p.k as u32,
+            ]),
+            grid,
+        ),
+        WKind::F32 => Err(err("F32 experts have no id kernel")),
+    }
+}
+
+/// The id kernel's product of matrix `matrix` (0 gate, 1 up, 2 down) of layer `il` for the one expert a host-routed token
+/// has at rank `choice`.
+fn host_routed_product<'a>(
+    card: &'a CardRoute,
+    n_expert: usize,
+    il: usize,
+    choice: usize,
+    mat: IdMat,
+    matrix: usize,
+    y: Bind<'a>,
+) -> Result<IdsProduct<'a>, VkError> {
+    let ids = card
+        .ids
+        .get(choice)
+        .ok_or_else(|| err("more routed experts than choices"))?;
+    Ok(IdsProduct {
+        mat,
+        base: il * n_expert * 3 + matrix,
+        per_slot: false,
+        ids: ids.buffer(),
+        y,
+        k: 1,
+    })
 }
 
 impl RoutedLayer {
-    /// Records `p`. The activation is quantised when `fmt` does not already hold its format.
-    fn record_ids_matvec(
-        &self,
-        dev: &Dev,
-        rec: &mut Recorder,
-        card: &CardRoute,
-        p: &IdsProduct<'_>,
-        fmt: &mut Option<u8>,
-    ) -> Result<(), VkError> {
-        let k = self.routed()?.n_expert_used;
-        let m = p.mat;
-        if *fmt != Some(m.fmt) {
-            let rows = if p.per_slot { k } else { 1 };
-            quantize_act_for(dev, &self.scratch, rec, Bind::all(p.x), m.cols, rows, m.fmt)?;
-            *fmt = Some(m.fmt);
-        }
-        // one token of `k` slots: the grid of the row-batched kernels
-        let grid = [k as u32, (m.rows as u32).div_ceil(8).max(1), 1];
-        let binds = [
-            Bind::all(&self.cs.route_ids),
-            Bind::all(&card.table),
-            Bind::all(&self.scratch.q),
-            Bind::all(&self.scratch.d),
-            Bind::all(p.y),
-            Bind::all(&dev.pipes.kvt),
-        ];
-        match m.kind {
-            WKind::Q8_0 => d(
-                dev.vk,
-                rec,
-                need(&dev.pipes.q8_ids_rows, "matvec_q8_0_rows_ids")?,
-                &binds[..5],
-                &pc(&[
-                    m.rows as u32,
-                    (m.cols / 32) as u32,
-                    p.base as u32,
-                    u32::from(p.per_slot),
-                    k as u32,
-                ]),
-                grid,
-            ),
-            WKind::Quant(kind) => d(
-                dev.vk,
-                rec,
-                need(&dev.pipes.kquant_ids_rows, "kquant_matvec_rows_ids")?,
-                &binds,
-                &pc(&[
-                    m.rows as u32,
-                    m.cols as u32,
-                    kind | if p.per_slot { 0x100 } else { 0 },
-                    p.base as u32,
-                    k as u32,
-                ]),
-                grid,
-            ),
-            WKind::F32 => Err(err("F32 experts have no id kernel")),
-        }
-    }
-
     /// The experts of one token selected by the router's ids on the card, and the combine step into `hidden`: the
     /// arithmetic of [`Self::record_moe_routed`], with the slot of an expert being its rank in the route.
     fn record_moe_on_card(
@@ -1013,28 +1127,42 @@ impl RoutedLayer {
     ) -> Result<(), VkError> {
         let r = self.routed()?;
         let cs = &self.cs;
-        let base = il * r.n_expert * 3;
+        let (k, base) = (r.n_expert_used, il * r.n_expert * 3);
         let [gate, up, down] = *mats;
         let mut fmt = None;
         for (matrix, mat, y) in [(0, gate, &cs.g), (1, up, &cs.u)] {
+            if fmt != Some(mat.fmt) {
+                if fmt.is_some() {
+                    dev.vk.barrier(rec);
+                }
+                let x = Bind::all(&cs.norm2);
+                quantize_act_for(dev, &self.scratch, rec, x, mat.cols, 1, mat.fmt)?;
+                fmt = Some(mat.fmt);
+            }
             let p = IdsProduct {
                 mat,
                 base: base + matrix,
                 per_slot: false,
-                x: &cs.norm2,
-                y,
+                ids: &cs.route_ids,
+                y: Bind::all(y),
+                k,
             };
-            self.record_ids_matvec(dev, rec, card, &p, &mut fmt)?;
+            dispatch_ids(dev, rec, &self.scratch, card, p)?;
         }
-        silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, r.n_expert_used * r.ff)?;
+        dev.vk.barrier(rec);
+        silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, k * r.ff)?;
+        let x = Bind::all(&cs.act);
+        quantize_act_for(dev, &self.scratch, rec, x, down.cols, k, down.fmt)?;
         let p = IdsProduct {
             mat: down,
             base: base + 2,
             per_slot: true,
-            x: &cs.act,
-            y: &cs.down_all,
+            ids: &cs.route_ids,
+            y: Bind::all(&cs.down_all),
+            k,
         };
-        self.record_ids_matvec(dev, rec, card, &p, &mut None)?;
+        dispatch_ids(dev, rec, &self.scratch, card, p)?;
+        dev.vk.barrier(rec);
         self.record_combine(dev, rec, 1, hidden)
     }
 }
@@ -1072,7 +1200,7 @@ pub(crate) struct RoutedGqaVk<'a> {
     pub(crate) hidden: Buffer,
     /// The RoPE table of the chunk in flight (`head_dim` values per row), the same for every layer.
     pub(crate) rope: Buffer,
-    /// Filled by the first token that finds every expert resident.
+    /// `None` for a dense model and on a device that cannot route on the card.
     pub(crate) card: Option<CardRoute>,
 }
 
@@ -1201,48 +1329,26 @@ impl RoutedGqaVk<'_> {
     /// Whether the next token can be routed on the card: every expert is resident now and of a type with an id kernel.
     /// Fills the address table again after the pool has changed, since an address of a dropped expert points at freed
     /// memory.
-    fn card_route_ready(&mut self, vk: &Vulkan) -> Result<bool, VkError> {
-        let Some(experts) = &self.experts else {
+    fn card_route_ready(&mut self) -> Result<bool, VkError> {
+        let (Some(experts), Some(card)) = (&self.experts, &mut self.card) else {
             return Ok(false);
         };
-        if !vk.buffer_device_address()
-            || self.pipes.q8_ids_rows.is_none()
-            || self.pipes.kquant_ids_rows.is_none()
-        {
-            return Ok(false);
-        }
         let pool = experts.pool();
         if !pool.is_full() {
             return Ok(false);
         }
-        if self
-            .card
-            .as_ref()
-            .is_none_or(|c| c.generation != pool.generation())
-        {
-            let n_layer = self.layers.len();
-            let table = match self.card.take() {
-                Some(old) => old.table,
-                // a card with no room for the table keeps routing on the host
-                None => match vk.buffer((n_layer * pool.n_expert() * 3 * 8).max(8) as u64) {
-                    Err(e) if e.out_of_memory() => return Ok(false),
-                    other => other?,
-                },
-            };
-            let layers = match address_table(&pool, n_layer) {
+        let generation = pool.generation();
+        if card.full.as_ref().is_none_or(|(g, _)| *g != generation) {
+            let layers = match address_table(&pool, self.layers.len()) {
                 Some((layers, bytes)) => {
-                    vk.upload(&table, &bytes)?;
+                    card.table.write(0, &bytes)?;
                     Some(layers)
                 }
                 None => None,
             };
-            self.card = Some(CardRoute {
-                generation: pool.generation(),
-                table,
-                layers,
-            });
+            card.full = Some((generation, layers));
         }
-        Ok(self.card.as_ref().is_some_and(|c| c.layers.is_some()))
+        Ok(matches!(card.full, Some((_, Some(_)))))
     }
 
     /// One token in one submission: every layer's prefix, experts and combine, then the head. The command buffer is
@@ -1261,7 +1367,7 @@ impl RoutedGqaVk<'_> {
         let (Some(experts), Some(card)) = (&self.experts, &self.card) else {
             return Err(err("routing on the card was not prepared"));
         };
-        let Some(mats) = &card.layers else {
+        let Some((_, Some(mats))) = &card.full else {
             return Err(err("routing on the card was not prepared"));
         };
         submit_with(vk, |rec| {
@@ -1331,7 +1437,7 @@ impl RoutedGqaVk<'_> {
         head: Option<u64>,
         rows: &(Vec<u8>, Vec<u8>),
     ) -> Result<Option<Vec<f32>>, VkError> {
-        if t == 1 && self.card_route_ready(vk)? {
+        if t == 1 && self.card_route_ready()? {
             return self.run_token_on_card(vk, head, rows);
         }
         let dev = Dev {
@@ -1388,10 +1494,19 @@ impl RoutedGqaVk<'_> {
             let next = il + 1;
             let mut chained = false;
             let layers = &self.layers;
+            let card = &mut self.card;
             experts.run_batches(vk, self.set, il, &routed, |held, last| {
                 chained |= last;
+                let on_card = match card {
+                    Some(card) if t == 1 => {
+                        card.bind_held(il, n_expert, &routed, held)?;
+                        Some((&*card, il))
+                    }
+                    _ => None,
+                };
                 submit_with(vk, |rec| {
-                    layers[il].record_moe_routed(&dev, rec, &routed, held, t, last, hidden)?;
+                    let layer = &layers[il];
+                    layer.record_moe_routed(&dev, rec, &routed, held, t, last, on_card, hidden)?;
                     if !last {
                         Ok(())
                     } else if next < n {
@@ -1524,14 +1639,26 @@ mod tests {
         e.core().experts.as_ref().unwrap().route_counts()
     }
 
-    /// A full pool (routed on the card) against a pool one byte short (routed on the host).
+    /// A full pool (routed on the card) against a pool one byte short, and against a pool of about one expert, whose
+    /// token runs in several batches (both routed on the host).
     fn card_matches_host<'a, E: Engine<'a>>(set: &'a GgufSet, what: &str) {
+        card_matches_budget::<E>(set, what, |total, _| total - 1);
+        card_matches_budget::<E>(set, what, |total, experts| total / experts);
+    }
+
+    fn card_matches_budget<'a, E: Engine<'a>>(
+        set: &'a GgufSet,
+        what: &str,
+        budget: fn(u64, u64) -> u64,
+    ) {
         let mut card = E::open_full(set);
         let mut host = E::open_full(set);
-        let total = host.expert_tier().unwrap().expert_total_bytes();
+        let tier = host.expert_tier().unwrap();
+        let total = tier.expert_total_bytes();
+        let experts = (tier.n_expert() * host.layer_count()) as u64;
         host.expert_tier_mut()
             .unwrap()
-            .resize_expert_cache_bytes(total - 1)
+            .resize_expert_cache_bytes(budget(total, experts))
             .unwrap();
         let (on_card, on_host) = (run(&mut card), run(&mut host));
         assert!(
@@ -1540,7 +1667,7 @@ mod tests {
         );
         assert!(
             on_host[1..].iter().all(|(w, _)| *w > card.layer_count()),
-            "{what}: a pool short of one expert routes on the host"
+            "{what}: a pool that is not full routes on the host"
         );
         assert_eq!(logits(&on_card), logits(&on_host), "{what}");
         assert_eq!(route_counts(&card), route_counts(&host), "{what}");

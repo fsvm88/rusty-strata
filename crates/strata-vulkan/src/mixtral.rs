@@ -15,8 +15,8 @@ use strata_gguf::{GgmlType, GgufSet};
 use crate::pooled::{ExpertTensor, Experts, LayerExperts};
 use crate::qwen35::{ActScratch, Mat, PAD_ROWS, Pipes, err, vec_f32};
 use crate::routed_gqa::{
-    AttnWeights, ChunkScratch, ChunkShape, Dims, Ffn, QkStep, RopeKind, RoutedFfn, RoutedGqaVk,
-    RoutedLayer,
+    AttnWeights, CardRoute, ChunkScratch, ChunkShape, Dims, Ffn, QkStep, RopeKind, RoutedFfn,
+    RoutedGqaVk, RoutedLayer,
 };
 use crate::seq::{Head, Role, release_uploaded, upload_prepared};
 use crate::weights::{PreparedMat, mixtral_prep_rows};
@@ -245,6 +245,7 @@ impl<'a> MixtralVk<'a> {
         let rows = CHUNKMX.max(PAD_ROWS);
         let hidden = vk.buffer(4 * (rows * e) as u64)?;
         let rope = vk.buffer(4 * (rows * hp.head_dim) as u64)?;
+        let card = CardRoute::new(&vk, &pipes, hp.n_layer, hp.n_expert, hp.n_expert_used)?;
         // the experts last: what they may take is what the rest has left
         let ff = hp.n_ff;
         let tensors = (0..hp.n_layer)
@@ -279,7 +280,7 @@ impl<'a> MixtralVk<'a> {
                 pos: 0,
                 hidden,
                 rope,
-                card: None,
+                card,
             },
             vk,
         })

@@ -14,8 +14,8 @@ use strata_gguf::GgufSet;
 use crate::pooled::{Experts, LayerExperts, prepare_checked};
 use crate::qwen35::{ActScratch, Mat, PAD_ROWS, Pipes, err, vec_f32};
 use crate::routed_gqa::{
-    AttnWeights, ChunkScratch, ChunkShape, DenseFfn, Dims, Ffn, QkStep, RopeKind, RoutedFfn,
-    RoutedGqaVk, RoutedLayer,
+    AttnWeights, CardRoute, ChunkScratch, ChunkShape, DenseFfn, Dims, Ffn, QkStep, RopeKind,
+    RoutedFfn, RoutedGqaVk, RoutedLayer,
 };
 use crate::seq::{Head, MatShape, Role, load_role};
 use crate::{VkError, Vulkan};
@@ -187,6 +187,10 @@ impl<'a> Qwen3Vk<'a> {
         let rows = CHUNK3.max(PAD_ROWS);
         let hidden = vk.buffer(4 * (rows * e) as u64)?;
         let rope = vk.buffer(4 * (rows * hp.head_dim) as u64)?;
+        let card = match hp.n_expert {
+            0 => None,
+            n => CardRoute::new(&vk, &pipes, hp.n_layer, n, hp.n_expert_used)?,
+        };
         // the experts last: what they may take is what the rest has left
         let experts = if hp.n_expert > 0 {
             let ff = hp.n_ff_exp;
@@ -234,7 +238,7 @@ impl<'a> Qwen3Vk<'a> {
                 pos: 0,
                 hidden,
                 rope,
-                card: None,
+                card,
             },
             vk,
         })

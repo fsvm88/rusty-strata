@@ -380,7 +380,9 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   `Q4_K`, `Q5_K`, `Q6_K` or `IQ4_XS`, with one kind and shape across the experts of a layer (ADR 0064, step B). The
   experts are read through their device addresses, selected by the ids the router wrote; the address table is rebuilt
   after the pool changes. Anything else (a pool short of one expert, `F32`, `IQ4_NL`, `Q2_K` and the other kinds,
-  no buffer device address, a prompt chunk) takes the host-routed path. Logits are bit-identical to that path; the
+  no buffer device address, a prompt chunk) takes the host-routed path. The host-routed token reads its k-quant experts
+  with the same id-indexed kernel (the ids written by the host), so the pool's size does not choose the kernel; logits
+  are bit-identical between the two. The
   route counts, hits and recency of every layer are recorded after the token; a token that fails, including one whose
   route repeats an expert, does not advance the position. The command buffer is recorded again for every token.
   Not run on a card and the gain not measured.

@@ -120,10 +120,12 @@ S19-R191, in `routed_gqa.rs`; compiled only, **not run on a card, gain unmeasure
 - Covered: `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, one kind and shape across a layer's experts. The kinds may differ
   between layers and between gate, up and down. `F32`/`F16`, `IQ4_NL`, `Q2_K` (the real Mixtral file) and the rest stay
   on step A.
-- This does **not** take the "one id-taking kernel for both paths" form above: step A keeps `kquant_matvec_t` and
-  step B uses the id kernel, whose item arithmetic and reduction are the same in source. The k-quant float operations are
-  not `precise`, so bit identity rests on the `synthetic_card_routed_*` tests. If they fail on a card, move the one-token
-  step A to the id kernel too.
+- **One id-taking kernel for both paths** for k-quants: a decode token reads them with `kquant_matvec_rows_ids` whoever
+  chose the expert. Step A writes the ids and addresses of each batch into mapped buffers and dispatches one expert at a
+  time, so **step A's one-token k-quant kernel changed and its speed is unmeasured**. `Q8_0` is `precise` in both
+  kernels and step A keeps its own for it. Prompt chunks (more than one row) still use `kquant_matvec_t`. Bit identity
+  is asserted by the `synthetic_card_routed_*` tests, not yet run.
+- The address table and the id buffers are allocated at open, before the experts take what is left.
 - Route counts, hits and recency: after the token the ids of all layers are read and passed through
   `Experts::run_batches` with nothing to run.
 - Found on the way, not changed: `kquant_matvec_ids` (used by `deepseek2`) takes `cols / 256` activation blocks per slot
