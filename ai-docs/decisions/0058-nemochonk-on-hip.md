@@ -1,7 +1,9 @@
 # ADR 0058: `nemochonk` on a device: matvec offload and expert store (planned as a HIP engine)
 
 Status: accepted. Built: N0 and the interim stage I1, on Vulkan (`--device vulkan|auto`; the HIP form is retired,
-ADR 0061). The full device engine N1-N7 is not built. Spec: [S27](../specs/S27-nemochonk-hip.md).
+ADR 0061). The whole-model device graph is built on Vulkan (S27-R040..R046), opt-in
+and slower than the offload ([design](../research/nemochonk-device-graph.md)); the rest of N1-N7, including long prompt
+passes (D8), is not. Spec: [S27](../specs/S27-nemochonk-hip.md).
 
 ## Context
 The CPU engine decodes the Q4 file at 6.6-7.0 tok/s: a token reads about 5.2 GiB and the DRAM ceiling is about 50 GB/s.
@@ -80,11 +82,12 @@ beat 64/0 and 128/0 in paired runs.
 128k and 256k were not run.
 
 ## Device state: ceiling (not built)
+The estimates of this section predate the Vulkan device graph, which has the attention and GDP state on the card.
 Moving GDP state and attention to the card was estimated to save 18-21% of a token at 7,024 tokens if the experts chain
 does not lengthen, and nothing if every chain waits for the mixer. An injected-work experiment on HIP put it at 14-17%
 (the 15% threshold), with the attention blocks' launch blocking behind queued work for a cause not found. Exactness would
 need ported `expf`/`logf`, the CPU's dot orders, the indexer `LayerNorm` and score, and the attention value-sum order.
-The user queued it behind prompts-on-the-card (D8), which needs the same blocks; neither is built.
+The user queued it behind prompts-on-the-card (D8), which needs the same blocks; neither was built (on HIP).
 
 ## MTP (not built)
 Verifying three tokens costs 1.84-1.91 plain tokens (measured with injected drafts). With an unmeasured head, two drafts a

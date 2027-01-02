@@ -1,6 +1,6 @@
 # `nemochonk` native device graph: design (work item 10)
 
-State: **stages 1 to 4 pass on the card** (test-only kernels and graph). **Stage 5 has run on the card on the real file** (same
+State: **stages 1 to 4 pass on the card**. **Stage 5 has run on the card on the real file** (same
 bits as the CPU, slower than the offload: "Real file" below): it is the whole model as one sequence (`NemoVk`), served only with `STRATA_NEMOCHONK_GRAPH=1` and `--device vulkan`
 ([S27](../specs/S27-nemochonk-hip.md) R040-R046). Stage 6 is partly built (four-row products); tiled attention is not. Figures are from the real
 `nemochonk-nano-q4` header or measurements named; the rest are estimates.

@@ -10,7 +10,7 @@ shapes or code; **estimate** = a model of the above, not tested. Predicted gains
 
 ## 0. Answer in short
 
-This summary is the state on 2026-12-31, before items 1-5 and ADR 0064.
+This summary, and the "Current"/"Today" paragraphs of section 6, are the state on 2026-12-31, before the work items; the table below has the results.
 
 - **The weights are not the limit for most engines; sync is.** The per-layer engines submit and wait 4-7 times per
   layer (~120 us each) and move the hidden row over PCIe between layers.
@@ -32,7 +32,7 @@ Effort is a judgement of code size and risk. Gains are estimates until the "Resu
 | 2 | `Vulkan::upload`/`download` use a kept staging buffer | one file | every per-layer engine | 3-8% decode | **done** (copies up to 1 MiB): `qwen3-4b` decode 48 to 57 tok/s, `qwen2moe` 32 to 52; prompt 0-12% (256-token prompt, old and new alternating). Larger than estimated; the old copy also blocked on the fence without spinning (cause not isolated) |
 | 3 | `qwen4exp`: large layer-major prefill above 16k context | few lines, unknown constraint | the daily driver | 2-5x long prompts (5x seen between 64k and 16k context) | **done** (limit 65,536, governor headroom with it): see below |
 | 4 | Keep the hidden row and rope tables on the card between layers | small per engine | `qwen3`, `qwen2moe`, Mixtral, `qwen35` | 30-60% decode | **done** for `qwen3`, `qwen2moe`, Mixtral, `qwen35`: see below |
-| 5 | One command buffer per token, routing on the card | medium per engine | the same, resident files | to within barriers of the floor | **done for dense files only** (`qwen3`, `qwen35`): see below. Routed models and `lfm2`/`granite`/`gemma4`/`nemotron`: one wait per routed layer, routing on the host (ADR 0064 step A); routing on the card not started |
+| 5 | One command buffer per token, routing on the card | medium per engine | the same, resident files | to within barriers of the floor | **done for dense files only** (`qwen3`, `qwen35`): see below. Routed models and `lfm2`/`granite`/`gemma4`/`nemotron`: one wait per routed layer, routing on the host (ADR 0064 step A); routing on the card built and measured for `qwen3moe`, `qwen2moe` and Mixtral (ADR 0064 step B), not for the others |
 | 6 | Chunked prefill (scan shaders, chunk router and combine) | large | `lfm2`, `granite`, `gemma4`, `nemotron` | 10x or more prompt speed | **done** (S19-R193): time to first token on a 1.5k-token prompt 7 to 8x lower on `lfm2` and `granite`, 1.8x on `gemma4` and Nemotron, whose expert misses dominate |
 | 7 | Tiled k-quant prompt GEMM and large chunks | large | `qwen3`, `qwen2moe`, `qwen35` | 3x or more prompt speed | **kernel done** (S19-R194), pieces still 64 rows: 1.9k-token prompt, time to first token 8.5 to 6.2 s (`qwen3-4b`), 7.8 to 3.8 s (`qwen35` 9B), about 8-10% better on `qwen2moe` and `qwen3moe` |
 | 8 | CPU computes missed experts behind a flag and event | large | `qwen3moe` | unknown, measure first | **built, no gain** (S19-R196, `STRATA_VK_CPU_MISSES=1`, off by default): `qwen3moe` 30B, three alternations, 49.8-51.9 tok/s off against 47.9-50.7 on, 7% of routed experts on the CPU, another reply |

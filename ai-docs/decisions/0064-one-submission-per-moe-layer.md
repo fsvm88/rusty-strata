@@ -122,15 +122,15 @@ S19-R191, in `routed_gqa.rs`; measured later the same day (next section).
   on step A.
 - **One id-taking kernel for both paths** for k-quants: a decode token reads them with `kquant_matvec_rows_ids` whoever
   chose the expert. Step A writes the ids and addresses of each batch into mapped buffers and dispatches one expert at a
-  time, so **step A's one-token k-quant kernel changed and its speed is unmeasured**. `Q8_0` is `precise` in both
+  time, so **step A's one-token k-quant kernel changed** (`qwen3moe` 30B on step A: no loss, next section). `Q8_0` is `precise` in both
   kernels and step A keeps its own for it. Prompt chunks (more than one row) still use `kquant_matvec_t`. Bit identity
   is asserted by the `synthetic_card_routed_*` tests (no run is recorded here).
 - The address table and the id buffers are allocated at open, before the experts take what is left.
 - Route counts, hits and recency: after the token the ids of all layers are read and passed through
   `Experts::run_batches` with nothing to run.
-- Found on the way, not changed: `kquant_matvec_ids` (used by `deepseek2`) takes `cols / 256` activation blocks per slot
+- Found on the way (fixed the same day, S24-R033): `kquant_matvec_ids` (used by `deepseek2`) takes `cols / 256` activation blocks per slot
   for `per_slot`, but `IQ4_NL` has 32-value blocks, so an `IQ4_NL` down matrix would read the wrong activation for every
-  slot but the first (from reading the shader; not reproduced).
+  slot but the first.
 
 ## Step B, built and measured (2027-01-02)
 

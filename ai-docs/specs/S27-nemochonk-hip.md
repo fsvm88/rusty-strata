@@ -367,7 +367,7 @@ are GLSL (an ADR 0061 exception: they need `shaderFloat64`, and rust-gpu's capab
   none; routed FFNs S27-R035, attention blocks S27-R037) and optionally the output head over 1 to 32 tokens in one submission. Streams, recurrent state, convolution history
   and logits have the CPU engine's bits, chunk after chunk. The head can select the top-K of the last token's logits in the
   same submission, ties to the lower id (the kernel's ties are covered by `strata-vulkan/tests/topk.rs`; the graph's test
-  compares candidates on random logits, which do not tie). Test-only: no server or offload path uses it.
+  compares candidates on random logits, which do not tie). Served only through `NemoVk` (R041, opt-in R045).
 - **S27-R034 Block graph refusals.** `BlockGraph::new` refuses, naming the reason: a device without `shaderFloat64`, a
   folded mixer matrix, for an attention block an `indexer.top_k` of 0 or above 2,048 or a cache of 0 or more than 2^20
   cells, more than 8 streams, `n_embd` above 4064, a dense or shared FFN matrix or output matrix that
