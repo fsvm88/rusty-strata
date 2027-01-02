@@ -393,3 +393,34 @@ are GLSL (an ADR 0061 exception: they need `shaderFloat64`, and rust-gpu's capab
   `ops::softmax` (ggml's `expf` in whole groups of eight, libm's in the tail, an `f64` sum, its reciprocal as `f32`), then
   the value rows summed unfused in cell order. **Not covered:** weights whose exponential is subnormal (a score about 87 or
   more below the head's best): the shaders set no denormal mode. `indexer.top_k` above 2,048 is refused.
+
+## N-graph stage 5 - the whole model, opt-in (`STRATA_NEMOCHONK_GRAPH`)
+
+- **S27-R040 Memory plan and admission.** `strata_engine::nemo_graph::graph_bytes` gives, without a device, what the graph puts on
+  the card: the weights as the shaders read them (36 bytes for 32 `Q8_0` values, 4 bytes an `F32` value), the GDP states and
+  histories with their rewind copy, the keys, values and indexer keys of `context` cells, and the buffers between the kernels.
+  A load whose plan is above the card's room (`room_bytes_now`, above the floor) or above `device.vram_budget_mib` is refused
+  with both figures before the first buffer; each buffer still goes through the allocator's admission. The expert store takes
+  what is left: it is allocated at the first routed block, leaves the configured reserve (at least the floor and its slack) and
+  512 MiB free, and is no larger than `device.expert_cache_mib` or what the budget leaves beside the plan (0: no store).
+- **S27-R041 Whole-model sequence.** `strata_vulkan::nemochonk::NemoVk` runs tokens through every block from the token
+  embedding, up to 32 at a time. It computes the logits of the last token (a step), of every token (a verify window) or of none
+  (a prompt that is not over). Logits, and the state of R042, have the CPU engine's bits. The embedding lookup stays on the host.
+- **S27-R042 State is the CPU engine's.** The sequence's state reads back as the CPU engine's `SeqState` (`F32` caches) and
+  uploads from one, so a slot is the CPU engine's `nemochonk` slot in both directions. Refused, with the state unchanged: a
+  cache of another format, a shape that is not the model's, more cells than the context.
+- **S27-R043 Rewind.** A mark copies the GDP states and histories to a second set of buffers on the card and notes the cell
+  count; a rollback copies them back and truncates the caches. The kept tokens of a verify window are then fed again. A rollback
+  without a mark, or to a mark that a reset or an upload made stale, is refused.
+- **S27-R044 Failure.** The sequence is marked failed before the first submission of a call and cleared only after the last one
+  succeeded, so a device error, a host error or a panic leaves it failed (the GDP states change in place, block by block). A
+  non-finite logit fails it too. While failed, feeding, reading the state, marking and rolling back are refused. Only a reset or
+  a complete upload clears it. A call refused before anything ran (context full, a bad token) does not fail the sequence.
+- **S27-R045 Selection.** With `STRATA_NEMOCHONK_GRAPH=1` and an explicit `--device vulkan`, a `nemochonk` file is served by
+  the graph. With the variable unset (or anything but `1`), and always under `auto` and `cpu`, nothing changes: the matvec
+  offload of R009 serves as before. With the graph, refused by name: `--kv` other than `f32`, `--mtp`, `--mtp-draft-vocab`,
+  `device.kv_resident`, the expert profile, adaptive-tier and segment keys, and a rope scaling.
+  `device.vram_governor` (default on) keeps R046. No router trace is written.
+- **S27-R046 The store gives memory back.** With the governor on, the server's Vulkan guard treats the graph's expert store as
+  its expert pool: inside a request and between requests a shortage of the reserve drops the whole store (the CPU then computes
+  the experts, same bits), and it may be allocated again when the governor grows the pool.

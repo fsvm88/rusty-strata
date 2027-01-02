@@ -39,6 +39,7 @@ pub(crate) mod model_support;
 pub mod moe;
 mod moe_lm;
 pub mod mtp;
+pub mod nemo_graph;
 pub mod nemochonk;
 pub mod nemotron_h;
 mod ngram;
