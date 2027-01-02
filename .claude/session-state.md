@@ -29,18 +29,13 @@ Only item 2 installs; later installs are the user's call.
 Ranked by effort, lowest first (the user's order; effort is a judgement). Re-ranked 2027-01-01. IDs: P and M in the
 execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
-Items 1-19, 21 and 22 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
+Items 1-22 are done (item 20 with no gain: S19-R196, off by default) (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
 
 The `IQ4_NL` id-kernel bug found by reading is reproduced and fixed (S24-R033).
 
-20. **Work item 8** (user: do it, in this order) the CPU computes missed experts. M6 found a CPU expert (680-790 us)
-    slower than loading it (about 560 us): measure again before and after.
-23. **Work item 10** `nemochonk` native device graph: test-only stages 1, 2 and 3a pass on the card. 3b (expert store on
-    the graph's device) and 4 (attention) are built but **not run on a card**: run
-    `STRATA_REQUIRE_DEVICE=vulkan cargo test -p strata-vulkan --test nemochonk_block_graph -- --test-threads=1`, and for the
-    shared `experts.rs` the same with `--test nemochonk_expert_cache_vk`, `--test nemochonk_offload`,
-    `--lib offload_fault_tests`. Left: 5 whole
-    model and selection (about 1,500 lines), 6 chunked prefill (not sized). `research/nemochonk-device-graph.md`.
+23. **Work item 10** `nemochonk` native device graph: test-only stages 1 to 4 (every kind of block and the head, experts
+    on the graph's device) pass on the card. Left: 5, the whole model with slots, rewind, failure handling and selection
+    (about 1,500 lines), and 6, chunked prefill (not sized). Nothing is timed. `research/nemochonk-device-graph.md`.
 
 ### Later, if needed
 
