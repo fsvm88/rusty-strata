@@ -409,6 +409,14 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   name, what the kernels cannot run: a KDA head wider than 256, an MLA cache row (`kv_lora + rope`) above 576, more
   than 256 experts, more than 16 used or 16 kept groups, more than 64 groups, groups of fewer than 2 experts.
 
+- **S19-R195 Resident KV window.** With `device.kv_resident = N` below the context, `qwen3`, `qwen3moe`, `qwen2moe`
+  and Mixtral keep K and V of all cells in host memory (never a device-local type), the newest `N` a layer in a ring on
+  the card, and one staging pair of `context - N` cells into which a layer's older cells are copied before its attention
+  (ADR 0068). Logits are bit-identical to the full cache's at every position, after a slot restore to a shorter or longer
+  state, after a reset and after a failed submission; slot files are byte-identical and move between windowed and full
+  engines. `N >= context` is the full-cache path. `N = 0` and any other architecture are refused by name. The KV bytes
+  reported are the ring's cells as device and the sequence's cells as host. **Not run on a card.**
+
 ## Real-file evidence
 
 - S19-R079 (informative) Real-file parity: teacher-forced greedy agreement with the CPU engine, per S19-R010.
