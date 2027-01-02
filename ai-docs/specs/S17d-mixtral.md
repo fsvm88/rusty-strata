@@ -92,7 +92,7 @@ expert_used_count, feed_forward_length, vocabulary size; `head_count % head_coun
 | `blk.N.attn_output.weight` | `[n_head*head_dim, n_embd]` | yes | no bias (R003) |
 | `blk.N.ffn_norm.weight` | `[n_embd]` | yes | norm before the MoE |
 | `blk.N.ffn_gate_inp.weight` | `[n_embd, n_expert]` | yes | router |
-| `blk.N.ffn_gate_exps.weight` | `[n_embd, n_ff, n_expert]` | yes | required here (U14) |
+| `blk.N.ffn_gate_exps.weight` | `[n_embd, n_ff, n_expert]` | yes | required here (U14); or the per-expert tensors `blk.N.ffn_gate.E.weight` `[n_embd, n_ff]` for every E (R013) |
 | `blk.N.ffn_up_exps.weight` | `[n_embd, n_ff, n_expert]` | yes | |
 | `blk.N.ffn_down_exps.weight` | `[n_ff, n_embd, n_expert]` | yes | |
 
@@ -163,6 +163,13 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
   The same holds for the Q8_0 synthetic (seed 55, fixture `testdata/oracle/mixtral_synth_q8_f32.txt`) and its routing trace (R008(b)).
   Measured worst absolute difference 2.1e-6. Mutation checks (run and reverted): renormalisation off gives 865 mismatches; NEOX instead of NORM
   gives 774. The oracle sees both differences.
+- **S17d-R013 Per-expert tensors:** the old llama.cpp Mixtral layout writes each routed expert as its own tensor,
+  `blk.N.ffn_{gate,up,down}.E.weight` (`E = 0..n_expert`, dims `[cols, rows]`), instead of the stack `blk.N.ffn_*_exps.weight`.
+  The loader takes this layout when `blk.0.ffn_gate.0.weight` is present (a file with both layouts is refused); each expert is a slice
+  of the file (`ExpertSet` holds one slice per expert, no bytes are copied). A missing expert tensor is an error naming it.
+  Checked (`tests/mixtral.rs`): a per-expert file (F32 and Q8_0, same bytes as the stacks, split at the expert boundaries) gives
+  logits bit-identical to the stacked file token by token. Not checked against llama.cpp. `MixtralVk` (Vulkan) was not changed and its
+  load of this layout was not checked (no GPU runs this session). See U16 for the real file.
 - **S17d-R012 NORM RoPE:** `rope::rope_text_interleaved` pairs `(2i, 2i+1)` with the angle of NEOX pair `i`. Unit tests (`strata_engine::rope`):
   position 0 is the identity; a hand-computed rotation; bit-identical to the NEOX rotation of the de-interleaved layout; elements beyond
   `n_rot` pass through. The NEOX path is unchanged (the existing bit tests pass).
@@ -179,6 +186,8 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 - R011 and R008(b): `crates/strata-engine/tests/mixtral_oracle.rs` (committed llama.cpp output for F32 and Q8_0, and the Q8_0 routing trace;
   regeneration in `tools/oracle/README.md` sections 6 and 7).
 - R012: unit tests in `crates/strata-engine/src/rope.rs`.
+- R013: `crates/strata-engine/tests/mixtral.rs` (`the_per_expert_layout_gives_the_stacked_layouts_logits_bit_for_bit` for F32 and Q8_0,
+  `a_per_expert_layout_with_a_missing_expert_tensor_names_it`). Fixture: `MoeOpts::per_expert` in `strata-testkit`.
 
 ## Unverified items (honest list)
 - **U1** ggml `argsort_top_k` tie order: this engine breaks ties by lower index (as S17b-U1). Not checked against ggml.
@@ -215,6 +224,11 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 - **U14** `ffn_gate_exps.weight` is `TENSOR_NOT_REQUIRED` in the reference; a file with fused `ffn_gate_up_exps` (and no `ffn_gate_exps`) is
   refused here as a missing tensor, and that case is named explicitly in R003.
 - **U15** llama.cpp's default configuration (F16 KV, flash attention on) is not compared (as S17c-U11).
+- **U16** The real file `Mixtral-8x7B-Instruct-v0.1.Q2_K.gguf` (mtime 2026-12-29) has the per-expert layout (`blk.N.ffn_{gate,up,down}.E.weight`,
+  256 of each), not the stacked `ffn_*_exps.weight` that U7 describes for the file `tests/mixtral_real_oracle.rs` reads. Which is current is
+  unresolved. On 2027-01-02 the CPU CLI loaded the file with the per-expert loader (R013) and generated 3 greedy tokens for the prompt
+  "The capital of France is" (`generate --n 3`, prompt tokens `[1, 415, 5565, 302, 4843, 349]`, output "Paris and it", 5.0 s to the first
+  token, 2.1 tok/s after). That is a load-and-answer check only: no logits compared with llama.cpp, and `mixtral_real_oracle.rs` was not run.
 
 ## Vulkan engine
 `MixtralVk` (`strata-vulkan/src/mixtral.rs`): the same graph with the experts in a resizable pool (ADR 0063), f32 KV only, 64-token prompt

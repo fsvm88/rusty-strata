@@ -9,12 +9,12 @@
 //! checkpoint types [`crate::model`]'s. `forward` runs one token; `forward_batch` runs a chunk and is bit-identical to
 //! running its tokens one by one (S17d-R005).
 
-use strata_gguf::{GgufSet, Value};
+use strata_gguf::{GgmlType, GgufSet, Value};
 
 use crate::keys::Keys;
 use crate::model::{ModelError, NoTrace, SeqState, check_layer_count, dim_mul, f32_tensor, matrix};
 use crate::model_support::{check_head_kv, reject_zero};
-use crate::moe::RoutedMoe;
+use crate::moe::{ExpertSet, RoutedMoe};
 use crate::moe_lm::{
     Dims, HasDims, LayerDims, LayerProbe, MoeModel, Style, check_experts_and_rope, dims_fn,
     load_layer, load_routed, read_head_dim, tied_output,
@@ -126,6 +126,54 @@ impl MixtralHparams {
     }
 }
 
+/// The routed half of a Mixtral layer in either file layout (S17d-R013): the stacks `ffn_{gate,up,down}_exps.weight` (the
+/// default, [`load_routed`]), or one tensor per expert `ffn_{gate,up,down}.E.weight`, each kept as its own slice of the file.
+/// The per-expert layout is read when `ffn_gate.0.weight` is present; a file with both layouts is refused.
+fn load_routed_mixtral<'a>(
+    set: &'a GgufSet,
+    t: &dyn Fn(&str) -> String,
+    e: usize,
+    nff: usize,
+    ne: usize,
+) -> Result<RoutedMoe<'a>, ModelError> {
+    let per_expert = set.tensor_info(&t("ffn_gate.0.weight")).is_some();
+    if !per_expert {
+        return load_routed(set, t, e, nff, ne);
+    }
+    if set.tensor_info(&t("ffn_gate_exps.weight")).is_some() {
+        return Err(ModelError::Unsupported(format!(
+            "{} has both the stacked experts and one tensor per expert",
+            t("ffn_gate_exps.weight")
+        )));
+    }
+    // one set of expert matrices `{stem}.{ex}.weight`, each `rows x cols`; all the same type
+    let parts = |stem: &str, rows: usize, cols: usize| -> Result<ExpertSet<'a>, ModelError> {
+        let mut ty: Option<GgmlType> = None;
+        let mut blocks = Vec::with_capacity(ne);
+        for ex in 0..ne {
+            let v = set.view(
+                &t(&format!("{stem}.{ex}.weight")),
+                &[cols, rows],
+                strata_gguf::Dims::Padded,
+            )?;
+            if *ty.get_or_insert(v.ty) != v.ty {
+                return Err(ModelError::Unsupported(format!(
+                    "{stem}: the experts have different types"
+                )));
+            }
+            blocks.push(v.data);
+        }
+        let ty = ty.ok_or_else(|| ModelError::Hparam(format!("{stem}: no experts")))?;
+        Ok(ExpertSet::per_expert(blocks, ty, rows, cols)?)
+    };
+    Ok(RoutedMoe {
+        router: matrix(set, &t("ffn_gate_inp.weight"), e, ne)?,
+        gate: parts("ffn_gate", nff, e)?,
+        up: parts("ffn_up", nff, e)?,
+        down: parts("ffn_down", e, nff)?,
+    })
+}
+
 /// The message for a `llama` file without experts (S17d-R001).
 const DENSE: &str = "dense llama not supported yet: this file has no llama.expert_count > 0, so it is a dense llama, \
      which this engine does not run (only the mixture-of-experts llama, Mixtral, is implemented)";
@@ -223,7 +271,7 @@ impl<'a> Mixtral<'a> {
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
             layers.push(load_layer(set, il, dims, true, false, |t| {
-                load_routed(set, t, e, nff, ne)
+                load_routed_mixtral(set, t, e, nff, ne)
             })?);
         }
         let output_norm = f32_tensor(set, "output_norm.weight", e)?;

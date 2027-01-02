@@ -1321,7 +1321,7 @@ impl HostCpuJob {
 }
 
 /// One layer's routed-expert matrices as GGUF views for the CPU expert pool.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct CpuLayer<'a> {
     gate: ExpertSet<'a>,
     up: ExpertSet<'a>,
@@ -4753,6 +4753,7 @@ impl<'a> Qwen4Vk<'a> {
                     } else {
                         Some(
                             self.cpu_layers[il]
+                                .clone()
                                 .ok_or_else(|| VkError::new("CPU expert layer missing".into()))?,
                         )
                     };
@@ -5061,6 +5062,7 @@ impl<'a> Qwen4Vk<'a> {
                     }
                     let slot0 = hp.n_expert_used - cpu_k;
                     let layer = self.cpu_layers[il]
+                        .clone()
                         .ok_or_else(|| VkError::new("CPU expert layer missing".into()))?;
                     let t0 = std::time::Instant::now();
                     let mut outs: Vec<(u64, Vec<u8>)> = Vec::with_capacity(cpu_k);
@@ -5168,7 +5170,7 @@ impl<'a> Qwen4Vk<'a> {
                     }
                     // Start the missing experts on the coordinator thread before recording/starting the GPU chain,
                     // so the recording time hides under the CPU work.
-                    let Some(cpu_layer) = self.cpu_layers[il] else {
+                    let Some(cpu_layer) = self.cpu_layers[il].clone() else {
                         return Err(VkError::new("CPU expert layer missing".into()));
                     };
                     let x = self.sc.cur_host.read_f32(e)?;
@@ -5363,6 +5365,7 @@ impl<'a> Qwen4Vk<'a> {
                     let cpu_res: Result<(Vec<f32>, Vec<usize>), VkError> = (|| {
                         let x = self.sc.cur_host.read_f32(e)?;
                         let layer = self.cpu_layers[il]
+                            .clone()
                             .ok_or_else(|| VkError::new("CPU expert layer missing".into()))?;
                         let mut miss_ids = Vec::with_capacity(miss_count);
                         let mut miss_slots = Vec::with_capacity(miss_count);

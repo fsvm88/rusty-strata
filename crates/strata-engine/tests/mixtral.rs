@@ -333,6 +333,60 @@ fn every_kv_format_runs_finite_deterministic_and_chunk_invariant() {
     );
 }
 
+// covers S17d-R013
+#[test]
+fn the_per_expert_layout_gives_the_stacked_layouts_logits_bit_for_bit() {
+    let logits = |bytes: &[u8]| {
+        with_model(bytes, |m| {
+            let mut st = m.new_state();
+            moe_engine::token_by_token(m, &mut st, &moe_engine::PROMPT)
+        })
+    };
+    let bits = |rows: &[Vec<f32>]| -> Vec<Vec<u32>> {
+        rows.iter()
+            .map(|r| r.iter().map(|x| x.to_bits()).collect())
+            .collect()
+    };
+    for quantised in [false, true] {
+        let stacked = common::tiny_mixtral_opts(
+            57,
+            &MixtralOpts {
+                quantised,
+                ..MixtralOpts::default()
+            },
+        );
+        let split = common::tiny_mixtral_opts(
+            57,
+            &MixtralOpts {
+                quantised,
+                per_expert: true,
+                ..MixtralOpts::default()
+            },
+        );
+        // the split file really has per-expert tensors and no stacks
+        with_bytes(&split, |set| {
+            assert!(set.tensor_info("blk.2.ffn_down.7.weight").is_some());
+            assert!(set.tensor_info("blk.2.ffn_down_exps.weight").is_none());
+        });
+        assert_eq!(
+            bits(&logits(&split)),
+            bits(&logits(&stacked)),
+            "per-expert layout (quantised: {quantised}) must equal the stacked layout bit for bit"
+        );
+    }
+}
+
+// covers S17d-R013
+#[test]
+fn a_per_expert_layout_with_a_missing_expert_tensor_names_it() {
+    let e = load_error(&MixtralOpts {
+        per_expert: true,
+        omit: vec!["blk.1.ffn_up_exps.weight".to_owned()],
+        ..MixtralOpts::default()
+    });
+    assert!(e.contains("blk.1.ffn_up.0.weight"), "{e}");
+}
+
 // covers S17d-R008
 #[test]
 fn quantised_weights_load_and_stay_chunk_invariant() {

@@ -176,7 +176,7 @@ impl HasDims for Qwen3MoeHparams {
 }
 
 /// The FFN of one `qwen3`-family layer: the routed MoE of `qwen3moe`, or the dense SwiGLU of `qwen3`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Qwen3Ffn<'a> {
     /// Softmax-routed experts, no shared expert.
     Routed(RoutedMoe<'a>),
@@ -187,7 +187,7 @@ pub enum Qwen3Ffn<'a> {
 impl MoeBlock for Qwen3Ffn<'_> {
     fn routed_part(&self) -> Option<RoutedMoe<'_>> {
         match self {
-            Self::Routed(r) => Some(*r),
+            Self::Routed(r) => Some(r.clone()),
             Self::Dense(_) => None,
         }
     }

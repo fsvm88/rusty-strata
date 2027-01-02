@@ -158,7 +158,7 @@ pub trait MoeBlock {
 
 impl MoeBlock for RoutedMoe<'_> {
     fn routed_part(&self) -> Option<RoutedMoe<'_>> {
-        Some(*self)
+        Some(self.clone())
     }
 
     fn token(

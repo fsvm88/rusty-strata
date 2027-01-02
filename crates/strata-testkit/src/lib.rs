@@ -1044,6 +1044,10 @@ pub struct MoeOpts {
     pub extra: Vec<(String, Vec<u64>)>,
     /// Write the large matrices and expert stacks as Q8_0 instead of F32.
     pub quantised: bool,
+    /// Write each routed expert stack as one tensor per expert (`blk.N.ffn_{gate,up,down}.E.weight`, the old llama.cpp
+    /// Mixtral layout) instead of `blk.N.ffn_{gate,up,down}_exps.weight`. The bytes are the stack's, split at the expert
+    /// boundaries, so the model is the same.
+    pub per_expert: bool,
 }
 
 /// Options of the synthetic `qwen3moe` model (see [`tiny_qwen3moe_opts`]).
@@ -1218,6 +1222,21 @@ fn moe_fixture(shape: &MoeShape, seed: u64, o: &MoeOpts) -> Vec<u8> {
         } else {
             (GgmlType::F32, f32_bytes(&mut r, n, scale, offset))
         };
+        if o.per_expert && name.ends_with("_exps.weight") {
+            // the stack's bytes, split at the expert boundaries (the last dim is the expert count)
+            let n_expert = *dims.last().expect("a stack has an expert dim") as usize;
+            let per = data.len() / n_expert;
+            let stem = name.trim_end_matches("_exps.weight");
+            for ex in 0..n_expert {
+                ts.push(TensorSpec {
+                    name: format!("{stem}.{ex}.weight"),
+                    dims: dims[..dims.len() - 1].to_vec(),
+                    ty,
+                    data: data[ex * per..(ex + 1) * per].to_vec(),
+                });
+            }
+            continue;
+        }
         ts.push(TensorSpec {
             name,
             dims,

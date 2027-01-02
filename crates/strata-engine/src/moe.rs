@@ -1,5 +1,7 @@
 //! Mixture-of-experts feed-forward with a gated shared expert (spec S04-R040).
 
+use std::sync::Arc;
+
 use strata_gguf::{GgmlType, GgufError};
 
 use crate::linear::Matrix;
@@ -7,18 +9,19 @@ use crate::ops::{dot, sigmoid, silu, silu_mul, softmax};
 
 pub use strata_reference::routing::top_k;
 
-/// A stack of per-expert matrices stored as one fused 3-D tensor `[cols, rows, n_expert]`.
+/// A stack of per-expert matrices: either one fused 3-D tensor `[cols, rows, n_expert]`, or one tensor per expert (the
+/// old llama.cpp Mixtral layout, S17d-R013), each kept as its own slice of the file.
 ///
 /// A set can also be a row-offset view of a larger stack (see [`ExpertSet::rows_view`]): each expert's block in
 /// the buffer keeps its stored row count, and the view reads a contiguous run of rows from inside it.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ExpertSet<'a> {
-    data: &'a [u8],
+    blocks: Blocks<'a>,
     ty: GgmlType,
     /// Rows visible through this set.
     rows: usize,
     cols: usize,
-    /// Rows stored per expert block in `data`.
+    /// Rows stored per expert block.
     stored_rows: usize,
     /// First stored row of this set inside each expert block.
     row_offset: usize,
@@ -26,7 +29,45 @@ pub struct ExpertSet<'a> {
     pub n_expert: usize,
 }
 
+/// Where the expert blocks live: one buffer, or one slice per expert (no copy either way).
+#[derive(Clone)]
+enum Blocks<'a> {
+    /// Every expert's block back to back.
+    Fused(&'a [u8]),
+    /// Expert `e`'s block is `parts[e]`.
+    Split(Arc<[&'a [u8]]>),
+}
+
 impl<'a> ExpertSet<'a> {
+    /// Wraps one tensor per expert: `parts[e]` is expert `e`'s `rows x cols` matrix in `ty`.
+    ///
+    /// # Errors
+    /// A part whose size is not that of a `rows x cols` matrix, or `cols` not a whole number of blocks.
+    pub fn per_expert(
+        parts: Vec<&'a [u8]>,
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, GgufError> {
+        let per = rows * (cols / ty.block_elems()) * ty.block_bytes();
+        if !cols.is_multiple_of(ty.block_elems()) || parts.iter().any(|p| p.len() != per) {
+            return Err(GgufError::BadBuffer {
+                ty: ty.name(),
+                src: parts.iter().map(|p| p.len()).sum(),
+                dst: rows * cols * parts.len(),
+            });
+        }
+        Ok(Self {
+            n_expert: parts.len(),
+            blocks: Blocks::Split(parts.into()),
+            ty,
+            rows,
+            cols,
+            stored_rows: rows,
+            row_offset: 0,
+        })
+    }
+
     /// Wraps the whole fused tensor.
     ///
     /// # Errors
@@ -47,7 +88,7 @@ impl<'a> ExpertSet<'a> {
             });
         }
         Ok(Self {
-            data,
+            blocks: Blocks::Fused(data),
             ty,
             rows,
             cols,
@@ -59,13 +100,18 @@ impl<'a> ExpertSet<'a> {
 
     /// The whole stack as a device takes it; `None` for a row view.
     pub(crate) fn stack(&self) -> Option<crate::offload::Stack<'a>> {
-        (self.row_offset == 0 && self.rows == self.stored_rows).then_some(crate::offload::Stack {
-            data: self.data,
-            ty: self.ty,
-            rows: self.rows,
-            cols: self.cols,
-            n: self.n_expert,
-        })
+        match self.blocks {
+            Blocks::Fused(data) if self.row_offset == 0 && self.rows == self.stored_rows => {
+                Some(crate::offload::Stack {
+                    data,
+                    ty: self.ty,
+                    rows: self.rows,
+                    cols: self.cols,
+                    n: self.n_expert,
+                })
+            }
+            _ => None,
+        }
     }
 
     /// The rows `start..start + count` of every expert, without copying: a fused gate+up tensor with `2n` rows per
@@ -84,7 +130,7 @@ impl<'a> ExpertSet<'a> {
         Self {
             rows: count,
             row_offset: self.row_offset + start,
-            ..*self
+            ..self.clone()
         }
     }
 
@@ -96,9 +142,14 @@ impl<'a> ExpertSet<'a> {
     )]
     pub fn get(&self, e: usize) -> Matrix<'a> {
         let row_bytes = self.cols / self.ty.block_elems() * self.ty.block_bytes();
-        let base = e * self.stored_rows * row_bytes + self.row_offset * row_bytes;
+        let block_bytes = self.stored_rows * row_bytes;
+        let block: &'a [u8] = match &self.blocks {
+            Blocks::Fused(data) => &data[e * block_bytes..(e + 1) * block_bytes],
+            Blocks::Split(parts) => parts[e],
+        };
+        let base = self.row_offset * row_bytes;
         Matrix::new(
-            &self.data[base..base + self.rows * row_bytes],
+            &block[base..base + self.rows * row_bytes],
             self.ty,
             self.rows,
             self.cols,
@@ -269,7 +320,7 @@ pub struct MoeWeights<'a> {
 
 /// The routed half of an MoE layer: the router and the expert stacks, without a shared expert. `qwen3moe` has no shared
 /// expert (S17b-R002); `qwen35moe` and `qwen4exp` use [`MoeWeights`], whose [`MoeWeights::routed`] is this part.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct RoutedMoe<'a> {
     /// Router `[n_expert][E]`.
     pub router: Matrix<'a>,
@@ -330,9 +381,9 @@ impl<'a> MoeWeights<'a> {
     pub fn routed(&self) -> RoutedMoe<'a> {
         RoutedMoe {
             router: self.router,
-            gate: self.gate,
-            up: self.up,
-            down: self.down,
+            gate: self.gate.clone(),
+            up: self.up.clone(),
+            down: self.down.clone(),
         }
     }
 }
@@ -804,8 +855,8 @@ mod tests {
         let expert = ExpertSet::new(&ONE_COL, GgmlType::F32, 1, 1, 1).expect("one zero 1x1 expert");
         MoeWeights {
             router: matrix(&TWO_COLS, 1, 2),
-            gate: expert,
-            up: expert,
+            gate: expert.clone(),
+            up: expert.clone(),
             down: expert,
             sh_gate: matrix(&TWO_COLS, 1, 2),
             sh_up: matrix(&TWO_COLS, 1, 2),
