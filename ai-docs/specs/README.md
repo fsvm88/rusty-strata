@@ -34,7 +34,7 @@ Design order: the spec (and its ADR) before the tests and the code.
 | [S17](S17-multi-architecture.md) | Architecture registry | CPU and Vulkan; `LayerPlan` does not drive the forward pass; no extra-tensor warning |
 | [S17b](S17b-qwen3moe.md) | `qwen3moe` | CPU real, Vulkan synthetic; Vulkan has f32 KV only |
 | [S17c](S17c-qwen2moe.md) | `qwen2moe` | CPU real, Vulkan real (approximate); no Q2_K/Q3_K on Vulkan |
-| [S17d](S17d-mixtral.md) | Mixtral | CPU real, Vulkan synthetic; the Q2_K file paths (S17d-R014..R017) not run on a GPU |
+| [S17d](S17d-mixtral.md) | Mixtral | CPU real, Vulkan synthetic plus one short real-file reply (Q2_K) |
 | [S17e](S17e-gptoss.md) | `gpt-oss` | CPU and Vulkan, real; f32 KV on Vulkan |
 | [S17f](S17f-deepseek2.md) | `deepseek2` | CPU and Vulkan, real V2-Lite (weak bound); full V2/V3 not run |
 | [S17g](S17g-deepseek32.md) | `deepseek32` | CPU real 4-layer file, Vulkan synthetic; full model not run |
@@ -48,6 +48,6 @@ Design order: the spec (and its ADR) before the tests and the code.
 | [S23](S23-logging.md) | Logging and metrics records | Built; no Vulkan phase split or load span |
 | [S24](S24-hip-new-architectures.md) | Vulkan paths for `gpt-oss`, `deepseek2`/`32`, hybrid models | CPU and Vulkan; synthetic in the spec; no layer split, no general `Q4_0` kind |
 | [S26](S26-nemochonk.md) | `nemochonk`, CPU engine | Real file checked against llama.cpp; long prompts slow on the CPU; no MTP or vision |
-| [S27](S27-nemochonk-hip.md) | `nemochonk` offload and expert store | Vulkan offload and store, part real-file; no whole-model device engine; store takes `MXFP4` only |
+| [S27](S27-nemochonk-hip.md) | `nemochonk` offload and expert store | Vulkan offload and store, part real-file; whole-model device graph opt-in and slower than the offload; store takes `MXFP4` only |
 
 S25 (DSpark) was removed with its code (ADR 0027). Kernel and per-model evidence: [vulkan-engines](../research/vulkan-engines.md).

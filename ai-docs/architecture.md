@@ -44,7 +44,7 @@ skipped Vulkan (S19-R117). The Vulkan engines share one request path (`device_se
 graph: every kind of block and the head, with the routed experts on the host or from an expert store on the graph's own device
 (`nemochonk/graph.rs`, `graph/attn.rs`), and the whole model as one sequence (`nemochonk/seq.rs`, `NemoVk`, a `VkEngine`).
 With `STRATA_NEMOCHONK_GRAPH=1` and an explicit `--device vulkan` the server serves the graph instead of the offload
-(S27-R045); by default nothing uses it. Stages 1 to 4 have passed on a card, stage 5 has not been run on one. What needs no
+(S27-R045); by default nothing uses it. Stages 1 to 4 pass their tests on the card; the whole model gave the CPU engine's bits on the real file (2027-01-02) at about half the offload's speed, so it stays opt-in. What needs no
 device (byte plan, state conversion, sequence state) is `strata-engine/src/nemo_graph.rs`
 ([design](research/nemochonk-device-graph.md)).
 

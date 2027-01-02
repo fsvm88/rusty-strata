@@ -415,7 +415,8 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   (ADR 0068). Logits are bit-identical to the full cache's at every position, after a slot restore to a shorter or longer
   state, after a reset and after a failed submission; slot files are byte-identical and move between windowed and full
   engines. `N >= context` is the full-cache path. `N = 0` and any other architecture are refused by name. The KV bytes
-  reported are the ring's cells as device and the sequence's cells as host. **Not run on a card.**
+  reported are the ring's cells as device and the sequence's cells as host. Real `qwen3-4b`: the same reply, less card
+  memory, slower decode (ADR 0068, "Real file").
 
 - **S19-R196 Missed routed experts on the CPU (opt-in).** With `STRATA_VK_CPU_MISSES=1` (default off), a `qwen3moe`,
   `qwen2moe` or Mixtral decode token (a chunk of one row) on a pool that does not hold every routed expert of a layer
@@ -428,8 +429,9 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   depend on which experts are resident; parity against the CPU engine is held to S19-R056's bounds. Because a decode
   token then loads nothing, every 16 such tokens up to 16 hotter experts are swapped in between tokens (both numbers
   chosen, not measured). Counted since the load: layer steps that ran this way or could have, routed experts in them,
-  experts the CPU computed, and the CPU's wall time (`CpuPoolCounts`, in the engine's metrics). **Not run on a card;**
-  no speed gain is shown, and audit M6 measured one expert slower on the CPU than loading it.
+  experts the CPU computed, and the CPU's wall time (`CpuPoolCounts`, in the engine's metrics). On the card (2027-01-02,
+  `qwen3moe` 30B, three alternations): 49.8-51.9 tok/s off against 47.9-50.7 on, 7% of routed experts on the CPU, another
+  reply. No gain, as audit M6 predicted; it stays off.
 
 ## Real-file evidence
 

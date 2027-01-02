@@ -256,8 +256,9 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 ## Vulkan engine
 `MixtralVk` (`strata-vulkan/src/mixtral.rs`): the same graph with the experts in a resizable pool (ADR 0063), f32 KV only, 64-token prompt
 chunks, the CPU engine's slot kind 5; a file with rope scaling is refused. It takes both expert layouts, an F16 router,
-Q2_K and Q3_K (R014-R017). Parity with the CPU engine on F32/Q8_0 synthetic files was tested before R014-R017. **The real
-Q2_K file has not been loaded on the card, and the R014-R017 device code is compiled but not run.** From the file's tensor
+Q2_K and Q3_K (R014-R017). Parity with the CPU engine on F32/Q8_0 synthetic files was tested before R014-R017. The real
+Q2_K file loads on the card and gave the CPU's greedy sentence at 2.6 tok/s against 3.7 (2027-01-02); its logits were not
+compared. From the file's tensor
 sizes (not measured): the routed experts are about 14.8 GB, so the pool cannot hold them all under the 13.5 GB cap, and
 the Q3_K repack makes the 32 output projections about 210 MB larger on the card than in the file, which the server's
 load estimate does not count (its fixed allowance is 2.5 GB). See [vulkan-engines.md](../research/vulkan-engines.md).

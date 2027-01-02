@@ -8,8 +8,8 @@ reference. All figures below were measured on one machine (RX 9070 XT 16 GB, RAD
 
 **Kernels.** Two sources, both compiled by `strata-vulkan/build.rs`:
 
-- GLSL (`shaders/*.comp`, 137 files, through `glslc`);
-- rust-gpu (`shaders/rust/src`, 74 compute entry points, pinned nightly installed by `cargo-gpu-install`; a cold
+- GLSL (`shaders/*.comp`, 154 files, through `glslc`);
+- rust-gpu (`shaders/rust/src`, 83 compute entry points, pinned nightly installed by `cargo-gpu-install`; a cold
   build needs network, offline builds are untested).
 
 GLSL is not a small set of exceptions. It holds the ADR 0061 exceptions (integer dot product, which rust-gpu 0.11
@@ -24,14 +24,15 @@ IQ1_S and TQ1_0 have no kernel. `gpt-oss` also runs MXFP4 experts.
 **KV cache.** `f32`, `f16`, `int8`, `q4_0`, `k8v4` for `qwen4exp` and folded Bonsai. Every other device engine is `f32`
 only and refuses another `--kv`. `nemochonk` keeps its KV in the CPU engine, so it takes the CPU engine's formats.
 `qwen3`/`qwen3moe`, `qwen2moe` and Mixtral take `--kv-resident N` (newest `N` cells on the card, all cells in host
-memory; S19-R195, ADR 0068). Not run on a card: parity, speed and VRAM saved are unmeasured.
+memory; S19-R195, ADR 0068). One real-file run (`qwen3-4b`, 512 cells: same reply, 5,360 MiB against 7,442, decode 23-24 against 30-38 tok/s; ADR 0068).
 
 **Server path.** All engines except `nemochonk` sit behind `VulkanBackedEngine` (`strata-server/src/vulkan.rs`) and the shared request path
 (`device_seq.rs`): lazy load, slot save/restore in the CPU engine's slot format, session reuse, prompt-lookup drafts,
 typed context overflow. Only Bonsai and `qwen4exp` roll back verify windows with a device mark; the others use slot
 snapshots. A lost device unloads the engine, which reloads on the next request; there is no CPU fallback.
 `nemochonk` is the CPU engine with a matvec offload (`offload_device.rs`): a failed device product is counted and the
-CPU computes it.
+CPU computes it. With `STRATA_NEMOCHONK_GRAPH=1` and `--device vulkan` the whole model runs as a device graph instead
+(opt-in, about half the offload's speed; [design](nemochonk-device-graph.md)).
 
 **Device selection** (`device.rs`): `--device cpu|auto|vulkan` (default `cpu`). `auto` tries Vulkan, then the CPU engine,
 and logs why Vulkan was skipped. Refused on `VulkanBackedEngine`: `device.kv_resident` (except on the four architectures above), rope-scaling flags,
@@ -156,7 +157,9 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
 - **K-quant prompt products (S19-R194).** On the shared layer path, 4 or more rows of a k-quant matrix go to
   `kquant_matvec_tiled`, which decodes a weight item once for 8 rows; Prompt pieces stay at 64
   rows: 128 (commit `7acb6a31`, reverted) doubles the attention work of a submission, which dense files record for all
-  layers with no depth cap like `deepseek2`'s (S24-R031). **Not run on a card:** neither the bit parity with the one-token kernel nor any speed.
+  layers with no depth cap like `deepseek2`'s (S24-R031). On real files (2027-01-02) a 1.9k-token prompt's time to first token fell from 8.5 to 6.2 s
+  (`qwen3-4b`) and 7.8 to 3.8 s (`qwen35` 9B), about 8-10% on `qwen2moe` and `qwen3moe`. A card run of the bit-parity test
+  against the one-token kernel is not recorded.
 - **`gpt-oss`.** All-MXFP4 files with every expert resident record a whole decode token or prefill chunk in one command
   buffer, routing on the device. F32/mixed experts, or a pool that is short, use the host-grouped path. Decode slows as context grows.
 - **`deepseek2`.** With device-routed experts (Q8_0 or Q4_K/Q5_K/Q6_K/IQ4_XS and `bufferDeviceAddress`) prefill is
@@ -228,7 +231,7 @@ prefetches the next layer's experts. The governor then keeps 800 MiB extra free.
 
 `STRATA_CPU_EXPERTS=k` runs `k` experts per layer synchronously on the host; the server default is off because it was
 slower. For the routed GQA engines (`qwen3moe`, `qwen2moe`, Mixtral), `STRATA_VK_CPU_MISSES=1` computes the experts
-missing at decode on the host beside the card (S19-R196; off by default, not run on a card). `STRATA_VK_SLOTS=0` disables the slot-indexed expert kernels. `STRATA_DEVICE_TOPK` (on) selects sampling
+missing at decode on the host beside the card (S19-R196; off by default: no gain on `qwen3moe` 30B). `STRATA_VK_SLOTS=0` disables the slot-indexed expert kernels. `STRATA_DEVICE_TOPK` (on) selects sampling
 candidates on the card (S05-R014): 72.3 to 74.4 tok/s decode with equal reply hashes.
 
 ### Measured speed (UD-Q5_K_XL)

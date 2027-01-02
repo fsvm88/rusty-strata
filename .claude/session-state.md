@@ -11,28 +11,21 @@ sub-agents get no GPU access. Neither of the day's two desktop crashes is explai
 
 ## Branches and install
 
-`main` was pushed up to the queue commit (`580b2153`); later commits are local. The `hip60-*` opencode worktrees hold
+`origin/main` was at `852cbbbf` on 2027-01-02 (docs commits after it are local). The `hip60-*` opencode worktrees hold
 commits found nowhere else (retired backend): do not remove them without asking.
 
 `strata.service` runs `50dba1d5`, installed 2027-01-02 (everything after it on `main` is not installed) (previous binaries: `/usr/local/bin/strata.bak-ba8eccd9` with the
 governor, `strata.bak-2027-01-01` without it). It loads and answers with 1,024 MiB kept.
 
-## Running the queue (user's goal, 2027-01-01)
-
-Work through every item. The desktop is in use. Before each launch on the card, check that the governor is in that
-model's allocation path and responds (`scripts/gov-check.sh`). Use Haiku sub-agents where useful (no card access for
-them; writers get their own worktree and target directory). One cargo build at a time, under `nice`. Do not push.
-Only item 2 installs; later installs are the user's call.
-
 ## Queue
 
-Ranked by effort, lowest first (the user's order; effort is a judgement). Re-ranked 2027-01-01. IDs: P and M in the
-execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries when done.
+The queue of 2027-01-01 is worked through. Two items ended without their gain: CPU computation of missed experts
+(S19-R196, off by default) and the `nemochonk` card graph (opt-in, about half the offload's speed). Rules that still hold:
+before each launch on the card, check that the governor is in that model's allocation path and responds
+(`scripts/gov-check.sh`); one cargo build at a time, under `nice`; do not push or install unless asked.
 
-The queue of 2027-01-01 is worked through. Two items ended without their gain: 20 (CPU computes missed experts,
-S19-R196, off) and 23 (`nemochonk` card graph, opt-in, half the offload's speed) (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
-
-The `IQ4_NL` id-kernel bug found by reading is reproduced and fixed (S24-R033).
+Not recorded as run on the card: the `nemochonk` store drop-and-return test (S27-R046), the graph's tests after the
+64-lane `stream_read` change (S27-R032), and the bit-parity test of the tiled k-quant product (S19-R194).
 
 ### Later, if needed
 

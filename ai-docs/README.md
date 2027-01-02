@@ -68,7 +68,7 @@ Retired entries are stubs: code and specs still cite their numbers.
 - [execution-audit-2027-01-01.md](research/execution-audit-2027-01-01.md): that analysis checked against the code, and
   the queue it produced
 - [nemochonk-device-graph.md](research/nemochonk-device-graph.md): the design of `nemochonk`'s device graph and its stages;
-  stages 1 to 4 pass on the card, stage 5 (whole model, opt-in `STRATA_NEMOCHONK_GRAPH`) built and not run on a card
+  stages 1 to 5 run on the card; the whole-model graph (opt-in `STRATA_NEMOCHONK_GRAPH`) has the CPU's bits and about half the offload's speed
 - [lessons.md](research/lessons.md): rules and negative results worth not repeating
 - [shared-abstractions.md](research/shared-abstractions.md): shared structs and traits, partly built (its header says what)
 - [qwen4-35b-a3b.md](research/qwen4-35b-a3b.md), [qwen4exp-ssd-queue.md](research/qwen4exp-ssd-queue.md),

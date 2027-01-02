@@ -1,8 +1,8 @@
 # `nemochonk` native device graph: design (work item 10)
 
-State: **stages 1 to 4 pass on the card** (test-only kernels and graph). **Stage 5 is built and has not been run on a card**:
-the whole model as one sequence (`NemoVk`), served only with `STRATA_NEMOCHONK_GRAPH=1` and `--device vulkan`
-([S27](../specs/S27-nemochonk-hip.md) R040-R046). Nothing here is timed. Stage 6 is a plan. Figures are from the real
+State: **stages 1 to 4 pass on the card** (test-only kernels and graph). **Stage 5 has run on the card on the real file** (same
+bits as the CPU, slower than the offload: "Real file" below): it is the whole model as one sequence (`NemoVk`), served only with `STRATA_NEMOCHONK_GRAPH=1` and `--device vulkan`
+([S27](../specs/S27-nemochonk-hip.md) R040-R046). Stage 6 is partly built (four-row products); tiled attention is not. Figures are from the real
 `nemochonk-nano-q4` header or measurements named; the rest are estimates.
 
 ## Shape of the real file
@@ -46,8 +46,8 @@ another `exp` does not count.
 | Router: f32 product | built (3a) | `matvec_f32_exact` (`matvec_f32_*` have other orders); sigmoid, top-10 and weights stay on the host |
 | `latent_down` | exact, reuse | `matvec_q8_0_exact` (today on the CPU) |
 | Slot-order combine, routed norm | built (3a) | `stream_read` with slot 0 assigning |
-| LayerNorm, indexer score, top-2048 (ties to the lower cell, NaN loses) | built, unrun (4) | `layer_norm`, `attn_score`, `attn_select` |
-| `expf_ggml` softmax and attention value sum in cell order | built, unrun (4) | `attn_attend` (`attention*` kernels: wrong bits) |
+| LayerNorm, indexer score, top-2048 (ties to the lower cell, NaN loses) | built (4) | `layer_norm`, `attn_score`, `attn_select` |
+| `expf_ggml` softmax and attention value sum in cell order | built (4) | `attn_attend` (`attention*` kernels: wrong bits) |
 | Head top-K | wired (stage 2); ties to the lower id | `topk.rs`, on a copy of the last token's row |
 
 ## Memory on the 16 GB card (13.5 GB cap for model and KV)
@@ -99,7 +99,7 @@ Decode estimate 12-16 ms a token against 37 ms ([execution plans 6.9](execution-
 | 3a | MoE block with every expert on the host: router, latent projections, combine; a fence wait per routed block | 1 shader, ~400 lines | built; card tests passed |
 | 3b | Expert store on the graph's device: resident experts on the card, the others on the CPU at the same time | no shader, ~150 lines | built; card tests passed |
 | 4 | Attention block: caches on the card, LayerNorm, indexer, top-k, exact softmax | 4 shaders + 2 includes, ~600 lines Rust + tests | built; card tests passed |
-| 5 | Whole-model forward, chaining, slots, rewind, failure handling, selection | no shader, ~1,200 lines with tests | built, not run on a card |
+| 5 | Whole-model forward, chaining, slots, rewind, failure handling, selection | no shader, ~1,200 lines with tests | built; run on the real file |
 | 6 | Chunked prefill with long passes | GEMMs in the CPU's float order; may not be reachable with cooperative matrices (their sums differ) | |
 
 Left over after stage 5, all of it speed (sizes are estimates):

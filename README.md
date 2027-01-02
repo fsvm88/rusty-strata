@@ -34,7 +34,7 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
   on the SSD behind a host RAM cache, so a model larger than the RAM can run. No allocation may leave less than
   768 MiB of video memory free (ADR 0066, 0067): expert pools give way, and a model that cannot is refused at load. The folded Bonsai engine also drops
   the tensors it uploads to the GPU from the process's resident memory; the other Vulkan engines do not.
-- **Specified claim by claim.** Each behaviour has a numbered requirement in `ai-docs/specs/`; 692 of the 707
+- **Specified claim by claim.** Each behaviour has a numbered requirement in `ai-docs/specs/`; 732 of the 745
   requirements have a test (`cargo run -q -p xtask -- spec-coverage`).
 
 ## State of things

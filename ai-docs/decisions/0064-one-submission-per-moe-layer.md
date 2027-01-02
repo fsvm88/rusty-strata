@@ -1,7 +1,7 @@
 # ADR 0064: fewer submissions for routed layers
 
-Status: **accepted** (user, 2027-01-01). Step A is built. Step B is built for `qwen3moe`, `qwen2moe` and Mixtral and not yet run on a card
-(2027-01-02, "Step B as built" below).
+Status: **accepted** (user, 2027-01-01). Step A is built. Step B is built for `qwen3moe`, `qwen2moe` and Mixtral and measured on the card
+(2027-01-02, "Step B, built and measured" below).
 
 ## Context
 
@@ -110,7 +110,7 @@ measurement. Decode rates in this run: `qwen2moe` 84, `lfm2` 97 to 104, `granite
 
 ## Step B as built (2027-01-02)
 
-S19-R191, in `routed_gqa.rs`; compiled only, **not run on a card, gain unmeasured**.
+S19-R191, in `routed_gqa.rs`; measured later the same day (next section).
 
 - A decode token goes into one submission: per layer the step A prefix (the router already writes the ids on the card),
   the experts through the existing `matvec_q8_0_rows_ids` and `kquant_matvec_rows_ids` kernels, the same combine; then
@@ -124,7 +124,7 @@ S19-R191, in `routed_gqa.rs`; compiled only, **not run on a card, gain unmeasure
   chose the expert. Step A writes the ids and addresses of each batch into mapped buffers and dispatches one expert at a
   time, so **step A's one-token k-quant kernel changed and its speed is unmeasured**. `Q8_0` is `precise` in both
   kernels and step A keeps its own for it. Prompt chunks (more than one row) still use `kquant_matvec_t`. Bit identity
-  is asserted by the `synthetic_card_routed_*` tests, not yet run.
+  is asserted by the `synthetic_card_routed_*` tests (no run is recorded here).
 - The address table and the id buffers are allocated at open, before the experts take what is left.
 - Route counts, hits and recency: after the token the ids of all layers are read and passed through
   `Experts::run_batches` with nothing to run.
