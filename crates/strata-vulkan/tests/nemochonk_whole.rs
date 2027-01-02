@@ -195,6 +195,37 @@ fn d_a_failed_call_leaves_the_sequence_failed_until_a_reset() {
     same(&gpu.step(4).unwrap(), &want, "after the reset");
 }
 
+// covers S27-R046: a smaller budget drops the whole store, a later one lets it come back, with the same bits either way
+#[test]
+fn f_the_store_goes_and_comes_back_with_the_same_bits() {
+    let Some((mut gpu, cpu)) = pair(CONTEXT) else {
+        return;
+    };
+    let mut st = cpu.new_state();
+    let mut steps = |gpu: &mut NemoVk, what: &str| {
+        for t in tokens(3, 11) {
+            let want = cpu.forward(&mut st, t).unwrap();
+            same(&gpu.step(t).unwrap(), &want, what);
+        }
+    };
+    steps(&mut gpu, "with the store");
+    assert!(gpu.store_bytes() > 0);
+    let (freed, _) = gpu
+        .expert_tier_mut()
+        .unwrap()
+        .resize_expert_cache_bytes(0)
+        .unwrap();
+    assert!(freed > 0 && gpu.store_bytes() == 0);
+    steps(&mut gpu, "dropped");
+    assert_eq!(gpu.store_bytes(), 0);
+    gpu.expert_tier_mut()
+        .unwrap()
+        .resize_expert_cache_bytes(1 << 30)
+        .unwrap();
+    steps(&mut gpu, "back");
+    assert!(gpu.store_bytes() > 0);
+}
+
 // covers S27-R040, S27-R044: what is refused before anything runs changes nothing
 #[test]
 fn e_refusals_leave_the_sequence_usable() {

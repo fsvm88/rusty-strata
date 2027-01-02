@@ -139,7 +139,8 @@ impl NemoVk {
     /// # Errors
     /// [`VkError`] when there is one already.
     pub fn add_test_store(&mut self, most: u64) -> Result<(), VkError> {
-        self.graph.add_expert_store(64 << 20, 0, most)
+        self.store_cap = 64 << 20;
+        self.graph.add_expert_store(self.store_cap, 0, most)
     }
 
     /// What the expert store counted; `None` without one.
