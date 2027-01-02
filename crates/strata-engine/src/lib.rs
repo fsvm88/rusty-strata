@@ -23,6 +23,7 @@ pub mod hadamard;
 mod hparams_tests;
 mod indexer;
 mod keys;
+pub mod kv_window;
 pub mod layer_plan;
 pub mod le_bytes;
 pub mod lfm2;
