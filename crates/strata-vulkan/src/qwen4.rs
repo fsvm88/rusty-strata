@@ -4117,11 +4117,9 @@ impl<'a> Qwen4Vk<'a> {
         ))
     }
 
-    /// Feeds a prompt chunk without logits and returns the residual stream of every token, row after row.
-    ///
-    /// # Errors
-    /// As [`Self::prefill`].
-    pub fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
+    /// The checks both prompt entry points make before any work: a non-empty list, every token inside the vocabulary,
+    /// and room for the whole list in the cache.
+    fn check_prompt(&self, tokens: &[u32]) -> Result<(), VkError> {
         if tokens.is_empty() {
             return Err(VkError::new("no tokens".into()));
         }
@@ -4137,6 +4135,16 @@ impl<'a> Qwen4Vk<'a> {
                 self.max_ctx
             )));
         }
+        Ok(())
+    }
+
+    /// Feeds a prompt chunk without logits and returns the residual stream of every token, row after row.
+    ///
+    /// # Errors
+    /// As [`Self::prefill`].
+    pub fn prefill_residual(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
+        self.check_prompt(tokens)?;
+        let hp = &self.cpu.hp;
         let he = hp.n_embd * hp.hc;
         let mut out = Vec::with_capacity(tokens.len() * he);
         for part in tokens.chunks(self.chunk) {
@@ -4186,21 +4194,7 @@ impl<'a> Qwen4Vk<'a> {
     /// # Errors
     /// [`VkError`] for an empty list, a token outside the vocabulary, a context overflow, or a device failure.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
-        if tokens.is_empty() {
-            return Err(VkError::new("no tokens".into()));
-        }
-        let hp = &self.cpu.hp;
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= hp.n_vocab) {
-            return Err(VkError::new(format!("token {t} out of vocabulary")));
-        }
-        if self.pos as usize + tokens.len() > self.max_ctx {
-            return Err(VkError::new(format!(
-                "{} + {} tokens leave the cache of {} cells",
-                self.pos,
-                tokens.len(),
-                self.max_ctx
-            )));
-        }
+        self.check_prompt(tokens)?;
         if let Some(max_rows) = self.layer_major_rows()
             && tokens.len() > self.chunk
         {
