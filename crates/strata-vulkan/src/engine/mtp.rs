@@ -154,7 +154,7 @@ impl VkBonsai<'_> {
         let (qdim, kvdim, ff) = (nh * hd, nkv * hd, hp.n_ff);
         let q4 = |s: &str, n: usize, kk: usize| -> Result<Q4Mat, VkError> {
             let bytes = q4_bytes(set, &name(s), n, kk)?;
-            let buf = vk.buffer(bytes.len() as u64)?;
+            let buf = vk.weight_buffer(bytes.len() as u64)?;
             vk.upload(&buf, &bytes)?;
             Ok(Q4Mat { buf, n, k: kk })
         };

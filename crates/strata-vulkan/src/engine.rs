@@ -697,7 +697,7 @@ impl<'a> VkBonsai<'a> {
             } else {
                 pq2x_bytes(set, name, n, k)?
             };
-            let buf = vk.buffer(bytes.len() as u64)?;
+            let buf = vk.weight_buffer(bytes.len() as u64)?;
             vk.upload(&buf, &bytes)?;
             Ok(Mat { buf, n, k, ptq1 })
         };

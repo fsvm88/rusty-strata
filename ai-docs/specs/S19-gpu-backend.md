@@ -367,6 +367,11 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
 - **S19-R189 The card's total is the heap's size**, not the driver's budget, which RADV already reduces by other
   programs. What they hold, which the grow margin watches, is the total less the free figure less this process's bytes.
 
+- **S19-R190 Dense weights share slabs.** A weight under 64 MiB is bound beside others in a slab (1 MiB, doubling up to
+  128 MiB); a larger one, or one whose slab the floor refuses, is its own allocation. A slab goes with its last buffer.
+  Real `qwen3` 4B, `qwen35` 9B and Bonsai 27B (2027-01-02): the same replies as before, decode the same or up to 13%
+  faster (two alternations). The number of allocations on a real file was not counted.
+
 ## Real-file evidence
 
 - S19-R079 (informative) Real-file parity: teacher-forced greedy agreement with the CPU engine, per S19-R010.

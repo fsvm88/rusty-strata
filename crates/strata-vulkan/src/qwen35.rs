@@ -686,7 +686,7 @@ fn opt_rust(
 }
 
 pub(crate) fn upload_f32(vk: &Vulkan, v: &[f32]) -> Result<Buffer, VkError> {
-    let b = vk.buffer((4 * v.len()).max(4) as u64)?;
+    let b = vk.weight_buffer((4 * v.len()).max(4) as u64)?;
     vk.upload(&b, &f32s(v))?;
     Ok(b)
 }

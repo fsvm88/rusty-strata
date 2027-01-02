@@ -35,7 +35,7 @@ raised). On top of it, whoever can give memory back does so and tries again.
   usable afterwards is **not verified**.
 - Dense models and `deepseek4` have nothing to give back: one that does not fit is refused at load (before ADR 0066 it
   loaded with a warning).
-- Dense weights are still one allocation each; `qwen4exp`'s and the `gpt-oss` stacks' pools react to refusals in resizes
+- Dense weights share slabs since 2027-01-02 (S19-R190); `qwen4exp`'s and the `gpt-oss` stacks' pools react to refusals in resizes
   and loads only.
 
 ## Card runs (2027-01-01, RX 9070 XT, desktop running)

@@ -30,6 +30,20 @@ pub fn slots_of(slot_bytes: u64, wanted: usize) -> usize {
     fit.min(wanted).max(1)
 }
 
+/// The first weight slab and the weight that gets memory of its own.
+pub const WEIGHT_SLAB_FIRST: u64 = 1 << 20;
+/// A weight this large is its own allocation.
+pub const WEIGHT_OWN: u64 = 64 << 20;
+
+/// The size of the next slab for dense weights, after one of `previous` bytes (0: none yet), that must hold `need`:
+/// twice the last, from 1 MiB up to [`SLAB_BYTES`], so a small model does not take a large slab (S19-R190).
+#[must_use]
+pub fn weight_slab(previous: u64, need: u64) -> u64 {
+    (previous.saturating_mul(2))
+        .clamp(WEIGHT_SLAB_FIRST, SLAB_BYTES)
+        .max(need)
+}
+
 struct Slab {
     layout: Vec<u64>,
     free: Vec<usize>,
@@ -124,5 +138,15 @@ mod tests {
         assert!(p.give(a, 1), "the last slot frees the slab");
         assert_eq!(p.slabs(), 0);
         assert_eq!(p.take(&[8, 8]), None);
+    }
+
+    // covers S19-R190
+    #[test]
+    fn weight_slabs_double_up_to_a_slab_and_hold_what_asks() {
+        let first = super::weight_slab(0, 100);
+        assert_eq!(first, super::WEIGHT_SLAB_FIRST);
+        assert_eq!(super::weight_slab(first, 100), 2 * first);
+        assert_eq!(super::weight_slab(SLAB_BYTES, 100), SLAB_BYTES);
+        assert_eq!(super::weight_slab(first, 10 * first), 10 * first);
     }
 }

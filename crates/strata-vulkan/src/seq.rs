@@ -188,7 +188,7 @@ pub(crate) fn upload_prepared(
     if p.bytes.is_empty() {
         return Err(err(format!("{name}: prepared no bytes")));
     }
-    let buf = vk.buffer(p.bytes.len() as u64)?;
+    let buf = vk.weight_buffer(p.bytes.len() as u64)?;
     vk.upload(&buf, &p.bytes)?;
     Ok(Mat {
         buf,

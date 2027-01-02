@@ -291,6 +291,8 @@ pub struct Vulkan {
     card: Option<(std::path::PathBuf, std::fs::File)>,
     /// What every device-local allocation leaves free (S19-R178).
     floor: std::cell::Cell<u64>,
+    /// The slab dense weights are being bound into: its memory and the bytes used (S19-R190).
+    weights: std::cell::RefCell<Option<(std::sync::Arc<SlabMemory>, u64)>>,
     /// The device enables Vulkan 1.2 `bufferDeviceAddress` (needed by the slot-indexed expert kernels).
     bda: bool,
     /// `maxMemoryAllocationSize`: the largest buffer [`Vulkan::allocate`] asks the driver for.
@@ -319,6 +321,8 @@ pub struct Buffer {
     /// Set for a buffer bound inside a slab: `mem` is the slab's and is not this buffer's to free. Last field, so the
     /// slot is given back after the buffer is destroyed.
     lease: Option<std::sync::Arc<Lease>>,
+    /// Set for a dense weight bound inside a shared slab: `mem` is the slab's (S19-R190).
+    shared: Option<std::sync::Arc<SlabMemory>>,
 }
 
 /// The memory of one slab (ADR 0066).
@@ -420,7 +424,7 @@ impl Drop for Buffer {
         // SAFETY: every submission is waited for, so no GPU work uses the buffer; the device outlives it (see the type's documentation).
         unsafe {
             self.dev.destroy_buffer(self.raw, None);
-            if self.lease.is_none() {
+            if self.lease.is_none() && self.shared.is_none() {
                 self.dev.free_memory(self.mem, None);
             }
         }
@@ -935,6 +939,7 @@ impl Vulkan {
             upload_many_stage: std::cell::RefCell::new(None),
             record_upload_stage: std::cell::RefCell::new(None),
             rec_pool: std::cell::RefCell::new(Vec::new()),
+            weights: std::cell::RefCell::new(None),
             fence_pool: std::cell::RefCell::new(Vec::new()),
             float64,
             memory_budget,
@@ -1169,6 +1174,7 @@ impl Vulkan {
                 addr: 0,
                 dev: self.device.clone(),
                 lease: Some(std::sync::Arc::clone(&lease)),
+                shared: None,
             };
             if self.bda {
                 let info = vk::BufferDeviceAddressInfo::default().buffer(b.raw);
@@ -1343,6 +1349,7 @@ impl Vulkan {
             addr: 0,
             dev: self.device.clone(),
             lease: None,
+            shared: None,
         })?;
         if self.bda {
             let info = vk::BufferDeviceAddressInfo::default().buffer(b.raw);
@@ -1358,6 +1365,81 @@ impl Vulkan {
     /// [`VkError`] when the buffer or its memory cannot be created.
     pub fn buffer(&self, size: u64) -> Result<Buffer, VkError> {
         self.allocate(size, MemoryPolicy::DeviceLocal)
+    }
+
+    /// A device-local buffer for a dense weight: bound beside others in a shared slab, so the driver tracks a few
+    /// allocations instead of one a tensor (S19-R190). A large weight, or one whose slab the card has no room for, is
+    /// an allocation of its own. A slab goes when the last buffer in it does.
+    pub(crate) fn weight_buffer(&self, size: u64) -> Result<Buffer, VkError> {
+        let size = size.max(4);
+        if size >= slab_plan::WEIGHT_OWN {
+            return self.buffer(size);
+        }
+        let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        if self.bda {
+            usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        }
+        let bci = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let mut made = Unbound {
+            dev: &self.device,
+            raw: Vec::with_capacity(1),
+        };
+        // SAFETY: a live device and a valid create info.
+        let raw = unsafe { self.device.create_buffer(&bci, None) }
+            .map_err(|e| vk_err("create_buffer", e))?;
+        made.raw.push(raw);
+        // SAFETY: `raw` was just created on this device.
+        let req = unsafe { self.device.get_buffer_memory_requirements(raw) };
+        let align = req.alignment.max(256);
+        let mut current = self.weights.borrow_mut();
+        let fits = current
+            .as_ref()
+            .filter(|(m, used)| used.next_multiple_of(align) + req.size <= m.size);
+        if fits.is_none() {
+            let previous = current.as_ref().map_or(0, |(m, _)| m.size);
+            let memory = match self.slab_memory(
+                req.memory_type_bits,
+                slab_plan::weight_slab(previous, req.size),
+            ) {
+                Ok(memory) => memory,
+                Err(e) if e.out_of_memory() => {
+                    drop(current);
+                    return self.buffer(size);
+                }
+                Err(e) => return Err(e),
+            };
+            *current = Some((std::sync::Arc::new(memory), 0));
+        }
+        let Some((memory, used)) = current.as_mut() else {
+            return Err(VkError::new("no weight slab".into()));
+        };
+        let at = used.next_multiple_of(align);
+        // SAFETY: the buffer is unbound, its range lies inside the slab and its offset meets its alignment.
+        unsafe { self.device.bind_buffer_memory(raw, memory.mem, at) }
+            .map_err(|e| vk_err("bind_buffer_memory", e))?;
+        *used = at + req.size;
+        made.raw.clear();
+        let mut b = Buffer {
+            raw,
+            mem: memory.mem,
+            size,
+            alloc: 0,
+            addr: 0,
+            dev: self.device.clone(),
+            lease: None,
+            shared: Some(std::sync::Arc::clone(memory)),
+        };
+        if self.bda {
+            let info = vk::BufferDeviceAddressInfo::default().buffer(b.raw);
+            // SAFETY: created with the address usage on a device with the feature, and bound.
+            b.addr = unsafe { self.device.get_buffer_device_address(&info) };
+        }
+        Ok(b)
     }
 
     /// `b` with its memory bound; a failure frees both.
@@ -3045,6 +3127,7 @@ impl Drop for Vulkan {
             self.upload_many_stage.borrow_mut().take();
             self.record_upload_stage.borrow_mut().take();
             self.rec_pool.borrow_mut().clear();
+            self.weights.borrow_mut().take();
             for f in self.fence_pool.borrow_mut().drain(..) {
                 self.device.destroy_fence(f, None);
             }
@@ -3059,6 +3142,31 @@ impl Drop for Vulkan {
 mod tests {
     use super::{Bind, MemoryPolicy, SlabHeap, Vulkan, select_memory_type, vram_gate};
     use ash::vk::{MemoryPropertyFlags as F, PhysicalDeviceMemoryProperties as Props};
+
+    // covers S19-R190
+    #[test]
+    fn small_weights_share_a_slab_and_keep_their_own_bytes() {
+        let Ok(vk) = Vulkan::new() else { return };
+        let before = super::device_bytes().0;
+        let weights: Vec<_> = (0..100u8)
+            .map(|i| {
+                let b = vk.weight_buffer(1024).unwrap();
+                vk.upload(&b, &[i; 1024]).unwrap();
+                b
+            })
+            .collect();
+        // one first slab; another test's buffers may come and go beside it
+        assert!(super::device_bytes().0 <= before + (1 << 20) + (64 << 20));
+        for (i, b) in (0..100u8).zip(&weights) {
+            assert_eq!(vk.download(b, 1024).unwrap(), [i; 1024], "weight {i}");
+        }
+        assert!(weights.windows(2).all(|w| w[0].mem == w[1].mem), "one slab");
+        // a weight larger than the slab's rest opens the next one, twice as large or as large as it needs
+        let big = vk.weight_buffer(3 << 20).unwrap();
+        assert!(big.mem != weights[0].mem);
+        vk.upload(&big, &vec![7; 3 << 20]).unwrap();
+        assert_eq!(vk.download(&weights[0], 1024).unwrap(), [0; 1024]);
+    }
 
     #[test]
     fn staged_parts_copy_with_padding_and_keep_the_separate_upload_stage_apart() {
