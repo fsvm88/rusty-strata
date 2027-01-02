@@ -8,6 +8,7 @@ pub mod bailingmoe3;
 mod blocks;
 pub mod budget;
 pub mod coupled;
+pub mod cpu_expert;
 pub mod deepseek2;
 pub mod deepseek4;
 pub mod deepseek41;

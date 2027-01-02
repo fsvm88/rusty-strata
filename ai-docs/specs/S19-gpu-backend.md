@@ -417,6 +417,20 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   engines. `N >= context` is the full-cache path. `N = 0` and any other architecture are refused by name. The KV bytes
   reported are the ring's cells as device and the sequence's cells as host. **Not run on a card.**
 
+- **S19-R196 Missed routed experts on the CPU (opt-in).** With `STRATA_VK_CPU_MISSES=1` (default off), a `qwen3moe`,
+  `qwen2moe` or Mixtral decode token (a chunk of one row) on a pool that does not hold every routed expert of a layer
+  does not load the missing ones: the host computes their SwiGLU feed-forwards from the file with the CPU engine's
+  kernels while the card computes the resident ones, and the layer's submission waits on a host event before copying
+  the CPU rows into its combine. The mode is off for a file with any routed expert matrix that is not `Q8_0`, `Q4_K`,
+  `Q5_K`, `Q6_K` or `IQ4_XS` (the file's type, not the card's form), for a dense model, and for prompt chunks, which
+  load experts as before; a full pool routes on the card as before (S19-R191). **Not bit-identical** to the card:
+  SwiGLU differs by up to 1e-5 (S19-R008) and K-quant rows by up to 1e-5 (S19-R023), so with the mode on the logits
+  depend on which experts are resident; parity against the CPU engine is held to S19-R056's bounds. Because a decode
+  token then loads nothing, every 16 such tokens up to 16 hotter experts are swapped in between tokens (both numbers
+  chosen, not measured). Counted since the load: layer steps that ran this way or could have, routed experts in them,
+  experts the CPU computed, and the CPU's wall time (`CpuPoolCounts`, in the engine's metrics). **Not run on a card;**
+  no speed gain is shown, and audit M6 measured one expert slower on the CPU than loading it.
+
 ## Real-file evidence
 
 - S19-R079 (informative) Real-file parity: teacher-forced greedy agreement with the CPU engine, per S19-R010.
