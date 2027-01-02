@@ -386,6 +386,13 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   route counts, hits and recency of every layer are recorded after the token; a token that fails, including one whose
   route repeats an expert, does not advance the position. The command buffer is recorded again for every token.
   Not run on a card and the gain not measured.
+- **S19-R192 `bailingmoe3` runs a token on the card with one wait per routed layer.** A decode token is `1 + routed
+  layers` submissions when every routed expert is resident (more only by expert batches). The KDA convolution window and
+  state and the MLA latent caches live on the card; the host keeps a copy of each new latent row, and `state()` and slot
+  files read the KDA state back. Slot files do not change. The per-head MLA matrices are multiplied by the shared matvec
+  kernels, so their activations are rounded as the CPU engine rounds them. Routing is `route_ds2`. `open` refuses, by
+  name, what the kernels cannot run: a KDA head wider than 256, an MLA cache row (`kv_lora + rope`) above 576, more
+  than 512 experts, more than 16 used or 16 kept groups, more than 64 groups, groups of fewer than 2 experts.
 
 ## Real-file evidence
 

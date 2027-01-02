@@ -1010,4 +1010,53 @@ mod tests {
         assert_eq!(argmax(&next), argmax(&want_next));
         assert!(worst(&next, &want_next) < 2e-4);
     }
+
+    // covers S19-R192
+    #[test]
+    fn synthetic_bailing_token_waits_once_plus_once_per_routed_layer() {
+        let bytes = model_bytes();
+        let set = set_of(&bytes);
+        let model = BailingMoe3::load(&set).unwrap();
+        // the leading layer is dense, the others are routed; every expert fits, so each routed layer is one batch
+        let routed = model.hp.n_layer - model.hp.n_dense_lead;
+        let mut dev = BailingVk::open(&set, 64).unwrap();
+        dev.step(7).unwrap();
+        let before = strata_testkit::faults::waits();
+        dev.step(19).unwrap();
+        let waits = strata_testkit::faults::waits() - before;
+        assert_eq!(waits, 1 + routed, "a token waited {waits} times");
+    }
+
+    /// The real head width (128) with more tokens than the other tests, which use narrow heads: the recurrence kernel
+    /// is compared with the CPU's `kda_step` through the state it leaves.
+    // covers S19-R192
+    #[test]
+    fn synthetic_bailing_wide_kda_head_state_matches_cpu() {
+        let bytes = testkit::tiny_bailingmoe3_wide(11, 128);
+        let set = set_of(&bytes);
+        let model = BailingMoe3::load(&set).unwrap();
+        let mut st = model.new_state();
+        let mut dev = BailingVk::open(&set, 64).unwrap();
+        for tok in [7u32, 19, 3, 42, 5, 11] {
+            let want = model.forward(&mut st, tok).unwrap();
+            let got = dev.step(tok).unwrap();
+            assert!(worst(&got, &want) < 2e-4, "logits after {tok}");
+        }
+        let have = dev.state().unwrap();
+        for (il, (a, b)) in have.layers.iter().zip(&st.layers).enumerate() {
+            match (a, b) {
+                (LayerState::Linear(a), LayerState::Linear(b)) => {
+                    assert!(worst(&a.conv, &b.conv) < 2e-4, "conv window of layer {il}");
+                    assert!(worst(&a.s, &b.s) < 2e-4, "state of layer {il}");
+                }
+                (LayerState::Attn(a), LayerState::Attn(b)) => {
+                    assert!(
+                        worst(&a.k.as_f32(), &b.k.as_f32()) < 2e-4,
+                        "cache of layer {il}"
+                    );
+                }
+                _ => panic!("layer {il}: state kinds differ"),
+            }
+        }
+    }
 }

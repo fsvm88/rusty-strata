@@ -2112,26 +2112,37 @@ pub fn tiny_deepseek41_opts(seed: u64, o: &Deepseek41Opts) -> Vec<u8> {
 /// in 2 groups of which 1 is kept (width 32), a 32-wide shared expert, sigmoid gating with a selection bias, vocabulary
 /// [`N_VOCAB`]. `extra` adds metadata (`tokenizer.*` and `general.*` as they are, other keys get the `bailingmoe3.` prefix).
 pub fn tiny_bailingmoe3_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
-    tiny_bailingmoe3_impl(seed, extra, false, &[])
+    tiny_bailingmoe3_impl(seed, extra, false, &[], 16)
+}
+
+/// [`tiny_bailingmoe3_with`] with delta-attention heads of width `head_dim` (the real models use 128).
+pub fn tiny_bailingmoe3_wide(seed: u64, head_dim: u64) -> Vec<u8> {
+    tiny_bailingmoe3_impl(seed, &[], false, &[], head_dim)
 }
 
 /// [`tiny_bailingmoe3_with`] with a 32-wide MLA nope part and the per-head `attn_k_b` / `attn_v_b` and the routed expert stacks stored as
 /// Q8_0 (signed quants), so a device engine runs them through its quantised expert-indexed kernels (ADR 0035).
 pub fn tiny_bailingmoe3_q8(seed: u64) -> Vec<u8> {
-    tiny_bailingmoe3_impl(seed, &[], true, &[])
+    tiny_bailingmoe3_impl(seed, &[], true, &[], 16)
 }
 
 /// [`tiny_bailingmoe3_with`] with `drop` metadata keys left out (architecture-prefixed like `extra`). It lets a test
 /// reach the defaulted keys a file would otherwise always carry.
 pub fn tiny_bailingmoe3_drop(seed: u64, extra: &[(&str, Value)], drop: &[&str]) -> Vec<u8> {
-    tiny_bailingmoe3_impl(seed, extra, false, drop)
+    tiny_bailingmoe3_impl(seed, extra, false, drop, 16)
 }
 
-fn tiny_bailingmoe3_impl(seed: u64, extra: &[(&str, Value)], q8: bool, drop: &[&str]) -> Vec<u8> {
+fn tiny_bailingmoe3_impl(
+    seed: u64,
+    extra: &[(&str, Value)],
+    q8: bool,
+    drop: &[&str],
+    hd: u64,
+) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let kv = |k: &str, v: Value| (k.to_owned(), v);
     let p = |s: &str| format!("bailingmoe3.{s}");
-    let (e, nh, hd, dc) = (64u64, 4u64, 16u64, 4u64);
+    let (e, nh, dc) = (64u64, 4u64, 4u64);
     let (ql, kl, rp, vd) = (32u64, 32u64, 8u64, 16u64);
     let nope = if q8 { 32u64 } else { 16u64 };
     let di = nh * hd;
