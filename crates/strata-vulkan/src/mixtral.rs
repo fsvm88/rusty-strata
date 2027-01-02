@@ -647,8 +647,8 @@ mod tests {
             assert_eq!(argmax(&next), argmax(&want_next));
             let err = worst(&got, &want).max(worst(&next, &want_next));
             eprintln!("mixtral q2k prefill of {n} worst rel {err:e}");
-            // past 64 tokens one activation falls on a quantisation boundary (token by token gives the same error), so
-            // the bound is the quantised one of S19-R056
+            // at 66 tokens the error is 1.5e-2 to 2.7e-2, token by token too, so not the chunk path. Inferred, not
+            // shown: an activation on a quantisation boundary. The bound is the quantised one of S19-R056
             assert!(err < 5e-2, "q2k prefill of {n} error {err:e}");
         }
     }

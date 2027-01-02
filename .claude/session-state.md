@@ -33,10 +33,10 @@ Items 1-22 are done (item 20 with no gain: S19-R196, off by default) (branches d
 
 The `IQ4_NL` id-kernel bug found by reading is reproduced and fixed (S24-R033).
 
-23. **Work item 10** `nemochonk` native device graph: stages 1-5 built, opt-in (`STRATA_NEMOCHONK_GRAPH=1` with
-    `--device vulkan`). Real file: bit-identical to the CPU, but decode 11.5 tok/s against the offload's 29-32. Left, all
-    unbuilt: profile it first; then expert hits combined on the card, the fence waits replaced by flag/event, candidates
-    picked on the card, and stage 6 (chunked prefill). `research/nemochonk-device-graph.md`.
+23. **Work item 10** `nemochonk` native device graph: **open**. Stages 1-5 built, opt-in (`STRATA_NEMOCHONK_GRAPH=1`
+    with `--device vulkan`). Real file: bit-identical to the CPU, decode 11.5 tok/s against the offload's 29-32; the
+    card work of the 28 routed blocks alone is about 55 ms a token. Decide whether to relax bit-exactness before more
+    work; stage 6 (chunked prefill) is unbuilt. `research/nemochonk-device-graph.md`.
 
 ### Later, if needed
 

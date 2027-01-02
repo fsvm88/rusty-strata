@@ -122,7 +122,9 @@ Stage 5 on the Q4_K_XL file, card in desktop use. Crate test, 13.5 GB cap, 4,096
 40-token prompt and the state equal the CPU engine's bit for bit; planned and allocated 4,815 MiB, expert store
 8,201 MiB (2,184 experts). Server, 4k context, 16 threads, two alternations: the same reply as the offload path, decode
 11.5 tok/s against 28.7-31.7, time to first token (22 tokens) 49-58 ms against 12. So the graph stays opt-in
-(`STRATA_NEMOCHONK_GRAPH=1`). Where the time goes is **not known**: in a separate profiled run (decode 5.9-14 tok/s)
-host waits on the card took most of a sampled window, but the sample does not add up to the per-token time. Profile
-before building stage 6 or the speed work.
+(`STRATA_NEMOCHONK_GRAPH=1`). Profiled by sampled backtraces: 81% of host wait time is the submission in `BlockGraph::host_experts`, the card work of
+a routed block before its experts, about 2 ms each and 28 a token, so about 55 ms against the offload path's 33 ms for a
+whole token. Inferred, not measured: it is the bit-exact kernels (f64 and emulated `expf`). The graph cannot beat the
+offload unless those blocks get about three times cheaper, and none of the remaining stages does that: whether to relax
+bit-exactness is the open decision.
 

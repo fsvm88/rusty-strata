@@ -29,6 +29,10 @@ pub(crate) fn batched_id_kernel_takes(
     !experts.any(|ty| ty == strata_gguf::GgmlType::Iq4Nl)
 }
 
+/// The most experts `route_ds2` picks from without repeating one: it skips an already chosen id only below 256
+/// (S24-R034).
+pub(crate) const ROUTE_DS2_MAX_EXPERTS: usize = 256;
+
 /// The rewind points that a chunk of `rows` tokens leaves: one after each row but the last of a verify window, none for a longer chunk.
 pub(crate) fn snap_rows(rows: usize) -> usize {
     if rows <= SNAP_ROWS + 1 {

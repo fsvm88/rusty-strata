@@ -879,7 +879,7 @@ impl<'a> Deepseek2Vk<'a> {
                         && pipes.q8_ids.is_some()
                         && pipes.kquant_ids.is_some()
                         && hp.n_expert > 0
-                        && hp.n_expert <= 512
+                        && hp.n_expert <= crate::plan::ROUTE_DS2_MAX_EXPERTS
                         && hp.n_expert_groups <= 64
                         && hp.n_expert_used <= 16
                         && hp.n_group_used <= 16
