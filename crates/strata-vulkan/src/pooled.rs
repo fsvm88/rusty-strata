@@ -78,6 +78,9 @@ pub(crate) fn prepare_checked(
     prep_rows(set, name, t.cols, t.rows, t.base_row, Some(expert))
 }
 
+/// The stacked names of every layer's gate, up and down, their widths `(e, ff)` and the experts a layer.
+pub(crate) type GateUpDownNames = (Vec<[String; 3]>, (usize, usize), usize);
+
 /// The routed experts of one engine.
 pub(crate) struct Experts {
     prepare: Prepare,
@@ -308,6 +311,27 @@ impl Experts {
             .adapt(counts, max_swaps, |il, id, old| {
                 self.load(vk, set, il, id, old)
             })
+    }
+
+    /// [`GateUpDownNames`]; `None` unless every layer has exactly gate, up and down, of one width.
+    pub(crate) fn gate_up_down_names(&self) -> Option<GateUpDownNames> {
+        let mut dims = None;
+        let mut names = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let [gate, up, down] = layer.0.as_slice() else {
+                return None;
+            };
+            let d = (gate.cols, gate.rows);
+            if *dims.get_or_insert(d) != d
+                || (up.cols, up.rows) != d
+                || (down.rows, down.cols) != d
+                || [gate, up, down].iter().any(|t| t.base_row != 0)
+            {
+                return None;
+            }
+            names.push([gate.name.clone(), up.name.clone(), down.name.clone()]);
+        }
+        Some((names, dims?, self.n_expert))
     }
 
     pub(crate) fn pool(&self) -> std::cell::Ref<'_, ExpertPool<ExpertW>> {

@@ -9,10 +9,13 @@
 //! the card. The addresses are in [`CardRoute`].
 
 use strata_engine::attention::KvUsage;
+use strata_engine::cpu_expert::CpuExperts;
 use strata_engine::kv_window::{KvWindow, Span};
+use strata_engine::metrics::CpuPoolCounts;
 use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
 
+use crate::cpu_miss::{CpuMiss, SWAP_EVERY, Waiting};
 use crate::expert_pool::ExpertPool;
 use crate::pooled::{ExpertW, Experts, Routed};
 use crate::qwen35::{
@@ -805,7 +808,12 @@ impl RoutedLayer {
     }
 
     /// The prefix of a routed layer over `t` rows: the attention block, then the route step, then the route ids copied
-    /// to `route_host`. Nothing is submitted here; the caller ends and submits the recording.
+    /// to `route_host`, and with `norm` the FFN input too. Nothing is submitted here; the caller ends and submits the
+    /// recording.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, row count, the two row buffers, KV window and host copy are all in scope"
+    )]
     pub(crate) fn record_prefix(
         &self,
         dev: &Dev,
@@ -814,6 +822,7 @@ impl RoutedLayer {
         hidden: &Buffer,
         table: &Buffer,
         resident: Option<&ResidentKv>,
+        norm: Option<&HostBuffer>,
     ) -> Result<(), VkError> {
         record_attn(
             dev,
@@ -837,6 +846,16 @@ impl RoutedLayer {
             Bind::range(cs.route_host.buffer(), 0, bytes),
             bytes,
         );
+        if let Some(norm) = norm {
+            // the host computes the missing experts of a single token from its FFN input
+            let bytes = (4 * t * r.e) as u64;
+            dev.vk.copy_range(
+                rec,
+                Bind::range(&cs.norm2, 0, bytes),
+                Bind::range(norm.buffer(), 0, bytes),
+                bytes,
+            );
+        }
         dev.vk.barrier(rec);
         Ok(())
     }
@@ -1080,6 +1099,108 @@ impl RoutedLayer {
             ]),
             [(e as u32).div_ceil(64).max(1), t as u32, 1],
         )
+    }
+}
+
+/// One layer of a decode token with experts that are not resident (S19-R196): `held` run on the card and `missed` on
+/// the host, both subsets of `routed`'s distinct experts.
+struct MissStep<'s> {
+    il: usize,
+    routed: &'s Routed,
+    held: &'s [usize],
+    missed: &'s [usize],
+    n_expert: usize,
+}
+
+impl MissStep<'_> {
+    /// One submission: the resident experts, a wait for the host, the host's rows into `down_all`, the combine, and what
+    /// `then` records (the next layer's prefix, or the head). The host computes while the card runs. The prefix of this
+    /// layer has finished, so its FFN input is in `cpu.norm`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, mode state, experts, card route, layer, continuation and hidden buffer are all in scope"
+    )]
+    fn run(
+        &self,
+        dev: &Dev,
+        cpu: &mut CpuMiss<'_>,
+        experts: &Experts,
+        card: Option<&mut CardRoute>,
+        layer: &RoutedLayer,
+        then: impl FnOnce(&mut Recorder, &HostBuffer) -> Result<(), VkError>,
+        hidden: &Buffer,
+    ) -> Result<(), VkError> {
+        let (vk, il) = (dev.vk, self.il);
+        let e = layer.routed()?.e;
+        let row = 4 * e as u64;
+        let slots = self
+            .missed
+            .iter()
+            .map(|&id| {
+                self.routed
+                    .choice_of(id)
+                    .ok_or_else(|| err(format!("expert {id} was not routed to once")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let x = cpu.norm.read_f32(e)?;
+        {
+            let mut pool = experts.pool_mut();
+            for id in self.routed.ids() {
+                pool.count_routes(il, &[id]);
+            }
+            pool.use_without_loading(il, self.held, self.missed.len());
+        }
+        let pool = experts.pool();
+        let held = self
+            .held
+            .iter()
+            .map(|&id| {
+                let ex = pool.get(il, id);
+                ex.map(|ex| (id, ex))
+                    .ok_or_else(|| err(format!("expert {id} is not resident")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let on_card = match card {
+            Some(card) => {
+                card.bind_held(il, self.n_expert, self.routed, &held)?;
+                Some((&*card, il))
+            }
+            None => None,
+        };
+        let mut rec = vk.record()?;
+        let recorded = (|| {
+            if !held.is_empty() {
+                layer.record_one_token_experts(dev, &mut rec, self.routed, &held, on_card)?;
+            }
+            vk.wait_host_event(&mut rec, &cpu.done);
+            for (at, &slot) in slots.iter().enumerate() {
+                vk.copy_range(
+                    &mut rec,
+                    Bind::range(cpu.stage.buffer(), at as u64 * row, row),
+                    Bind::range(&layer.cs.down_all, slot as u64 * row, row),
+                    row,
+                );
+            }
+            vk.barrier(&mut rec);
+            layer.record_combine(dev, &mut rec, 1, hidden)?;
+            then(&mut rec, &cpu.norm)?;
+            vk.finish(&rec)
+        })();
+        if let Err(e) = recorded {
+            vk.free_recorder(rec);
+            return Err(e);
+        }
+        // from here on every way out sets the event (the guard does it on an error or a panic)
+        let mut waiting = Waiting::start(vk, &cpu.done, rec)?;
+        #[cfg(test)]
+        crate::fault(strata_testkit::faults::Fault::Launch)?;
+        let started = std::time::Instant::now();
+        let y = cpu.experts.outputs(il, self.missed, &x);
+        cpu.counts.job_ns += started.elapsed().as_nanos() as u64;
+        cpu.counts.taken += self.missed.len() as u64;
+        cpu.stage.write(0, &f32s(&y))?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        waiting.release()
     }
 }
 
@@ -1376,11 +1497,14 @@ pub(crate) struct RoutedGqaVk<'a> {
     pub(crate) rope: Buffer,
     /// `None` for a dense model and on a device that cannot route on the card.
     pub(crate) card: Option<CardRoute>,
+    /// The mode that computes a decode token's missing experts on the host (S19-R196), when asked for and the file
+    /// allows it. Owns an event and buffers of the device.
+    pub(crate) cpu_miss: Option<Box<CpuMiss<'a>>>,
     /// The resident KV window, when the context is longer than it (ADR 0068).
     pub(crate) resident: Option<ResidentKv>,
 }
 
-impl RoutedGqaVk<'_> {
+impl<'a> RoutedGqaVk<'a> {
     /// Clears every layer's KV cache and the position.
     pub(crate) fn reset(&mut self, vk: &Vulkan) -> Result<(), VkError> {
         for layer in &mut self.layers {
@@ -1392,6 +1516,40 @@ impl RoutedGqaVk<'_> {
         }
         self.pos = 0;
         Ok(())
+    }
+
+    /// Turns the mode of S19-R196 on, or says why this model does not have it (`Ok(false)`).
+    pub(crate) fn enable_cpu_misses(&mut self, vk: &Vulkan) -> Result<bool, VkError> {
+        let Some((names, dims, n_expert)) =
+            self.experts.as_ref().and_then(Experts::gate_up_down_names)
+        else {
+            return Ok(false);
+        };
+        let set: &'a GgufSet = self.set;
+        match CpuExperts::open(set, &names, dims, n_expert) {
+            Ok(cpu) => {
+                let (e, k) = (self.dims.e, self.dims.n_expert_used);
+                self.cpu_miss = Some(Box::new(CpuMiss::new(vk, cpu, e, k)?));
+                Ok(true)
+            }
+            Err(why) => {
+                eprintln!("strata: CPU experts stay off for this file: {why}");
+                Ok(false)
+            }
+        }
+    }
+
+    /// [`Self::enable_cpu_misses`] when `STRATA_VK_CPU_MISSES` is `1`.
+    pub(crate) fn enable_cpu_misses_if_asked(&mut self, vk: &Vulkan) -> Result<(), VkError> {
+        if strata_gguf::switch::equals("STRATA_VK_CPU_MISSES", "1") {
+            self.enable_cpu_misses(vk)?;
+        }
+        Ok(())
+    }
+
+    /// The counters of the mode; `None` when it is off.
+    pub(crate) fn cpu_miss_counts(&self) -> Option<CpuPoolCounts> {
+        self.cpu_miss.as_ref().map(|c| c.counts)
     }
 
     pub(crate) fn positions(&self) -> usize {
@@ -1578,7 +1736,7 @@ impl RoutedGqaVk<'_> {
             )?;
             for (il, (layer, mats)) in self.layers.iter().zip(mats).enumerate() {
                 let resident = self.resident.as_ref();
-                layer.record_prefix(&dev, rec, 1, &self.hidden, &self.rope, resident)?;
+                layer.record_prefix(&dev, rec, 1, &self.hidden, &self.rope, resident, None)?;
                 layer.record_moe_on_card(&dev, rec, card, il, mats, &self.hidden)?;
             }
             match head {
@@ -1684,9 +1842,13 @@ impl RoutedGqaVk<'_> {
         let eps = self.dims.eps;
         let (hidden, rope, head_unit) = (&self.hidden, &self.rope, &self.head);
         let resident = self.resident.as_ref();
+        // only a single token computes misses on the host: prompt chunks load them
+        let mut cpu = self.cpu_miss.as_deref_mut().filter(|_| t == 1);
+        let mut missed_any = false;
         submit_with(vk, |rec| {
             vk.record_upload(rec, &upload)?;
-            self.layers[0].record_prefix(&dev, rec, t, hidden, rope, resident)
+            let norm = cpu.as_deref().map(|c| &c.norm);
+            self.layers[0].record_prefix(&dev, rec, t, hidden, rope, resident, norm)
         })?;
         for il in 0..n {
             let ids = self.layers[il].read_route_ids(t)?;
@@ -1699,6 +1861,50 @@ impl RoutedGqaVk<'_> {
             let mut chained = false;
             let layers = &self.layers;
             let card = &mut self.card;
+            if let Some(cpu) = cpu.as_deref_mut() {
+                cpu.counts.layers += 1;
+                cpu.counts.routed += k as u64;
+                // a repeated route is left to the path below, which refuses it
+                let distinct = routed.ids().len() == k;
+                let (held, missed): (Vec<usize>, Vec<usize>) = {
+                    let pool = experts.pool();
+                    routed
+                        .ids()
+                        .into_iter()
+                        .partition(|&id| pool.get(il, id).is_some())
+                };
+                if distinct && !missed.is_empty() {
+                    missed_any = true;
+                    let step = MissStep {
+                        il,
+                        routed: &routed,
+                        held: &held,
+                        missed: &missed,
+                        n_expert,
+                    };
+                    let card = card.as_mut();
+                    step.run(
+                        &dev,
+                        cpu,
+                        experts,
+                        card,
+                        &layers[il],
+                        |rec, norm| {
+                            if next < n {
+                                let next = &layers[next];
+                                next.record_prefix(&dev, rec, t, hidden, rope, resident, Some(norm))
+                            } else if let Some(offset) = head {
+                                head_unit.record_rows(&dev, rec, hidden, offset, eps)
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        hidden,
+                    )?;
+                    continue;
+                }
+            }
+            let norm = cpu.as_deref().map(|c| &c.norm);
             experts.run_batches(vk, self.set, il, &routed, |held, last| {
                 chained |= last;
                 let on_card = match card {
@@ -1714,7 +1920,7 @@ impl RoutedGqaVk<'_> {
                     if !last {
                         Ok(())
                     } else if next < n {
-                        layers[next].record_prefix(&dev, rec, t, hidden, rope, resident)
+                        layers[next].record_prefix(&dev, rec, t, hidden, rope, resident, norm)
                     } else if let Some(offset) = head {
                         head_unit.record_rows(&dev, rec, hidden, offset, eps)
                     } else {
@@ -1734,6 +1940,17 @@ impl RoutedGqaVk<'_> {
             layer.pos += t;
         }
         self.pos += t;
+        if missed_any && let Some(cpu) = cpu {
+            cpu.missed_tokens += 1;
+            if cpu.missed_tokens >= SWAP_EVERY {
+                cpu.missed_tokens = 0;
+                // the token is done and nothing is in flight; a swap that fails leaves the pool consistent
+                let counts = experts.pool().route_counts();
+                if let Err(e) = experts.adapt(vk, self.set, &counts, SWAP_EVERY) {
+                    eprintln!("strata: expert swaps after a token failed: {e}");
+                }
+            }
+        }
         Ok(logits)
     }
 
@@ -1805,9 +2022,12 @@ impl RoutedGqaVk<'_> {
 
 #[cfg(test)]
 mod tests {
+    use strata_engine::mixtral::Mixtral;
+    use strata_engine::qwen2moe::Qwen2Moe;
+    use strata_engine::qwen3moe::Qwen3Moe;
     use strata_gguf::GgmlType;
     use strata_testkit::device::fixture::{Cfg, Family, write};
-    use strata_testkit::parity::set_of;
+    use strata_testkit::parity::{set_of, worst_of_row};
     use strata_testkit::{self as testkit, faults};
 
     use super::*;
@@ -1817,10 +2037,14 @@ mod tests {
     trait Engine<'a>: VkEngine + Sized {
         fn open_full(set: &'a GgufSet) -> Self;
         fn core(&self) -> &RoutedGqaVk<'a>;
+        /// Asks for the mode of S19-R196; whether this model has it.
+        fn cpu_on(&mut self) -> bool;
+        /// The CPU engine's logits after each of `tokens`, fed one at a time.
+        fn cpu_engine(set: &'a GgufSet, tokens: &[u32]) -> Vec<Vec<f32>>;
     }
 
     macro_rules! engine {
-        ($($ty:ident),+) => {$(
+        ($($ty:ident: $cpu:ident),+) => {$(
             impl<'a> Engine<'a> for $ty<'a> {
                 fn open_full(set: &'a GgufSet) -> Self {
                     $ty::open_pooled(set, 64, u64::MAX).unwrap()
@@ -1828,10 +2052,18 @@ mod tests {
                 fn core(&self) -> &RoutedGqaVk<'a> {
                     &self.core
                 }
+                fn cpu_on(&mut self) -> bool {
+                    self.core.enable_cpu_misses(&self.vk).unwrap()
+                }
+                fn cpu_engine(set: &'a GgufSet, tokens: &[u32]) -> Vec<Vec<f32>> {
+                    let model = $cpu::load(set).unwrap();
+                    let mut st = model.new_state();
+                    tokens.iter().map(|&t| model.forward(&mut st, t).unwrap()).collect()
+                }
             }
         )+};
     }
-    engine!(Qwen3Vk, Qwen2Vk, MixtralVk);
+    engine!(Qwen3Vk: Qwen3Moe, Qwen2Vk: Qwen2Moe, MixtralVk: Mixtral);
 
     const PROMPT: [u32; 3] = [7, 19, 3];
     const NEXT: [u32; 4] = [42, 5, 11, 23];
@@ -2024,6 +2256,136 @@ mod tests {
             failed.is_err(),
             "the injected recording failure must surface"
         );
+        assert_eq!(e.core.positions(), 1, "a failed step must not advance");
+        assert_eq!(e.step(19).unwrap(), want);
+    }
+
+    fn argmax(v: &[f32]) -> usize {
+        (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap()
+    }
+
+    /// A pool of `budget` bytes with the missing experts computed on the host, over 24 teacher-forced tokens against
+    /// the CPU engine, within the bounds of S19-R056 for quantised weights.
+    fn cpu_misses_match_the_cpu_engine<'a, E: Engine<'a>>(
+        set: &'a GgufSet,
+        what: &str,
+        budget: fn(u64, u64) -> u64,
+    ) {
+        let tokens: Vec<u32> = (0..27).map(|i| (7 + 13 * i) % 96).collect();
+        let want = E::cpu_engine(set, &tokens);
+        let mut e = E::open_full(set);
+        assert!(e.cpu_on(), "{what}");
+        let total = e.expert_tier().unwrap().expert_total_bytes();
+        let experts = (e.expert_tier().unwrap().n_expert() * e.layer_count()) as u64;
+        e.expert_tier_mut()
+            .unwrap()
+            .resize_expert_cache_bytes(budget(total, experts))
+            .unwrap();
+        e.prefill(&tokens[..3]).unwrap();
+        e.expert_tier().unwrap().take_expert_stats();
+        let residency = e.expert_tier().unwrap().expert_residency().0;
+        let layers = e.layer_count();
+        let (mut worst, mut above) = (0f64, 0);
+        for (i, &token) in tokens.iter().enumerate().skip(3) {
+            let (waits, got) = timed(&mut e, token);
+            let rel = worst_of_row(&got, &want[i]);
+            worst = worst.max(rel);
+            above += usize::from(rel > 2e-2);
+            let (a, b) = (argmax(&got), argmax(&want[i]));
+            let max = want[i].iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert!(
+                a == b || f64::from(want[i][b] - want[i][a]) <= 2.0 * rel * f64::from(max),
+                "{what}: token {i} picks {a}, the CPU {b}"
+            );
+            // before the first swap pass nothing is loaded
+            if i < 3 + SWAP_EVERY - 1 {
+                assert!(
+                    waits <= layers + 1,
+                    "{what}: at most a wait a layer, not {waits}"
+                );
+                assert_eq!(
+                    e.expert_tier().unwrap().expert_residency().0,
+                    residency,
+                    "{what}: a decode token loads nothing"
+                );
+            }
+        }
+        eprintln!("S19-R196 {what}: worst {worst:e}, {above} above 2e-2");
+        assert!(worst <= 5e-2 && above <= 2, "{what}");
+        let c = e.expert_tier().unwrap().cpu_miss_counts().unwrap();
+        let k = e.core().dims.n_expert_used as u64;
+        assert_eq!(c.layers, (24 * layers) as u64, "{what}");
+        assert_eq!(c.routed, c.layers * k, "{what}");
+        assert!(c.taken > 0 && c.taken <= c.routed, "{what}: {c:?}");
+        eprintln!("S19-R196 {what}: {c:?}");
+    }
+
+    // covers S19-R196
+    #[test]
+    fn synthetic_cpu_computed_misses_match_the_cpu_engine() {
+        let budgets: [fn(u64, u64) -> u64; 2] =
+            [|total, _| total / 2, |total, experts| total / experts];
+        for budget in budgets {
+            for ty in [
+                GgmlType::Q8_0,
+                GgmlType::Q4K,
+                GgmlType::Q5K,
+                GgmlType::Iq4Xs,
+            ] {
+                let bytes = write(&cfg(Family::Qwen3Moe, ty));
+                let what = format!("qwen3moe {ty:?}");
+                cpu_misses_match_the_cpu_engine::<Qwen3Vk>(&set_of(&bytes), &what, budget);
+            }
+            let bytes = write(&cfg(Family::Qwen2Moe, GgmlType::Q4K));
+            cpu_misses_match_the_cpu_engine::<Qwen2Vk>(&set_of(&bytes), "qwen2moe Q4_K", budget);
+            let bytes = write(&cfg(Family::Mixtral, GgmlType::Q5K));
+            cpu_misses_match_the_cpu_engine::<MixtralVk>(&set_of(&bytes), "mixtral Q5_K", budget);
+        }
+    }
+
+    // covers S19-R196
+    #[test]
+    fn synthetic_cpu_misses_leave_a_full_pool_and_other_types_alone() {
+        let bytes = write(&cfg(Family::Qwen3Moe, GgmlType::Q4K));
+        let set = set_of(&bytes);
+        let mut off = Qwen3Vk::open_full(&set);
+        let mut on = Qwen3Vk::open_full(&set);
+        assert!(on.cpu_on());
+        let (want, got) = (run(&mut off), run(&mut on));
+        assert!(got[1..].iter().all(|(w, _)| *w == 1), "routed on the card");
+        assert_eq!(logits(&want), logits(&got));
+        assert_eq!(on.core.cpu_miss_counts().unwrap().layers, 0);
+
+        let bytes = testkit::tiny_qwen3moe_opts(11, &testkit::MoeOpts::default());
+        assert!(!Qwen3Vk::open_full(&set_of(&bytes)).cpu_on(), "F32");
+        let bytes = write(&Cfg::mixtral_q2k(3));
+        assert!(!MixtralVk::open_full(&set_of(&bytes)).cpu_on(), "Q2_K");
+    }
+
+    // covers S19-R196: the event of a submission that waits for the host is set when the host fails too
+    #[test]
+    fn synthetic_cpu_misses_failed_after_the_submission_keep_the_position() {
+        let bytes = write(&cfg(Family::Qwen3Moe, GgmlType::Q4K));
+        let set = set_of(&bytes);
+        let open = || {
+            let mut e = Qwen3Vk::open_full(&set);
+            assert!(e.cpu_on());
+            let total = e.expert_tier().unwrap().expert_total_bytes();
+            let tier = e.expert_tier_mut().unwrap();
+            tier.resize_expert_cache_bytes(total / 8).unwrap();
+            e
+        };
+        let mut clean = open();
+        clean.step(7).unwrap();
+        let want = clean.step(19).unwrap();
+        let mut e = open();
+        e.step(7).unwrap();
+        let guard = faults::lock();
+        faults::arm(faults::Fault::Launch, 0, 1);
+        let failed = e.step(19);
+        faults::disarm();
+        drop(guard);
+        assert!(failed.is_err(), "the injected failure must surface");
         assert_eq!(e.core.positions(), 1, "a failed step must not advance");
         assert_eq!(e.step(19).unwrap(), want);
     }

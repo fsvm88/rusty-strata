@@ -90,6 +90,10 @@ pub trait VkEngine: Send {
                 .expert_tier()
                 .map(|t| t.take_expert_stats())
                 .filter(|s| s.hits + s.misses > 0),
+            cpu_pool: self
+                .expert_tier()
+                .and_then(|t| t.cpu_miss_counts())
+                .filter(|c| c.layers > 0),
             ..EngineMetrics::default()
         }
     }
@@ -217,6 +221,11 @@ pub trait ExpertTier {
     /// # Errors
     /// [`VkError`] from the device or the file.
     fn adapt_from_counts(&mut self, counts: &[u64], max_swaps: usize) -> Result<usize, VkError>;
+    /// What the host computed of the experts missing at decode, since the load (S19-R196); `None` when that mode is
+    /// off.
+    fn cpu_miss_counts(&self) -> Option<CpuPoolCounts> {
+        None
+    }
 }
 
 /// The host side of `qwen4exp`'s experts: the RAM cache and the CPU pool.
@@ -348,6 +357,10 @@ macro_rules! forward_layered {
 trait PooledEngine {
     /// The device, the file and the pool; `None` for a model without experts.
     fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)>;
+    /// [`ExpertTier::cpu_miss_counts`] of an engine that has the mode.
+    fn missed_on_cpu(&self) -> Option<CpuPoolCounts> {
+        None
+    }
 }
 
 impl<T: PooledEngine> ExpertTier for T {
@@ -399,6 +412,9 @@ impl<T: PooledEngine> ExpertTier for T {
     fn device_free_bytes(&self) -> Option<u64> {
         self.pooled().and_then(|(vk, _, _)| vk.free_bytes_now())
     }
+    fn cpu_miss_counts(&self) -> Option<CpuPoolCounts> {
+        self.missed_on_cpu()
+    }
     fn take_expert_stats(&self) -> ExpertStats {
         self.pooled()
             .map_or_else(ExpertStats::default, |(_, _, x)| x.take_stats())
@@ -420,6 +436,9 @@ impl<T: PooledEngine> ExpertTier for T {
 }
 
 impl PooledEngine for Qwen3Vk<'_> {
+    fn missed_on_cpu(&self) -> Option<CpuPoolCounts> {
+        self.core.cpu_miss_counts()
+    }
     fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
         let (vk, set, x) = self.pooled_parts()?;
         Some((vk, set, x))
@@ -427,6 +446,9 @@ impl PooledEngine for Qwen3Vk<'_> {
 }
 
 impl PooledEngine for Qwen2Vk<'_> {
+    fn missed_on_cpu(&self) -> Option<CpuPoolCounts> {
+        self.core.cpu_miss_counts()
+    }
     fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
         let (vk, set, x) = self.pooled_parts()?;
         Some((vk, set, x))
@@ -434,6 +456,9 @@ impl PooledEngine for Qwen2Vk<'_> {
 }
 
 impl PooledEngine for MixtralVk<'_> {
+    fn missed_on_cpu(&self) -> Option<CpuPoolCounts> {
+        self.core.cpu_miss_counts()
+    }
     fn pooled(&self) -> Option<(&Vulkan, &GgufSet, &dyn TierPool)> {
         let (vk, set, x) = self.pooled_parts()?;
         Some((vk, set, x))

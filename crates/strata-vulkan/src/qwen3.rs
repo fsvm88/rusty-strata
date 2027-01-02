@@ -243,23 +243,26 @@ impl<'a> Qwen3Vk<'a> {
             eps: hp.eps,
             rope_base: hp.rope_base,
         };
+        let mut core = RoutedGqaVk {
+            set,
+            dims,
+            layers,
+            experts,
+            pipes,
+            head,
+            max_ctx,
+            pos: 0,
+            hidden,
+            rope,
+            card,
+            cpu_miss: None,
+            resident,
+        };
+        core.enable_cpu_misses_if_asked(&vk)?;
         Ok(Self {
             model,
             id,
-            core: RoutedGqaVk {
-                set,
-                dims,
-                layers,
-                experts,
-                pipes,
-                head,
-                max_ctx,
-                pos: 0,
-                hidden,
-                rope,
-                card,
-                resident,
-            },
+            core,
             vk,
         })
     }

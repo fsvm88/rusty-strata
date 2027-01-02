@@ -261,6 +261,20 @@ impl<W> ExpertPool<W> {
         Ok(())
     }
 
+    /// A step that computes its `missed` experts of layer `il` elsewhere and loads nothing (S19-R196): the `resident`
+    /// ones are used now, and the others are misses.
+    pub(crate) fn use_without_loading(&mut self, il: usize, resident: &[usize], missed: usize) {
+        self.tick += 1;
+        for &id in resident {
+            if let Some(h) = &mut self.held[il * self.n_expert + id] {
+                h.used = self.tick;
+                self.stats.hits += 1;
+            }
+        }
+        self.stats.misses += missed as u64;
+        self.stats.read_bytes += missed as u64 * self.bytes[il];
+    }
+
     /// Changes the budget, dropping the least recently used experts that no longer fit. Returns the bytes freed.
     pub(crate) fn set_budget(&mut self, budget: u64) -> u64 {
         self.budget = budget;
@@ -366,16 +380,22 @@ impl<W> ExpertPool<W> {
             .collect();
         wanted.sort_by_key(|&f| (u64::MAX - count(f), f));
         let mut swaps = 0;
+        // sizes whose coldest resident expert is as hot as a wanted one: the wanted ones after it are no hotter
+        let mut settled = Vec::new();
         for flat in wanted {
             if swaps == max {
                 break;
             }
             let (il, id) = (flat / self.n_expert, flat % self.n_expert);
             let size = self.bytes[il];
+            if settled.contains(&size) {
+                continue;
+            }
             let coldest = (0..self.held.len())
                 .filter(|&f| self.held[f].is_some() && self.bytes[f / self.n_expert] == size)
                 .min_by_key(|&f| (count(f), f));
             let Some(coldest) = coldest.filter(|&c| count(c) < count(flat)) else {
+                settled.push(size);
                 continue;
             };
             let recycle = self.evict(coldest);
@@ -520,6 +540,22 @@ mod tests {
             room.set(room.get().checked_sub(1).ok_or(())?);
         }
         Ok(old.unwrap_or(((il * 4 + id) / 2) as u64))
+    }
+
+    // covers S19-R196
+    #[test]
+    fn a_step_computed_elsewhere_loads_nothing_and_keeps_its_experts_warm() {
+        let mut p = pool(20);
+        p.ensure(0, &[0, 1], load).unwrap();
+        p.take_stats();
+        let g = p.generation();
+        p.use_without_loading(0, &[0], 1);
+        assert_eq!((p.resident(), p.generation()), (2, g));
+        let s = p.take_stats();
+        assert_eq!((s.hits, s.misses, s.read_bytes), (1, 1, 10));
+        // expert 1 is now the older one
+        p.ensure(0, &[2], load).unwrap();
+        assert!(p.is_resident(0, 0) && !p.is_resident(0, 1));
     }
 
     // covers S19-R185

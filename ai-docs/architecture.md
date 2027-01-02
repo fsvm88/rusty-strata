@@ -67,6 +67,8 @@ Extend these instead of adding inline conditions:
 - `strata-vulkan/src/plan.rs`: cooperative tile sizes and memory policy.
 - `strata-engine/src/{expert_plan,indexer,ngram,le_bytes,model_support,deltanet}.rs`: placement, indexer selection,
   n-gram table extent, byte reads, shared model arithmetic.
+- `strata-engine/src/cpu_expert.rs`: which expert types host and card agree on, and the host feed-forwards of the experts
+  missing at decode (S19-R196); `strata-vulkan/src/cpu_miss.rs` holds its buffers and the event guard.
 - `strata-engine/src/kv_window.rs`: which cells a resident KV window's card ring holds (ADR 0068).
 - `strata-vulkan/src/{offload,qwen4,qwen4_host_cache}.rs`: per-engine helpers.
 - `strata-engine/src/{budget,meminfo}.rs`: what to give back or take to keep a memory reserve free (card or host), and

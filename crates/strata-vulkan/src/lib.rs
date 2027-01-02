@@ -25,6 +25,7 @@ pub mod offload;
 mod offload_fault_tests;
 pub use offload::VkOffload;
 mod bailing;
+mod cpu_miss;
 mod deepseek2;
 pub mod deepseek4_offload;
 mod gemma4;

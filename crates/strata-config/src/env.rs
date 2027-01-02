@@ -49,6 +49,11 @@ pub static REGISTRY: &[EnvVar] = &[
         doc: "Set to `0` to put a barrier after every dispatch again. The grouped form lets the card overlap the ramp-down of one matvec with the ramp-up of the next; it is about 3% faster decode on an RX 9070 XT and the results are identical (ADR 0047, memory-bound audit).",
     },
     EnvVar {
+        name: "STRATA_VK_CPU_MISSES",
+        default: "unset: a routed expert that is not on the card is loaded before it runs",
+        doc: "Set to `1` to have the host compute the routed experts that are not resident during decode on the Vulkan `qwen3moe`, `qwen2moe` and Mixtral engines, while the card computes the others (S19-R196). Off for a file with an expert type other than `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K` or `IQ4_XS`. Logits then depend on which experts are resident (within the parity bounds against the CPU engine). Not run on a card; no speed gain is shown.",
+    },
+    EnvVar {
         name: "STRATA_VK_SLOTS",
         default: "unset: the Qwen4 Vulkan engine runs routed experts through its slot-indexed k-quant kernels (one launch for all selected slots, device-side routing)",
         doc: "Set to `0` to use the per-slot/per-expert-group launches instead (the reference path the slot-indexed kernels are checked against; requires `bufferDeviceAddress` for the indexed path). Same logits up to float rounding of the router softmax path and the slot order.",
