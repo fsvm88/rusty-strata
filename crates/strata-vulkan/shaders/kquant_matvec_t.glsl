@@ -9,7 +9,7 @@
 // past the end), qa the quantised activations of all T rows concatenated (Q8_K: 64 words per 256-value block per row; Q8_0: 8 words
 // per 32-value block per row, element 4w+k in byte k of word w), da the activation block scales (blocks per row, row-major), y the
 // output rows (token-major, T x rows f32), kvt the 16-entry IQ4 codebook (one u32 per entry, signed byte in the low 8 bits; a dummy
-// binding for the non-IQ kinds). kind: 0 Q4_K, 1 Q5_K, 2 Q6_K, 3 IQ4_XS, 4 IQ4_NL; T the token row count.
+// binding for the non-IQ kinds). kind: 0 Q4_K, 1 Q5_K, 2 Q6_K, 3 IQ4_XS, 4 IQ4_NL, 5 IQ2_XXS, 6 IQ3_XXS, 7 Q2_K; T the token row count.
 layout(local_size_x = 256) in;
 layout(push_constant) uniform Pc { uint rows; uint cols; uint kind; uint T; } pc;
 layout(set = 0, binding = 0, std430) readonly buffer BufW { uint wbuf[]; };
@@ -94,6 +94,26 @@ float q5_k_item(uint blk, uint ab, uint sub) {
         sa += dotPacked4x8EXT(int(0x01010101u), int(aw));
     }
     return da[ab] * (d * float(int(dm.x) * tot) - dmin * float(int(dm.y) * sa));
+}
+
+// Q2_K item: block 84 bytes (scales[16] at 0: low nibble scale, high nibble min; qs[64] two-bit quants at 16; f16 d at 80,
+// f16 dmin at 82). Item j (0..15) is values j*16 .. j*16+16 = half `j & 1` of the 32 bytes of run k = j >> 3, at bit 2s with
+// s = (j & 7) >> 1; value = d * scale * q - dmin * min. Mirrored on the host in strata-gguf/tests/repack.rs.
+float q2_k_item(uint blk, uint ab, uint j) {
+    const uint n = j >> 3u;
+    const uint s = (j & 7u) >> 1u;
+    const uint half_ = j & 1u;
+    const uint sc = kbyte(blk + j);
+    int tdot = 0;
+    int sq = 0;
+    for (uint q = 0u; q < 4u; q++) {
+        const uint au = (byte_word(blk + 16u + n * 32u + half_ * 16u + 4u * q) >> (2u * s)) & 0x03030303u;
+        const uint aw = qa[ab * 64u + j * 4u + q];
+        tdot += dotPacked4x8EXT(int(au), int(aw));
+        sq += dotPacked4x8EXT(int(0x01010101u), int(aw));
+    }
+    const uint dd = byte_word(blk + 80u);
+    return da[ab] * (f16_low(dd) * float(int(sc & 15u) * tdot) - f16_low(dd >> 16u) * float(int(sc >> 4u) * sq));
 }
 
 // Q6_K item: block 210 bytes (ql[128] at 0, qh[64] at 128, scales[16] i8 at 192, f16 d at 208). Item j (0..15) is values
@@ -288,6 +308,15 @@ void main() {
         for (uint it = lane; it < items; it += 32u) {
             const uint b = it >> 3u;
             acc += iq3_xxs_item(base + b * 98u, tok_base + b, it - b * 8u);
+        }
+    } else if (pc.kind == 7u) {
+        const uint blocks = pc.cols >> 8u;
+        const uint base = row * blocks * 84u;
+        const uint items = blocks * 16u;
+        const uint tok_base = tok * blocks;
+        for (uint it = lane; it < items; it += 32u) {
+            const uint b = it >> 4u;
+            acc += q2_k_item(base + b * 84u, tok_base + b, it - b * 16u);
         }
     }
     red[t] = acc;

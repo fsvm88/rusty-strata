@@ -11,7 +11,8 @@ use crate::dequant::unpack_q3_k_scales;
 #[must_use]
 pub fn q3_k_to_q6_k(src: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; src.len() / 110 * 210];
-    for (b, o) in src.chunks_exact(110).zip(out.chunks_exact_mut(210)) {
+    let (blocks, _) = src.as_chunks::<110>();
+    for (b, o) in blocks.iter().zip(out.as_chunks_mut::<210>().0) {
         let (hmask, qs) = (&b[0..32], &b[32..96]);
         let scales = unpack_q3_k_scales(&b[96..108]);
         for (sub, &scale) in scales.iter().enumerate() {

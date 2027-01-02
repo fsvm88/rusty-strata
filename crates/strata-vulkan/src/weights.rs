@@ -1,6 +1,8 @@
 //! Device-free weight preparation shared by the Qwen4 and Qwen35 Vulkan engines: GGUF matrix geometry, Q8_0 aligned
 //! repacking, k-quant raw bytes with the word pad, and f32 dequantisation for F32/F16/BF16 tensors.
 
+use std::borrow::Cow;
+
 use strata_gguf::{GgmlType, GgufSet, dequantize_row};
 
 use crate::VkError;
@@ -203,15 +205,11 @@ pub(crate) fn q35_prep_rows(
             role.name()
         )));
     }
-    prep_rows_impl(
-        set,
-        name,
-        cols,
-        rows,
-        base_row,
-        expert,
-        matches!(info.ty, GgmlType::Iq2Xxs | GgmlType::Iq3Xxs),
-    )
+    let native = Native {
+        iq_xxs: matches!(info.ty, GgmlType::Iq2Xxs | GgmlType::Iq3Xxs),
+        ..Native::default()
+    };
+    prep_rows_impl(set, name, cols, rows, base_row, expert, native)
 }
 
 /// Reads rows `[base_row .. base_row + rows]` of a 2-D tensor (or of expert `expert` in a 3-D `[cols, rows, nexp]`
@@ -224,7 +222,33 @@ pub(crate) fn prep_rows(
     base_row: usize,
     expert: Option<(usize, usize)>,
 ) -> Result<PreparedMat, VkError> {
-    prep_rows_impl(set, name, cols, rows, base_row, expert, false)
+    prep_rows_impl(set, name, cols, rows, base_row, expert, Native::default())
+}
+
+/// [`prep_rows`] for the `mixtral` engine, whose matrices all go through `kquant_matvec_t`: Q2_K keeps its blocks
+/// (kernel kind 7, S17d-R017) and Q3_K is rewritten as Q6_K with the same values (S17d-R016). The other engines'
+/// kernels have no kind 7, so they keep the f32 dequantisation of [`prep_rows`].
+pub(crate) fn mixtral_prep_rows(
+    set: &GgufSet,
+    name: &str,
+    cols: usize,
+    rows: usize,
+    base_row: usize,
+    expert: Option<(usize, usize)>,
+) -> Result<PreparedMat, VkError> {
+    let native = Native {
+        k23: true,
+        ..Native::default()
+    };
+    prep_rows_impl(set, name, cols, rows, base_row, expert, native)
+}
+
+/// The block types a caller's kernels read beyond the common ones.
+#[derive(Clone, Copy, Default)]
+struct Native {
+    iq_xxs: bool,
+    /// Q2_K as it is stored, Q3_K as Q6_K.
+    k23: bool,
 }
 
 fn prep_rows_impl(
@@ -234,7 +258,7 @@ fn prep_rows_impl(
     rows: usize,
     base_row: usize,
     expert: Option<(usize, usize)>,
-    iq_xxs: bool,
+    native: Native,
 ) -> Result<PreparedMat, VkError> {
     let info = set
         .tensor_info(name)
@@ -373,8 +397,11 @@ fn prep_rows_impl(
         GgmlType::Q6K => Some(2),
         GgmlType::Iq4Xs => Some(3),
         GgmlType::Iq4Nl => Some(4),
-        GgmlType::Iq2Xxs if iq_xxs => Some(5),
-        GgmlType::Iq3Xxs if iq_xxs => Some(6),
+        GgmlType::Iq2Xxs if native.iq_xxs => Some(5),
+        GgmlType::Iq3Xxs if native.iq_xxs => Some(6),
+        GgmlType::Q2K if native.k23 => Some(7),
+        // rewritten as Q6_K (kind 2) below
+        GgmlType::Q3K if native.k23 => Some(2),
         _ => None,
     };
     if let Some(kind) = quant_kind {
@@ -385,9 +412,15 @@ fn prep_rows_impl(
                 "{name}: data ends before the last row"
             )));
         }
-        let padded = byte_len.next_multiple_of(4) + 8;
+        let stored = &data[start_bytes..end];
+        let blocks = if ty == GgmlType::Q3K {
+            Cow::Owned(strata_gguf::q3_k_to_q6_k(stored))
+        } else {
+            Cow::Borrowed(stored)
+        };
+        let padded = blocks.len().next_multiple_of(4) + 8;
         let mut bytes = vec![0u8; padded];
-        bytes[..byte_len].copy_from_slice(&data[start_bytes..end]);
+        bytes[..blocks.len()].copy_from_slice(&blocks);
         return Ok(PreparedMat {
             rows,
             cols,
@@ -694,5 +727,49 @@ mod tests {
             missing.contains("missing tensor blk.0.nope.weight"),
             "{missing}"
         );
+    }
+
+    // covers S17d-R015, S17d-R016, S17d-R017
+    /// The mixtral preparation: Q2_K blocks as stored, Q3_K as Q6_K blocks of the same values, an F16 router as f32
+    /// with the F16 activation rounding; the shared preparation still dequantises Q2_K and Q3_K.
+    #[test]
+    fn mixtral_preparation_keeps_q2_k_repacks_q3_k_and_widens_an_f16_router() {
+        use strata_testkit::device::fixture::{Cfg, write};
+        let c = Cfg::mixtral_q2k(3);
+        let set = strata_testkit::parity::set_of(&write(&c));
+
+        let gate = "blk.0.ffn_gate.1.weight";
+        let stored = set.tensor_data(gate).unwrap();
+        let q2 = mixtral_prep_rows(&set, gate, c.e, c.nff, 0, None).unwrap();
+        assert!(matches!(q2.kind, PreparedKind::Quant(7)));
+        assert_eq!(q2.bytes.len(), stored.len() + 8);
+        assert_eq!(&q2.bytes[..stored.len()], stored);
+        assert!(matches!(
+            prep_rows(&set, gate, c.e, c.nff, 0, None).unwrap().kind,
+            PreparedKind::F32
+        ));
+
+        let o = "blk.0.attn_output.weight";
+        let stored = set.tensor_data(o).unwrap();
+        let q3 = mixtral_prep_rows(&set, o, c.nh * c.hd, c.e, 0, None).unwrap();
+        assert!(matches!(q3.kind, PreparedKind::Quant(2)));
+        let len = stored.len() / 110 * 210;
+        assert_eq!(q3.bytes.len(), len.next_multiple_of(4) + 8);
+        let (mut want, mut got) = (vec![0f32; 256], vec![0f32; 256]);
+        for (a, b) in stored.chunks(110).zip(q3.bytes[..len].chunks(210)) {
+            dequantize_row(GgmlType::Q3K, a, &mut want).unwrap();
+            dequantize_row(GgmlType::Q6K, b, &mut got).unwrap();
+            assert!(
+                want.iter()
+                    .zip(&got)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+            );
+        }
+
+        let router =
+            mixtral_prep_rows(&set, "blk.0.ffn_gate_inp.weight", c.e, c.ne, 0, None).unwrap();
+        assert!(matches!(router.kind, PreparedKind::F32));
+        assert_eq!(router.round, Some(0));
+        assert_eq!(router.bytes.len(), 4 * c.e * c.ne);
     }
 }

@@ -1,26 +1,57 @@
 //! `mixtral` on the native Vulkan layer (queue item 6): ungated GQA attention with optional QKV biases and NORM RoPE (no
 //! QK-norm), then a softmax-routed MoE feed-forward whose selected weights are renormalised, with no shared expert. One
 //! shared device and pipeline set for the whole model; batched 64-token chunks for prefill and single-token decode both
-//! run through the same layer path. The matrices are F32/F16/BF16 or Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (router F32);
+//! run through the same layer path. The matrices are F32/F16/BF16, Q8_0, Q2_K, Q3_K (as Q6_K) or
+//! Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (router F32 or F16); experts are stacked or one tensor each (S17d-R013..R017);
 //! cooperative prompt GEMMs run on production widths. Slots use the CPU engine's Mixtral kind (`Slot::encode_mixtral`),
 //! so sessions move between the CPU and Vulkan engines.
 
-use strata_engine::mixtral::{Mixtral, MixtralHparams};
+use strata_engine::mixtral::{Mixtral, MixtralHparams, per_expert_name};
 use strata_engine::model::SeqState;
 use strata_engine::rope::RopeScalingType;
 use strata_engine::slotfile::Slot;
-use strata_gguf::GgufSet;
+use strata_gguf::{GgmlType, GgufSet};
 
-use crate::pooled::{Experts, LayerExperts, prepare_checked};
+use crate::pooled::{ExpertTensor, Experts, LayerExperts};
 use crate::qwen35::{ActScratch, Mat, PAD_ROWS, Pipes, err, vec_f32};
 use crate::routed_gqa::{
     AttnWeights, ChunkScratch, ChunkShape, Dims, Ffn, QkStep, RopeKind, RoutedFfn, RoutedGqaVk,
     RoutedLayer,
 };
-use crate::seq::{Head, MatShape, Role, load_role};
+use crate::seq::{Head, Role, release_uploaded, upload_prepared};
+use crate::weights::{PreparedMat, mixtral_prep_rows};
 use crate::{Buffer, VkError, Vulkan};
 
 const CHUNKMX: usize = 64;
+
+/// The types of a projection or expert: the shared ones, and Q2_K and Q3_K ([`mixtral_prep_rows`]).
+fn matrix_type(ty: GgmlType) -> bool {
+    Role::Matrix.allowed(ty) || matches!(ty, GgmlType::Q2K | GgmlType::Q3K)
+}
+
+/// The types of the router: F32, and F16 as f32 with the activation rounded to F16 (S17d-R015).
+fn router_type(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::F32 | GgmlType::F16)
+}
+
+/// The type of `name`, checked against what its role takes.
+fn check_type(
+    set: &GgufSet,
+    name: &str,
+    role: &str,
+    allowed: fn(GgmlType) -> bool,
+) -> Result<(), VkError> {
+    let ty = set
+        .tensor_info(name)
+        .ok_or_else(|| err(format!("missing tensor {name}")))?
+        .ty;
+    if !allowed(ty) {
+        return Err(err(format!(
+            "{name}: {ty:?} is not supported as a {role} weight for mixtral on Vulkan"
+        )));
+    }
+    Ok(())
+}
 
 fn load_mat(
     vk: &Vulkan,
@@ -28,15 +59,39 @@ fn load_mat(
     name: &str,
     cols: usize,
     rows: usize,
-    role: Role,
 ) -> Result<Mat, VkError> {
-    let shape = MatShape {
-        cols,
-        rows,
-        base_row: 0,
-        expert: None,
+    load_as(vk, set, name, cols, rows, "matrix", matrix_type)
+}
+
+fn load_as(
+    vk: &Vulkan,
+    set: &GgufSet,
+    name: &str,
+    cols: usize,
+    rows: usize,
+    role: &str,
+    allowed: fn(GgmlType) -> bool,
+) -> Result<Mat, VkError> {
+    check_type(set, name, role, allowed)?;
+    let p = mixtral_prep_rows(set, name, cols, rows, 0, None)?;
+    let mat = upload_prepared(vk, name, cols, rows, p)?;
+    release_uploaded(set, name);
+    Ok(mat)
+}
+
+/// One expert's matrix in either file layout (S17d-R014): its slice of the stack `t` names, or, when the file has no
+/// such stack, the expert's own tensor.
+fn prepare_expert(
+    set: &GgufSet,
+    t: &ExpertTensor,
+    expert: (usize, usize),
+) -> Result<PreparedMat, VkError> {
+    let (name, slice) = match per_expert_name(&t.name, expert.0) {
+        Some(own) if set.tensor_info(&t.name).is_none() => (own, None),
+        _ => (t.name.clone(), Some(expert)),
     };
-    load_role(vk, set, "mixtral", role, name, shape)
+    check_type(set, &name, "matrix", matrix_type)?;
+    mixtral_prep_rows(set, &name, t.cols, t.rows, t.base_row, slice)
 }
 
 fn opt_vec_f32(
@@ -68,10 +123,10 @@ fn load_layer(
     let t = |s: &str| format!("blk.{il}.{s}");
     let attn_norm = vec_f32(vk, set, &t("attn_norm.weight"), e)?;
     let ffn_norm = vec_f32(vk, set, &t("ffn_norm.weight"), e)?;
-    let q = load_mat(vk, set, &t("attn_q.weight"), e, qdim, Role::Matrix)?;
-    let k = load_mat(vk, set, &t("attn_k.weight"), e, kvdim, Role::Matrix)?;
-    let v = load_mat(vk, set, &t("attn_v.weight"), e, kvdim, Role::Matrix)?;
-    let o = load_mat(vk, set, &t("attn_output.weight"), qdim, e, Role::Matrix)?;
+    let q = load_mat(vk, set, &t("attn_q.weight"), e, qdim)?;
+    let k = load_mat(vk, set, &t("attn_k.weight"), e, kvdim)?;
+    let v = load_mat(vk, set, &t("attn_v.weight"), e, kvdim)?;
+    let o = load_mat(vk, set, &t("attn_output.weight"), qdim, e)?;
     let bq = opt_vec_f32(vk, set, &t("attn_q.bias"), qdim)?;
     let bk = opt_vec_f32(vk, set, &t("attn_k.bias"), kvdim)?;
     let bv = opt_vec_f32(vk, set, &t("attn_v.bias"), kvdim)?;
@@ -95,7 +150,8 @@ fn load_layer(
         head_dim: hd,
         eps: hp.eps,
     };
-    let router = load_mat(vk, set, &t("ffn_gate_inp.weight"), e, ne, Role::Router)?;
+    let router_name = t("ffn_gate_inp.weight");
+    let router = load_as(vk, set, &router_name, e, ne, "router", router_type)?;
     let max_cols = e.max(qdim).max(kvdim).max(ff);
     let scratch = ActScratch::new(vk, max_cols, PAD_ROWS)?;
     let cs = ChunkScratch::new(
@@ -180,7 +236,7 @@ impl<'a> MixtralVk<'a> {
         } else {
             "token_embd.weight"
         };
-        let output = load_mat(&vk, set, out_name, e, hp.n_vocab, Role::Matrix)?;
+        let output = load_mat(&vk, set, out_name, e, hp.n_vocab)?;
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
             layers.push(load_layer(&vk, set, &hp, il, max_ctx)?);
@@ -194,15 +250,7 @@ impl<'a> MixtralVk<'a> {
         let tensors = (0..hp.n_layer)
             .map(|il| LayerExperts::gate_up_down(il, e, ff))
             .collect();
-        let experts = Experts::new(
-            set,
-            |set, t, expert| {
-                prepare_checked(set, t, expert, "mixtral", |ty| Role::Matrix.allowed(ty))
-            },
-            hp.n_expert,
-            tensors,
-            expert_budget,
-        )?;
+        let experts = Experts::new(set, prepare_expert, hp.n_expert, tensors, expert_budget)?;
         experts.fill_all(&vk, set)?;
         let id = set.model_id().to_string();
         let dims = Dims {
@@ -366,7 +414,10 @@ mod tests {
     use super::*;
     use strata_testkit as testkit;
     use strata_testkit::parity::{set_of, worst_per_value as worst};
+    use testkit::device::fixture::{Cfg, write};
     use testkit::moe_trio::argmax;
+
+    use crate::pooled::TierPool;
 
     fn model_bytes(quantised: bool) -> Vec<u8> {
         testkit::tiny_mixtral_opts(
@@ -521,6 +572,81 @@ mod tests {
             "a routed step waited {waits} times over {} layers",
             dev.n_layer()
         );
+    }
+
+    /// The real Q2_K file's tensor types at width 256 ([`Cfg::mixtral_q2k`]), one tensor per expert or stacked.
+    fn q2k_bytes(per_expert: bool) -> Vec<u8> {
+        let mut c = Cfg::mixtral_q2k(3);
+        c.per_expert = per_expert;
+        write(&c)
+    }
+
+    /// Not yet measured on a card: tighten it once the worst value is known.
+    const Q2K_TOL: f64 = 1e-3;
+
+    // covers S17d-R014, S17d-R015, S17d-R016, S17d-R017
+    #[test]
+    fn synthetic_mixtral_q2k_decode_matches_cpu() {
+        for per_expert in [true, false] {
+            let set = set_of(&q2k_bytes(per_expert));
+            let model = Mixtral::load(&set).unwrap();
+            let tokens = [7u32, 19, 3, 42];
+            let want = cpu_logits(&model, &tokens);
+            let mut dev = MixtralVk::open(&set, 16).unwrap();
+            let mut worst_rel = 0f64;
+            for (&tok, w) in tokens.iter().zip(&want) {
+                let got = dev.step(tok).unwrap();
+                assert_eq!(argmax(&got), argmax(w), "greedy token after {tok}");
+                worst_rel = worst_rel.max(worst(&got, w));
+            }
+            eprintln!("mixtral q2k per_expert={per_expert} decode worst rel {worst_rel:e}");
+            assert!(
+                worst_rel < Q2K_TOL,
+                "mixtral q2k decode worst {worst_rel:e}"
+            );
+        }
+    }
+
+    // covers S17d-R014, S17d-R015, S17d-R016, S17d-R017
+    #[test]
+    fn synthetic_mixtral_q2k_prefill_matches_cpu() {
+        let set = set_of(&q2k_bytes(true));
+        let model = Mixtral::load(&set).unwrap();
+        for n in [3, CHUNKMX + 2] {
+            let tokens: Vec<u32> = (0..n).map(|i| ((i * 7 + 3) % 96) as u32).collect();
+            let mut st = model.new_state();
+            let want = model.forward_batch(&mut st, &tokens).unwrap();
+            let want_next = model.forward(&mut st, 42).unwrap();
+            let mut dev = MixtralVk::open(&set, 128).unwrap();
+            let got = dev.prefill(&tokens).unwrap();
+            let next = dev.step(42).unwrap();
+            assert_eq!(argmax(&got), argmax(&want));
+            assert_eq!(argmax(&next), argmax(&want_next));
+            let err = worst(&got, &want).max(worst(&next, &want_next));
+            eprintln!("mixtral q2k prefill of {n} worst rel {err:e}");
+            assert!(err < Q2K_TOL, "q2k prefill of {n} error {err:e}");
+        }
+    }
+
+    // covers S17d-R014
+    #[test]
+    fn synthetic_mixtral_q2k_small_expert_pool_matches_cpu() {
+        let set = set_of(&q2k_bytes(true));
+        let model = Mixtral::load(&set).unwrap();
+        let tokens = [7u32, 19, 3, 42, 11, 5];
+        let mut st = model.new_state();
+        let want = model.forward_batch(&mut st, &tokens).unwrap();
+        let want_next = model.forward(&mut st, 23).unwrap();
+        // about 5 of the 16 experts (three 256 x 256 Q2_K matrices each)
+        let mut dev = MixtralVk::open_pooled(&set, 16, 330_000).unwrap();
+        let resident = dev.pooled_parts().unwrap().2.resident();
+        assert!(resident < 16, "the budget holds every expert ({resident})");
+        let got = dev.prefill(&tokens).unwrap();
+        let next = dev.step(23).unwrap();
+        assert_eq!(argmax(&got), argmax(&want));
+        assert_eq!(argmax(&next), argmax(&want_next));
+        let err = worst(&got, &want).max(worst(&next, &want_next));
+        assert!(err < Q2K_TOL, "q2k small pool error {err:e}");
     }
 
     #[test]

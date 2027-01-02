@@ -21,6 +21,7 @@ fn layout(kind: u32) -> (usize, usize) {
         3 => (256, 136),
         4 => (32, 18),
         5 => (256, 66),
+        7 => (256, 84),
         _ => (256, 98),
     }
 }
@@ -43,6 +44,11 @@ fn random_weights(kind: u32, rows: usize, cols: usize, rng: &mut Rng) -> Vec<u8>
                 blk[2..4].copy_from_slice(&dmin);
             }
             2 => blk[208..210].copy_from_slice(&d),
+            7 => {
+                blk[80..82].copy_from_slice(&d);
+                let dmin = f32_to_f16(0.002 + 0.006 * rng.unit().abs()).to_le_bytes();
+                blk[82..84].copy_from_slice(&dmin);
+            }
             _ => blk[0..2].copy_from_slice(&d),
         }
     }
@@ -335,7 +341,7 @@ fn check_kind(
     }
 }
 
-// covers S19-R107
+// covers S19-R107, S17d-R017
 #[test]
 fn kquant_matvec_t_matches_single_token() {
     let Some(vk) = device() else { return };
@@ -358,6 +364,7 @@ fn kquant_matvec_t_matches_single_token() {
         (4, GgmlType::Iq4Nl),
         (5, GgmlType::Iq2Xxs),
         (6, GgmlType::Iq3Xxs),
+        (7, GgmlType::Q2K),
     ];
     let t_counts = [1usize, 2, 3, 4, 5];
     for (kind, ty) in kinds {

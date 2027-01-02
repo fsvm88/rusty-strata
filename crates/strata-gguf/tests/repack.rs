@@ -91,12 +91,16 @@ fn the_q2_k_kernel_indexing_gives_the_cpu_dot() {
     for _ in 0..200 {
         let row = blocks(&mut r, GgmlType::Q2K, 1, &[80, 82]);
         let words: Vec<u32> = row
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect();
         let qs: Vec<i8> = (0..256).map(|_| (r.next() % 255) as i8).collect();
         let qa: Vec<u32> = qs
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8]))
             .collect();
         let da = 0.013f32;
