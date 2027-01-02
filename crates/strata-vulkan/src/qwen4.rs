@@ -5254,7 +5254,15 @@ impl<'a> Qwen4Vk<'a> {
                             return Err(VkError::new("CPU expert job panicked".into()));
                         }
                     };
-                    check_miss_outputs(y.len(), miss_slots.len(), e)?;
+                    // `pending`, `re` and `rec_p` are still held here: release the GPU chain before the error returns.
+                    if let Err(err) = check_miss_outputs(y.len(), miss_slots.len(), e) {
+                        let _ = self.vk.set_event(&self.join_event);
+                        let _ = self.vk.wait(pending);
+                        self.vk.free_recorder(re);
+                        self.vk.free_recorder(rec_p);
+                        let _ = self.vk.reset_event(&self.join_event);
+                        return Err(err);
+                    }
                     let y_bytes = f32s(&y);
                     let published = (|| -> Result<(), VkError> {
                         // The mapped host buffer is HOST_COHERENT (no flush needed); the event wait carries the
@@ -5399,59 +5407,91 @@ impl<'a> Qwen4Vk<'a> {
                     // Overlap the host staging of this layer's missing experts with the device computing the shared expert
                     // and the already-resident routed experts: the staging and its copy run while that submission executes.
                     let mut rec1 = self.vk.record()?;
-                    if let Some(kinds) = indexed_kinds {
-                        self.moe_routed_indexed(
-                            &mut rec1,
-                            il,
-                            &hp,
-                            &ids,
-                            &cpu_slots,
-                            Some(&resident_mask),
-                            0,
-                            kinds,
-                            true,
-                        )?;
-                    } else {
-                        self.moe_shared(&mut rec1, il, &hp)?;
-                        self.moe_routed(
-                            &mut rec1,
-                            il,
-                            &hp,
-                            &ids,
-                            &cpu_slots,
-                            Some(&resident_mask),
-                        )?;
+                    // Every error below frees the recorders it holds; a submission in flight is waited for first.
+                    let built = (|| -> Result<(), VkError> {
+                        if let Some(kinds) = indexed_kinds {
+                            self.moe_routed_indexed(
+                                &mut rec1,
+                                il,
+                                &hp,
+                                &ids,
+                                &cpu_slots,
+                                Some(&resident_mask),
+                                0,
+                                kinds,
+                                true,
+                            )?;
+                        } else {
+                            self.moe_shared(&mut rec1, il, &hp)?;
+                            self.moe_routed(
+                                &mut rec1,
+                                il,
+                                &hp,
+                                &ids,
+                                &cpu_slots,
+                                Some(&resident_mask),
+                            )?;
+                        }
+                        self.vk.finish(&rec1)
+                    })();
+                    if let Err(e) = built {
+                        self.vk.free_recorder(rec1);
+                        return Err(e);
                     }
-                    self.vk.finish(&rec1)?;
-                    let pending1 = self.vk.start(&rec1)?;
-                    let mut re = self.vk.record()?;
+                    let pending1 = match self.vk.start(&rec1) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.vk.free_recorder(rec1);
+                            return Err(e);
+                        }
+                    };
+                    let mut re = match self.vk.record() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = self.vk.wait(pending1);
+                            self.vk.free_recorder(rec1);
+                            return Err(e);
+                        }
+                    };
                     if let Err(e) = self.ensure_experts_into(&mut re, il, &device_ids, true) {
                         let _ = self.vk.wait(pending1);
                         self.vk.free_recorder(rec1);
                         self.vk.free_recorder(re);
                         return Err(e);
                     }
-                    self.vk.wait(pending1)?;
+                    // Wait and free `rec1` before any result is looked at, so the error below cannot leave it behind.
+                    let waited = self.vk.wait(pending1);
                     self.vk.free_recorder(rec1);
-                    if let Some(kinds) = indexed_kinds {
-                        self.moe_routed_indexed(
-                            &mut re,
-                            il,
-                            &hp,
-                            &ids,
-                            &cpu_slots,
-                            Some(&miss_mask),
-                            1,
-                            kinds,
-                            false,
-                        )?;
-                    } else {
-                        self.moe_routed(&mut re, il, &hp, &ids, &cpu_slots, Some(&miss_mask))?;
+                    if let Err(e) = waited {
+                        self.vk.free_recorder(re);
+                        return Err(e);
                     }
-                    if self.fuses_moe_combine(il, &hp) {
-                        self.vk.barrier(&mut re);
-                    } else {
-                        self.moe_combine(&mut re, il, &hp)?;
+                    let recorded = (|| -> Result<(), VkError> {
+                        if let Some(kinds) = indexed_kinds {
+                            self.moe_routed_indexed(
+                                &mut re,
+                                il,
+                                &hp,
+                                &ids,
+                                &cpu_slots,
+                                Some(&miss_mask),
+                                1,
+                                kinds,
+                                false,
+                            )?;
+                        } else {
+                            self.moe_routed(&mut re, il, &hp, &ids, &cpu_slots, Some(&miss_mask))?;
+                        }
+                        if self.fuses_moe_combine(il, &hp) {
+                            self.vk.barrier(&mut re);
+                            Ok(())
+                        } else {
+                            self.moe_combine(&mut re, il, &hp)
+                        }
+                    })();
+                    if let Err(e) = recorded {
+                        self.vk.free_recorder(re);
+                        return Err(e);
                     }
                     rec_e = Some(re);
                 } else if il + 1 < hp.n_layer
