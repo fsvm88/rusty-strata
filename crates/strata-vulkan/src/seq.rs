@@ -65,6 +65,7 @@ impl Role {
                     | GgmlType::Q5K
                     | GgmlType::Q6K
                     | GgmlType::Q5_0
+                    | GgmlType::Q5_1
                     | GgmlType::Iq4Xs
                     | GgmlType::Iq4Nl
             ),
@@ -499,6 +500,8 @@ mod tests {
             T::Q5K,
             T::Q6K,
             T::Q5_0,
+            // no kernel: dequantised to f32 at upload (Nemotron 3 Nano's shared expert)
+            T::Q5_1,
             T::Iq4Xs,
             T::Iq4Nl,
         ] {

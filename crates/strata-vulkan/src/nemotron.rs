@@ -6,7 +6,7 @@
 //! `shaders/rust/src/nemotron.rs`; the attention uses the shared `gptoss::attention_sink_window` with a `-inf` sink and
 //! `rope::rope_norm` for the interleaved rotation. One token at a time for now; slots use the CPU engine's
 //! `nemotron_h_moe` kind (`Slot::encode_nemotron_h`). Matrix kinds: F32/F16/BF16, Q8_0, Q5_0 repack and
-//! Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (Q5_1 refused; the real Nemotron-3-Nano Q4_K_M file uses Q5_1 and is 24.57 GB).
+//! Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (Q5_1 has no kernel and is uploaded as f32: the real Nemotron-3-Nano file's shared expert).
 
 use strata_engine::mamba2::Mamba2Shape;
 use strata_engine::model::SeqState;
