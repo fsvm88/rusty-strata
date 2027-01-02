@@ -1229,6 +1229,14 @@ mod tests {
         false
     );
 
+    // the wide attention kernel (the real file's global layers)
+    crate::hybrid::chunk_tests!(
+        gemma4_wide_chunks,
+        Gemma4Vk,
+        testkit::tiny_gemma4_wide(11, 512),
+        false
+    );
+
     #[test]
     fn synthetic_gemma4_step_has_one_wait_per_routed_layer() {
         let bytes = model_bytes();

@@ -463,14 +463,15 @@ macro_rules! chunk_tests {
                 assert!(e < TOL, "{what}: {e:e}");
             }
 
-            // covers S19-R106, S19-R192: a tail of one row, and several pieces
+            // covers S19-R106, S19-R192: tails of one and two rows (two shift real convolution history inside a
+            // piece), and several pieces
             #[test]
             fn prompts_longer_than_a_piece_match_token_steps() {
                 let set = set_of(&$bytes);
                 let mut chunked = $engine::open(&set, 256).unwrap();
                 let mut stepped = $engine::open(&set, 256).unwrap();
                 assert_eq!(chunked.chunk_rows(), ROW_CHUNK);
-                for n in [2, ROW_CHUNK, ROW_CHUNK + 1, 150] {
+                for n in [2, ROW_CHUNK, ROW_CHUNK + 1, ROW_CHUNK + 2, 150] {
                     chunked.reset().unwrap();
                     stepped.reset().unwrap();
                     let prompt = tokens(n);
