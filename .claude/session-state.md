@@ -29,7 +29,7 @@ Only item 2 installs; later installs are the user's call.
 Ranked by effort, lowest first (the user's order; effort is a judgement). Re-ranked 2027-01-01. IDs: P and M in the
 execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
-Items 1-11 and 13 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
+Items 1-11, 13 and 16 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
 
 12. **Refused files**, what is left: the Mixtral 8x7B file (per-expert tensor layout on both engines, then a `Q2_K`
     kernel, an `F16` router and a `Q3_K` to `Q6_K` repack on Vulkan). Nemotron 3 Nano and `gemma4` 26B load since
@@ -37,7 +37,6 @@ Items 1-11 and 13 are done (branches deleted; `50dba1d5` installed; decode cost 
     card): an exact compact form for both (`Q5_0` repack plus a per-block offset) is the way out.
 14. **Cleanup 8** steps 2-3: one routed GQA engine for `qwen2moe`, Mixtral, `qwen3` (design in ADR 0065).
 15. **ADR 0064 step B** (user: queued): route on the card when every expert is resident. Rerun its profile first.
-16. **Whole-model memory plan** (S19-R053; user: added). Spec first.
 17. **Work item 6** chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron` (start with `gemma4`).
 18. **KV cache window kept on the card** (`--kv-resident`, S07-R005; user: added). Spec first.
 19. **Work item 7** tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); after cleanup 8.

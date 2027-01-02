@@ -106,9 +106,12 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
 - **S19-R051 Tied head.** Without `output.weight` the head is the embedding table.
 - **S19-R052 Architecture flags on the device.** RoPE style, QK norm, QKV biases and the shared expert follow each family
   (checked by whole-model parity of qwen2moe, mixtral and qwen3moe).
-- **S19-R053 Budget before upload.** A `device.vram_budget_mib` the model cannot meet is refused before any device buffer is
-  created, naming the bytes needed and the budget. **Not met:** `qwen4exp` refuses a budget under one layer's selected
-  experts at load, after the dense upload; no engine plans the whole model before the first buffer.
+- **S19-R053 Budget before upload.** Before any device buffer, a lower bound of what the model needs on the card
+  (non-expert weights as stored, without the draft block; the KV cache unless the heads differ by layer; one layer's
+  routed experts) is checked against `device.vram_budget_mib` and the free memory above the floor, and a model over
+  either is refused naming both figures (`auto` then takes the CPU). Not bounded: `deepseek4`, `deepseek41` and
+  `bailingmoe3`, which keep part of the work on the host. **Not met:** it is a lower bound, not a plan of every buffer,
+  so a model just over the card can still fail during its load.
 - **S19-R056 Parity over greedy streams.** For `qwen3moe`, `qwen2moe` and `mixtral`, in F32 and quantised forms, 24 tokens
   teacher forced against the CPU: argmax agrees unless the CPU's top-two gap is inside the flip bound; F32 logits within 1e-3;
   quantised within 5e-2 on every token with at most 2 of 24 above 2e-2. **Not met:** IQ2_S projections, F16/BF16 routers and

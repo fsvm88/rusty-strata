@@ -12,6 +12,29 @@ use strata_engine::offload::StoreState;
 #[cfg(feature = "vulkan")]
 use strata_gguf::GgufSet;
 
+/// What a model cannot do without on the card, checked before its first buffer (S19-R053): `need` is a lower bound
+/// (weights, KV cache and one layer's routed experts), `budget` is `device.vram_budget_mib` in bytes and `room` the
+/// card's free memory above the floor. The reason to refuse, if there is one.
+#[must_use]
+pub fn plan_refusal(need: u64, budget: Option<u64>, room: Option<u64>) -> Option<String> {
+    const MIB: u64 = 1 << 20;
+    if let Some(budget) = budget.filter(|&b| need > b) {
+        return Some(format!(
+            "device.vram_budget_mib = {} is under what the model needs on the card at least, {} MiB: raise it or \
+             remove it",
+            budget / MIB,
+            need.div_ceil(MIB)
+        ));
+    }
+    room.filter(|&r| need > r).map(|room| {
+        format!(
+            "the model needs at least {} MiB of video memory and {} MiB are free above the floor",
+            need.div_ceil(MIB),
+            room / MIB
+        )
+    })
+}
+
 /// The bytes by which a load of `estimate` bytes would cut into the `reserve` of a card with `free` bytes; `None` when it
 /// fits. For the engines that cannot give memory back: they warn and load anyway (S19-R175).
 #[must_use]
@@ -717,6 +740,24 @@ mod tests {
         assert_eq!(super::load_shortfall(70, 100, 30), None);
         assert_eq!(super::load_shortfall(71, 100, 30), Some(1));
         assert_eq!(super::load_shortfall(5, 10, 30), Some(5));
+    }
+
+    // covers S19-R053
+    #[test]
+    fn a_model_the_budget_or_the_card_cannot_hold_is_refused_with_the_figures() {
+        const M: u64 = 1 << 20;
+        assert_eq!(super::plan_refusal(100 * M, None, None), None);
+        assert_eq!(
+            super::plan_refusal(100 * M, Some(100 * M), Some(100 * M)),
+            None
+        );
+        let budget = super::plan_refusal(100 * M, Some(99 * M), None).unwrap();
+        assert!(budget.contains("99") && budget.contains("100"), "{budget}");
+        let card = super::plan_refusal(100 * M, None, Some(50 * M)).unwrap();
+        assert!(
+            card.contains("100 MiB") && card.contains("50 MiB"),
+            "{card}"
+        );
     }
 
     fn quick() -> Governor {

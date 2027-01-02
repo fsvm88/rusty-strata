@@ -659,7 +659,70 @@ impl VulkanBackedEngine {
         }
     }
 
+    /// S19-R053: refuses, before any device buffer, a model whose certain part does not fit the budget or the card.
+    fn plan_memory(&self) -> Result<(), Refusal> {
+        // the engines that keep part of the model on the host have no such bound from the file
+        if matches!(
+            self.arch,
+            Arch::Deepseek4 | Arch::Deepseek41 | Arch::Bailingmoe3
+        ) {
+            return Ok(());
+        }
+        let arch = self.set.get_str("general.architecture").unwrap_or_default();
+        let num = |k: &str| self.set.get_u64(&format!("{arch}.{k}"));
+        // the block past the count is the draft head, which the card does not hold or not always
+        let draft = format!("blk.{}.", num("block_count").unwrap_or(u64::MAX));
+        let weights: u64 = self
+            .set
+            .tensor_names()
+            .filter(|n| {
+                !n.contains("_exps.")
+                    && !n.starts_with(&draft)
+                    && !n.starts_with("per_layer_token_embd")
+                    && !(self.set.tensor_info("output.weight").is_some()
+                        && *n == "token_embd.weight")
+            })
+            .map(|n| self.set.tensor_data(n).map_or(0, |d| d.len() as u64))
+            .sum();
+        // heads that differ by layer: the estimate takes the largest, which is no lower bound
+        let per_layer = matches!(
+            self.set.get(&format!("{arch}.attention.head_count_kv")),
+            Some(strata_gguf::Value::Array(_))
+        );
+        let kv = if per_layer {
+            0
+        } else {
+            crate::vram_governor::governed_kv_estimate(
+                self.set,
+                self.context,
+                kv_format(self.options.kv),
+            )
+        };
+        let (_, experts) = crate::vram_governor::expert_split_bytes(self.set);
+        let one_layer = match (
+            num("expert_count"),
+            num("expert_used_count"),
+            num("block_count"),
+        ) {
+            (Some(n), Some(used), Some(layers)) if n > 0 && layers > 0 => {
+                experts / layers / n * used
+            }
+            _ => 0,
+        };
+        let budget = self.options.vram_budget_mib.map(|m| m << 20);
+        // with no room at all the first allocation says so, and `scripts/gov-check.sh` proves the allocator by that
+        let room = strata_vulkan::Vulkan::new()
+            .ok()
+            .and_then(|vk| vk.room_bytes_now())
+            .filter(|&room| room > 0);
+        match crate::vram_governor::plan_refusal(weights + kv + one_layer, budget, room) {
+            Some(why) => Err(Refusal::Failed(format!("{}: {why}", self.name))),
+            None => Ok(()),
+        }
+    }
+
     fn build(&self) -> Result<Live, Refusal> {
+        self.plan_memory()?;
         self.warn_if_too_big();
         let qwen35vk = self.arch == Arch::Qwen35Moe
             || (self.arch == Arch::Qwen35 && !strata_engine::hadamard::is_folded(self.set));

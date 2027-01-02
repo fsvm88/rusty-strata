@@ -678,8 +678,8 @@ fn qwen4exp_vulkan_device_top_k_gives_the_full_rows_text() {
     assert_eq!(top_slot, full_slot, "the saved state and its logits row");
 }
 
-// Not tagged with S19-R053: the refusal comes after the dense upload, not before any buffer.
-/// A VRAM budget that leaves no room for one layer's selected experts is refused at load, not on every request.
+// covers S19-R053
+/// A VRAM budget the model cannot meet is refused at load, before any buffer, not on every request.
 #[test]
 fn a_budget_under_one_layers_experts_is_refused_at_load() {
     let dir = tempfile::tempdir().unwrap();
@@ -694,7 +694,7 @@ fn a_budget_under_one_layers_experts_is_refused_at_load() {
         .expect("0 MiB cannot hold a layer's experts")
         .to_string();
     assert!(
-        err.contains("device.vram_budget_mib") && err.contains("bytes"),
+        err.contains("device.vram_budget_mib") && err.contains("MiB"),
         "{err}"
     );
 }
