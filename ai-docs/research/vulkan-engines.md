@@ -78,7 +78,7 @@ A pass there says little about the card, and a failure there is not a bug on the
 | `deepseek4`, `deepseek41` | `deepseek4_offload.rs` | CPU graph, F32 matvecs on device | 1 | synthetic |
 | `gemma4` | `gemma4.rs` | device | 64 (S19-R192; not run on a card) | real (one short reply, at a piece of 1) |
 | `nemotron_h_moe` | `nemotron.rs` | device | 1 | synthetic |
-| `lfm2moe` | `lfm2.rs` | device | 1 | real |
+| `lfm2moe` | `lfm2.rs` | device | 64 (S19-R192; not run on a card) | real (at a piece of 1) |
 | `granitehybrid` | `granite.rs` | device | 1 | real |
 | `bailingmoe3` | `bailing.rs` | mixers, routing and FFNs on device, one wait per routed layer (S19-R192); not yet run on a card | 1 | real (of the previous host-side engine) |
 
@@ -163,8 +163,8 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
 - **`deepseek4` / `deepseek41`.** Not a native graph: the CPU engine runs, and F32 matrices up to a 512 MiB budget are
   multiplied on the card. Quantised matrices stay on the CPU, so the real packs gain nothing that has been measured.
 - **`gemma4`, `nemotron_h_moe`, `lfm2moe`, `granitehybrid`.** One host route-id readback per MoE layer and token.
-  `gemma4` takes a prompt in pieces of 64 rows with one readback a layer and piece (S19-R192; not run on a card, not
-  measured); the other three prefill token by token. LFM2's large rel comes from activation quantisation (~4e-3 per matrix) amplified by sigmoid routing.
+  `gemma4` and `lfm2moe` take a prompt in pieces of 64 rows with one readback a layer and piece (S19-R192; not run on
+  a card, not measured); the other two prefill token by token. LFM2's large rel comes from activation quantisation (~4e-3 per matrix) amplified by sigmoid routing.
 - **Mixtral 8x7B `Q2_K`** (one tensor per expert, `F16` router, `Q3_K` output projections): loads on both engines since
   2027-01-02; see above.
 - **`bailingmoe3`.** Rewritten 2027-01-02 (S19-R192): compiled and linted, **not run on a card; parity and speed

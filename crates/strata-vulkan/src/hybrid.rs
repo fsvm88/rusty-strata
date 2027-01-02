@@ -11,7 +11,7 @@ use crate::pooled::{ExpertW, Experts, Routed};
 use crate::qwen35::matvec_rows_shared;
 use crate::qwen35::{ActScratch, Dev, Mat, PAD_ROWS, d, err, matvec_rows, need, pc, silu_mul_flat};
 use crate::seq::{Head, submit_with};
-use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
+use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan};
 
 /// The most rows one piece of a prompt takes.
 pub(crate) const ROW_CHUNK: usize = 64;
@@ -118,6 +118,35 @@ pub(crate) trait RoutedRow {
         il: usize,
         batch: &Batch<'_>,
     ) -> Result<(), VkError>;
+
+    /// Records the route of `t` rows: `route` is the one-row kernel for `t == 1`, else the kernel of a row per
+    /// workgroup (same bindings and push constants), then the copy of the ids into `route.host`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, kernel, its bindings and push constants, the ids and the row count are all in scope"
+    )]
+    fn record_route(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        route: &Pipeline,
+        binds: &[Bind<'_>],
+        push: &[u8],
+        ids: &Buffer,
+        t: usize,
+    ) -> Result<(), VkError> {
+        let p = self.parts();
+        d(dev.vk, rec, route, binds, push, [t as u32, 1, 1])?;
+        let bytes = (4 * t * p.n_expert_used) as u64;
+        dev.vk.copy_range(
+            rec,
+            Bind::range(ids, 0, bytes),
+            Bind::range(p.route.host.buffer(), 0, bytes),
+            bytes,
+        );
+        dev.vk.barrier(rec);
+        Ok(())
+    }
 
     /// One matrix product over `t` rows.
     fn mv(

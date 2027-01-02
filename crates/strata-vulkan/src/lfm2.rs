@@ -2,8 +2,8 @@
 //! a dense SwiGLU or biased top-k routed MoE FFN (no shared expert), with a residual around each. The short convolution is
 //! the new rust-gpu `lfm2::lfm2_conv` kernel; attention uses per-head weighted RMS norms on q/k, NEOX RoPE over the whole
 //! head via the shared GLSL `rope_neox` kernel, and the shared sink attention kernel with a `-inf` sink. Routing uses the
-//! new one-thread `lfm2::route_lfm2` (sigmoid or softmax with selection bias, renormalised, optional scale). One token at
-//! a time for now; slots use the CPU engine's `lfm2moe` kind (`Slot::encode_lfm2`). Matrix kinds: F32/F16/BF16, Q8_0,
+//! new one-thread `lfm2::route_lfm2` (sigmoid or softmax with selection bias, renormalised, optional scale). A token is
+//! one row; a prompt goes in pieces of up to 64 rows (S19-R192), with `lfm2_conv_t` and `route_lfm2_t`. Slots use the CPU engine's `lfm2moe` kind (`Slot::encode_lfm2`). Matrix kinds: F32/F16/BF16, Q8_0,
 //! Q5_0 repack and Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (Q5_1 is uploaded as f32; the real LFM2.5-8B-A1B Q4_K_M file uses Q4_K/Q6_K/F32).
 
 use strata_engine::lfm2::Lfm2Moe;
@@ -12,7 +12,9 @@ use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
-use crate::hybrid::{Batch, RouteBufs, RoutedRow, RowParts, gated_experts};
+use crate::hybrid::{
+    Batch, ROW_CHUNK, ROW_SLOTS, RouteBufs, RoutedRow, RowParts, gated_experts, in_pieces,
+};
 use crate::pooled::{Experts, LayerExperts, prepare_checked};
 use crate::qwen35::matvec_rows_shared;
 use crate::qwen35::{
@@ -138,7 +140,9 @@ impl Work {
         ne: usize,
         k: usize,
     ) -> Result<Self, VkError> {
-        let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer((4 * n.max(1)) as u64) };
+        // every buffer holds the rows of a piece, shared by the layers
+        let b =
+            |n: usize| -> Result<Buffer, VkError> { vk.buffer((4 * ROW_SLOTS * n.max(1)) as u64) };
         Ok(Self {
             x: b(e)?,
             norm: b(e)?,
@@ -160,7 +164,7 @@ impl Work {
             router_logits: b(ne)?,
             probs: b(ne)?,
             route_ids: b(k.max(1))?,
-            route: RouteBufs::new(vk, 1, e, k)?,
+            route: RouteBufs::new(vk, ROW_SLOTS, e, k)?,
             wts: b(k.max(1))?,
             down_all: b(k.max(1) * e)?,
             zero: zero(vk, (4 * e.max(1)) as u64)?,
@@ -281,7 +285,7 @@ impl<'a> Lfm2Vk<'a> {
             });
         }
         let max_cols = e.max(qdim).max(kvdim).max(max_ff).max(3 * e);
-        let scratch = ActScratch::new(&vk, max_cols, 1)?;
+        let scratch = ActScratch::new(&vk, max_cols, ROW_SLOTS)?;
         let work = Work::new(
             &vk,
             e,
@@ -291,7 +295,7 @@ impl<'a> Lfm2Vk<'a> {
             hp.n_expert,
             hp.n_expert_used.max(1),
         )?;
-        let cs = zero(&vk, (4 * hd.max(1)) as u64)?;
+        let cs = zero(&vk, (4 * ROW_SLOTS * hd.max(1)) as u64)?;
         let neg_sinks = if nh > 0 {
             let b = vk.buffer((4 * nh) as u64)?;
             vk.upload(&b, &f32s(&vec![f32::NEG_INFINITY; nh]))?;
@@ -391,10 +395,10 @@ impl<'a> Lfm2Vk<'a> {
         self.model.hp.n_expert
     }
 
-    /// Tokens one batched prefill piece takes (sequential token loop for now).
+    /// Tokens one prefill piece takes (S19-R192).
     #[must_use]
     pub fn chunk_rows(&self) -> usize {
-        1
+        ROW_CHUNK
     }
 
     /// Device bytes of the sequence state: attention f32 KV at the current position plus the fixed convolution windows.
@@ -457,6 +461,7 @@ impl<'a> Lfm2Vk<'a> {
         rec: &mut Recorder,
         layer: &LfmLayer,
         pos: usize,
+        t: usize,
         eps: f32,
     ) -> Result<(), VkError> {
         let hp = &self.model.hp;
@@ -470,9 +475,17 @@ impl<'a> Lfm2Vk<'a> {
                     &c.in_proj,
                     &self.work.norm,
                     Bind::all(&self.work.bcx),
-                    1,
+                    t,
                 )?;
-                let pipe = need(&dev.pipes.lfm2_conv, "lfm2_conv")?;
+                // one row keeps the token path's kernel
+                let l = hp.l_cache as u32;
+                let (pipe, push) = if t == 1 {
+                    let pipe = need(&dev.pipes.lfm2_conv, "lfm2_conv")?;
+                    (pipe, pc(&[e as u32, l]))
+                } else {
+                    let pipe = need(&dev.pipes.lfm2_conv_t, "lfm2_conv_t")?;
+                    (pipe, pc(&[e as u32, l, t as u32]))
+                };
                 d(
                     dev.vk,
                     rec,
@@ -483,7 +496,7 @@ impl<'a> Lfm2Vk<'a> {
                         Bind::all(&c.state),
                         Bind::all(&self.work.yconv),
                     ],
-                    &pc(&[e as u32, hp.l_cache as u32]),
+                    &push,
                     [(e as u32).div_ceil(64).max(1), 1, 1],
                 )?;
                 self.mv(
@@ -492,7 +505,7 @@ impl<'a> Lfm2Vk<'a> {
                     &c.out_proj,
                     &self.work.yconv,
                     Bind::all(&self.work.mixed),
-                    1,
+                    t,
                 )
             }
             LfmMixer::Attn(a) => {
@@ -503,7 +516,7 @@ impl<'a> Lfm2Vk<'a> {
                     (&a.k, &self.work.kraw),
                     (&a.v, &self.work.vraw),
                 ];
-                matvec_rows_shared(dev, self.parts().scratch, rec, &qkv, &self.work.norm, 1)?;
+                matvec_rows_shared(dev, self.parts().scratch, rec, &qkv, &self.work.norm, t)?;
                 rmsnorm(
                     dev.vk,
                     rec,
@@ -512,7 +525,7 @@ impl<'a> Lfm2Vk<'a> {
                     &a.q_norm,
                     &self.work.q,
                     hd,
-                    nh,
+                    t * nh,
                     eps,
                 )?;
                 rmsnorm(
@@ -523,7 +536,7 @@ impl<'a> Lfm2Vk<'a> {
                     &a.k_norm,
                     &self.work.k,
                     hd,
-                    nkv,
+                    t * nkv,
                     eps,
                 )?;
                 let rope = need(&dev.pipes.rope, "rope_neox")?;
@@ -536,8 +549,8 @@ impl<'a> Lfm2Vk<'a> {
                         Bind::all(&self.cs),
                         Bind::all(&self.work.qrot),
                     ],
-                    &pc(&[nh as u32, hd as u32, hd as u32, qdim as u32, 0, 1]),
-                    [(qdim as u32).div_ceil(64).max(1), 1, 1],
+                    &pc(&[nh as u32, hd as u32, hd as u32, qdim as u32, 0, t as u32]),
+                    [((t * qdim) as u32).div_ceil(64).max(1), 1, 1],
                 )?;
                 d(
                     dev.vk,
@@ -554,9 +567,9 @@ impl<'a> Lfm2Vk<'a> {
                         hd as u32,
                         kvdim as u32,
                         pos as u32,
-                        1,
+                        t as u32,
                     ]),
-                    [(kvdim as u32).div_ceil(64).max(1), 1, 1],
+                    [((t * kvdim) as u32).div_ceil(64).max(1), 1, 1],
                 )?;
                 let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
                 d(
@@ -564,8 +577,8 @@ impl<'a> Lfm2Vk<'a> {
                     rec,
                     copy,
                     &[Bind::all(&self.work.vraw), Bind::all(&a.vc)],
-                    &pc(&[kvdim as u32, kvdim as u32, pos as u32]),
-                    [(kvdim as u32).div_ceil(256).max(1), 1, 1],
+                    &pc(&[(t * kvdim) as u32, kvdim as u32, pos as u32]),
+                    [((t * kvdim) as u32).div_ceil(256).max(1), 1, 1],
                 )?;
                 let attn_pipe = need(&dev.pipes.gptoss_attention, "lfm2 attention")?;
                 let scale = 1.0f32 / (hd as f32).sqrt();
@@ -586,10 +599,10 @@ impl<'a> Lfm2Vk<'a> {
                         hd as u32,
                         pos as u32,
                         scale.to_bits(),
-                        1,
+                        t as u32,
                         0,
                     ]),
-                    [nh as u32, 1, 1],
+                    [nh as u32, t as u32, 1],
                 )?;
                 self.mv(
                     dev,
@@ -597,26 +610,33 @@ impl<'a> Lfm2Vk<'a> {
                     &a.o,
                     &self.work.att,
                     Bind::all(&self.work.mixed),
-                    1,
+                    t,
                 )
             }
         }
     }
 
-    /// Runs one token with one host wait per routed layer (ADR 0064, step A). The embedding and the rope table are copied in by
-    /// the first submission, which also runs the first span (dense layers, and the prefix of the first routed layer). Each routed
-    /// layer's expert batches run on its host-read route ids: every batch but the last is a submission of its own, and the
-    /// last also records the next span, or the head after the last layer. Position advances only after the last submission
-    /// has finished.
-    fn run_token(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, VkError> {
+    /// Runs `tokens` (at most [`ROW_CHUNK`]) with one host wait per routed layer (ADR 0064, step A). The embeddings and
+    /// the rope table are copied in by the first submission, which also runs the first span (dense layers, and the prefix
+    /// of the first routed layer). Each routed layer's expert batches run on its host-read route ids: every batch but the
+    /// last is a submission of its own, and the last also records the next span, or the head after the last layer.
+    /// Position advances only after the last submission has finished.
+    fn run_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, VkError> {
         let hp = self.model.hp.clone();
-        let x = self
-            .model
-            .embed(token)
-            .map_err(|e| err(format!("embed: {e}")))?;
-        let pos = self.pos;
-        let cs = rope_pair_cos_sin(hp.head_dim, pos as u32, &self.rope_scaling, None);
-        let table: Vec<f32> = cs.iter().flat_map(|&(c, s)| [c, s]).collect();
+        let (t, pos) = (tokens.len(), self.pos);
+        let mut x = Vec::with_capacity(t * hp.n_embd);
+        for &token in tokens {
+            x.extend(
+                self.model
+                    .embed(token)
+                    .map_err(|e| err(format!("embed: {e}")))?,
+            );
+        }
+        let mut table = Vec::with_capacity(t * hp.head_dim);
+        for at in pos..pos + t {
+            let cs = rope_pair_cos_sin(hp.head_dim, at as u32, &self.rope_scaling, None);
+            table.extend(cs.iter().flat_map(|&(c, s)| [c, s]));
+        }
         let (xb, tb) = (f32s(&x), f32s(&table));
         let parts: [(&Buffer, u64, &[u8]); 2] = [
             (&self.work.x, 0, xb.as_slice()),
@@ -626,13 +646,13 @@ impl<'a> Lfm2Vk<'a> {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        self.run_layers(&dev, pos, 1, want_logits, &parts)?;
+        self.run_layers(&dev, pos, t, want_logits, &parts)?;
         let logits = if want_logits {
             self.head.read_logits()?
         } else {
             Vec::new()
         };
-        self.pos += 1;
+        self.pos += t;
         Ok(logits)
     }
 
@@ -642,20 +662,17 @@ impl<'a> Lfm2Vk<'a> {
     /// [`VkError`] for an out-of-vocabulary token, a full context, or a device failure.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(&[token])?;
-        self.run_token(token, true)
+        self.run_rows(&[token], true)
     }
 
-    /// Feeds a prompt sequentially and returns the logits after its last token.
+    /// Feeds a prompt in pieces and returns the logits after its last token.
     ///
     /// # Errors
-    /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure.
+    /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure. A failed
+    /// piece leaves the recurrent state of the layers already run behind the position.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
-        let mut last = Vec::new();
-        for (i, &token) in tokens.iter().enumerate() {
-            last = self.run_token(token, i + 1 == tokens.len())?;
-        }
-        Ok(last)
+        in_pieces(tokens, |part, last| self.run_rows(part, last))
     }
 
     /// The sequence as the CPU engine's state: convolution windows for the short-conv layers, f32 KV caches for the
@@ -731,8 +748,8 @@ impl RoutedRow for Lfm2Vk<'_> {
         }
     }
 
-    /// Records layer `il` at `pos` over the row in `x`: the mixer and the FFN norm, then a dense FFN in full (its residual
-    /// add writes `x`), or a routed layer's router and route ids, copied to `route_host` for the host to read once this
+    /// Records layer `il` over the `t` rows in `x`, the first at `pos`: the mixer and the FFN norm, then a dense FFN in full (its residual
+    /// add writes `x`), or a routed layer's router and route ids, copied to `route.host` for the host to read once this
     /// submission has finished. Returns whether the layer is routed. Nothing is submitted here.
     fn record_block(
         &self,
@@ -740,7 +757,7 @@ impl RoutedRow for Lfm2Vk<'_> {
         rec: &mut Recorder,
         il: usize,
         pos: usize,
-        _t: usize,
+        t: usize,
     ) -> Result<bool, VkError> {
         let hp = &self.model.hp;
         let (e, eps) = (hp.n_embd, hp.eps);
@@ -753,17 +770,17 @@ impl RoutedRow for Lfm2Vk<'_> {
             &layer.attn_norm,
             &self.work.norm,
             e,
-            1,
+            t,
             eps,
         )?;
-        self.mixer_step(dev, rec, layer, pos, eps)?;
+        self.mixer_step(dev, rec, layer, pos, t, eps)?;
         self.add(
             dev,
             rec,
             &self.work.mixed,
             &self.work.x,
             &self.work.residual,
-            1,
+            t,
         )?;
         rmsnorm(
             dev.vk,
@@ -773,84 +790,48 @@ impl RoutedRow for Lfm2Vk<'_> {
             &layer.ffn_norm,
             &self.work.norm,
             e,
-            1,
+            t,
             eps,
         )?;
         match &layer.ffn {
             LfmFfn::Dense(d) => {
-                self.mv(
+                let w = &self.work;
+                matvec_rows_shared(
                     dev,
+                    &self.scratch,
                     rec,
-                    &d.gate,
-                    &self.work.norm,
-                    Bind::all(&self.work.g),
-                    1,
+                    &[(&d.gate, &w.g), (&d.up, &w.u)],
+                    &w.norm,
+                    t,
                 )?;
-                self.mv(dev, rec, &d.up, &self.work.norm, Bind::all(&self.work.u), 1)?;
-                silu_mul_flat(
-                    dev,
-                    rec,
-                    &self.work.g,
-                    &self.work.u,
-                    &self.work.act,
-                    hp.n_ff,
-                )?;
-                self.mv(
-                    dev,
-                    rec,
-                    &d.down,
-                    &self.work.act,
-                    Bind::all(&self.work.ffn),
-                    1,
-                )?;
-                self.add(
-                    dev,
-                    rec,
-                    &self.work.residual,
-                    &self.work.ffn,
-                    &self.work.x,
-                    1,
-                )?;
+                silu_mul_flat(dev, rec, &w.g, &w.u, &w.act, t * hp.n_ff)?;
+                self.mv(dev, rec, &d.down, &w.act, Bind::all(&w.ffn), t)?;
+                self.add(dev, rec, &w.residual, &w.ffn, &w.x, t)?;
                 Ok(false)
             }
             LfmFfn::Moe(m) => {
-                self.mv(
-                    dev,
-                    rec,
-                    &m.router,
-                    &self.work.norm,
-                    Bind::all(&self.work.router_logits),
+                let w = &self.work;
+                self.mv(dev, rec, &m.router, &w.norm, Bind::all(&w.router_logits), t)?;
+                let route = if t == 1 {
+                    need(&dev.pipes.route_lfm2, "route_lfm2")?
+                } else {
+                    need(&dev.pipes.route_lfm2_t, "route_lfm2_t")?
+                };
+                let binds = [
+                    Bind::all(&w.router_logits),
+                    Bind::all(&m.bias),
+                    Bind::all(&w.probs),
+                    Bind::all(&w.route_ids),
+                    Bind::all(&w.wts),
+                ];
+                let push = pc(&[
+                    hp.n_expert as u32,
+                    hp.n_expert_used as u32,
                     1,
-                )?;
-                let route = need(&dev.pipes.route_lfm2, "route_lfm2")?;
-                d(
-                    dev.vk,
-                    rec,
-                    route,
-                    &[
-                        Bind::all(&self.work.router_logits),
-                        Bind::all(&m.bias),
-                        Bind::all(&self.work.probs),
-                        Bind::all(&self.work.route_ids),
-                        Bind::all(&self.work.wts),
-                    ],
-                    &pc(&[
-                        hp.n_expert as u32,
-                        hp.n_expert_used as u32,
-                        1,
-                        hp.weights_scale.to_bits(),
-                        u32::from(hp.sigmoid_gating),
-                    ]),
-                    [1, 1, 1],
-                )?;
-                let bytes = (4 * hp.n_expert_used) as u64;
-                dev.vk.copy_range(
-                    rec,
-                    Bind::range(&self.work.route_ids, 0, bytes),
-                    Bind::range(self.work.route.host.buffer(), 0, bytes),
-                    bytes,
-                );
-                dev.vk.barrier(rec);
+                    hp.weights_scale.to_bits(),
+                    u32::from(hp.sigmoid_gating),
+                ]);
+                self.record_route(dev, rec, route, &binds, &push, &w.route_ids, t)?;
                 Ok(true)
             }
         }
@@ -863,7 +844,7 @@ impl RoutedRow for Lfm2Vk<'_> {
         _il: usize,
         batch: &Batch<'_>,
     ) -> Result<(), VkError> {
-        let last = batch.last;
+        let (last, t) = (batch.last, batch.t);
         let hp = &self.model.hp;
         let e = hp.n_embd;
         let w = &self.work;
@@ -877,14 +858,14 @@ impl RoutedRow for Lfm2Vk<'_> {
             hp.n_ff_exp,
         )?;
         if last {
-            self.combine(dev, rec, &self.work.ffn, e, 1)?;
+            self.combine(dev, rec, &self.work.ffn, e, t)?;
             self.add(
                 dev,
                 rec,
                 &self.work.residual,
                 &self.work.ffn,
                 &self.work.x,
-                1,
+                t,
             )?;
         }
         Ok(())
@@ -910,6 +891,9 @@ mod tests {
             .map(|&t| model.forward(&mut st, t).unwrap())
             .collect()
     }
+
+    crate::hybrid::chunk_tests!(lfm2_chunks, Lfm2Vk, model_bytes(), true);
+    crate::hybrid::chunk_tests!(lfm2_q8_chunks, Lfm2Vk, testkit::tiny_lfm2moe_q8(11), true);
 
     #[test]
     fn synthetic_lfm2_refuses_a_state_that_does_not_fit_and_keeps_its_own() {

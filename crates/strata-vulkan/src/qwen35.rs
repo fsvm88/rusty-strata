@@ -180,6 +180,8 @@ pub(crate) struct Pipes {
     pub(crate) route_sigmoid: Option<Pipeline>,
     pub(crate) lfm2_conv: Option<Pipeline>,
     pub(crate) route_lfm2: Option<Pipeline>,
+    pub(crate) lfm2_conv_t: Option<Pipeline>,
+    pub(crate) route_lfm2_t: Option<Pipeline>,
     pub(crate) q8_ids: Option<Pipeline>,
     pub(crate) q8_ids_rows: Option<Pipeline>,
     pub(crate) kquant_ids: Option<Pipeline>,
@@ -278,6 +280,8 @@ impl Pipes {
             route_sigmoid: opt_rust(vk, moe, "nemotron::route_sigmoid", 5, 16, None)?,
             lfm2_conv: opt_rust(vk, attn, "lfm2::lfm2_conv", 4, 8, None)?,
             route_lfm2: opt_rust(vk, moe, "lfm2::route_lfm2", 5, 20, None)?,
+            lfm2_conv_t: opt_rust(vk, attn, "lfm2::lfm2_conv_t", 4, 12, None)?,
+            route_lfm2_t: opt_rust(vk, moe, "lfm2::route_lfm2_t", 5, 20, None)?,
             q8_ids: opt(
                 vk,
                 moe && vk.buffer_device_address(),
