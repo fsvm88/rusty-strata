@@ -45,6 +45,12 @@ layers. At a 16,384 context and `N = 2,048`: 6 GiB of host memory; the card hold
 instead of 6 GiB. A decode token at position 12,048 moves 10,000 cells, 3.7 GiB: about 0.15 s at 25 GB/s. So the window
 is for contexts that do not fit otherwise; it slows decoding in proportion to the cells outside it.
 
+Prompts cost more: every chunk of 64 rows stages all the older cells again, so a prompt of `P` tokens moves about
+`(P - N)^2 / 128` cells, quadratic in what is outside the window. The same model, `P = 12,048`, `N = 2,048`: about
+290 GiB over the prompt, some 12 s at 25 GB/s (calculated). Larger chunks would lower it in proportion.
+
+The host memory (`context x 384 KiB` on that model) is allocated at load; nothing checks the free RAM first.
+
 ## Scope
 The engines that share `routed_gqa.rs`. The others refuse `device.kv_resident` by name; `--device cpu` keeps refusing
 it. `qwen35`/`qwen35moe` share the kernel and could follow. `N` is per layer and the same for all layers.

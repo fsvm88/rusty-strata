@@ -8,9 +8,10 @@ use strata_testkit::{self as testkit, faults};
 use crate::{MixtralVk, Qwen2Vk, Qwen3Vk, VkEngine, VkError};
 use strata_gguf::GgufSet;
 
-const CTX: usize = 256;
-/// Over two chunks of 64 rows, so the ring wraps within the prompt.
-const PROMPT: usize = 150;
+/// The engine's context, above the synthetic files' own `context_length`, which the Vulkan engines do not read.
+const CTX: usize = 640;
+/// Several chunks of 64 rows, so the rings wrap, and past the kernel's first tile of 256 cells.
+const PROMPT: usize = 330;
 
 trait Engine<'a>: VkEngine + Sized {
     fn open_with(set: &'a GgufSet, window: Option<usize>) -> Result<Self, VkError>;
@@ -80,7 +81,9 @@ fn shrink<'a>(e: &mut impl Engine<'a>) -> bool {
     true
 }
 
-const WINDOWS: [usize; 5] = [1, 3, 17, 70, 155];
+/// With the prompt of [`PROMPT`] cells, 70 and 155 put the boundary between staging and ring in the second tile, 300
+/// in the first.
+const WINDOWS: [usize; 6] = [1, 3, 17, 70, 155, 300];
 
 fn models(quantised: bool) -> [Vec<u8>; 4] {
     let o = testkit::MoeOpts {
@@ -95,7 +98,7 @@ fn models(quantised: bool) -> [Vec<u8>; 4] {
     ]
 }
 
-// covers S19-R195
+// covers S07-R005, S19-R195
 #[test]
 fn synthetic_kv_window_logits_are_the_full_caches() {
     for quantised in [false, true] {
@@ -158,7 +161,7 @@ fn state_moves<'a, E: Engine<'a>>(set: &'a GgufSet, what: &str) {
     assert_eq!(bits(&full.feed(&head)), bits(&a), "{what}");
 }
 
-// covers S19-R195
+// covers S07-R005, S19-R195
 #[test]
 fn synthetic_kv_window_state_moves_like_the_full_caches() {
     let [dense, qwen3, qwen2, mixtral] = models(false);
@@ -168,18 +171,19 @@ fn synthetic_kv_window_state_moves_like_the_full_caches() {
     state_moves::<MixtralVk>(&set_of(&mixtral), "mixtral");
 }
 
-// covers S19-R195: after a failed chunk the window's boundary is past the position, and the next one reads the host copy
-// (the failure is at recording, so no row is overwritten here; `strata_engine::kv_window` covers that)
+// covers S07-R005, S19-R195: after a failed chunk the rows it may have overwritten are read from the host copy
 #[test]
 fn synthetic_kv_window_survives_a_failed_submission() {
-    for bytes in &models(false)[..2] {
+    // dense: the one recording fails, nothing ran. Routed: the prefix of layer 0 is submitted, which overwrites its
+    // whole ring while the position stays, and the next recording fails.
+    for (bytes, skip) in models(false)[..2].iter().zip([0, 1]) {
         let set = set_of(bytes);
         let mut full = Qwen3Vk::open_with(&set, None).unwrap();
         let mut win = Qwen3Vk::open_with(&set, Some(9)).unwrap();
         full.feed(&tokens(0, 40));
         win.feed(&tokens(0, 40));
         let guard = faults::lock();
-        faults::arm(faults::Fault::Record, 0, 1);
+        faults::arm(faults::Fault::Record, skip, 1);
         let failed = Qwen3Vk::prefill(&mut win, &tokens(60, 30));
         faults::disarm();
         drop(guard);
@@ -191,7 +195,7 @@ fn synthetic_kv_window_survives_a_failed_submission() {
     }
 }
 
-// covers S19-R195
+// covers S07-R005, S19-R195
 #[test]
 fn synthetic_kv_window_bytes_and_limits() {
     let [dense, ..] = models(false);
