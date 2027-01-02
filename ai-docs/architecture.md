@@ -78,7 +78,8 @@ Extend these instead of adding inline conditions:
 - `strata-vulkan/src/routed_gqa.rs`: the engine of `qwen3`/`qwen3moe`, `qwen2moe` and Mixtral; their files keep the
   loaders and the differences (ADR 0065 item 8).
 - `strata-vulkan/src/hybrid.rs` (`RoutedRow`): the one-row matrix product, residual add, head and routed-layer
-  submissions of `granite`, `nemotron`, `lfm2` and `gemma4`; `mamba_row.rs`: the `Mamba2` mixer and attention of
+  submissions of `granite`, `nemotron`, `lfm2`, `gemma4` and `bailingmoe3`; `mla.rs`: the latent-attention kernels
+  (cache write, query split, score, softmax, value sum) of `deepseek2` and `bailingmoe3`; `mamba_row.rs`: the `Mamba2` mixer and attention of
   `granite` and `nemotron`; `row_state.rs`: sequence state of `granite`, `nemotron` and `lfm2`.
 - `strata-server/src/reply_route.rs` (`ReplyRoute`): reply text in, events out (reasoning, rescued calls, tool parser,
   stop strings).

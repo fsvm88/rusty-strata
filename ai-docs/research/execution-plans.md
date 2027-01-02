@@ -36,7 +36,7 @@ Effort is a judgement of code size and risk. Gains are estimates until the "Resu
 | 6 | Chunked prefill (scan shaders, chunk router and combine) | large | `lfm2`, `granite`, `gemma4`, `nemotron` | 10x or more prompt speed | |
 | 7 | Tiled k-quant prompt GEMM and large chunks | large | `qwen3`, `qwen2moe`, `qwen35` | 3x or more prompt speed | |
 | 8 | CPU computes missed experts behind a flag and event | large | `qwen3moe` | unknown, measure first | |
-| 9 | `bailingmoe3` device graph | rewrite | Ling | 55 ms to a few ms | |
+| 9 | `bailingmoe3` device graph | rewrite | Ling | 55 ms to a few ms | **built, not run on a card**: one wait per routed layer (S19-R192); routing on the host step, recording reuse and chunked prompts not started |
 | 10 | `nemochonk` native device graph | very large | NemoChonk | 2-3x decode, more for prompts | |
 
 **Item 4 results** (2027-01-01; `strata bench`, 256-token prompt, 64 generated, no cap; decode tok/s before and after):
@@ -385,8 +385,8 @@ read all experts (10 GB) for 64 tokens. The target is chunks of 512+ and a tiled
 - **V3.2** (`deepseek32`): 153 GB of experts on a 62 GB machine: disk-bound. ~4.8 GB routed per token; with the hit
   rate the card and page cache can reach, NVMe reads of gigabytes per token mean seconds per token (estimate). Indexer
   selection and attention are on the host, one token at a time. No execution plan changes the order of magnitude.
-- **`bailingmoe3`:** every matrix product is its own submit-and-wait (~800 per token), with norms, the KDA recurrence,
-  MLA and routing on the host. Target: 5.1 and 5.3 with a KDA scan kernel (5.3 table), the MLA attention `deepseek2`
+- **`bailingmoe3`:** (since built as far as one wait per routed layer, S19-R192, unmeasured) every matrix product was its
+  own submit-and-wait (~800 per token), with norms, the KDA recurrence, MLA and routing on the host. Target: 5.1 and 5.3 with a KDA scan kernel (5.3 table), the MLA attention `deepseek2`
   already has, and the shared router. Predicted from 55 ms to a few ms per token (estimate); it is a rewrite of the
   engine, for a 4.5 GB model.
 

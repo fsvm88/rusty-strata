@@ -40,7 +40,7 @@ are also accepted by the engines with an expert pool (`device.rs` `has_expert_po
 in a file is refused by the `qwen2moe`, `qwen3`/`qwen3moe`, Mixtral, `qwen35`/`qwen35moe` and `qwen4exp` engines.
 
 **Residency.** `qwen4exp` (expert slot pool), `nemochonk` (expert store) and the engines with an expert pool (below) can
-keep experts off the card. `nemochonk`, `deepseek4`/`deepseek41` and `bailingmoe3` keep part of the work on the host (table
+keep experts off the card. `nemochonk` and `deepseek4`/`deepseek41` keep part of the work on the host (table
 below). The other engines hold the whole model in device memory, and those with a pool the non-expert weights, so a file
 without a pool that is larger than the card does not load on them.
 
@@ -80,7 +80,7 @@ A pass there says little about the card, and a failure there is not a bug on the
 | `nemotron_h_moe` | `nemotron.rs` | device | 1 | synthetic |
 | `lfm2moe` | `lfm2.rs` | device | 1 | real |
 | `granitehybrid` | `granite.rs` | device | 1 | real |
-| `bailingmoe3` | `bailing.rs` | matrix products on device; state, MLA, routing on host | 1 | real |
+| `bailingmoe3` | `bailing.rs` | mixers, routing and FFNs on device, one wait per routed layer (S19-R192); not yet run on a card | 1 | real (of the previous host-side engine) |
 
 ### Chat comparison, 2026-12-31
 
@@ -166,7 +166,11 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
   MoE layer. LFM2's large rel comes from activation quantisation (~4e-3 per matrix) amplified by sigmoid routing.
 - **Mixtral 8x7B `Q2_K`** (one tensor per expert, `F16` router, `Q3_K` output projections): loads on both engines since
   2027-01-02; see above.
-- **`bailingmoe3`.** One submit-and-wait per matrix product (804 a token on Ling), hence the speed. Sequence state is host memory.
+- **`bailingmoe3`.** Rewritten 2027-01-02 (S19-R192): compiled and linted, **not run on a card; parity and speed
+  unmeasured**. The real-file figures on this page are of the previous engine (one submit-and-wait per matrix product,
+  804 a token on Ling). One wait per routed layer (24 a token on Ling with every expert resident), prompts still token
+  by token. The KDA state and the MLA caches are on the card, the latter allocated for the whole context at load
+  (13.8 KB a token on Ling: 0.9 GiB at 64k); the host keeps a copy of the latent rows.
 - **`nemochonk`.** `VkOffload` computes with the CPU engine's bits; the expert store (`experts.rs`, MXFP4 only) is sized
   to free memory with its own guard (ADR [0058](../decisions/0058-nemochonk-on-hip.md) for the decisions;
   [freshbench](nemochonk-freshbench-2026-12-24.md) for older measurements). Under `auto`, the Vulkan offload is retried
