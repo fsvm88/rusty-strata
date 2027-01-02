@@ -8,6 +8,8 @@
 //! step B; S19-R191): the host, or, when every expert is resident and the whole token is one submission, the router on
 //! the card. The addresses are in [`CardRoute`].
 
+use strata_engine::attention::KvUsage;
+use strata_engine::kv_window::{KvWindow, Span};
 use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
 
@@ -15,12 +17,12 @@ use crate::expert_pool::ExpertPool;
 use crate::pooled::{ExpertW, Experts, Routed};
 use crate::qwen35::{
     ActScratch, Dev, Mat, PAD_ROWS, Pipes, act_fmt_code, d, err, f32s, matvec_joined, matvec_rows,
-    matvec_rows_shared, need, pc, quantize_act_for, quantize_act_unsynced_for, rmsnorm, rope_pairs,
-    silu_mul_flat, zero,
+    matvec_rows_shared, mk, need, pc, quantize_act_for, quantize_act_unsynced_for, rmsnorm,
+    rope_pairs, silu_mul_flat, zero,
 };
 use crate::seq::{AttnKv, Head, download_attn, install_attn, submit_with, validate_tokens};
 use crate::weights::WKind;
-use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
+use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan};
 
 /// The step between the Q/K/V projections and RoPE. Its weights are in [`AttnWeights`]; they are kept there rather than
 /// in the variants so the enum stays small (clippy's `large_enum_variant` rejects a buffer-sized payload).
@@ -83,6 +85,8 @@ pub(crate) struct ChunkShape {
     /// Rows per chunk before padding to `PAD_ROWS`.
     pub(crate) chunk: usize,
     pub(crate) max_ctx: usize,
+    /// The cells of the resident KV window (ADR 0068); `None` keeps all `max_ctx` cells on the card.
+    pub(crate) ring: Option<usize>,
     pub(crate) e: usize,
     pub(crate) qdim: usize,
     pub(crate) kvdim: usize,
@@ -132,8 +136,123 @@ pub(crate) struct ChunkScratch {
     pub(crate) expert_idx: HostBuffer,
     /// The route ids of the chunk, copied here by the prefix; the host reads them after that submission.
     pub(crate) route_host: HostBuffer,
+    /// The KV cells on the card: all of them, or the ring of a resident window.
     pub(crate) kc: Buffer,
     pub(crate) vc: Buffer,
+    /// With a resident window, the rest of the layer's cache.
+    pub(crate) host: Option<HostKv>,
+}
+
+/// One layer's side of a resident KV window (ADR 0068).
+pub(crate) struct HostKv {
+    /// All `max_ctx` cells, in host memory.
+    kc: Buffer,
+    vc: Buffer,
+    /// The rotated keys of the chunk, on their way to the host copy and the ring.
+    krot: Buffer,
+}
+
+/// A resident KV window (S07-R005, ADR 0068): which cells the rings hold, and what every layer shares.
+pub(crate) struct ResidentKv {
+    window: KvWindow,
+    /// What the current chunk copies into the rings.
+    spans: [Option<Span>; 2],
+    attention: Pipeline,
+    /// The cells older than the rings', of the layer being attended.
+    old_k: Buffer,
+    old_v: Buffer,
+    /// Bytes of one cell of one layer, K or V.
+    cell: u64,
+}
+
+impl ResidentKv {
+    /// The window of `cells` cells for a context of `max_ctx`, or `None` where the context fits in it.
+    ///
+    /// # Errors
+    /// [`VkError`] for a window of no cells, a missing kernel or a refused buffer.
+    pub(crate) fn new(
+        vk: &Vulkan,
+        cells: Option<usize>,
+        max_ctx: usize,
+        kvdim: usize,
+    ) -> Result<Option<Self>, VkError> {
+        let Some(cells) = cells else {
+            return Ok(None);
+        };
+        if cells == 0 {
+            return Err(err("a KV window holds at least one cell"));
+        }
+        let Some(window) = KvWindow::for_context(cells, max_ctx) else {
+            return Ok(None);
+        };
+        let cell = 4 * kvdim as u64;
+        let old = window.staging_cells(max_ctx) as u64 * cell;
+        Ok(Some(Self {
+            window,
+            spans: [None, None],
+            attention: mk(vk, "attention_prompt_window", 6, 32, None)?,
+            old_k: vk.buffer(old)?,
+            old_v: vk.buffer(old)?,
+            cell,
+        }))
+    }
+
+    /// The ring's cells, for [`ChunkShape::ring`].
+    pub(crate) fn ring(this: Option<&Self>) -> Option<usize> {
+        this.map(|r| r.window.cells())
+    }
+
+    /// Copies the cells of `spans` of one layer from the host copy into its rings.
+    fn record_ring(
+        &self,
+        vk: &Vulkan,
+        rec: &mut Recorder,
+        host: &HostKv,
+        cs: &ChunkScratch,
+        spans: &[Option<Span>; 2],
+    ) {
+        for s in spans.iter().flatten() {
+            let (from, to, n) = (
+                s.cell as u64 * self.cell,
+                s.row as u64 * self.cell,
+                s.count as u64 * self.cell,
+            );
+            for (src, dst) in [(&host.kc, &cs.kc), (&host.vc, &cs.vc)] {
+                vk.copy_range(rec, Bind::range(src, from, n), Bind::range(dst, to, n), n);
+            }
+        }
+    }
+
+    /// The chunk's `t` cells of one layer (`krot` and `vraw`) to the host copy and the ring, then the layer's older cells
+    /// into staging. The ring is filled from the host copy, so a chunk longer than the ring leaves its last cells there.
+    fn record_append(
+        &self,
+        vk: &Vulkan,
+        rec: &mut Recorder,
+        host: &HostKv,
+        cs: &ChunkScratch,
+        pos: usize,
+        t: usize,
+    ) {
+        let (at, n) = (pos as u64 * self.cell, t as u64 * self.cell);
+        for (src, dst) in [(&host.krot, &host.kc), (&cs.vraw, &host.vc)] {
+            vk.copy_range(rec, Bind::range(src, 0, n), Bind::range(dst, at, n), n);
+        }
+        vk.barrier(rec);
+        self.record_ring(vk, rec, host, cs, &self.spans);
+        let staged = self.window.staged() as u64 * self.cell;
+        if staged > 0 {
+            for (src, dst) in [(&host.kc, &self.old_k), (&host.vc, &self.old_v)] {
+                vk.copy_range(
+                    rec,
+                    Bind::range(src, 0, staged),
+                    Bind::range(dst, 0, staged),
+                    staged,
+                );
+            }
+        }
+        vk.barrier(rec);
+    }
 }
 
 impl ChunkScratch {
@@ -191,8 +310,23 @@ impl ChunkScratch {
             // sized for at least one row: a dense layer has no routed experts, so `k` is 0 there
             expert_idx: vk.device_buffer_mapped((8 * t * k).max(8) as u64)?,
             route_host: vk.host_readback_mapped((4 * t * k).max(4) as u64)?,
-            kc: zero(vk, (4 * s.max_ctx * kvdim) as u64)?,
-            vc: zero(vk, (4 * s.max_ctx * kvdim) as u64)?,
+            kc: zero(vk, (4 * s.ring.unwrap_or(s.max_ctx) * kvdim) as u64)?,
+            vc: zero(vk, (4 * s.ring.unwrap_or(s.max_ctx) * kvdim) as u64)?,
+            host: match s.ring {
+                None => None,
+                Some(_) => {
+                    let full = || -> Result<Buffer, VkError> {
+                        let buf = vk.host_only_buffer((4 * s.max_ctx * kvdim) as u64)?;
+                        vk.fill_zero(&buf)?;
+                        Ok(buf)
+                    };
+                    Some(HostKv {
+                        kc: full()?,
+                        vc: full()?,
+                        krot: b(t * kvdim)?,
+                    })
+                }
+            },
         })
     }
 
@@ -250,6 +384,7 @@ pub(crate) fn record_attn(
     t: usize,
     hidden: &Buffer,
     table: &Buffer,
+    resident: Option<&ResidentKv>,
 ) -> Result<(), VkError> {
     let (e, nh, nkv, hd) = (w.e, w.n_head, w.n_head_kv, w.head_dim);
     let (qdim, kvdim) = (nh * hd, nkv * hd);
@@ -329,52 +464,83 @@ pub(crate) fn record_attn(
         &pc(&[nh as u32, hd as u32, hd as u32, qdim as u32, 0, tu]),
         [(t * qdim).div_ceil(64).max(1) as u32, 1, 1],
     )?;
+    // with a window the chunk's keys are rotated into a scratch of their own, from row 0
+    let window = match (resident, &cs.host) {
+        (Some(r), Some(h)) => Some((r, h)),
+        (None, None) => None,
+        _ => return Err(err("the KV window and the layer's buffers disagree")),
+    };
+    let (k_dst, k_row) = match window {
+        Some((_, h)) => (&h.krot, 0),
+        None => (&cs.kc, pos),
+    };
     d(
         dev.vk,
         rec,
         rope,
-        &[Bind::all(k_src), Bind::all(table), Bind::all(&cs.kc)],
+        &[Bind::all(k_src), Bind::all(table), Bind::all(k_dst)],
         &pc(&[
             nkv as u32,
             hd as u32,
             hd as u32,
             kvdim as u32,
-            pos as u32,
+            k_row as u32,
             tu,
         ]),
         [(t * kvdim).div_ceil(64).max(1) as u32, 1, 1],
     )?;
-    let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
-    d(
-        dev.vk,
-        rec,
-        copy,
-        &[Bind::all(&cs.vraw), Bind::all(&cs.vc)],
-        &pc(&[(t * kvdim) as u32, kvdim as u32, pos as u32]),
-        [((t * kvdim) as u32).div_ceil(256).max(1), 1, 1],
-    )?;
-    let attn = need(&dev.pipes.attention, "attention_prompt")?;
     let scale = 1.0f32 / (hd as f32).sqrt();
-    d(
-        dev.vk,
-        rec,
-        attn,
-        &[
-            Bind::all(&cs.qrot),
-            Bind::all(&cs.kc),
-            Bind::all(&cs.vc),
-            Bind::all(&cs.att),
-        ],
-        &pc(&[
-            nh as u32,
-            nkv as u32,
-            hd as u32,
-            pos as u32,
-            scale.to_bits(),
-            tu,
-        ]),
-        [nh as u32, tu, 1],
-    )?;
+    let push = [
+        nh as u32,
+        nkv as u32,
+        hd as u32,
+        pos as u32,
+        scale.to_bits(),
+        tu,
+    ];
+    let prompt = [Bind::all(&cs.qrot), Bind::all(&cs.kc), Bind::all(&cs.vc)];
+    match window {
+        Some((r, h)) => {
+            r.record_append(dev.vk, rec, h, cs, pos, t);
+            let mut push = push.to_vec();
+            push.extend([r.window.staged() as u32, r.window.cells() as u32]);
+            d(
+                dev.vk,
+                rec,
+                &r.attention,
+                &[
+                    prompt[0],
+                    prompt[1],
+                    prompt[2],
+                    Bind::all(&cs.att),
+                    Bind::all(&r.old_k),
+                    Bind::all(&r.old_v),
+                ],
+                &pc(&push),
+                [nh as u32, tu, 1],
+            )?;
+        }
+        None => {
+            let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
+            d(
+                dev.vk,
+                rec,
+                copy,
+                &[Bind::all(&cs.vraw), Bind::all(&cs.vc)],
+                &pc(&[(t * kvdim) as u32, kvdim as u32, pos as u32]),
+                [((t * kvdim) as u32).div_ceil(256).max(1), 1, 1],
+            )?;
+            let attn = need(&dev.pipes.attention, "attention_prompt")?;
+            d(
+                dev.vk,
+                rec,
+                attn,
+                &[prompt[0], prompt[1], prompt[2], Bind::all(&cs.att)],
+                &pc(&push),
+                [nh as u32, tu, 1],
+            )?;
+        }
+    }
     matvec_rows(
         dev,
         scratch,
@@ -559,6 +725,10 @@ impl RoutedLayer {
     pub(crate) fn reset(&mut self, vk: &Vulkan) -> Result<(), VkError> {
         vk.fill_zero(&self.cs.kc)?;
         vk.fill_zero(&self.cs.vc)?;
+        if let Some(h) = &self.cs.host {
+            vk.fill_zero(&h.kc)?;
+            vk.fill_zero(&h.vc)?;
+        }
         self.pos = 0;
         Ok(())
     }
@@ -580,6 +750,7 @@ impl RoutedLayer {
         t: usize,
         hidden: &Buffer,
         table: &Buffer,
+        resident: Option<&ResidentKv>,
     ) -> Result<(), VkError> {
         record_attn(
             dev,
@@ -591,6 +762,7 @@ impl RoutedLayer {
             t,
             hidden,
             table,
+            resident,
         )?;
         match &self.ffn {
             Ffn::Dense(dense) => {
@@ -641,6 +813,7 @@ impl RoutedLayer {
         t: usize,
         hidden: &Buffer,
         table: &Buffer,
+        resident: Option<&ResidentKv>,
     ) -> Result<(), VkError> {
         record_attn(
             dev,
@@ -652,6 +825,7 @@ impl RoutedLayer {
             t,
             hidden,
             table,
+            resident,
         )?;
         let r = self.routed()?;
         r.record_route(dev, rec, &self.scratch, &self.cs, t)?;
@@ -1202,6 +1376,8 @@ pub(crate) struct RoutedGqaVk<'a> {
     pub(crate) rope: Buffer,
     /// `None` for a dense model and on a device that cannot route on the card.
     pub(crate) card: Option<CardRoute>,
+    /// The resident KV window, when the context is longer than it (ADR 0068).
+    pub(crate) resident: Option<ResidentKv>,
 }
 
 impl RoutedGqaVk<'_> {
@@ -1209,6 +1385,10 @@ impl RoutedGqaVk<'_> {
     pub(crate) fn reset(&mut self, vk: &Vulkan) -> Result<(), VkError> {
         for layer in &mut self.layers {
             layer.reset(vk)?;
+        }
+        if let Some(r) = &mut self.resident {
+            // the rings were zeroed with the host copies: any cell may be read from them
+            r.window.restore(0);
         }
         self.pos = 0;
         Ok(())
@@ -1225,6 +1405,24 @@ impl RoutedGqaVk<'_> {
     /// KV bytes the sequence holds at its current position (f32 cells).
     pub(crate) fn kv_bytes(&self) -> usize {
         self.pos * self.dims.n_head_kv * self.dims.hd * 2 * 4 * self.layers.len()
+    }
+
+    /// Where the cells are (S23-R018): with a resident window the ring's are on the card and the host holds them all.
+    pub(crate) fn kv_usage(&self) -> KvUsage {
+        let all = self.kv_bytes() as u64;
+        match &self.resident {
+            None => KvUsage {
+                device: Some(all),
+                host: None,
+            },
+            Some(r) => {
+                let on_card = 2 * r.window.on_card(self.pos) as u64 * r.cell;
+                KvUsage {
+                    device: Some(on_card * self.layers.len() as u64),
+                    host: Some(all),
+                }
+            }
+        }
     }
 
     /// A lower bound of the slot-file size at the current position (without ids or logits).
@@ -1379,7 +1577,8 @@ impl RoutedGqaVk<'_> {
                 ],
             )?;
             for (il, (layer, mats)) in self.layers.iter().zip(mats).enumerate() {
-                layer.record_prefix(&dev, rec, 1, &self.hidden, &self.rope)?;
+                let resident = self.resident.as_ref();
+                layer.record_prefix(&dev, rec, 1, &self.hidden, &self.rope, resident)?;
                 layer.record_moe_on_card(&dev, rec, card, il, mats, &self.hidden)?;
             }
             match head {
@@ -1437,6 +1636,10 @@ impl RoutedGqaVk<'_> {
         head: Option<u64>,
         rows: &(Vec<u8>, Vec<u8>),
     ) -> Result<Option<Vec<f32>>, VkError> {
+        // before anything is submitted: a chunk that fails has perhaps overwritten rows of the rings
+        if let Some(r) = &mut self.resident {
+            r.spans = r.window.append(self.pos, t);
+        }
         if t == 1 && self.card_route_ready()? {
             return self.run_token_on_card(vk, head, rows);
         }
@@ -1480,9 +1683,10 @@ impl RoutedGqaVk<'_> {
         let n_expert = self.dims.n_expert;
         let eps = self.dims.eps;
         let (hidden, rope, head_unit) = (&self.hidden, &self.rope, &self.head);
+        let resident = self.resident.as_ref();
         submit_with(vk, |rec| {
             vk.record_upload(rec, &upload)?;
-            self.layers[0].record_prefix(&dev, rec, t, hidden, rope)
+            self.layers[0].record_prefix(&dev, rec, t, hidden, rope, resident)
         })?;
         for il in 0..n {
             let ids = self.layers[il].read_route_ids(t)?;
@@ -1510,7 +1714,7 @@ impl RoutedGqaVk<'_> {
                     if !last {
                         Ok(())
                     } else if next < n {
-                        layers[next].record_prefix(&dev, rec, t, hidden, rope)
+                        layers[next].record_prefix(&dev, rec, t, hidden, rope, resident)
                     } else if let Some(offset) = head {
                         head_unit.record_rows(&dev, rec, hidden, offset, eps)
                     } else {
@@ -1543,7 +1747,8 @@ impl RoutedGqaVk<'_> {
         head: Option<u64>,
     ) -> Result<(), VkError> {
         for layer in &self.layers {
-            layer.record_layer(dev, rec, t, &self.hidden, &self.rope)?;
+            let resident = self.resident.as_ref();
+            layer.record_layer(dev, rec, t, &self.hidden, &self.rope, resident)?;
         }
         match head {
             Some(offset) => self
@@ -1557,10 +1762,13 @@ impl RoutedGqaVk<'_> {
         let width = self.dims.n_head_kv * self.dims.hd;
         self.layers
             .iter()
-            .map(|l| AttnKv {
-                kc: &l.cs.kc,
-                vc: &l.cs.vc,
-                width,
+            .map(|l| {
+                // the cache of all cells: the host copy where the card holds a window of it
+                let (kc, vc) = match &l.cs.host {
+                    Some(h) => (&h.kc, &h.vc),
+                    None => (&l.cs.kc, &l.cs.vc),
+                };
+                AttnKv { kc, vc, width }
             })
             .collect()
     }
@@ -1573,6 +1781,20 @@ impl RoutedGqaVk<'_> {
     /// Replaces the sequence with `st`; every layer must be an attention cache of `pos` whole f32 rows.
     pub(crate) fn install_state(&mut self, vk: &Vulkan, st: &SeqState) -> Result<(), VkError> {
         let pos = install_attn(vk, &self.attn_kv(), st, self.max_ctx)?;
+        if let Some(r) = &mut self.resident {
+            let spans = r.window.restore(pos);
+            if pos > 0 {
+                submit_with(vk, |rec| {
+                    for l in &self.layers {
+                        if let Some(h) = &l.cs.host {
+                            r.record_ring(vk, rec, h, &l.cs, &spans);
+                        }
+                    }
+                    vk.barrier(rec);
+                    Ok(())
+                })?;
+            }
+        }
         for layer in &mut self.layers {
             layer.pos = pos;
         }

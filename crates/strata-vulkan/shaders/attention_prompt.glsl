@@ -11,12 +11,29 @@
 // One workgroup per (query head, token): token t sees cells 0 .. pos0 + t. Cells are visited in chunks of 256: thread i scores cell c0 + i
 // (scale * q . k), the chunk's maximum and the online-softmax rescale are workgroup reductions, thread d accumulates output dimension d.
 // q/out [T][n_head][hd]; kc/vc [cell][n_kv][hd]; hd <= 256.
+// KV_WINDOW (ADR 0068): cells below `staged` are read from kold/vold at their own row (copied there from the host), the
+// rest from kc/vc, a ring of `ring` rows. Only the fetch differs: the arithmetic and its order are the same.
 layout(local_size_x = 256) in;
+#ifdef KV_WINDOW
+layout(push_constant) uniform Pc { uint n_head; uint n_kv; uint hd; uint pos0; float scale; uint T; uint staged; uint ring; } pc;
+#else
 layout(push_constant) uniform Pc { uint n_head; uint n_kv; uint hd; uint pos0; float scale; uint T; } pc;
+#endif
 layout(set = 0, binding = 0, std430) readonly buffer BufQ { float q[]; };
 layout(set = 0, binding = 1, std430) readonly buffer BufK { KV_T kc[]; };
 layout(set = 0, binding = 2, std430) readonly buffer BufV { KV_T vc[]; };
 layout(set = 0, binding = 3, std430) writeonly buffer BufO { float outv[]; };
+#ifdef KV_WINDOW
+layout(set = 0, binding = 4, std430) readonly buffer BufKOld { KV_T kold[]; };
+layout(set = 0, binding = 5, std430) readonly buffer BufVOld { KV_T vold[]; };
+#define KV_ROW(c) ((c) < pc.staged ? (c) : (c) % pc.ring)
+#define KV_K(c, i) ((c) < pc.staged ? kold[i] : kc[i])
+#define KV_V(c, i) ((c) < pc.staged ? vold[i] : vc[i])
+#else
+#define KV_ROW(c) (c)
+#define KV_K(c, i) kc[i]
+#define KV_V(c, i) vc[i]
+#endif
 shared float qs[256];
 shared float pr[256];
 shared float red[256];
@@ -36,9 +53,9 @@ void main() {
     for (uint c0 = 0u; c0 < ncell; c0 += 256u) {
         float sc = -3.0e38;
         if (c0 + i < ncell) {
-            const uint row = (c0 + i) * kvs + kvh * pc.hd;
+            const uint row = KV_ROW(c0 + i) * kvs + kvh * pc.hd;
             float a = 0.0;
-            for (uint d = 0u; d < pc.hd; ++d) { a += qs[d] * float(kc[row + d]); }
+            for (uint d = 0u; d < pc.hd; ++d) { a += qs[d] * float(KV_K(c0 + i, row + d)); }
             sc = a * pc.scale;
         }
         red[i] = sc;
@@ -62,7 +79,7 @@ void main() {
         acc *= resc;
         if (i < pc.hd) {
             const uint n = min(256u, ncell - c0);
-            for (uint j = 0u; j < n; ++j) { acc += pr[j] * float(vc[(c0 + j) * kvs + kvh * pc.hd + i]); }
+            for (uint j = 0u; j < n; ++j) { acc += pr[j] * float(KV_V(c0 + j, KV_ROW(c0 + j) * kvs + kvh * pc.hd + i)); }
         }
         m = mn;
         barrier();

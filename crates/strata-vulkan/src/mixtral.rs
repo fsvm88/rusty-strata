@@ -15,8 +15,8 @@ use strata_gguf::{GgmlType, GgufSet};
 use crate::pooled::{ExpertTensor, Experts, LayerExperts};
 use crate::qwen35::{ActScratch, Mat, PAD_ROWS, Pipes, err, vec_f32};
 use crate::routed_gqa::{
-    AttnWeights, CardRoute, ChunkScratch, ChunkShape, Dims, Ffn, QkStep, RopeKind, RoutedFfn,
-    RoutedGqaVk, RoutedLayer,
+    AttnWeights, CardRoute, ChunkScratch, ChunkShape, Dims, Ffn, QkStep, ResidentKv, RopeKind,
+    RoutedFfn, RoutedGqaVk, RoutedLayer,
 };
 use crate::seq::{Head, Role, release_uploaded, upload_prepared};
 use crate::weights::{PreparedMat, mixtral_prep_rows};
@@ -113,6 +113,7 @@ fn load_layer(
     hp: &MixtralHparams,
     il: usize,
     max_ctx: usize,
+    ring: Option<usize>,
 ) -> Result<RoutedLayer, VkError> {
     let e = hp.n_embd;
     let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
@@ -159,6 +160,7 @@ fn load_layer(
         &ChunkShape {
             chunk: CHUNKMX,
             max_ctx,
+            ring,
             e,
             qdim,
             kvdim,
@@ -214,6 +216,20 @@ impl<'a> MixtralVk<'a> {
         max_ctx: usize,
         expert_budget: u64,
     ) -> Result<Self, VkError> {
+        Self::open_windowed(set, max_ctx, expert_budget, None)
+    }
+
+    /// As [`Self::open_pooled`], keeping only the newest `kv_resident` cells' K and V on the card and the rest in host
+    /// memory (S19-R195, ADR 0068). `None`, or a window of the context or more, keeps all on the card.
+    ///
+    /// # Errors
+    /// As [`Self::open`], and for a window of no cells.
+    pub fn open_windowed(
+        set: &'a GgufSet,
+        max_ctx: usize,
+        expert_budget: u64,
+        kv_resident: Option<usize>,
+    ) -> Result<Self, VkError> {
         if max_ctx == 0 {
             return Err(err("context must be at least one cell"));
         }
@@ -237,9 +253,12 @@ impl<'a> MixtralVk<'a> {
             "token_embd.weight"
         };
         let output = load_mat(&vk, set, out_name, e, hp.n_vocab)?;
+        let kvdim = hp.n_head_kv * hp.head_dim;
+        let resident = ResidentKv::new(&vk, kv_resident, max_ctx, kvdim)?;
+        let ring = ResidentKv::ring(resident.as_ref());
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
-            layers.push(load_layer(&vk, set, &hp, il, max_ctx)?);
+            layers.push(load_layer(&vk, set, &hp, il, max_ctx, ring)?);
         }
         let head = Head::load(&vk, set, output, e)?;
         let rows = CHUNKMX.max(PAD_ROWS);
@@ -281,6 +300,7 @@ impl<'a> MixtralVk<'a> {
                 hidden,
                 rope,
                 card,
+                resident,
             },
             vk,
         })

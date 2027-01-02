@@ -646,7 +646,13 @@ pub(crate) struct Qwen35Layer<'a> {
     _set: PhantomData<&'a GgufSet>,
 }
 
-fn mk(vk: &Vulkan, name: &str, nb: u32, push: u32, sg: Option<u32>) -> Result<Pipeline, VkError> {
+pub(crate) fn mk(
+    vk: &Vulkan,
+    name: &str,
+    nb: u32,
+    push: u32,
+    sg: Option<u32>,
+) -> Result<Pipeline, VkError> {
     let spv = shader(name).ok_or_else(|| {
         err(format!(
             "shader {name}: glslc was not available at build time"

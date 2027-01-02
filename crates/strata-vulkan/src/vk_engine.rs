@@ -495,7 +495,23 @@ impl PooledEngine for GptOssVk<'_> {
     }
 }
 
-/// An engine with chunked prefill and its KV cells in one place, `device` or `host`.
+/// The KV bytes of a [`chunked_engine!`] by the place of its cells: `device`, `host`, or `windowed` (the routed GQA
+/// engines, whose cells are on the card unless a resident window splits them).
+macro_rules! kv_usage_of {
+    ($engine:ident, windowed) => {
+        $engine.core.kv_usage()
+    };
+    ($engine:ident, $place:ident) => {{
+        let mut usage = KvUsage {
+            device: None,
+            host: None,
+        };
+        usage.$place = Some($engine.kv_bytes() as u64);
+        usage
+    }};
+}
+
+/// An engine with chunked prefill and its KV cells in one place, `device` or `host`, or `windowed`.
 macro_rules! chunked_engine {
     ($ty:ident, $encode:ident, $place:ident $(, $recurrent:ident)? $(; pooled $tier:ident)? $(; top $($top:tt)+)?) => {
         #[deny(unconditional_recursion)]
@@ -529,12 +545,7 @@ macro_rules! chunked_engine {
                 }
             )?
             fn kv_usage(&self) -> KvUsage {
-                let mut usage = KvUsage {
-                    device: None,
-                    host: None,
-                };
-                usage.$place = Some(self.kv_bytes() as u64);
-                usage
+                kv_usage_of!(self, $place)
             }
             $(
                 /// The recurrent state sits with the KV cells.
@@ -578,9 +589,9 @@ macro_rules! top_impl {
 }
 
 chunked_engine!(Qwen35Vk, encode_qwen35, device, recurrent_usage; pooled expert_tier_mut; top top);
-chunked_engine!(Qwen3Vk, encode_qwen3, device; pooled expert_tier_mut; top core.head.top);
-chunked_engine!(Qwen2Vk, encode_qwen2, device; pooled expert_tier_mut; top core.head.top);
-chunked_engine!(MixtralVk, encode_mixtral, device; pooled expert_tier_mut; top core.head.top);
+chunked_engine!(Qwen3Vk, encode_qwen3, windowed; pooled expert_tier_mut; top core.head.top);
+chunked_engine!(Qwen2Vk, encode_qwen2, windowed; pooled expert_tier_mut; top core.head.top);
+chunked_engine!(MixtralVk, encode_mixtral, windowed; pooled expert_tier_mut; top core.head.top);
 chunked_engine!(GptOssVk, encode_gptoss, device; pooled expert_tier_mut; top head.top);
 chunked_engine!(Deepseek2Vk, encode_deepseek2, host; pooled expert_tier_mut);
 chunked_engine!(Deepseek4Vk, encode_deepseek4, host);

@@ -16,6 +16,8 @@ mod make_room;
 pub mod slab_plan;
 pub mod vram_gate;
 pub use experts::{EXPERT_KINDS, act_q8_on_device, relu_sq_on_device};
+#[cfg(test)]
+mod kv_window_tests;
 #[doc(hidden)]
 pub mod nemochonk;
 pub mod offload;
@@ -1368,6 +1370,12 @@ impl Vulkan {
     /// [`VkError`] when the buffer or its memory cannot be created.
     pub fn buffer(&self, size: u64) -> Result<Buffer, VkError> {
         self.allocate(size, MemoryPolicy::DeviceLocal)
+    }
+
+    /// A storage buffer of `size` bytes in host memory, never in a device-local type: what is put off the card on
+    /// purpose (the host copy of a windowed KV cache, ADR 0068) must not end up in video memory.
+    pub(crate) fn host_only_buffer(&self, size: u64) -> Result<Buffer, VkError> {
+        self.allocate(size, MemoryPolicy::HostOnly)
     }
 
     /// A device-local buffer for a dense weight: bound beside others in a shared slab, so the driver tracks a few
