@@ -4553,17 +4553,14 @@ impl<'a> Qwen4Vk<'a> {
         }
     }
 
-    /// Pipelined decode token: each layer's prefix, host-visible route flag and experts are one submission; the host
-    /// polls the flag while the GPU continues with the layer's experts, records and submits the next layer before the
-    /// GPU drains (so submissions queue back to back and avoid the per-submission wake-up), and handles a CPU miss
-    /// through the layer's event (the next layer waits on it before combining).
-    fn run_token_pipelined(
-        &mut self,
+    /// Uploads one decode token's inputs in one submission: the residual streams, the rope table, the PLE embedding
+    /// and the QSA query rope table. Returns the PLE embedding, which the layers' PLE step reads.
+    fn upload_token_inputs(
+        &self,
         token: u32,
-        want_residual: bool,
-        hp: &Hp4,
         pos: u32,
-    ) -> Result<LogitsAndResidual, VkError> {
+        hp: &Hp4,
+    ) -> Result<Option<Vec<f32>>, VkError> {
         let (e, hc, he) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc);
         let row = embedding_row(self.set, "token_embd.weight", token as usize, e)?;
         let mut res = Vec::with_capacity(he);
@@ -4612,6 +4609,22 @@ impl<'a> Qwen4Vk<'a> {
             ups.push((&self.sc.qsa_cs_query, 0, b.as_slice()));
         }
         self.vk.upload_many(&ups)?;
+        Ok(ple_emb)
+    }
+
+    /// Pipelined decode token: each layer's prefix, host-visible route flag and experts are one submission; the host
+    /// polls the flag while the GPU continues with the layer's experts, records and submits the next layer before the
+    /// GPU drains (so submissions queue back to back and avoid the per-submission wake-up), and handles a CPU miss
+    /// through the layer's event (the next layer waits on it before combining).
+    fn run_token_pipelined(
+        &mut self,
+        token: u32,
+        want_residual: bool,
+        hp: &Hp4,
+        pos: u32,
+    ) -> Result<LogitsAndResidual, VkError> {
+        let (e, he) = (hp.n_embd, hp.n_embd * hp.hc);
+        let ple_emb = self.upload_token_inputs(token, pos, hp)?;
         let kinds: Vec<(u32, u32)> = self
             .w
             .layers
@@ -4917,54 +4930,7 @@ impl<'a> Qwen4Vk<'a> {
         if want_logits && self.can_pipeline_token(&hp) {
             return self.run_token_pipelined(token, want_residual, &hp, pos);
         }
-        let row = embedding_row(self.set, "token_embd.weight", token as usize, e)?;
-        let mut res = Vec::with_capacity(he);
-        for _ in 0..hc {
-            res.extend_from_slice(&row);
-        }
-        let ple_emb = if hp.ple.is_some() {
-            let dummy = SeqState4 {
-                pos,
-                layers: Vec::new(),
-                ple_hist: Vec::new(),
-                prev: self.prev.clone(),
-            };
-            self.cpu.ple_embedding_for(&dummy, token)
-        } else {
-            None
-        };
-        // One upload for the token's inputs: residual streams, rope table, PLE embedding, QSA query rope table.
-        let res_bytes = f32s(&res);
-        let secs = self.cpu.rope_sections();
-        let cs_len = hp.n_rot.max(1);
-        let cs = rope_pairs(hp.n_rot, pos, hp.rope_base, secs.as_ref());
-        let mut cs_data = vec![0f32; cs_len];
-        let n = cs.len().min(cs_len);
-        cs_data[..n].copy_from_slice(&cs[..n]);
-        let cs_bytes = f32s(&cs_data);
-        let ple_bytes = ple_emb.as_ref().map(|emb| f32s(emb));
-        let sparse_any = self.w.layers.iter().any(|l| match &l.mixer {
-            MixerW::Attn { qsa: Some(q), .. } => (pos as usize + 1) > q.top_k + q.ratio - 1,
-            _ => false,
-        });
-        let qsa_query_bytes = if sparse_any && hp.index.is_some() {
-            let mut data = vec![0f32; cs_len];
-            data[..n].copy_from_slice(&cs[..n]);
-            Some(f32s(&data))
-        } else {
-            None
-        };
-        let mut ups: Vec<(&Buffer, u64, &[u8])> = vec![
-            (&self.sc.res, 0, res_bytes.as_slice()),
-            (&self.sc.cs, 0, cs_bytes.as_slice()),
-        ];
-        if let Some(b) = &ple_bytes {
-            ups.push((&self.sc.ple_emb, 0, b.as_slice()));
-        }
-        if let Some(b) = &qsa_query_bytes {
-            ups.push((&self.sc.qsa_cs_query, 0, b.as_slice()));
-        }
-        self.vk.upload_many(&ups)?;
+        let ple_emb = self.upload_token_inputs(token, pos, &hp)?;
         let mut rec = self.vk.record()?;
         if let (Some(ph), Some(l), Some(emb)) = (&hp.ple, self.w.layers.first(), &ple_emb)
             && ph.layer == 0
