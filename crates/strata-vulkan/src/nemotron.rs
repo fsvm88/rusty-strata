@@ -678,12 +678,12 @@ impl RoutedRow for NemotronVk<'_> {
                     Bind::all(&self.work.zxbcdt),
                     1,
                 )?;
-                self.mamba_step(dev, rec, m, eps)?;
+                self.mamba_step(dev, rec, m, 1, eps)?;
                 self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x, 1)?;
                 Ok(false)
             }
             Block::Attn(a) => {
-                self.attn_step(dev, rec, a, pos)?;
+                self.attn_step(dev, rec, a, pos, 1)?;
                 self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x, 1)?;
                 Ok(false)
             }

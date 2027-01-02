@@ -1,4 +1,4 @@
-//! The `Mamba2` mixer and the attention of one row, which `granite` and `nemotron` share (ADR 0065 item 7b): weights,
+//! The `Mamba2` mixer and the attention of `t` rows, which `granite` and `nemotron` share (ADR 0065 item 7b): weights,
 //! their loading and their recording. The attention runs on the `gpt-oss` kernel with every sink at `-inf`, which is
 //! plain causal attention.
 
@@ -137,7 +137,7 @@ pub(crate) struct MambaParts<'a> {
     pub(crate) vraw: &'a Buffer,
     pub(crate) qrot: &'a Buffer,
     pub(crate) att: &'a Buffer,
-    /// The RoPE table of this position.
+    /// The RoPE table of these positions.
     pub(crate) table: &'a Buffer,
     pub(crate) neg_sinks: &'a Buffer,
     pub(crate) n_head: usize,
@@ -152,18 +152,29 @@ pub(crate) struct MambaParts<'a> {
 pub(crate) trait Mamba2Row: RoutedRow {
     fn mamba_parts(&self) -> MambaParts<'_>;
 
-    /// The mixer after its input projection is in `zxbcdt`.
+    /// The mixer after the input projection of its `t` rows is in `zxbcdt`.
     fn mamba_step(
         &self,
         dev: &Dev,
         rec: &mut Recorder,
         m: &MambaW,
+        t: usize,
         eps: f32,
     ) -> Result<(), VkError> {
         let p = self.mamba_parts();
         let sh = p.shape;
         let (di, cd, ds, nh, ng) = (sh.d_inner, sh.conv_dim(), sh.d_state, sh.n_head, sh.n_group);
-        let conv = need(&dev.pipes.mamba2_conv, "mamba2_conv")?;
+        // one row keeps the token path's kernels
+        let dims = [di as u32, cd as u32];
+        let stride = sh.in_proj_dim() as u32;
+        let (conv, conv_push) = if t == 1 {
+            let conv = need(&dev.pipes.mamba2_conv, "mamba2_conv")?;
+            (conv, pc(&[dims[0], dims[1], sh.d_conv as u32]))
+        } else {
+            let conv = need(&dev.pipes.mamba2_conv_t, "mamba2_conv_t")?;
+            let push = [dims[0], dims[1], sh.d_conv as u32, t as u32, stride];
+            (conv, pc(&push))
+        };
         let cb = m.conv_b.as_ref().unwrap_or(p.zero);
         d(
             dev.vk,
@@ -176,10 +187,16 @@ pub(crate) trait Mamba2Row: RoutedRow {
                 Bind::all(&m.conv_state),
                 Bind::all(p.conv_out),
             ],
-            &pc(&[di as u32, cd as u32, sh.d_conv as u32]),
+            &conv_push,
             [(cd as u32).div_ceil(64).max(1), 1, 1],
         )?;
-        let scan = need(&dev.pipes.mamba2_scan, "mamba2_scan")?;
+        let mut scan_push = vec![dims[0], dims[1], ds as u32, nh as u32, ng as u32];
+        let scan = if t == 1 {
+            need(&dev.pipes.mamba2_scan, "mamba2_scan")?
+        } else {
+            scan_push.extend([t as u32, stride]);
+            need(&dev.pipes.mamba2_scan_t, "mamba2_scan_t")?
+        };
         d(
             dev.vk,
             rec,
@@ -193,39 +210,46 @@ pub(crate) trait Mamba2Row: RoutedRow {
                 Bind::all(&m.s_state),
                 Bind::all(p.y),
             ],
-            &pc(&[di as u32, cd as u32, ds as u32, nh as u32, ng as u32]),
+            &pc(&scan_push),
             [(di as u32).div_ceil(64).max(1), 1, 1],
         )?;
         let ybuf = if let Some(nw) = &m.norm {
-            let g = need(&dev.pipes.group_rms_norm, "group_rms_norm")?;
+            let mut push = vec![(di / ng) as u32, (t * ng) as u32, eps.to_bits()];
+            let g = if t == 1 {
+                need(&dev.pipes.group_rms_norm, "group_rms_norm")?
+            } else {
+                push.push(ng as u32);
+                need(&dev.pipes.group_rms_norm_t, "group_rms_norm_t")?
+            };
             d(
                 dev.vk,
                 rec,
                 g,
                 &[Bind::all(p.y), Bind::all(nw), Bind::all(p.yn)],
-                &pc(&[(di / ng) as u32, ng as u32, eps.to_bits()]),
-                [ng as u32, 1, 1],
+                &pc(&push),
+                [(t * ng) as u32, 1, 1],
             )?;
             p.yn
         } else {
             p.y
         };
-        self.mv(dev, rec, &m.out, ybuf, Bind::all(p.out), 1)
+        self.mv(dev, rec, &m.out, ybuf, Bind::all(p.out), t)
     }
 
-    /// Attention at `pos` over the row in `norm`, into `out`.
+    /// Attention over the `t` rows in `norm`, the first at `pos`, into `out`.
     fn attn_step(
         &self,
         dev: &Dev,
         rec: &mut Recorder,
         a: &AttnW,
         pos: usize,
+        t: usize,
     ) -> Result<(), VkError> {
         let p = self.mamba_parts();
         let (nh, nkv, hd) = (p.n_head, p.n_head_kv, p.head_dim);
         let (qdim, kvdim) = (nh * hd, nkv * hd);
         let qkv = [(&a.q, p.qraw), (&a.k, p.kraw), (&a.v, p.vraw)];
-        matvec_rows_shared(dev, self.parts().scratch, rec, &qkv, p.norm, 1)?;
+        matvec_rows_shared(dev, self.parts().scratch, rec, &qkv, p.norm, t)?;
         let qsrc = if p.rope {
             let rope = need(&dev.pipes.rope_norm, "rope_norm")?;
             d(
@@ -233,8 +257,15 @@ pub(crate) trait Mamba2Row: RoutedRow {
                 rec,
                 rope,
                 &[Bind::all(p.qraw), Bind::all(p.table), Bind::all(p.qrot)],
-                &pc(&[nh as u32, hd as u32, p.n_rot as u32, qdim as u32, 0, 1]),
-                [(qdim as u32).div_ceil(64).max(1), 1, 1],
+                &pc(&[
+                    nh as u32,
+                    hd as u32,
+                    p.n_rot as u32,
+                    qdim as u32,
+                    0,
+                    t as u32,
+                ]),
+                [((t * qdim) as u32).div_ceil(64).max(1), 1, 1],
             )?;
             d(
                 dev.vk,
@@ -247,9 +278,9 @@ pub(crate) trait Mamba2Row: RoutedRow {
                     p.n_rot as u32,
                     kvdim as u32,
                     pos as u32,
-                    1,
+                    t as u32,
                 ]),
-                [(kvdim as u32).div_ceil(64).max(1), 1, 1],
+                [((t * kvdim) as u32).div_ceil(64).max(1), 1, 1],
             )?;
             p.qrot
         } else {
@@ -259,8 +290,8 @@ pub(crate) trait Mamba2Row: RoutedRow {
                 rec,
                 copy,
                 &[Bind::all(p.kraw), Bind::all(&a.kc)],
-                &pc(&[kvdim as u32, kvdim as u32, pos as u32]),
-                [(kvdim as u32).div_ceil(256).max(1), 1, 1],
+                &pc(&[(t * kvdim) as u32, kvdim as u32, pos as u32]),
+                [((t * kvdim) as u32).div_ceil(256).max(1), 1, 1],
             )?;
             p.qraw
         };
@@ -270,8 +301,8 @@ pub(crate) trait Mamba2Row: RoutedRow {
             rec,
             copy,
             &[Bind::all(p.vraw), Bind::all(&a.vc)],
-            &pc(&[kvdim as u32, kvdim as u32, pos as u32]),
-            [(kvdim as u32).div_ceil(256).max(1), 1, 1],
+            &pc(&[(t * kvdim) as u32, kvdim as u32, pos as u32]),
+            [((t * kvdim) as u32).div_ceil(256).max(1), 1, 1],
         )?;
         let scale = if p.attention_scale == 0.0 {
             1.0f32 / (hd as f32).sqrt()
@@ -296,11 +327,11 @@ pub(crate) trait Mamba2Row: RoutedRow {
                 hd as u32,
                 pos as u32,
                 scale.to_bits(),
-                1,
+                t as u32,
                 0,
             ]),
-            [nh as u32, 1, 1],
+            [nh as u32, t as u32, 1],
         )?;
-        self.mv(dev, rec, &a.o, p.att, Bind::all(p.out), 1)
+        self.mv(dev, rec, &a.o, p.att, Bind::all(p.out), t)
     }
 }

@@ -4,7 +4,8 @@
 //! uses optional interleaved RoPE via `rope::rope_norm` with `rope_pair_cos_sin` tables, the shared sink attention kernel
 //! with `-inf` sink and the model's attention scale; routing uses one-thread `lfm2::route_lfm2` in softmax mode with a
 //! zero selection bias, renormalised weights, the expert scale applied to the routed output, and an optional SwiGLU
-//! shared expert. One token at a time for now; slots use the CPU engine's `granitehybrid` kind
+//! shared expert. A token is one row; a prompt goes in pieces of up to 64 rows (S19-R192), with the `_t` forms of the
+//! Mamba2 and router kernels. Slots use the CPU engine's `granitehybrid` kind
 //! (`Slot::encode_granitehybrid`). Matrix kinds: F32/F16/BF16, Q8_0, Q5_0 repack and Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL.
 
 use strata_engine::granitehybrid::GraniteHybrid;
@@ -14,9 +15,12 @@ use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
-use crate::hybrid::{Batch, RouteBufs, RoutedRow, RowParts, gated_experts};
+use crate::hybrid::{
+    Batch, ROW_CHUNK, ROW_SLOTS, RouteBufs, RoutedRow, RowParts, gated_experts, in_pieces,
+};
 use crate::mamba_row::{AttnW, Mamba2Row, MambaParts, MambaW};
 use crate::pooled::{Experts, LayerExperts, prepare_checked};
+use crate::qwen35::matvec_rows_shared;
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, d, err, f32s, need, pc, rmsnorm, silu_mul_flat, vec_f32, zero,
 };
@@ -125,7 +129,9 @@ impl Work {
         ne: usize,
         k: usize,
     ) -> Result<Self, VkError> {
-        let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer((4 * n.max(1)) as u64) };
+        // every buffer but `zero` holds the rows of a piece, shared by the layers
+        let b =
+            |n: usize| -> Result<Buffer, VkError> { vk.buffer((4 * ROW_SLOTS * n.max(1)) as u64) };
         let max_zero = e.max(shape.conv_dim()).max(ne);
         Ok(Self {
             x: b(e)?,
@@ -150,7 +156,7 @@ impl Work {
             router_logits: b(ne)?,
             probs: b(ne)?,
             route_ids: b(k.max(1))?,
-            route: RouteBufs::new(vk, 1, e, k)?,
+            route: RouteBufs::new(vk, ROW_SLOTS, e, k)?,
             wts: b(k.max(1))?,
             down_all: b(k.max(1) * e)?,
             zero: zero(vk, (4 * max_zero) as u64)?,
@@ -292,7 +298,7 @@ impl<'a> GraniteVk<'a> {
             .max(shape.in_proj_dim())
             .max(shape.conv_dim())
             .max(shape.d_inner);
-        let scratch = ActScratch::new(&vk, max_cols, 1)?;
+        let scratch = ActScratch::new(&vk, max_cols, ROW_SLOTS)?;
         let work = Work::new(
             &vk,
             e,
@@ -303,7 +309,7 @@ impl<'a> GraniteVk<'a> {
             hp.n_expert,
             hp.n_expert_used.max(1),
         )?;
-        let cs = zero(&vk, (4 * hp.n_rot.max(1)) as u64)?;
+        let cs = zero(&vk, (4 * ROW_SLOTS * hp.n_rot.max(1)) as u64)?;
         let neg_sinks = if nh > 0 {
             let b = vk.buffer((4 * nh) as u64)?;
             vk.upload(&b, &f32s(&vec![f32::NEG_INFINITY; nh]))?;
@@ -410,10 +416,10 @@ impl<'a> GraniteVk<'a> {
         self.model.hp.n_expert
     }
 
-    /// Tokens one batched prefill piece takes (sequential token loop for now).
+    /// Tokens one prefill piece takes (S19-R192).
     #[must_use]
     pub fn chunk_rows(&self) -> usize {
-        1
+        ROW_CHUNK
     }
 
     /// Device bytes of the sequence state: attention f32 KV at the current position plus fixed Mamba2 states.
@@ -488,6 +494,10 @@ impl<'a> GraniteVk<'a> {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, weights, both row buffers and both sizes are all in scope"
+    )]
     fn swiglu(
         &self,
         dev: &Dev,
@@ -496,32 +506,40 @@ impl<'a> GraniteVk<'a> {
         input: &Buffer,
         out: &Buffer,
         width: usize,
+        t: usize,
     ) -> Result<(), VkError> {
-        self.mv(dev, rec, &d.gate, input, Bind::all(&self.work.g), 1)?;
-        self.mv(dev, rec, &d.up, input, Bind::all(&self.work.u), 1)?;
-        silu_mul_flat(dev, rec, &self.work.g, &self.work.u, &self.work.act, width)?;
-        self.mv(dev, rec, &d.down, &self.work.act, Bind::all(out), 1)
+        let w = &self.work;
+        let gate_up = [(&d.gate, &w.g), (&d.up, &w.u)];
+        matvec_rows_shared(dev, &self.scratch, rec, &gate_up, input, t)?;
+        silu_mul_flat(dev, rec, &w.g, &w.u, &w.act, t * width)?;
+        self.mv(dev, rec, &d.down, &w.act, Bind::all(out), t)
     }
 
-    /// Runs one token with one host wait per routed layer (ADR 0064, step A). The embedding and the rope table are copied in by
-    /// the first submission, which also runs the first span (dense layers, and the prefix of the first routed layer). Each routed
-    /// layer's expert batches run on its host-read route ids: every batch but the last is a submission of its own, and the
-    /// last also records the combine, the shared expert and the next span, or the head after the last layer. Position
-    /// advances only after the last submission has finished.
-    fn run_token(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, VkError> {
+    /// Runs `tokens` (at most [`ROW_CHUNK`]) with one host wait per routed layer (ADR 0064, step A). The embeddings and
+    /// the rope table are copied in by the first submission, which also runs the first span (dense layers, and the prefix
+    /// of the first routed layer). Each routed layer's expert batches run on its host-read route ids: every batch but the
+    /// last is a submission of its own, and the last also records the combine, the shared expert and the next span, or the
+    /// head after the last layer. Position advances only after the last submission has finished.
+    fn run_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, VkError> {
         let hp = self.model.hp.clone();
-        let x = self
-            .model
-            .embed(token)
-            .map_err(|e| err(format!("embed: {e}")))?;
-        let pos = self.pos;
-        let xb = f32s(&x);
-        let mut table_bytes = Vec::new();
-        if hp.rope {
-            let cs = rope_pair_cos_sin(hp.n_rot, pos as u32, &self.rope_scaling, None);
-            let table: Vec<f32> = cs.iter().flat_map(|&(c, s)| [c, s]).collect();
-            table_bytes = f32s(&table);
+        let (t, pos) = (tokens.len(), self.pos);
+        let mut x = Vec::with_capacity(t * hp.n_embd);
+        for &token in tokens {
+            x.extend(
+                self.model
+                    .embed(token)
+                    .map_err(|e| err(format!("embed: {e}")))?,
+            );
         }
+        let xb = f32s(&x);
+        let mut table = Vec::new();
+        if hp.rope {
+            for at in pos..pos + t {
+                let cs = rope_pair_cos_sin(hp.n_rot, at as u32, &self.rope_scaling, None);
+                table.extend(cs.iter().flat_map(|&(c, s)| [c, s]));
+            }
+        }
+        let table_bytes = f32s(&table);
         let mut parts: Vec<(&Buffer, u64, &[u8])> = vec![(&self.work.x, 0, xb.as_slice())];
         if hp.rope {
             parts.push((&self.cs, 0, table_bytes.as_slice()));
@@ -530,7 +548,7 @@ impl<'a> GraniteVk<'a> {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        self.run_layers(&dev, pos, 1, want_logits, &parts)?;
+        self.run_layers(&dev, pos, t, want_logits, &parts)?;
         let mut logits = if want_logits {
             self.head.read_logits()?
         } else {
@@ -540,7 +558,7 @@ impl<'a> GraniteVk<'a> {
             let inv = 1.0 / hp.logit_scale;
             logits.iter_mut().for_each(|v| *v *= inv);
         }
-        self.pos += 1;
+        self.pos += t;
         Ok(logits)
     }
 
@@ -550,20 +568,17 @@ impl<'a> GraniteVk<'a> {
     /// [`VkError`] for an out-of-vocabulary token, a full context, or a device failure.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(&[token])?;
-        self.run_token(token, true)
+        self.run_rows(&[token], true)
     }
 
-    /// Feeds a prompt sequentially and returns the logits after its last token.
+    /// Feeds a prompt in pieces and returns the logits after its last token.
     ///
     /// # Errors
-    /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure.
+    /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure. A failed
+    /// piece leaves the recurrent state of the layers already run behind the position.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
-        let mut last = Vec::new();
-        for (i, &token) in tokens.iter().enumerate() {
-            last = self.run_token(token, i + 1 == tokens.len())?;
-        }
-        Ok(last)
+        in_pieces(tokens, |part, last| self.run_rows(part, last))
     }
 
     /// The sequence as the CPU engine's state: recurrent states for Mamba2 layers, f32 KV caches for attention layers.
@@ -638,8 +653,8 @@ impl RoutedRow for GraniteVk<'_> {
         }
     }
 
-    /// Records layer `il` at `pos` over the row in `x`: the mixer and its residual, then the FFN norm, then a dense FFN in
-    /// full (its residual add writes `x`), or a routed layer's router and route ids, copied to `route_host` for the host to
+    /// Records layer `il` over the `t` rows in `x`, the first at `pos`: the mixer and its residual, then the FFN norm, then a dense FFN in
+    /// full (its residual add writes `x`), or a routed layer's router and route ids, copied to `route.host` for the host to
     /// read once this submission has finished. Returns whether the layer is routed. Nothing is submitted here.
     fn record_block(
         &self,
@@ -647,7 +662,7 @@ impl RoutedRow for GraniteVk<'_> {
         rec: &mut Recorder,
         il: usize,
         pos: usize,
-        _t: usize,
+        t: usize,
     ) -> Result<bool, VkError> {
         let hp = &self.model.hp;
         let (e, eps, rs) = (hp.n_embd, hp.eps, hp.residual_scale);
@@ -660,7 +675,7 @@ impl RoutedRow for GraniteVk<'_> {
             &layer.attn_norm,
             &self.work.norm,
             e,
-            1,
+            t,
             eps,
         )?;
         match &layer.mixer {
@@ -671,14 +686,14 @@ impl RoutedRow for GraniteVk<'_> {
                     &m.ssm_in,
                     &self.work.norm,
                     Bind::all(&self.work.zxbcdt),
-                    1,
+                    t,
                 )?;
-                self.mamba_step(dev, rec, m, eps)?;
+                self.mamba_step(dev, rec, m, t, eps)?;
             }
-            GrMixer::Attn(a) => self.attn_step(dev, rec, a, pos)?,
+            GrMixer::Attn(a) => self.attn_step(dev, rec, a, pos, t)?,
         }
         if rs != 0.0 {
-            self.scale(dev, rec, &self.work.out, e, rs)?;
+            self.scale(dev, rec, &self.work.out, t * e, rs)?;
         }
         self.add(
             dev,
@@ -686,7 +701,7 @@ impl RoutedRow for GraniteVk<'_> {
             &self.work.out,
             &self.work.x,
             &self.work.residual,
-            1,
+            t,
         )?;
         rmsnorm(
             dev.vk,
@@ -696,14 +711,14 @@ impl RoutedRow for GraniteVk<'_> {
             &layer.ffn_norm,
             &self.work.norm,
             e,
-            1,
+            t,
             eps,
         )?;
         match &layer.ffn {
             GrFfn::Dense(d) => {
-                self.swiglu(dev, rec, d, &self.work.norm, &self.work.ffn, hp.n_ff)?;
+                self.swiglu(dev, rec, d, &self.work.norm, &self.work.ffn, hp.n_ff, t)?;
                 if rs != 0.0 {
-                    self.scale(dev, rec, &self.work.ffn, e, rs)?;
+                    self.scale(dev, rec, &self.work.ffn, t * e, rs)?;
                 }
                 self.add(
                     dev,
@@ -711,42 +726,27 @@ impl RoutedRow for GraniteVk<'_> {
                     &self.work.ffn,
                     &self.work.residual,
                     &self.work.x,
-                    1,
+                    t,
                 )?;
                 Ok(false)
             }
             GrFfn::Moe(m) => {
-                self.mv(
-                    dev,
-                    rec,
-                    &m.router,
-                    &self.work.norm,
-                    Bind::all(&self.work.router_logits),
-                    1,
-                )?;
-                let route = need(&dev.pipes.route_lfm2, "route_lfm2")?;
-                d(
-                    dev.vk,
-                    rec,
-                    route,
-                    &[
-                        Bind::all(&self.work.router_logits),
-                        Bind::all(&self.work.zero),
-                        Bind::all(&self.work.probs),
-                        Bind::all(&self.work.route_ids),
-                        Bind::all(&self.work.wts),
-                    ],
-                    &pc(&[hp.n_expert as u32, hp.n_expert_used as u32, 1, 0, 0]),
-                    [1, 1, 1],
-                )?;
-                let bytes = (4 * hp.n_expert_used) as u64;
-                dev.vk.copy_range(
-                    rec,
-                    Bind::range(&self.work.route_ids, 0, bytes),
-                    Bind::range(self.work.route.host.buffer(), 0, bytes),
-                    bytes,
-                );
-                dev.vk.barrier(rec);
+                let w = &self.work;
+                self.mv(dev, rec, &m.router, &w.norm, Bind::all(&w.router_logits), t)?;
+                let route = if t == 1 {
+                    need(&dev.pipes.route_lfm2, "route_lfm2")?
+                } else {
+                    need(&dev.pipes.route_lfm2_t, "route_lfm2_t")?
+                };
+                let binds = [
+                    Bind::all(&w.router_logits),
+                    Bind::all(&w.zero),
+                    Bind::all(&w.probs),
+                    Bind::all(&w.route_ids),
+                    Bind::all(&w.wts),
+                ];
+                let push = pc(&[hp.n_expert as u32, hp.n_expert_used as u32, 1, 0, 0]);
+                self.record_route(dev, rec, route, &binds, &push, &w.route_ids, t)?;
                 Ok(true)
             }
         }
@@ -759,7 +759,7 @@ impl RoutedRow for GraniteVk<'_> {
         il: usize,
         batch: &Batch<'_>,
     ) -> Result<(), VkError> {
-        let last = batch.last;
+        let (last, t) = (batch.last, batch.t);
         let hp = &self.model.hp;
         let (e, rs) = (hp.n_embd, hp.residual_scale);
         let GrFfn::Moe(m) = &self.layers[il].ffn else {
@@ -776,20 +776,28 @@ impl RoutedRow for GraniteVk<'_> {
             hp.n_ff,
         )?;
         if last {
-            self.combine(dev, rec, &self.work.ffn, e, 1)?;
+            self.combine(dev, rec, &self.work.ffn, e, t)?;
             let scale_here = hp.expert_weights_scale;
             if scale_here != 0.0 && scale_here != 1.0 {
-                self.scale(dev, rec, &self.work.ffn, e, scale_here)?;
+                self.scale(dev, rec, &self.work.ffn, t * e, scale_here)?;
             }
             if let Some(s) = &m.shared {
-                self.swiglu(dev, rec, s, &self.work.norm, &self.work.tmp, hp.n_ff_shexp)?;
+                self.swiglu(
+                    dev,
+                    rec,
+                    s,
+                    &self.work.norm,
+                    &self.work.tmp,
+                    hp.n_ff_shexp,
+                    t,
+                )?;
                 self.add(
                     dev,
                     rec,
                     &self.work.ffn,
                     &self.work.tmp,
                     &self.work.combined,
-                    1,
+                    t,
                 )?;
             } else {
                 // copy combined from ffn
@@ -799,12 +807,12 @@ impl RoutedRow for GraniteVk<'_> {
                     rec,
                     copy,
                     &[Bind::all(&self.work.ffn), Bind::all(&self.work.combined)],
-                    &pc(&[e as u32, e as u32, 0]),
-                    [(e as u32).div_ceil(256).max(1), 1, 1],
+                    &pc(&[(t * e) as u32, e as u32, 0]),
+                    [((t * e) as u32).div_ceil(256).max(1), 1, 1],
                 )?;
             }
             if rs != 0.0 {
-                self.scale(dev, rec, &self.work.combined, e, rs)?;
+                self.scale(dev, rec, &self.work.combined, t * e, rs)?;
             }
             self.add(
                 dev,
@@ -812,7 +820,7 @@ impl RoutedRow for GraniteVk<'_> {
                 &self.work.combined,
                 &self.work.residual,
                 &self.work.x,
-                1,
+                t,
             )?;
         }
         Ok(())
@@ -867,6 +875,14 @@ mod tests {
             .map(|&t| model.forward(&mut st, t).unwrap())
             .collect()
     }
+
+    crate::hybrid::chunk_tests!(granite_chunks, GraniteVk, model_bytes(), true);
+    crate::hybrid::chunk_tests!(
+        granite_q8_chunks,
+        GraniteVk,
+        testkit::tiny_granitehybrid_q8(11),
+        true
+    );
 
     #[test]
     fn synthetic_granite_refuses_a_state_that_does_not_fit_and_keeps_its_own() {
