@@ -40,7 +40,26 @@ pub struct ThinkSplitter {
     bracket: bool,
     /// Set for a reply in the Harmony format (S12a-R016).
     harmony: Option<Harmony>,
+    /// The call being read, and those finished since [`ThinkSplitter::take_calls`].
+    call: Option<HarmonyCall>,
+    calls: Vec<HarmonyCall>,
 }
+
+/// A Harmony message addressed to a function (S12a-R017).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarmonyCall {
+    /// The function, without its `functions.` namespace.
+    pub name: String,
+    /// The message body: the arguments, as the model wrote them.
+    pub body: String,
+    /// The header, body and closing marker, for a call that turns out not to be one.
+    pub raw: String,
+    /// The closing marker arrived.
+    pub closed: bool,
+}
+
+/// The recipient of a function call in a Harmony header.
+const RECIPIENT: &str = "to=functions.";
 
 /// Where a Harmony reply is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +68,7 @@ enum Harmony {
     Header,
     /// Inside the body of a message.
     Body,
-    /// Inside the body of a tool call, which is shown with its markup, the closing marker included.
+    /// Inside the body of a function call, collected whole.
     Call,
 }
 
@@ -64,6 +83,8 @@ impl ThinkSplitter {
             start: !thinking,
             bracket: false,
             harmony: None,
+            call: None,
+            calls: Vec::new(),
         }
     }
 
@@ -71,6 +92,11 @@ impl ThinkSplitter {
     #[must_use]
     pub fn in_reasoning(&self) -> bool {
         self.reasoning
+    }
+
+    /// The function calls read since the last look, in order. A call is not part of the pieces.
+    pub fn take_calls(&mut self) -> Vec<HarmonyCall> {
+        std::mem::take(&mut self.calls)
     }
 
     /// Feeds text and returns the finished `(kind, text)` pieces in order.
@@ -86,7 +112,11 @@ impl ThinkSplitter {
             } else if head.starts_with(CHANNEL) || head.starts_with(START) {
                 self.harmony = Some(Harmony::Header);
                 self.reasoning = true;
-            } else if [BRACKET_OPEN, CHANNEL, START]
+            } else if head.starts_with(RECIPIENT) {
+                // the turn's role is in the prompt: the reply may open with the recipient
+                self.harmony = Some(Harmony::Header);
+                self.reasoning = true;
+            } else if [BRACKET_OPEN, CHANNEL, START, RECIPIENT]
                 .iter()
                 .any(|tag| tag.starts_with(head))
             {
@@ -167,15 +197,24 @@ impl ThinkSplitter {
                     &rest[..end.unwrap_or(rest.len())]
                 });
                 self.reasoning = name == "analysis";
-                // a tool call is not parsed: it is shown with its markup
-                let call = header.contains(" to=");
-                if call {
-                    let from = header.rfind(CHANNEL).unwrap_or(0);
-                    let shown = self.buf[from..at + MESSAGE.len()].to_owned();
-                    out.push((Kind::Content, shown));
-                }
+                let call = header.find(RECIPIENT).map(|i| {
+                    let rest = &header[i + RECIPIENT.len()..];
+                    let end = rest.find(|c: char| c.is_whitespace() || c == '<');
+                    HarmonyCall {
+                        name: rest[..end.unwrap_or(rest.len())].to_owned(),
+                        body: String::new(),
+                        raw: self.buf[..at + MESSAGE.len()].to_owned(),
+                        closed: false,
+                    }
+                });
                 self.buf.drain(..at + MESSAGE.len());
-                self.harmony = Some(if call { Harmony::Call } else { Harmony::Body });
+                self.harmony = Some(if call.is_some() {
+                    self.reasoning = false;
+                    Harmony::Call
+                } else {
+                    Harmony::Body
+                });
+                self.call = call;
                 continue;
             }
             let kind = if self.reasoning {
@@ -190,13 +229,16 @@ impl ThinkSplitter {
             if let Some((at, tag)) = end {
                 let opens = tag == START || tag == CHANNEL;
                 let taken = if opens { at } else { at + tag.len() };
-                let shown = if self.harmony == Some(Harmony::Call) {
-                    taken
-                } else {
-                    at
-                };
-                if shown > 0 {
-                    out.push((kind, self.buf[..shown].to_owned()));
+                if let Some(mut call) = self.call.take() {
+                    call.body.push_str(&self.buf[..at]);
+                    call.raw.push_str(&call.body);
+                    if !opens {
+                        call.raw.push_str(tag);
+                    }
+                    call.closed = tag == "<|call|>";
+                    self.calls.push(call);
+                } else if at > 0 {
+                    out.push((kind, self.buf[..at].to_owned()));
                 }
                 self.buf.drain(..taken);
                 self.harmony = Some(Harmony::Header);
@@ -205,7 +247,11 @@ impl ThinkSplitter {
             let keep = ENDS.iter().map(|tag| holdback(&self.buf, tag)).max();
             let emit = self.buf.len() - keep.unwrap_or(0);
             if emit > 0 {
-                out.push((kind, self.buf[..emit].to_owned()));
+                let text = &self.buf[..emit];
+                match &mut self.call {
+                    Some(call) => call.body.push_str(text),
+                    None => out.push((kind, text.to_owned())),
+                }
                 self.buf.drain(..emit);
             }
             return;
@@ -217,6 +263,12 @@ impl ThinkSplitter {
         // a Harmony header the reply never finished is markup only
         if self.harmony == Some(Harmony::Header) {
             self.buf.clear();
+        }
+        // a call the reply ended in
+        if let Some(mut call) = self.call.take() {
+            call.body.push_str(&std::mem::take(&mut self.buf));
+            call.raw.push_str(&call.body);
+            self.calls.push(call);
         }
         if self.buf.is_empty() {
             return Vec::new();
@@ -364,12 +416,38 @@ mod tests {
         assert_eq!(split(reply), (String::new(), "Hi".into()));
     }
 
-    // covers S12a-R016
+    // covers S12a-R016, S12a-R017
     #[test]
-    fn a_harmony_tool_call_stays_visible() {
-        let call = "<|channel|>commentary to=functions.f <|constrain|>json<|message|>{}<|call|>";
-        let reply = format!("<|channel|>analysis<|message|>need f<|end|><|start|>assistant{call}");
-        assert_eq!(split(&reply), ("need f".into(), call.into()));
+    fn a_harmony_tool_call_is_collected_in_either_header_order() {
+        let after =
+            "<|channel|>commentary to=functions.f <|constrain|>json<|message|>{\"a\":1}<|call|>";
+        let before = " to=functions.f<|channel|>commentary json<|message|>{\"a\":1}<|call|>";
+        for call in [
+            after.to_owned(),
+            format!("<|start|>assistant{before}"),
+            before.trim_start().to_owned(),
+        ] {
+            for n in [1, 3, 1000] {
+                let mut t = ThinkSplitter::new(false);
+                let mut pieces = Vec::new();
+                let chars: Vec<char> = call.chars().collect();
+                for c in chars.chunks(n) {
+                    pieces.extend(t.push(&c.iter().collect::<String>()));
+                }
+                pieces.extend(t.finish());
+                let calls = t.take_calls();
+                assert!(pieces.is_empty(), "{call}: {pieces:?}");
+                assert_eq!(calls.len(), 1, "{call} by {n}");
+                assert_eq!(
+                    (calls[0].name.as_str(), calls[0].body.as_str()),
+                    ("f", "{\"a\":1}")
+                );
+                assert!(calls[0].closed);
+                assert!(
+                    calls[0].raw.contains("to=functions.f") && calls[0].raw.ends_with("<|call|>")
+                );
+            }
+        }
     }
 
     // covers S12a-R016

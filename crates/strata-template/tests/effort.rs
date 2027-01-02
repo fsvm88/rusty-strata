@@ -127,3 +127,16 @@ fn qwen4_renders_the_resolved_effort_and_refuses_an_unknown_one() {
     assert!(render("none").unwrap().ends_with("<think></think>"));
     assert!(matches!(render("turbo"), Err(TemplateError::Refused(_))));
 }
+
+// covers S12a-R018: the server hands templates bare function objects; the gpt-oss template reads `tool.function`
+#[test]
+fn the_harmony_template_gets_its_tools_wrapped() {
+    let tools = json!([{"name": "get_weather", "description": "Current weather", "parameters":
+        {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]);
+    let ctx = json!({"messages": [{"role": "user", "content": "hi"}], "tools": tools, "add_generation_prompt": true});
+    let text = load("gptoss.jinja").render(&ctx).unwrap();
+    assert!(text.contains("type get_weather = (_: {"), "{text}");
+    // another template gets what the server has
+    let other = ChatTemplate::new("{{ tools[0].name }}").unwrap();
+    assert_eq!(other.render(&ctx).unwrap(), "get_weather");
+}

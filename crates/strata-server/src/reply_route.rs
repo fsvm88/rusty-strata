@@ -66,7 +66,31 @@ impl ReplyRoute {
         if before && pieces.iter().any(|(k, _)| *k == Kind::Reasoning) {
             self.reasoning_tokens += 1;
         }
-        self.pieces(pieces, !self.think.in_reasoning())
+        let mut out = self.pieces(pieces, !self.think.in_reasoning());
+        self.harmony_calls(true, &mut out);
+        out
+    }
+
+    /// The function calls of a Harmony reply (S12a-R017): a declared tool with an object for arguments is a call,
+    /// anything else is shown as the model wrote it. A call without its closing marker is whole if the model ended its
+    /// turn there.
+    fn harmony_calls(&mut self, natural: bool, out: &mut Vec<Out>) {
+        for call in self.think.take_calls() {
+            self.settle(out);
+            let arguments = serde_json::from_str::<Value>(call.body.trim())
+                .ok()
+                .filter(Value::is_object)
+                .filter(|_| self.tools.declares(&call.name));
+            let event = match arguments {
+                Some(arguments) => ToolEvent::Call {
+                    name: call.name,
+                    arguments,
+                    complete: call.closed || natural,
+                },
+                None => ToolEvent::Content(call.raw),
+            };
+            self.parsed(event, out);
+        }
     }
 
     /// The end of the reply: `tail` is the text the detokeniser still held, and everything held back here is settled.
@@ -79,6 +103,7 @@ impl ReplyRoute {
         };
         pieces.extend(self.think.finish());
         let mut out = self.pieces(pieces, !self.think.in_reasoning());
+        self.harmony_calls(natural, &mut out);
         // a call in the reasoning settles now: an act only on a natural stop (S12d-R014 d, e)
         for ev in self.reason.finish(natural) {
             self.reasoned(ev, &mut out);
@@ -278,6 +303,45 @@ mod tests {
                 "{n} characters a token"
             );
             assert_eq!((r.calls, r.finish_reason(&Finish::Stop)), (1, "tool_calls"));
+        }
+    }
+
+    // covers S12a-R017
+    #[test]
+    fn a_harmony_call_of_a_declared_tool_is_a_tool_call() {
+        let text = |name: &str, body: &str| {
+            format!(
+                "<|channel|>analysis<|message|>hm<|end|><|start|>assistant to=functions.{name}<|channel|>commentary json<|message|>{body}"
+            )
+        };
+        // the closing marker may not arrive as text: a natural stop completes the call
+        for (closing, natural, complete) in [
+            ("<|call|>", true, true),
+            ("", true, true),
+            ("", false, false),
+        ] {
+            let mut r = route(false, &[], true);
+            let got = read(
+                &mut r,
+                &format!("{}{closing}", text("find", r#"{"q":"rust"}"#)),
+                3,
+                natural,
+            );
+            assert_eq!(
+                got,
+                [
+                    "r:hm".to_owned(),
+                    format!(r#"call:find {{"q":"rust"}} {complete}"#)
+                ]
+            );
+            assert_eq!(r.calls, 1);
+        }
+        // an unknown tool or a body that is no object stays visible
+        for (name, body) in [("other", "{}"), ("find", "not json"), ("find", "[1]")] {
+            let mut r = route(false, &[], false);
+            let got = read(&mut r, &format!("{}<|call|>", text(name, body)), 1000, true);
+            assert_eq!(r.calls, 0);
+            assert!(got[1].starts_with("c:") && got[1].contains(body), "{got:?}");
         }
     }
 

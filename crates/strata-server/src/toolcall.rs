@@ -175,6 +175,11 @@ impl ToolParser {
         self.in_call
     }
 
+    /// Whether the request declared a tool of this name.
+    pub(crate) fn declares(&self, name: &str) -> bool {
+        self.schemas.contains_key(name)
+    }
+
     /// Feeds text and returns the events that are final.
     pub fn push(&mut self, text: &str) -> Vec<ToolEvent> {
         self.buf.push_str(text);

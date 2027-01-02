@@ -671,6 +671,8 @@ impl ChatTemplate {
     /// # Errors
     /// [`TemplateError::Refused`] when the template rejects the messages, [`TemplateError::Render`] otherwise.
     pub fn render(&self, ctx: &serde_json::Value) -> Result<String, TemplateError> {
+        let wrapped = self.wrapped_tools(ctx);
+        let ctx = wrapped.as_ref().unwrap_or(ctx);
         // A template can build a deep value with a few loop iterations (`{% set ns.x = [ns.x] %}`), and minijinja
         // drops values recursively with no value-depth limit of its own. Render on a large stack so the depth
         // reachable inside the fuel budget cannot abort the process; the filters still cap `repr`/`tojson` depth.
@@ -683,6 +685,32 @@ impl ChatTemplate {
                 .join()
                 .unwrap_or_else(|p| std::panic::resume_unwind(p))
         })
+    }
+
+    /// The context with each tool as `{"type": "function", "function": ...}`, for a Harmony template that reads
+    /// `tool.function` (S12a-R018). `None` when the template or the tools need no change: other templates get the
+    /// function objects as they are.
+    fn wrapped_tools(&self, ctx: &serde_json::Value) -> Option<serde_json::Value> {
+        if !(self.source.contains("<|channel|>") && self.source.contains("tool = tool.function")) {
+            return None;
+        }
+        let tools = ctx.get("tools")?.as_array()?;
+        if tools.iter().all(|t| t.get("function").is_some()) {
+            return None;
+        }
+        let wrapped = tools
+            .iter()
+            .map(|t| {
+                if t.get("function").is_some() {
+                    t.clone()
+                } else {
+                    serde_json::json!({"type": "function", "function": t})
+                }
+            })
+            .collect();
+        let mut ctx = ctx.clone();
+        ctx["tools"] = serde_json::Value::Array(wrapped);
+        Some(ctx)
     }
 
     fn render_inner(&self, ctx: &serde_json::Value) -> Result<String, TemplateError> {

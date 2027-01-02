@@ -80,4 +80,5 @@ Plain grouped-query attention plus a routed MoE, like `qwen3moe` and Mixtral, wi
   vocabulary and against Python `regex` on 1528 splits) and the Harmony chat template (byte-identical to the Python
   reference on 56 conversations, S03-R012) are built. Not checked: token ids against a real gpt-oss vocabulary (its
   special tokens `<|start|>`, `<|channel|>`, `<|message|>`, ...). The server splits a Harmony reply into reasoning and
-  content (S12a-R016); tool calls in that form are not parsed.
+  content (S12a-R016); its function calls are tool calls (S12a-R017). A tool
+  round trip ran on the real 20B (2027-01-02).

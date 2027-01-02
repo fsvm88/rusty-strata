@@ -22,9 +22,16 @@ Sources: upstream `serve/server.py` `_openai`, `openai_chunks`, `openai_collect`
 - **S12a-R016 Harmony channels** (`gpt-oss`): a reply that starts with `<|channel|>` or `<|start|>` is read as Harmony
   messages, `[<|start|>role]<|channel|>NAME ...<|message|>body`, each ended by `<|end|>`, `<|return|>`, `<|call|>` or the
   next message. The `analysis` channel is `reasoning_content`, any other channel `content`; the markup itself is not
-  shown, and a partial marker is never emitted. **Not met:** a tool call (a header with `to=`) is not parsed: it stays in
-  `content` with its markup. Tested on
+  shown, and a partial marker is never emitted. A function call is read as S12a-R017 says. Tested on
   constructed text, and once on the real `gpt-oss` 20B (one short reply, streamed and not, 2027-01-01).
+- **S12a-R017 Harmony function calls:** a message whose header says `to=functions.NAME`, before or after the channel, is
+  not answer text. Its body is a tool call of `NAME` when the request declared that tool and the body is a JSON object;
+  otherwise the message is shown with its markup. A reply that ends inside the call without `<|call|>` still makes a
+  complete call if the model ended its turn, an incomplete one if it was cut. The arguments are sent whole, not streamed.
+  **Not met:** a forced `tool_choice` still opens the reply with the `<tool_call>` form.
+- **S12a-R018 Tools for a Harmony template:** the server keeps tools as bare function objects; a template with Harmony
+  markup that reads `tool.function` (`gpt-oss`) gets each one wrapped as `{"type":"function","function":...}`. Before
+  2027-01-02 every `gpt-oss` request with tools was refused (`undefined value`).
 
 ## Request history
 
