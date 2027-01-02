@@ -225,7 +225,7 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
 - **S19-R108 Chunk-shaped layer path.** The batched row kernels of the chunk path are bit-identical to their single-token
   forms.
 - **S19-R109 Prefill parity.** The chunk path gives the token path's last logits within 1e-4 (not bit for bit).
-- **S19-R192 Chunked prefill of the one-row engines.** `gemma4`, `lfm2moe`, `granitehybrid` and `nemotron_h_moe` take a
+- **S19-R193 Chunked prefill of the one-row engines.** `gemma4`, `lfm2moe`, `granitehybrid` and `nemotron_h_moe` take a
   prompt in pieces of at most 64 rows, and report that as their prefill piece, so the governor still acts between pieces
   (S19-R159). A piece of one row records exactly the one-token work. A piece gives the token path's logits within 1e-4
   (S19-R106) with the same positions and state: attention caches and sliding window, convolution window and recurrent

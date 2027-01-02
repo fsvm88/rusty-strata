@@ -5,7 +5,7 @@
 //! convolution, selective state scan, grouped RMS norm, squared-ReLU and sigmoid router are new rust-gpu kernels in
 //! `shaders/rust/src/nemotron.rs`; the attention uses the shared `gptoss::attention_sink_window` with a `-inf` sink and
 //! `rope::rope_norm` for the interleaved rotation. A token is one row; a prompt goes in pieces of up to 64 rows
-//! (S19-R192), with the `_t` forms of the Mamba2 and router kernels. Slots use the CPU engine's
+//! (S19-R193), with the `_t` forms of the Mamba2 and router kernels. Slots use the CPU engine's
 //! `nemotron_h_moe` kind (`Slot::encode_nemotron_h`). Matrix kinds: F32/F16/BF16, Q8_0, Q5_0 repack and
 //! Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (Q5_1 has no kernel and is uploaded as f32: the real Nemotron-3-Nano file's shared expert).
 
@@ -430,7 +430,7 @@ impl<'a> NemotronVk<'a> {
         self.model.hp.n_expert
     }
 
-    /// Tokens one prefill piece takes (S19-R192).
+    /// Tokens one prefill piece takes (S19-R193).
     #[must_use]
     pub fn chunk_rows(&self) -> usize {
         ROW_CHUNK

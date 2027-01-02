@@ -4,7 +4,7 @@
 //! uses optional interleaved RoPE via `rope::rope_norm` with `rope_pair_cos_sin` tables, the shared sink attention kernel
 //! with `-inf` sink and the model's attention scale; routing uses one-thread `lfm2::route_lfm2` in softmax mode with a
 //! zero selection bias, renormalised weights, the expert scale applied to the routed output, and an optional SwiGLU
-//! shared expert. A token is one row; a prompt goes in pieces of up to 64 rows (S19-R192), with the `_t` forms of the
+//! shared expert. A token is one row; a prompt goes in pieces of up to 64 rows (S19-R193), with the `_t` forms of the
 //! Mamba2 and router kernels. Slots use the CPU engine's `granitehybrid` kind
 //! (`Slot::encode_granitehybrid`). Matrix kinds: F32/F16/BF16, Q8_0, Q5_0 repack and Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL.
 
@@ -416,7 +416,7 @@ impl<'a> GraniteVk<'a> {
         self.model.hp.n_expert
     }
 
-    /// Tokens one prefill piece takes (S19-R192).
+    /// Tokens one prefill piece takes (S19-R193).
     #[must_use]
     pub fn chunk_rows(&self) -> usize {
         ROW_CHUNK

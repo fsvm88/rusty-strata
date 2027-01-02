@@ -3,7 +3,7 @@
 //! post-attention norm and residual, a dense GELU MLP and an optional parallel softmax-routed GELU expert branch with a
 //! per-expert down scale, the post-FFW norms, the residual and an optional per-layer output scale; CPU embedding lookup
 //! (scaled by sqrt(n_embd)), output norm/head and host logit soft-capping. A token is one row, a prompt goes in pieces of
-//! up to 64 rows (S19-R192); slots use the
+//! up to 64 rows (S19-R193); slots use the
 //! CPU engine's `gemma4` kind (`Slot::encode_gemma4`). Matrix kinds: F32/F16/BF16, Q8_0, Q5_0 repack and
 //! Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (the remaining IQ kinds are refused; Q5_1 is uploaded as f32). The fetched Gemma 4 26B file's head width of 512 is
 //! refused.
@@ -480,7 +480,7 @@ impl<'a> Gemma4Vk<'a> {
         self.model.hp.n_expert
     }
 
-    /// Tokens one prefill piece takes (S19-R192).
+    /// Tokens one prefill piece takes (S19-R193).
     #[must_use]
     pub fn chunk_rows(&self) -> usize {
         ROW_CHUNK

@@ -1,7 +1,7 @@
 //! What the hybrid and `gemma4` engines share (`granite`, `nemotron`, `lfm2`, `gemma4`; ADR 0065 item 7): the matrix
 //! product, residual add and output head over `t` rows, the submissions of a piece with routed layers (ADR 0064 step
 //! A), and the routed experts of `t` rows. Each engine records its own block and its own experts. A piece of one row is
-//! one token; a prompt goes in pieces of [`ROW_CHUNK`] (S19-R192).
+//! one token; a prompt goes in pieces of [`ROW_CHUNK`] (S19-R193).
 
 use std::cell::RefCell;
 
@@ -433,7 +433,7 @@ pub(crate) fn gated_experts(
     })
 }
 
-/// The tests of S19-R192, one set per engine and model: `$recurrent` says whether a failed piece leaves state behind.
+/// The tests of S19-R193, one set per engine and model: `$recurrent` says whether a failed piece leaves state behind.
 #[cfg(test)]
 macro_rules! chunk_tests {
     ($name:ident, $engine:ident, $bytes:expr, $recurrent:literal) => {
@@ -463,7 +463,7 @@ macro_rules! chunk_tests {
                 assert!(e < TOL, "{what}: {e:e}");
             }
 
-            // covers S19-R106, S19-R192: tails of one and two rows (two shift real convolution history inside a
+            // covers S19-R106, S19-R193: tails of one and two rows (two shift real convolution history inside a
             // piece), and several pieces
             #[test]
             fn prompts_longer_than_a_piece_match_token_steps() {
@@ -486,7 +486,7 @@ macro_rules! chunk_tests {
                 }
             }
 
-            // covers S19-R192: state carries from steps to pieces and back
+            // covers S19-R193: state carries from steps to pieces and back
             #[test]
             fn steps_and_pieces_mix() {
                 let set = set_of(&$bytes);
@@ -516,7 +516,7 @@ macro_rules! chunk_tests {
                 }
             }
 
-            // covers S19-R192, S19-R104
+            // covers S19-R193, S19-R104
             #[test]
             fn a_slot_saved_after_pieces_restores() {
                 let set = set_of(&$bytes);
@@ -533,7 +533,7 @@ macro_rules! chunk_tests {
                 close(&restored.step(5).unwrap(), &want, "after the restore");
             }
 
-            // covers S19-R173, S19-R192
+            // covers S19-R173, S19-R193
             #[test]
             fn a_pool_too_small_for_the_experts_changes_no_bit() {
                 let set = set_of(&$bytes);
@@ -546,7 +546,7 @@ macro_rules! chunk_tests {
                 assert_eq!(one.step(5).unwrap(), want_next);
             }
 
-            // covers S19-R192: one wait per routed layer for a piece, as for a token
+            // covers S19-R193: one wait per routed layer for a piece, as for a token
             #[test]
             fn a_piece_waits_as_a_token_does() {
                 let set = set_of(&$bytes);
@@ -560,7 +560,7 @@ macro_rules! chunk_tests {
                 assert_eq!(faults::waits() - before, 2 * step);
             }
 
-            // covers S19-R192: the position stays; state without a recurrence also survives for a retry
+            // covers S19-R193: the position stays; state without a recurrence also survives for a retry
             #[test]
             fn a_failed_piece_keeps_the_position() {
                 let set = set_of(&$bytes);

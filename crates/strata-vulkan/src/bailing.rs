@@ -13,9 +13,9 @@ use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
-use crate::hybrid::{RoutedRow, RowParts};
+use crate::hybrid::{Batch, RouteBufs, RoutedRow, RowParts};
 use crate::mla::{AttendBufs, CacheBufs, LatentPipes, LatentShape, MAX_ROW, rust_pipe};
-use crate::pooled::{ExpertW, Experts, LayerExperts, prepare_checked};
+use crate::pooled::{Experts, LayerExperts, prepare_checked};
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, matvec_rows_shared, need,
     pc, rmsnorm, silu_mul_flat, vec_f32, zero,
@@ -173,7 +173,7 @@ struct Work {
     down_all: Buffer,
     zero: Buffer,
     /// A routed layer's expert ids, read after the submission that routed it.
-    route_host: HostBuffer,
+    route: RouteBufs,
     /// The latent row each MLA layer wrote for this token.
     row_host: HostBuffer,
 }
@@ -409,7 +409,8 @@ impl<'a> BailingVk<'a> {
             wts: values(&vk, k)?,
             down_all: values(&vk, k * e)?,
             zero: zero(&vk, 4 * e as u64)?,
-            route_host: vk.host_readback_mapped(4 * k.max(1) as u64)?,
+            // one row a token: this engine takes no prompt pieces
+            route: RouteBufs::new(&vk, 1, e, k)?,
             row_host: vk.host_readback_mapped(4 * (n_mla * w).max(1) as u64)?,
         };
         let out_name = if set.tensor_info("output.weight").is_some() {
@@ -592,9 +593,9 @@ impl<'a> BailingVk<'a> {
             &pc(&[3 * di as u32, hp.d_conv as u32, 1, 0]),
             [(3 * di as u32).div_ceil(64).max(1), 1, 1],
         )?;
-        self.mv(dev, rec, &k.f_a, &w.norm, Bind::all(&w.fa))?;
-        self.mv(dev, rec, &k.beta, &w.norm, Bind::all(&w.beta))?;
-        self.mv(dev, rec, &k.g_a, &w.norm, Bind::all(&w.og))?;
+        self.mv(dev, rec, &k.f_a, &w.norm, Bind::all(&w.fa), 1)?;
+        self.mv(dev, rec, &k.beta, &w.norm, Bind::all(&w.beta), 1)?;
+        self.mv(dev, rec, &k.g_a, &w.norm, Bind::all(&w.og), 1)?;
         d(
             dev.vk,
             rec,
@@ -636,7 +637,7 @@ impl<'a> BailingVk<'a> {
             &pc(&[di as u32]),
             [(di as u32).div_ceil(64).max(1), 1, 1],
         )?;
-        self.mv(dev, rec, &k.wo, &w.normed_d, Bind::all(&w.mixed))
+        self.mv(dev, rec, &k.wo, &w.normed_d, Bind::all(&w.mixed), 1)
     }
 
     /// The latent attention mixer over `work.norm`, into `work.mixed`; the new cache row is copied to `row_host`.
@@ -651,9 +652,9 @@ impl<'a> BailingVk<'a> {
         let (nh, nope, rp, kl, vd) = (hp.n_head, hp.nope, hp.rope, hp.kv_lora, hp.v_dim);
         let w = &self.work;
         match &m.query {
-            QueryW::Plain(wq) => self.mv(dev, rec, wq, &w.norm, Bind::all(&w.q))?,
+            QueryW::Plain(wq) => self.mv(dev, rec, wq, &w.norm, Bind::all(&w.q), 1)?,
             QueryW::Lora { a, norm, b } => {
-                self.mv(dev, rec, a, &w.norm, Bind::all(&w.a))?;
+                self.mv(dev, rec, a, &w.norm, Bind::all(&w.a), 1)?;
                 rmsnorm(
                     dev.vk,
                     rec,
@@ -665,10 +666,10 @@ impl<'a> BailingVk<'a> {
                     1,
                     hp.eps,
                 )?;
-                self.mv(dev, rec, b, &w.an, Bind::all(&w.q))?;
+                self.mv(dev, rec, b, &w.an, Bind::all(&w.q), 1)?;
             }
         }
-        self.mv(dev, rec, &m.wkv_a, &w.norm, Bind::all(&w.kv))?;
+        self.mv(dev, rec, &m.wkv_a, &w.norm, Bind::all(&w.kv), 1)?;
         let shape = LatentShape {
             nh,
             nope,
@@ -717,7 +718,7 @@ impl<'a> BailingVk<'a> {
             let (x, y) = (head(&w.lat, h, kl), head(&w.att, h, vd));
             matvec_rows(dev, &self.scratch, rec, wv, x, y, 1)?;
         }
-        self.mv(dev, rec, &m.gate, &w.norm, Bind::all(&w.gl))?;
+        self.mv(dev, rec, &m.gate, &w.norm, Bind::all(&w.gl), 1)?;
         let n = (nh * vd) as u32;
         d(
             dev.vk,
@@ -727,7 +728,7 @@ impl<'a> BailingVk<'a> {
             &pc(&[n, vd as u32]),
             [n.div_ceil(64).max(1), 1, 1],
         )?;
-        self.mv(dev, rec, &m.wo, &w.att, Bind::all(&w.mixed))?;
+        self.mv(dev, rec, &m.wo, &w.att, Bind::all(&w.mixed), 1)?;
         let row = self.model.cache_row_width();
         let bytes = (4 * row) as u64;
         dev.vk.copy_range(
@@ -753,7 +754,7 @@ impl<'a> BailingVk<'a> {
         let gate_up = [(&f.gate, &w.g), (&f.up, &w.u)];
         matvec_rows_shared(dev, &self.scratch, rec, &gate_up, x, 1)?;
         silu_mul_flat(dev, rec, &w.g, &w.u, &w.act, f.down.cols)?;
-        self.mv(dev, rec, &f.down, &w.act, Bind::all(out))
+        self.mv(dev, rec, &f.down, &w.act, Bind::all(out), 1)
     }
 
     fn run_token(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, VkError> {
@@ -776,7 +777,7 @@ impl<'a> BailingVk<'a> {
         if !table.is_empty() {
             upload.push((&self.work.rope, 0, table.as_slice()));
         }
-        self.run_layers(&dev, pos, want_logits, &upload)?;
+        self.run_layers(&dev, pos, 1, want_logits, &upload)?;
         let logits = if want_logits {
             self.head.read_logits()?
         } else {
@@ -959,7 +960,7 @@ impl RoutedRow for BailingVk<'_> {
             set: self.set,
             experts: self.experts.as_ref(),
             scratch: &self.scratch,
-            route_host: &self.work.route_host,
+            route: &self.work.route,
             x: &self.work.x,
             head: &self.head,
             zero: &self.work.zero,
@@ -981,7 +982,11 @@ impl RoutedRow for BailingVk<'_> {
         rec: &mut Recorder,
         il: usize,
         pos: usize,
+        t: usize,
     ) -> Result<bool, VkError> {
+        if t != 1 {
+            return Err(err("bailingmoe3 runs one row at a time"));
+        }
         let hp = &self.model.hp;
         let (e, eps) = (hp.n_embd, hp.eps);
         let layer = &self.layers[il];
@@ -994,16 +999,23 @@ impl RoutedRow for BailingVk<'_> {
             MixerW::Kda(k) => self.record_kda(dev, rec, k)?,
             MixerW::Mla(m) => self.record_mla(dev, rec, m, pos)?,
         }
-        self.add(dev, rec, &w.mixed, &w.x, &w.residual)?;
+        self.add(dev, rec, &w.mixed, &w.x, &w.residual, 1)?;
         norm(rec, &w.residual, &layer.ffn_norm, &w.norm2)?;
         match &layer.ffn {
             FfnW::Dense(f) => {
                 self.record_swiglu(dev, rec, f, &w.norm2, &w.ffn)?;
-                self.add(dev, rec, &w.ffn, &w.residual, &w.x)?;
+                self.add(dev, rec, &w.ffn, &w.residual, &w.x, 1)?;
                 Ok(false)
             }
             FfnW::Moe(m) => {
-                self.mv(dev, rec, &m.router, &w.norm2, Bind::all(&w.router_logits))?;
+                self.mv(
+                    dev,
+                    rec,
+                    &m.router,
+                    &w.norm2,
+                    Bind::all(&w.router_logits),
+                    1,
+                )?;
                 let route = need(&dev.pipes.route_ds2, "route_ds2")?;
                 let narrows = hp.n_group_used < hp.n_groups;
                 let (groups, kept) = if narrows {
@@ -1039,7 +1051,7 @@ impl RoutedRow for BailingVk<'_> {
                 dev.vk.copy_range(
                     rec,
                     Bind::range(&w.route_ids, 0, bytes),
-                    Bind::range(w.route_host.buffer(), 0, bytes),
+                    Bind::range(w.route.host.buffer(), 0, bytes),
                     bytes,
                 );
                 dev.vk.barrier(rec);
@@ -1055,11 +1067,9 @@ impl RoutedRow for BailingVk<'_> {
         dev: &Dev,
         rec: &mut Recorder,
         _il: usize,
-        ids: &[usize],
-        held: &[(usize, &ExpertW)],
-        _first: bool,
-        last: bool,
+        batch: &Batch<'_>,
     ) -> Result<(), VkError> {
+        let (ids, held, last) = (batch.ids, batch.held, batch.last);
         let e = self.model.hp.n_embd;
         let w = &self.work;
         for &(id, ex) in held {
@@ -1071,12 +1081,12 @@ impl RoutedRow for BailingVk<'_> {
             matvec_rows_shared(dev, &self.scratch, rec, &gate_up, &w.norm2, 1)?;
             silu_mul_flat(dev, rec, &w.g, &w.u, &w.act, self.model.hp.n_ff_exp)?;
             let y = Bind::range(&w.down_all, (4 * slot * e) as u64, (4 * e) as u64);
-            self.mv(dev, rec, &ex.mats[2], &w.act, y)?;
+            self.mv(dev, rec, &ex.mats[2], &w.act, y, 1)?;
         }
         if last {
-            self.combine(dev, rec, &w.ffn, e)?;
-            self.add(dev, rec, &w.ffn, &w.sh, &w.mixed)?;
-            self.add(dev, rec, &w.mixed, &w.residual, &w.x)?;
+            self.combine(dev, rec, &w.ffn, e, 1)?;
+            self.add(dev, rec, &w.ffn, &w.sh, &w.mixed, 1)?;
+            self.add(dev, rec, &w.mixed, &w.residual, &w.x, 1)?;
         }
         Ok(())
     }
