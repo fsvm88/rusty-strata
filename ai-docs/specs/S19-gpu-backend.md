@@ -224,6 +224,12 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
 - **S19-R107 Tiled matvec kernels.** A chunk's row of a tiled matvec is bit-identical to the one-token kernel.
 - **S19-R108 Chunk-shaped layer path.** The batched row kernels of the chunk path are bit-identical to their single-token
   forms.
+- **S19-R194 Tiled k-quant prompt product.** Where the shared layer path (`matvec_rows`, `matvec_rows_shared`) multiplies
+  4 or more rows by a k-quant matrix (`Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ4_NL`, `IQ2_XXS`, `IQ3_XXS`, `Q2_K`), one
+  dispatch of `kquant_matvec_tiled` decodes each weight item once for up to 8 rows. Every row is bit-identical to the
+  one-token kernel (S19-R107), for every row count, and nothing past the last row is written. Fewer than 4 rows run
+  `kquant_matvec_t`. A cooperative-matrix product on weights rounded to f16 is not used here: it cannot give the same
+  bits. GLSL, by the integer dot product exception of ADR 0061.
 - **S19-R109 Prefill parity.** The chunk path gives the token path's last logits within 1e-4 (not bit for bit).
 - **S19-R193 Chunked prefill of the one-row engines.** `gemma4`, `lfm2moe`, `granitehybrid` and `nemotron_h_moe` take a
   prompt in pieces of at most 64 rows, and report that as their prefill piece, so the governor still acts between pieces

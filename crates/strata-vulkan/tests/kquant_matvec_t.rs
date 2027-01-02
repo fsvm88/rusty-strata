@@ -160,7 +160,8 @@ fn run_single(
     got
 }
 
-/// Runs `kquant_matvec_t` for `t_count` tokens, optionally launching `extra_tokens` workgroup rows past `pc.T`.
+/// Runs `kquant_matvec_t` or a tiled variant (`tile` tokens per workgroup; 1 for `kquant_matvec_t`) for `t_count` tokens,
+/// optionally with room and workgroups for `extra_tokens` rows past `pc.T`, which must stay untouched.
 fn run_multi(
     vk: &Vulkan,
     pipe: &strata_vulkan::Pipeline,
@@ -173,6 +174,7 @@ fn run_multi(
     kvt: &[u8],
     t_count: usize,
     extra_tokens: usize,
+    tile: usize,
 ) -> Vec<f32> {
     let total_tokens = t_count + extra_tokens;
     let bw = vk.buffer(wbuf.len() as u64).expect("w");
@@ -202,7 +204,11 @@ fn run_multi(
             Bind::all(&bkv),
         ],
         &push,
-        [rows.div_ceil(8) as u32, total_tokens as u32, 1],
+        [
+            rows.div_ceil(8) as u32,
+            total_tokens.div_ceil(tile) as u32,
+            1,
+        ],
     )
     .expect("dispatch");
     vk.finish(&rec).expect("finish");
@@ -294,7 +300,7 @@ fn check_kind(
         }
 
         let got = run_multi(
-            vk, multi, kind, rows, cols, &wbuf, &qa_all, &d_all, &kvt, t_count, 0,
+            vk, multi, kind, rows, cols, &wbuf, &qa_all, &d_all, &kvt, t_count, 0, 1,
         );
         assert!(
             got.iter().any(|v| *v != 0.0),
@@ -325,7 +331,7 @@ fn check_kind(
         // Extra workgroup rows past pc.T must be ignored; check with two extra tokens.
         if t_count == 2 {
             let got_extra = run_multi(
-                vk, multi, kind, rows, cols, &wbuf, &qa_all, &d_all, &kvt, t_count, 2,
+                vk, multi, kind, rows, cols, &wbuf, &qa_all, &d_all, &kvt, t_count, 2, 1,
             );
             for i in 0..t_count * rows {
                 assert_eq!(
@@ -377,4 +383,121 @@ fn kquant_matvec_t_matches_single_token() {
     }
     vk.free_pipeline(single);
     vk.free_pipeline(multi);
+}
+
+const KINDS: [(u32, GgmlType); 8] = [
+    (0, GgmlType::Q4K),
+    (1, GgmlType::Q5K),
+    (2, GgmlType::Q6K),
+    (3, GgmlType::Iq4Xs),
+    (4, GgmlType::Iq4Nl),
+    (5, GgmlType::Iq2Xxs),
+    (6, GgmlType::Iq3Xxs),
+    (7, GgmlType::Q2K),
+];
+
+/// Every tiled variant against one `kquant_matvec` dispatch per row, bit for bit, at each of `t_counts`. The rows of a
+/// shorter chunk are the first rows of the longest one, so the reference runs once.
+fn check_tiled(
+    vk: &Vulkan,
+    single: &strata_vulkan::Pipeline,
+    tiled: &[(usize, strata_vulkan::Pipeline)],
+    (kind, _): (u32, GgmlType),
+    (rows, cols): (usize, usize),
+    t_counts: &[usize],
+    rng: &mut Rng,
+) {
+    let (elems, block) = layout(kind);
+    let row_bytes = (cols / elems) * block;
+    let raw = random_weights(kind, rows, cols, rng);
+    assert_eq!(raw.len(), rows * row_bytes);
+    let mut wbuf = raw;
+    let padded = wbuf.len().next_multiple_of(4) + 8;
+    wbuf.resize(padded, 0);
+    let kvt = iq4nl_kvt(kind);
+
+    let longest = t_counts.iter().copied().max().expect("a row count");
+    let (mut qa_all, mut d_all, mut want) = (Vec::new(), Vec::new(), Vec::new());
+    // bytes and scales per row, to cut a prefix
+    let (mut qa_row, mut d_row) = (0, 0);
+    for t in 0..longest {
+        let scale = 0.5 + 0.05 * t as f32;
+        let act: Vec<f32> = (0..cols)
+            .map(|i| rng.unit() * scale + if i % 137 == t { 0.25 } else { 0.0 })
+            .collect();
+        let (qa, d, _) = quantise_row(kind, &act);
+        (qa_row, d_row) = (qa.len(), d.len());
+        want.extend(run_single(
+            vk, single, kind, rows, cols, &wbuf, &qa, &d, &kvt,
+        ));
+        qa_all.extend_from_slice(&qa);
+        d_all.extend_from_slice(&d);
+    }
+    assert!(want.iter().any(|v| *v != 0.0), "all-zero proves nothing");
+
+    for &(tile, ref pipe) in tiled {
+        for &t in t_counts {
+            // room for a whole tile past T: the unused slots of the last workgroup and one workgroup more
+            let got = run_multi(
+                vk,
+                pipe,
+                kind,
+                rows,
+                cols,
+                &wbuf,
+                &qa_all[..t * qa_row],
+                &d_all[..t * d_row],
+                &kvt,
+                t,
+                tile,
+                tile,
+            );
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "tile {tile} kind {kind} {rows}x{cols} T {t} token {} row {}: {g} != {w}",
+                    i / rows,
+                    i % rows,
+                );
+            }
+        }
+        eprintln!("kquant_tiled tile {tile} kind {kind} {rows}x{cols}: ok");
+    }
+}
+
+// covers S19-R194, S19-R107
+#[test]
+fn kquant_matvec_tiled_matches_single_token_at_every_row_count() {
+    let Some(vk) = device() else { return };
+    let Some(spv_single) = shader("kquant_matvec") else {
+        return;
+    };
+    let single = vk
+        .pipeline(spv_single, 5, 16, None)
+        .expect("single pipeline");
+    let tiled: Vec<(usize, strata_vulkan::Pipeline)> = [8, 16]
+        .into_iter()
+        .map(|tile| {
+            let name = if tile == 8 {
+                "kquant_matvec_tiled"
+            } else {
+                "kquant_matvec_tiled16"
+            };
+            let spv = shader(name).unwrap_or_else(|| panic!("{name} missing from the table"));
+            (tile, vk.pipeline(spv, 5, 16, None).expect("tiled pipeline"))
+        })
+        .collect();
+    let mut rng = Rng(0x4b51_7469_6c65);
+    let every: Vec<usize> = (1..=128).collect();
+    let edges = [1, 4, 7, 8, 9, 15, 16, 17, 63, 64, 65, 128];
+    for kind in KINDS {
+        // a partial workgroup of matrix rows, one block; then two workgroups with a tail and several items per lane
+        check_tiled(&vk, &single, &tiled, kind, (3, 256), &every, &mut rng);
+        check_tiled(&vk, &single, &tiled, kind, (10, 1536), &edges, &mut rng);
+    }
+    vk.free_pipeline(single);
+    for (_, p) in tiled {
+        vk.free_pipeline(p);
+    }
 }

@@ -167,3 +167,58 @@ fn the_matvec_at_layer_sizes_with_cold_weights() {
         }
     }
 }
+
+/// GPU time of a Q4_K prompt product of `rows` activation rows: `kquant_matvec_t` (each row reads and decodes the weights)
+/// against the tiled kernels of 8 and 16 rows (S19-R194), at the k, q and gate/up shape of a 4B-class model and at the
+/// width of a routed expert. The buffers hold a fill pattern: times only, no values are checked.
+#[test]
+#[ignore = "needs a Vulkan device; hand-run"]
+fn the_tiled_kquant_product_against_the_per_row_one() {
+    let Ok(vk) = Vulkan::new() else {
+        eprintln!("SKIP: no Vulkan device");
+        return;
+    };
+    let pipe = |name: &str| {
+        let spv = shader(name).unwrap_or_else(|| panic!("{name} missing"));
+        vk.pipeline(spv, 5, 16, None).expect("pipeline")
+    };
+    let kernels = [
+        ("kquant_matvec_t", 1u32, pipe("kquant_matvec_t")),
+        ("kquant_matvec_tiled", 8, pipe("kquant_matvec_tiled")),
+        ("kquant_matvec_tiled16", 16, pipe("kquant_matvec_tiled16")),
+    ];
+    for (n, k) in [
+        (2560u32, 2560u32),
+        (10240, 2560),
+        (2560, 10240),
+        (768, 2048),
+    ] {
+        let wbytes = u64::from(n) * u64::from(k / 256) * 144 + 16;
+        let w = vk.buffer(wbytes).expect("W");
+        let qa = vk.buffer(256 * u64::from(k / 256) * 128).expect("qa");
+        let da = vk.buffer(4 * u64::from(k / 256) * 128).expect("da");
+        let y = vk.buffer(4 * u64::from(n) * 128).expect("y");
+        let kv = vk.buffer(4096).expect("kvt");
+        for rows in [1u32, 2, 4, 8, 16, 64, 128] {
+            for (name, tile, p) in &kernels {
+                let push: Vec<u8> = [n, k, 0, rows]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                let groups = [n.div_ceil(8), rows.div_ceil(*tile), 1];
+                let bufs = [&w, &qa, &da, &y, &kv];
+                let _ = vk
+                    .time_dispatches(p, &bufs, &push, groups, 2, Some(0x3F80_0000))
+                    .expect("warm");
+                let iters = 10;
+                let ns = vk
+                    .time_dispatches(p, &bufs, &push, groups, iters, None)
+                    .expect("time");
+                eprintln!(
+                    "{n}x{k} rows {rows:3} {name:22}: {:9.1} us",
+                    ns / f64::from(iters) / 1e3
+                );
+            }
+        }
+    }
+}

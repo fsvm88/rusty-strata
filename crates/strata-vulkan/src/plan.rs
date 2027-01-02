@@ -56,6 +56,32 @@ pub(crate) fn coop_rows(rows: usize, groups: usize) -> (usize, usize) {
     (r, r.div_ceil(128) * 128)
 }
 
+/// The rows of activations one workgroup of `kquant_matvec_tiled` takes (the `TILE` of that shader).
+const KQ_TILE: usize = 8;
+/// The fewest rows that take the tiled kernel: below it a workgroup would leave most of its tile unused. Not tuned on a
+/// card.
+const KQ_TILED_ROWS: usize = 4;
+
+/// The two kernels of a k-quant product over several activation rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KqKernel {
+    /// `kquant_matvec_t`: one workgroup per 8 matrix rows and activation row.
+    PerRow,
+    /// `kquant_matvec_tiled`: one workgroup per 8 matrix rows and [`KQ_TILE`] activation rows.
+    Tiled,
+}
+
+/// The kernel and dispatch grid of a k-quant product of a matrix of `n` rows over `t` activation rows (S19-R194). Both
+/// kernels give the same bits.
+pub(crate) fn kquant_grid(n: usize, t: usize) -> (KqKernel, [u32; 3]) {
+    let groups = n.div_ceil(8).max(1) as u32;
+    if t < KQ_TILED_ROWS {
+        (KqKernel::PerRow, [groups, t as u32, 1])
+    } else {
+        (KqKernel::Tiled, [groups, t.div_ceil(KQ_TILE) as u32, 1])
+    }
+}
+
 /// A part of a buffer that is read back: (buffer, offset, length).
 pub(crate) type Piece = (usize, u64, u64);
 
@@ -152,6 +178,20 @@ mod tests {
     use strata_engine::attention::{KvCache, KvFormat};
     use strata_engine::deltanet::LinearState;
     use strata_engine::model::{LayerState, SeqState};
+
+    // covers S19-R194
+    #[test]
+    fn four_rows_and_more_take_the_tiled_kquant_kernel() {
+        use super::{KqKernel, kquant_grid};
+        assert_eq!(kquant_grid(2560, 1), (KqKernel::PerRow, [320, 1, 1]));
+        assert_eq!(kquant_grid(2560, 3), (KqKernel::PerRow, [320, 3, 1]));
+        assert_eq!(kquant_grid(2560, 4), (KqKernel::Tiled, [320, 1, 1]));
+        assert_eq!(kquant_grid(2560, 9), (KqKernel::Tiled, [320, 2, 1]));
+        assert_eq!(kquant_grid(10, 64), (KqKernel::Tiled, [2, 8, 1]));
+        assert_eq!(kquant_grid(3, 128), (KqKernel::Tiled, [1, 16, 1]));
+        // an empty product still dispatches one workgroup row, which writes nothing
+        assert_eq!(kquant_grid(0, 1), (KqKernel::PerRow, [1, 1, 1]));
+    }
 
     #[test]
     fn cooperative_rows_round_to_the_128_row_tile() {
