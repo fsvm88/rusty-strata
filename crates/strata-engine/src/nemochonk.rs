@@ -621,6 +621,68 @@ pub struct GdpBlock<'m> {
     pub norm: &'m [f32],
 }
 
+/// The vectors of one read and write of the residual streams, for a device form (S27-R032).
+#[doc(hidden)]
+pub struct HcParts<'m> {
+    /// `hc_*_read`, one a stream.
+    pub read: &'m [f32],
+    /// `hc_*_write`, one a stream.
+    pub write: &'m [f32],
+    /// `hc_*_mix`, `[out][in]`.
+    pub mix: &'m [f32],
+    /// The read's norm weight, `n_embd` values.
+    pub norm: &'m [f32],
+}
+
+/// The FFN of a block, for a device form (S27-R033).
+#[doc(hidden)]
+pub enum FfnParts<'m> {
+    /// No FFN.
+    None,
+    /// `up`, squared ReLU, `down`.
+    Dense {
+        /// The FFN's stream read and write.
+        hc: HcParts<'m>,
+        /// See [`Self::Dense`].
+        up: Stored<'m>,
+        /// See [`Self::Dense`].
+        down: Stored<'m>,
+    },
+    /// Routed experts.
+    Moe,
+}
+
+/// What one block does around its mixer, for a device form (S27-R033).
+#[doc(hidden)]
+pub struct BlockParts<'m> {
+    /// The mixer's stream read and write.
+    pub hc: HcParts<'m>,
+    /// The mixer is a GDP one.
+    pub gdp: bool,
+    /// The FFN.
+    pub ffn: FfnParts<'m>,
+}
+
+/// The output head, for a device form (S27-R033).
+#[doc(hidden)]
+pub struct HeadParts<'m> {
+    /// `hc_head_read`, one a stream.
+    pub read: &'m [f32],
+    /// `output_norm`.
+    pub norm: &'m [f32],
+    /// The output matrix.
+    pub output: Stored<'m>,
+}
+
+fn hc_parts<'h>(h: &'h Hc<'_>) -> HcParts<'h> {
+    HcParts {
+        read: &h.read,
+        write: &h.write,
+        mix: &h.mix,
+        norm: &h.norm,
+    }
+}
+
 /// The output gate, per-head RMS norm and scale of `n` tokens' delta-rule output (`out`, `gate`: `n` rows of `h * dv`).
 fn gate_norm(norm: &[f32], dv: usize, eps: f32, out: &mut [f32], gate: &[f32]) -> Vec<f32> {
     let width = norm.len();
@@ -1616,6 +1678,45 @@ impl<'a> NemoChonk<'a> {
                 .enumerate()
                 .for_each(group),
         }
+    }
+
+    /// Block `il`'s vectors and dense matrices (S27-R033).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn block_parts(&self, il: usize) -> Option<BlockParts<'_>> {
+        let b = self.blocks.get(il)?;
+        let ffn = match (&b.ffn, &b.hc_ffn) {
+            (Ffn::Dense(f), Some(h)) => FfnParts::Dense {
+                hc: hc_parts(h),
+                up: f.up.stored()?,
+                down: f.down.stored()?,
+            },
+            (Ffn::Moe(_), _) => FfnParts::Moe,
+            _ => FfnParts::None,
+        };
+        Some(BlockParts {
+            hc: hc_parts(&b.hc_attn),
+            gdp: matches!(b.mixer, Mixer::Gdp(_)),
+            ffn,
+        })
+    }
+
+    /// The output head's vectors and matrix (S27-R033).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn head_parts(&self) -> Option<HeadParts<'_>> {
+        Some(HeadParts {
+            read: &self.hc_head_read,
+            norm: &self.output_norm,
+            output: self.output.stored()?,
+        })
+    }
+
+    /// Block `il` on the residual streams of some tokens, the reference of a device form (S27-R033): the CPU engine's own
+    /// step, without its window bookkeeping.
+    #[doc(hidden)]
+    pub fn block_reference(&self, il: usize, pos: usize, st: &mut LayerState, streams: &mut [f32]) {
+        self.block_run(il, pos, st, streams, None);
     }
 
     /// The expert ids and final weights the router gives for one token.

@@ -1,0 +1,33 @@
+#version 450
+// `stream[o] = sum_i mix[o * ns + i] * stream[i] + write[o] * update` in place, with the CPU engine's bits (S27-R032): from +0, stream
+// by stream, unfused. One invocation per element, which reads all its old streams before it writes. The weights buffer holds the
+// `ns * ns` mix values and then the `ns` write values. With `two` the update is `a + b` (a MoE block's routed and shared halves).
+// Grid [ceil(e / 64), tokens, 1].
+layout(local_size_x = 64) in;
+const uint NS_MAX = 8u;
+layout(push_constant) uniform Pc { uint e; uint ns; uint two; } pc;
+layout(set = 0, binding = 0, std430) buffer BufS { float st[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufA { float a[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufB { float b[]; };
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.e) { return; }
+    const uint t = gl_WorkGroupID.y;
+    const uint base = t * pc.ns * pc.e + i;
+    float old[NS_MAX];
+    for (uint r = 0u; r < pc.ns; ++r) { old[r] = st[base + r * pc.e]; }
+    precise float u = a[t * pc.e + i];
+    if (pc.two != 0u) { u = u + b[t * pc.e + i]; }
+    for (uint o = 0u; o < pc.ns; ++o) {
+        precise float sum = 0.0;
+        for (uint r = 0u; r < pc.ns; ++r) {
+            precise float m = old[r] * w[o * pc.ns + r];
+            sum = sum + m;
+        }
+        precise float m = u * w[pc.ns * pc.ns + o];
+        sum = sum + m;
+        st[base + o * pc.e] = sum;
+    }
+}

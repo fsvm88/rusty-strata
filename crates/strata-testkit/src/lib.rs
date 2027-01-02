@@ -2514,19 +2514,26 @@ fn tiny_nemotron_h_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8>
 /// selection bias in `score` space, weights normalised and scaled by 3.16), a 32-wide shared expert, vocabulary [`N_VOCAB`].
 /// `extra` adds metadata (`tokenizer.*` and `general.*` as they are, other keys get the `nemochonk.` prefix).
 pub fn tiny_nemochonk_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
-    tiny_nemochonk_bytes(seed, extra, false, None, (8, 32), 2)
+    tiny_nemochonk_bytes(seed, extra, false, None, (8, 32), 2, 48)
 }
 
 /// [`tiny_nemochonk_with`] with the matrices the real file stores as `Q8_0` (every 2D product matrix with a whole number of 32-blocks
 /// per row, except the router and the indexer's head weights) stored as random `Q8_0` blocks (spec S27-R006..R008).
 pub fn tiny_nemochonk_q8(seed: u64) -> Vec<u8> {
-    tiny_nemochonk_bytes(seed, &[], true, None, (8, 32), 2)
+    tiny_nemochonk_bytes(seed, &[], true, None, (8, 32), 2, 48)
 }
 
 /// [`tiny_nemochonk_q8`] with `heads` GDP heads (the real file has 24; the other blocks do not change).
 #[must_use]
 pub fn tiny_nemochonk_gdp_heads(seed: u64, heads: u64) -> Vec<u8> {
-    tiny_nemochonk_bytes(seed, &[], true, None, (8, 32), heads)
+    tiny_nemochonk_bytes(seed, &[], true, None, (8, 32), heads, 48)
+}
+
+/// [`tiny_nemochonk_q8`] with dense FFNs of width `width` (48 otherwise); a multiple of 32 makes both FFN matrices `Q8_0`, as
+/// in the real file.
+#[must_use]
+pub fn tiny_nemochonk_dense(seed: u64, width: u32) -> Vec<u8> {
+    tiny_nemochonk_bytes(seed, &[], true, None, (8, 32), 2, width)
 }
 
 /// [`tiny_nemochonk_q8`] with the expert stacks in MXFP4 and a latent width of 32.
@@ -2538,7 +2545,15 @@ pub fn tiny_nemochonk_mxfp4(seed: u64) -> Vec<u8> {
 /// [`tiny_nemochonk_mxfp4`] with the metadata `extra`, as [`tiny_nemochonk_with`] takes it.
 #[must_use]
 pub fn tiny_nemochonk_mxfp4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
-    tiny_nemochonk_bytes(seed, extra, true, Some(&|_| GgmlType::Mxfp4), (8, 32), 2)
+    tiny_nemochonk_bytes(
+        seed,
+        extra,
+        true,
+        Some(&|_| GgmlType::Mxfp4),
+        (8, 32),
+        2,
+        48,
+    )
 }
 
 /// [`tiny_nemochonk_mxfp4_with`] with `experts` in each of its three blocks that have some, of [`LARGE_EXPERT`] bytes each: a file
@@ -2546,7 +2561,7 @@ pub fn tiny_nemochonk_mxfp4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> 
 #[must_use]
 pub fn tiny_nemochonk_many_experts(seed: u64, extra: &[(&str, Value)], experts: u64) -> Vec<u8> {
     let kind = |_: &str| GgmlType::Mxfp4;
-    tiny_nemochonk_bytes(seed, extra, true, Some(&kind), (experts, 4096), 2)
+    tiny_nemochonk_bytes(seed, extra, true, Some(&kind), (experts, 4096), 2, 48)
 }
 
 /// Both matrices of an expert of [`tiny_nemochonk_many_experts`].
@@ -2555,7 +2570,7 @@ pub const LARGE_EXPERT: u64 = 2 * 32 * 4096 / 32 * 17;
 /// [`tiny_nemochonk_mxfp4`] with the kind `kind_of` gives for each expert stack's name: `F32`, `F16`, `Q8_0` or `MXFP4`.
 #[must_use]
 pub fn tiny_nemochonk_experts(seed: u64, kind_of: &dyn Fn(&str) -> GgmlType) -> Vec<u8> {
-    tiny_nemochonk_bytes(seed, &[], true, Some(kind_of), (8, 32), 2)
+    tiny_nemochonk_bytes(seed, &[], true, Some(kind_of), (8, 32), 2, 48)
 }
 
 /// Ranked profile uploads for the six-block, eight-expert tiny NemoChonk fixture. `counts` is layer-major and has 48 entries.
@@ -2585,6 +2600,7 @@ fn tiny_nemochonk_bytes(
     experts: Option<&dyn Fn(&str) -> GgmlType>,
     (nx, ffe): (u64, u64),
     ng: u64,
+    dense: u32,
 ) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let kv = |k: &str, v: Value| (k.to_owned(), v);
@@ -2597,7 +2613,7 @@ fn tiny_nemochonk_bytes(
     let (nxu, ffs) = (3u32, ffe);
     let (nh, hd, ih, idim) = (2u64, 16u64, 2u64, 8u64);
     let kvh = [0u32, 0, 1, 0, 1, 0];
-    let ff = [48u32, 0, 0, 0, 0, 48];
+    let ff = [dense, 0, 0, 0, 0, dense];
     let fe = [0, 0, ffe as u32, ffe as u32, ffe as u32, 0];
     let u32s = |v: &[u32]| Value::Array(v.iter().map(|&x| Value::U32(x)).collect());
     let mut meta = vec![

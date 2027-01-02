@@ -1,0 +1,222 @@
+//! S27-R032..R034: whole GDP blocks and the output head on the device give the CPU engine's bits. Skips without a device,
+//! `glslc` or double precision in shaders.
+#![allow(missing_docs)]
+use strata_testkit as common;
+
+use common::moe_engine::with_bytes;
+use strata_engine::model::LayerState;
+use strata_engine::nemochonk::NemoChonk;
+use strata_engine::ops::{axpy, rms_norm_weighted};
+use strata_vulkan::nemochonk::{BlockGraph, stream_probe};
+use strata_vulkan::topk::TopK;
+use strata_vulkan::{Vulkan, shader};
+
+fn device() -> Option<Vulkan> {
+    let vk = Vulkan::new()
+        .ok()
+        .filter(|vk| vk.float64() && shader("stream_read").is_some());
+    if vk.is_none() {
+        common::require::missing(
+            "vulkan",
+            "no Vulkan device with double precision, or no shaders",
+        );
+    }
+    vk
+}
+
+/// A repeatable value in `[-1, 1)`.
+fn next(state: &mut u64) -> f32 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    ((*state >> 40) as f32) / ((1u64 << 23) as f32) - 1.0
+}
+
+fn random(n: usize, scale: f32, seed: &mut u64) -> Vec<f32> {
+    (0..n).map(|_| scale * next(seed)).collect()
+}
+
+#[track_caller]
+fn bits(got: &[f32], want: &[f32], row: usize, what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}");
+    let bad: Vec<usize> = (0..got.len())
+        .filter(|&i| got[i].to_bits() != want[i].to_bits())
+        .collect();
+    if let Some(&i) = bad.first() {
+        panic!(
+            "{what}: {} of {} differ, first (row {}, {}): {:e}, CPU {:e}",
+            bad.len(),
+            got.len(),
+            i / row,
+            i % row,
+            got[i],
+            want[i]
+        );
+    }
+}
+
+// covers S27-R032
+#[test]
+fn a_stream_kernels_at_the_real_width_have_the_cpu_bits() {
+    let Some(vk) = device() else { return };
+    let (e, ns, n, eps) = (3072usize, 3usize, 4usize, 1e-5f32);
+    let mut seed = 0x51ed;
+    let mut streams = random(n * ns * e, 3.0, &mut seed);
+    // token 1: rows of -0.0; token 2: zeros and one stream only
+    streams[ns * e..2 * ns * e].fill(-0.0);
+    streams[2 * ns * e..2 * ns * e + e].fill(0.0);
+    let read = [0.7f32, -0.3, 1.1];
+    let norm = random(e, 2.0, &mut seed);
+    let mix_write = random(ns * ns + ns, 1.0, &mut seed);
+    let update = random(n * e, 2.0, &mut seed);
+    let (got_read, got_streams) =
+        stream_probe(&vk, &streams, (&read, &norm, eps), &mix_write, &update).unwrap();
+
+    let mut want_read = vec![0f32; n * e];
+    let mut want = vec![0f32; streams.len()];
+    for t in 0..n {
+        let old = &streams[t * ns * e..(t + 1) * ns * e];
+        let mut sum = vec![0f32; e];
+        for (s, &w) in read.iter().enumerate() {
+            axpy(&mut sum, &old[s * e..(s + 1) * e], w);
+        }
+        rms_norm_weighted(&sum, &norm, eps, &mut want_read[t * e..(t + 1) * e]);
+        for o in 0..ns {
+            let dst = &mut want[(t * ns + o) * e..(t * ns + o + 1) * e];
+            for i in 0..ns {
+                axpy(dst, &old[i * e..(i + 1) * e], mix_write[o * ns + i]);
+            }
+            axpy(dst, &update[t * e..(t + 1) * e], mix_write[ns * ns + o]);
+        }
+    }
+    bits(&got_read, &want_read, e, "stream read");
+    bits(&got_streams, &want, e, "stream write");
+}
+
+/// The graph of `blocks` (and the head) against the CPU engine, chunk after chunk, with the states carried.
+fn chain(bytes: &[u8], blocks: &[usize], head: bool) {
+    with_bytes(bytes, |set| {
+        let m = NemoChonk::load(set).unwrap();
+        let Some(vk) = device() else { return };
+        let mut g = BlockGraph::new(vk, &m, blocks, head).unwrap();
+        let (e, ns, vocab) = (m.hp.n_embd, m.hp.n_stream, m.hp.n_vocab);
+        let top = 5.min(vocab);
+        if head {
+            g.select(top).unwrap();
+        }
+        let mut st = m.new_state();
+        let mut seed = 0x77 + blocks.len() as u64;
+        let mut pos = 0;
+        for n in [1, 1, 2, 31, 32, 1] {
+            let mut streams = random(n * ns * e, 2.0, &mut seed);
+            g.set_streams(&streams).unwrap();
+            g.run().unwrap();
+            let what = |s: &str| format!("blocks {blocks:?}, {n} tokens: {s}");
+            for (i, &il) in blocks.iter().enumerate() {
+                m.block_reference(il, pos, &mut st.layers[il], &mut streams);
+                let LayerState::Linear(want) = &st.layers[il] else {
+                    panic!("block {il} has no recurrent state");
+                };
+                let got = g.state(i).unwrap();
+                bits(
+                    &got.conv,
+                    &want.conv,
+                    m.hp.conv_dim(),
+                    &what(&format!("history of block {il}")),
+                );
+                bits(
+                    &got.s,
+                    &want.s,
+                    m.hp.gdp_dk,
+                    &what(&format!("state of block {il}")),
+                );
+            }
+            bits(&g.streams().unwrap(), &streams, e, &what("streams"));
+            if head {
+                let want: Vec<f32> = streams
+                    .chunks(ns * e)
+                    .flat_map(|s| m.head(s).unwrap())
+                    .collect();
+                bits(&g.logits().unwrap(), &want, vocab, &what("logits"));
+                let last = &want[(n - 1) * vocab..];
+                let mut order: Vec<u32> = (0..vocab as u32).collect();
+                order.sort_by(|&a, &b| {
+                    last[b as usize]
+                        .total_cmp(&last[a as usize])
+                        .then(a.cmp(&b))
+                });
+                let want: Vec<(f32, u32)> = order[..top]
+                    .iter()
+                    .map(|&i| (last[i as usize], i))
+                    .collect();
+                assert_eq!(
+                    g.candidates().unwrap().candidates,
+                    want,
+                    "{}",
+                    what("top-k")
+                );
+            }
+            pos += n;
+        }
+    });
+}
+
+// covers S27-R033: one dense block on its own, so a failure names its kind
+#[test]
+fn b_a_dense_block_has_the_cpu_bits() {
+    chain(&common::tiny_nemochonk_dense(7, 64), &[0], false);
+}
+
+// covers S27-R033
+#[test]
+fn c_blocks_without_an_ffn_and_the_head_have_the_cpu_bits() {
+    chain(&common::tiny_nemochonk_dense(7, 64), &[1], false);
+    chain(&common::tiny_nemochonk_dense(9, 64), &[], true);
+}
+
+// covers S27-R033: several blocks in one submission (2 and 4 are attention blocks, 3 is routed: both sides leave them out)
+#[test]
+fn d_a_chain_of_blocks_and_the_head_has_the_cpu_bits() {
+    chain(&common::tiny_nemochonk_dense(11, 128), &[0, 1, 5], true);
+}
+
+// covers S27-R034
+#[test]
+fn e_what_the_block_graph_does_not_take_is_refused() {
+    let refused = |bytes: &[u8], blocks: &[usize], why: &str| {
+        with_bytes(bytes, |set| {
+            let m = NemoChonk::load(set).unwrap();
+            let Some(vk) = device() else { return };
+            let e = BlockGraph::new(vk, &m, blocks, true).err().unwrap();
+            assert!(e.to_string().contains(why), "{why}: {e}");
+        });
+    };
+    let dense = common::tiny_nemochonk_dense(3, 64);
+    refused(&dense, &[2], "attention");
+    refused(&dense, &[3], "routed");
+    refused(&dense, &[9], "no block");
+    refused(&common::tiny_nemochonk_q8(3), &[0], "multiple of 32");
+    refused(&common::tiny_nemochonk_with(3, &[]), &[1], "Q8_0");
+    with_bytes(&dense, |set| {
+        let m = NemoChonk::load(set).unwrap();
+        let Some(vk) = device() else { return };
+        let mut g = BlockGraph::new(vk, &m, &[1], false).unwrap();
+        assert!(g.run().is_err(), "no streams yet");
+        assert!(g.select(1).is_err(), "no head");
+        assert!(g.logits().is_err(), "no head");
+        assert!(g.set_streams(&[]).is_err());
+        assert!(
+            g.set_streams(&vec![0.0; 33 * m.hp.n_stream * m.hp.n_embd])
+                .is_err()
+        );
+        assert!(g.set_streams(&vec![0.0; m.hp.n_embd]).is_err());
+        assert!(g.state(1).is_err());
+        let Some(vk) = device() else { return };
+        let mut g = BlockGraph::new(vk, &m, &[], true).unwrap();
+        assert!(g.select(TopK::MAX_K + 1).is_err());
+        if let Ok(vk) = Vulkan::new_without_float64() {
+            let e = BlockGraph::new(vk, &m, &[0], false).err().unwrap();
+            assert!(e.to_string().contains("double precision"), "{e}");
+        }
+    });
+}

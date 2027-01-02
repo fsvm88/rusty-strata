@@ -32,7 +32,7 @@ own pinned nightly (installed by rustup, backend cached in `~/.cache/rust-gpu`);
 build needs network. A Rust entry point must be named `main` (`entry_point_name = "main"`): a module without it crashed
 RADV's pipeline creation with no error. Capabilities are crate-wide, which did not block pipelines that use fewer.
 
-Exception added 2027-01-02: the `gdp_*` kernels and `exact.glsl` of `nemochonk`'s device graph need `shaderFloat64`, and
+Exception added 2027-01-02: the `gdp_*` and `stream_*` kernels and `exact.glsl` of `nemochonk`'s device graph need `shaderFloat64`, and
 rust-gpu's capabilities are crate-wide, so asking for it there would change every Rust module.
 
 ## Alternatives

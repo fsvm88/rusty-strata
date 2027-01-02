@@ -1,7 +1,7 @@
 # `nemochonk` native device graph: design (work item 10)
 
-State: **stage 1 built, never run on a card** (the GDP mixer, test-only; [S27](../specs/S27-nemochonk-hip.md) R028-R031).
-Everything else here is a plan. Figures are from the real `nemochonk-nano-q4` header or measurements named; the rest are
+State: **stages 1 and 2 built, both test-only** ([S27](../specs/S27-nemochonk-hip.md) R028-R034). Stage 1's card tests pass;
+stage 2's have not been run. Everything else here is a plan. Figures are from the real `nemochonk-nano-q4` header or measurements named; the rest are
 estimates.
 
 ## Shape of the real file
@@ -38,16 +38,16 @@ another `exp` does not count.
 | `Q8_0` products (all dense matrices, head) | exact, reuse | `matvec_q8_0_exact`, `_exact4` |
 | FFN activation + quantisation | exact, reuse | `expert_act_q8` (non-negative input only) |
 | MXFP4 experts | exact, reuse | `expert_mxfp4*` through `experts.rs` |
-| Quantise signed activations | built, unrun (stage 1) | `gdp_quant` (`quant_q8_0_fast` rounds ties to even: other bits) |
-| `expf`/`logf`/sqrt/division as libm | built, unrun (stage 1) | `exact.glsl` |
-| GDP conv, norm, gates, delta, head norm | built, unrun (stage 1) | `gdp_conv`, `gdp_norm`, `gdp_gates`, `gdp_delta`, `gdp_head` (`gdn*`, `delta_*` have other orders: wrong bits) |
-| Stream read / write, RMS norm | missing | `rmsnorm*`, `hc_*` exist with wrong bits |
+| Quantise signed activations | built (stage 1) | `gdp_quant` (`quant_q8_0_fast` rounds ties to even: other bits) |
+| `expf`/`logf`/sqrt/division as libm | built (stage 1) | `exact.glsl` |
+| GDP conv, norm, gates, delta, head norm | built (stage 1) | `gdp_conv`, `gdp_norm`, `gdp_gates`, `gdp_delta`, `gdp_head` (`gdn*`, `delta_*` have other orders: wrong bits) |
+| Stream read / write, RMS norm | built, unrun (stage 2) | `stream_read`, `stream_write` (`rmsnorm*`, `hc_*` have wrong bits) |
 | Router: f32 product, sigmoid, top-10, weights | missing | `matvec_f32_*`, `route*` exist with wrong bits; on the host it costs a 2 KiB readback |
 | `latent_down` | exact, reuse | `matvec_q8_0_exact` (today on the CPU) |
 | Slot-order combine, routed norm | missing | |
 | LayerNorm, indexer score, top-2048 (ties to the lower cell, NaN loses) | missing | |
 | `expf_ggml` softmax and attention value sum in cell order | missing | `attention*` kernels: wrong bits. `expf_ggml` is `f32` fma only, a direct port |
-| Head top-K | exists (`topk.rs`), check tie order | |
+| Head top-K | wired, unrun (stage 2); ties to the lower id | `topk.rs`, on a copy of the last token's row |
 
 ## Memory on the 16 GB card (13.5 GB cap for model and KV)
 | What | Size | Basis |
@@ -88,8 +88,8 @@ Decode estimate 12-16 ms a token against 37 ms ([execution plans 6.9](execution-
 ## Stages
 | # | Content | Size (new code) | State |
 |---|---|---|---|
-| 1 | Exact libm maths, GDP mixer graph | 6 shaders, ~600 lines Rust + tests | built, unrun |
-| 2 | Stream read/write, dense FFN, head: blocks 0-2 and 38-39 whole | 3 shaders, ~400 lines | |
+| 1 | Exact libm maths, GDP mixer graph | 6 shaders, ~600 lines Rust + tests | built, card tests pass |
+| 2 | Stream read/write, dense FFN, head: GDP blocks with a dense FFN or none (`BlockGraph`) | 2 shaders, ~500 lines | built, unrun |
 | 3 | MoE block: router, combine, store on the same device, flag/event round trip | 4 shaders, ~900 lines; `experts.rs` rework | |
 | 4 | Attention block: KV on the card, LayerNorm, indexer, top-k, exact softmax | 5 shaders, ~900 lines | |
 | 5 | Whole-model forward, chaining, slots, rewind, failure handling, selection | ~1,500 lines | |

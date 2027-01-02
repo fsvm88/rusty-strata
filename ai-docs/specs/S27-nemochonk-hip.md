@@ -287,7 +287,7 @@ The projections that share an activation go to the device in one submission (`ma
   something missing. A backend whose cargo feature is off is never missing; one built as a stub, without its compiler, is. One
   helper, `strata-testkit/src/require.rs`.
   - *Who uses it:* the tests of this model only: `strata-vulkan` (`nemochonk_offload`, `nemochonk_expert_cache_vk`,
-    `vram_accounting`, `recorder`, `offload_fault_tests`, `nemochonk_gdp_graph`), `strata-server` (`offload_device` unit tests, `offload_guard`,
+    `vram_accounting`, `recorder`, `offload_fault_tests`, `nemochonk_gdp_graph`, `nemochonk_block_graph`), `strata-server` (`offload_device` unit tests, `offload_guard`,
     `offload_auto`) and `strata-cli` (`offload_auto`). Files run these tests again with the card hidden to check the switch.
   - *What still prints `SKIP`:* a card with too little free memory for the test; `nemochonk_real_oracle` and `strata-tok`'s
     `nemochonk_real` skip without their files, whatever the switch says. The other device tests of the repo skip too.
@@ -350,3 +350,15 @@ are GLSL (an ADR 0061 exception: they need `shaderFloat64`, and rust-gpu's capab
   `dk` or `dv` above 256, `h * dv` or `n_embd` not a multiple of 32, a matrix that is not `Q8_0`; `run` refuses an input that
   is not 1 to 32 rows. Tested: the matrix type, the input length and `shaderFloat64`; the width and multiple-of-32 refusals
   are untested.
+- **S27-R032 Stream kernels.** The device read is `RMSNorm(sum_s w[s] stream[s]) * norm` and the write
+  `stream[o] = sum_i mix[o,i] stream[i] + write[o] update`, both with the CPU engine's bits: the sum starts at `+0.0` and adds
+  stream by stream, unfused; the sum of the `f32` squares is taken in `f64` element by element in order. Checked at
+  `n_embd` 3072 on its own (`strata_vulkan::nemochonk::stream_probe`).
+- **S27-R033 Dense blocks and head.** `strata_vulkan::nemochonk::BlockGraph` runs a list of GDP blocks (with a dense FFN or
+  none) and optionally the output head over 1 to 32 tokens in one submission. Streams, recurrent state, convolution history
+  and logits have the CPU engine's bits, chunk after chunk. The head can select the top-K of the last token's logits in the
+  same submission, ties to the lower id. Test-only: no server or offload path uses it.
+- **S27-R034 Block graph refusals.** `BlockGraph::new` refuses, naming the reason: a device without `shaderFloat64`, an
+  attention block, a routed (MoE) block, more than 8 streams, `n_embd` above 4064, a dense FFN matrix or output matrix that
+  is not `Q8_0`, a dense FFN width that is not a multiple of 32, and what S27-R031 refuses for the mixer. A stream buffer
+  that is not 1 to 32 rows of `streams x n_embd` is refused.
