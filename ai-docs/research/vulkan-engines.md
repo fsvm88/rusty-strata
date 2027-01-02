@@ -76,13 +76,11 @@ A pass there says little about the card, and a failure there is not a bug on the
 | `gpt-oss` | `gptoss.rs` | device | 64 | real |
 | `deepseek2`, `deepseek32` | `deepseek2.rs` | split, see below | 128, or 1 | `deepseek2` real; `deepseek32` synthetic |
 | `deepseek4`, `deepseek41` | `deepseek4_offload.rs` | CPU graph, F32 matvecs on device | 1 | synthetic |
-| `gemma4` | `gemma4.rs` | device | 64 (S19-R193; not run on a card) | real (one short reply, at a piece of 1) |
-| `nemotron_h_moe` | `nemotron.rs` | device | 64 (S19-R193; not run on a card) | synthetic |
-| `lfm2moe` | `lfm2.rs` | device | 64 (S19-R193; not run on a card) | real (at a piece of 1) |
-| `granitehybrid` | `granite.rs` | device | 1 | real |
-| `bailingmoe3` | `bailing.rs` | mixers, routing and FFNs on device, one wait per routed layer (S19-R192); not yet run on a card | 1 | real (of the previous host-side engine) |
-| `granitehybrid` | `granite.rs` | device | 64 (S19-R193; not run on a card) | real (at a piece of 1) |
-| `bailingmoe3` | `bailing.rs` | matrix products on device; state, MLA, routing on host | 1 | real |
+| `gemma4` | `gemma4.rs` | device | 64 (S19-R193) | real |
+| `nemotron_h_moe` | `nemotron.rs` | device | 64 (S19-R193) | real (one reply) |
+| `lfm2moe` | `lfm2.rs` | device | 64 (S19-R193) | real |
+| `bailingmoe3` | `bailing.rs` | mixers, routing and FFNs on device, one wait per routed layer (S19-R192) | 1 | real |
+| `granitehybrid` | `granite.rs` | device | 64 (S19-R193) | real |
 
 ### Chat comparison, 2026-12-31
 
@@ -165,15 +163,14 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
 - **`deepseek4` / `deepseek41`.** Not a native graph: the CPU engine runs, and F32 matrices up to a 512 MiB budget are
   multiplied on the card. Quantised matrices stay on the CPU, so the real packs gain nothing that has been measured.
 - **`gemma4`, `nemotron_h_moe`, `lfm2moe`, `granitehybrid`.** One host route-id readback per MoE layer and token.
-  All four take a prompt in pieces of 64 rows with one readback a layer and piece (S19-R193; not run on a card, not
-  measured). LFM2's large rel comes from activation quantisation (~4e-3 per matrix) amplified by sigmoid routing.
+  All four take a prompt in pieces of 64 rows with one readback a layer and piece (S19-R193). Real files, a 1.5k to
+  1.9k-token prompt, the same reply as token by token, time to first token (2027-01-02, one run each): `lfm2` 15.8 to
+  2.0 s, `granite` 38 to 5.2 s, `gemma4` 582 to 325 s and Nemotron 3 Nano 493 to 282 s (the last two are held back by
+  expert misses). Logits against token by token were not compared on the real files.
 - **Mixtral 8x7B `Q2_K`** (one tensor per expert, `F16` router, `Q3_K` output projections): loads on both engines since
   2027-01-02; see above.
-- **`bailingmoe3`.** Rewritten 2027-01-02 (S19-R192): compiled and linted, **not run on a card; parity and speed
-  unmeasured**. The real-file figures on this page are of the previous engine (one submit-and-wait per matrix product,
-  804 a token on Ling). One wait per routed layer (24 a token on Ling with every expert resident), prompts still token
-  by token. The KDA state and the MLA caches are on the card, the latter allocated for the whole context at load
-  (13.8 KB a token on Ling: 0.9 GiB at 64k); the host keeps a copy of the latent rows.
+- **`bailingmoe3`.** Rewritten 2027-01-02 (S19-R192): one wait per routed layer. Real Ling, decode 11 to 57-58 tok/s;
+  five-token prefill rel 2.5e-2 against the CPU with the same top token. Prompts still go token by token.
 - **`nemochonk`.** `VkOffload` computes with the CPU engine's bits; the expert store (`experts.rs`, MXFP4 only) is sized
   to free memory with its own guard (ADR [0058](../decisions/0058-nemochonk-on-hip.md) for the decisions;
   [freshbench](nemochonk-freshbench-2026-12-24.md) for older measurements). Under `auto`, the Vulkan offload is retried

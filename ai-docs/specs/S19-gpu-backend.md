@@ -233,7 +233,7 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
   and sized once at load. The pool's size never changes the bits (S19-R173), a pool too small for the routed experts runs
   them in batches, and a route that names an expert twice for one row fails the piece. A failed piece does not advance
   the position; the in-place recurrent state of the layers already run is not rolled back (as for a failed token), and
-  the sequence is not reused (S19-R105). Not run on a card and the gain not measured.
+  the sequence is not reused (S19-R105). Real-file figures: `research/vulkan-engines.md`.
 
 ## Sparse (QSA) attention
 
@@ -394,7 +394,7 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   are bit-identical between the two. The
   route counts, hits and recency of every layer are recorded after the token; a token that fails, including one whose
   route repeats an expert, does not advance the position. The command buffer is recorded again for every token.
-  Not run on a card and the gain not measured.
+  Real-file figures: `research/vulkan-engines.md`.
 - **S19-R192 `bailingmoe3` runs a token on the card with one wait per routed layer.** A decode token is `1 + routed
   layers` submissions when every routed expert is resident (more only by expert batches). The KDA convolution window and
   state and the MLA latent caches live on the card; the host keeps a copy of each new latent row, and `state()` and slot

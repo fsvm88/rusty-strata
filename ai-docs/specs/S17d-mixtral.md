@@ -202,7 +202,7 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 - R014-R018, without a GPU: `crates/strata-gguf/tests/repack.rs` (R016 bit equality; R017 a host mirror of the kernel's
   block indexing against the CPU kernel), `crates/strata-engine/tests/mixtral.rs` (R018 names; the device fixture
   `Cfg::mixtral_q2k` runs on the CPU, per-expert bit-identical to stacked).
-- R014-R017, **written, not yet run** (need the `strata-vulkan` tests, and all but the first need the card):
+- R014-R017, run on the card 2027-01-02 (`strata-vulkan` tests):
   `weights.rs::mixtral_preparation_keeps_q2_k_repacks_q3_k_and_widens_an_f16_router` (device-free),
   `tests/kquant_matvec_t.rs` (kind 7), `mixtral.rs::synthetic_mixtral_q2k_*` (parity with the CPU engine, tolerance
   1e-3 unmeasured).

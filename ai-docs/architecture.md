@@ -77,13 +77,12 @@ Extend these instead of adding inline conditions:
   state; `qwen35`'s wider types).
 - `strata-vulkan/src/routed_gqa.rs`: the engine of `qwen3`/`qwen3moe`, `qwen2moe` and Mixtral; their files keep the
   loaders and the differences (ADR 0065 item 8).
-- `strata-vulkan/src/hybrid.rs` (`RoutedRow`): the one-row matrix product, residual add, head and routed-layer
-  submissions of `granite`, `nemotron`, `lfm2`, `gemma4` and `bailingmoe3`; `mla.rs`: the latent-attention kernels
-  (cache write, query split, score, softmax, value sum) of `deepseek2` and `bailingmoe3`; `mamba_row.rs`: the `Mamba2` mixer and attention of
 - `strata-vulkan/src/hybrid.rs` (`RoutedRow`): the matrix product, residual add, head, routed-layer submissions and
-  expert gather/scatter over `t` rows of `granite`, `nemotron`, `lfm2` and `gemma4` (one token is `t = 1`; a prompt
-  piece is up to 64, S19-R193); `mamba_row.rs`: the `Mamba2` mixer and attention of
-  `granite` and `nemotron`; `row_state.rs`: sequence state of `granite`, `nemotron` and `lfm2`.
+  expert gather/scatter over `t` rows of `granite`, `nemotron`, `lfm2`, `gemma4` and `bailingmoe3` (one token is
+  `t = 1`; a prompt piece is up to 64, S19-R193, which `bailingmoe3` does not take); `mla.rs`: the latent-attention
+  kernels (cache write, query split, score, softmax, value sum) of `deepseek2` and `bailingmoe3`; `mamba_row.rs`: the
+  `Mamba2` mixer and attention of `granite` and `nemotron`; `row_state.rs`: sequence state of `granite`, `nemotron` and
+  `lfm2`.
 - `strata-server/src/reply_route.rs` (`ReplyRoute`): reply text in, events out (reasoning, rescued calls, tool parser,
   stop strings).
 - `strata-cli/src/cmd/launch/plan.rs`: context, key, identity, server arguments and reports. The identity strings are
