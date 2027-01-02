@@ -31,7 +31,8 @@ execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution
 
 Items 1-14 and 16 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
 
-15. **ADR 0064 step B** (user: queued): route on the card when every expert is resident. Rerun its profile first.
+15. **ADR 0064 step B**: built for `qwen3moe`/`qwen2moe`/Mixtral (S19-R191), not run on a card. Next: the serial GPU tests
+    (`synthetic_card_rout`, `step_with_every_expert_resident`, `synthetic_uncovered_expert_types`), then the profile.
 17. **Work item 6** chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron` (start with `gemma4`).
 18. **KV cache window kept on the card** (`--kv-resident`, S07-R005; user: added). Spec first.
 19. **Work item 7** tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); after cleanup 8.

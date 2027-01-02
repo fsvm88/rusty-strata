@@ -375,6 +375,16 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   Real `qwen3` 4B, `qwen35` 9B and Bonsai 27B (2027-01-02): the same replies as before, decode the same or up to 13%
   faster (two alternations). The number of allocations on a real file was not counted.
 
+- **S19-R191 A token routed on the card is one submission.** `qwen3moe`, `qwen2moe` and Mixtral decode a chunk of one
+  row in one submission when every expert is resident (checked per token) and every routed expert matrix is `Q8_0`,
+  `Q4_K`, `Q5_K`, `Q6_K` or `IQ4_XS`, with one kind and shape across the experts of a layer (ADR 0064, step B). The
+  experts are read through their device addresses, selected by the ids the router wrote; the address table is rebuilt
+  after the pool changes. Anything else (a pool short of one expert, `F32`, `IQ4_NL`, `Q2_K` and the other kinds,
+  no buffer device address, a prompt chunk) takes the host-routed path. Logits are bit-identical to that path; the
+  route counts, hits and recency of every layer are recorded after the token; a token that fails, including one whose
+  route repeats an expert, does not advance the position. The command buffer is recorded again for every token.
+  Not run on a card and the gain not measured.
+
 ## Real-file evidence
 
 - S19-R079 (informative) Real-file parity: teacher-forced greedy agreement with the CPU engine, per S19-R010.

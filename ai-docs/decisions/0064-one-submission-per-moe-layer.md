@@ -1,6 +1,7 @@
 # ADR 0064: fewer submissions for routed layers
 
-Status: **accepted** (user, 2027-01-01). Step A is built. Step B is not started; the user queued it (2027-01-01).
+Status: **accepted** (user, 2027-01-01). Step A is built. Step B is built for `qwen3moe`, `qwen2moe` and Mixtral and not yet run on a card
+(2027-01-02, "Step B as built" below).
 
 ## Context
 
@@ -106,3 +107,25 @@ outside submissions (25 of them), and step B can save that plus the latency insi
 measure. The estimate above (12 to 26%) is out of date; an upper bound near 15% is this page's judgement, not a
 measurement. Decode rates in this run: `qwen2moe` 84, `lfm2` 97 to 104, `granite` 38 to 40 tok/s.
 
+
+## Step B as built (2027-01-02)
+
+S19-R191, in `routed_gqa.rs`; compiled only, **not run on a card, gain unmeasured**.
+
+- A decode token goes into one submission: per layer the step A prefix (the router already writes the ids on the card),
+  the experts through the existing `matvec_q8_0_rows_ids` and `kquant_matvec_rows_ids` kernels, the same combine; then
+  the head. No new shader.
+- The command buffer is **recorded again for every token** (about 0.5-0.8 ms in the first profile). Reusing one is not
+  built.
+- Covered: `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, one kind and shape across a layer's experts. The kinds may differ
+  between layers and between gate, up and down. `F32`/`F16`, `IQ4_NL`, `Q2_K` (the real Mixtral file) and the rest stay
+  on step A.
+- This does **not** take the "one id-taking kernel for both paths" form above: step A keeps `kquant_matvec_t` and
+  step B uses the id kernel, whose item arithmetic and reduction are the same in source. The k-quant float operations are
+  not `precise`, so bit identity rests on the `synthetic_card_routed_*` tests. If they fail on a card, move the one-token
+  step A to the id kernel too.
+- Route counts, hits and recency: after the token the ids of all layers are read and passed through
+  `Experts::run_batches` with nothing to run.
+- Found on the way, not changed: `kquant_matvec_ids` (used by `deepseek2`) takes `cols / 256` activation blocks per slot
+  for `per_slot`, but `IQ4_NL` has 32-value blocks, so an `IQ4_NL` down matrix would read the wrong activation for every
+  slot but the first (from reading the shader; not reproduced).

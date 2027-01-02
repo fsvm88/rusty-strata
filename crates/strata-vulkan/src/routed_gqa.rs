@@ -3,16 +3,21 @@
 //! projections, the step after them, RoPE on q and k, the cache writes, then the prompt attention. What differs between
 //! them is data and is carried as data here ([`QkStep`], [`RopeKind`], [`ChunkShape`]); each engine keeps its own layer
 //! and its own public type.
+//!
+//! One token of a routed model whose experts are all resident is routed on the card, in one submission (ADR 0064,
+//! step B; S19-R191): the expert kernels read the router's ids and the experts' addresses from [`CardRoute`].
 
 use strata_engine::model::SeqState;
 use strata_gguf::GgufSet;
 
+use crate::expert_pool::ExpertPool;
 use crate::pooled::{ExpertW, Experts, Routed};
 use crate::qwen35::{
-    ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_joined, matvec_rows,
-    matvec_rows_shared, need, pc, rmsnorm, rope_pairs, silu_mul_flat, zero,
+    ActScratch, Dev, Mat, PAD_ROWS, Pipes, act_fmt_code, d, err, f32s, matvec_joined, matvec_rows,
+    matvec_rows_shared, need, pc, quantize_act_for, rmsnorm, rope_pairs, silu_mul_flat, zero,
 };
 use crate::seq::{AttnKv, Head, download_attn, install_attn, submit_with, validate_tokens};
+use crate::weights::WKind;
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
 /// The step between the Q/K/V projections and RoPE. Its weights are in [`AttnWeights`]; they are kept there rather than
@@ -740,7 +745,7 @@ impl RoutedLayer {
     ) -> Result<(), VkError> {
         let r = self.routed()?;
         let cs = &self.cs;
-        let (e, k, ff) = (r.e, r.n_expert_used, r.ff);
+        let (e, ff) = (r.e, r.ff);
         let total_uses = routed.uses();
         let rows = need(&dev.pipes.rows, "rows gather_scatter")?;
         if t == 1 {
@@ -803,6 +808,20 @@ impl RoutedLayer {
         if !last {
             return Ok(());
         }
+        self.record_combine(dev, rec, t, hidden)
+    }
+
+    /// The weighted sum of `down_all` (`[t][k][e]`), with the shared expert and the residual, into `hidden`.
+    fn record_combine(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
+        hidden: &Buffer,
+    ) -> Result<(), VkError> {
+        let r = self.routed()?;
+        let cs = &self.cs;
+        let (e, k) = (r.e, r.n_expert_used);
         // The combine reads the shared expert's output and gate when there is one, and a zero placeholder otherwise.
         // Its flag push constant says which.
         let (shared_out, shared_gate) = match &r.shared {
@@ -843,6 +862,183 @@ impl RoutedLayer {
     }
 }
 
+/// How the id-indexed kernels read one of a layer's expert matrices; the same for every expert of the layer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IdMat {
+    kind: WKind,
+    rows: usize,
+    cols: usize,
+    /// The activation format ([`act_fmt_code`]).
+    fmt: u8,
+}
+
+impl IdMat {
+    /// `None` for a type without an id kernel. The kinds are listed one by one: `kquant_matvec_rows_ids` writes zeros
+    /// for any other, and F32 has none.
+    fn of(m: &Mat) -> Option<Self> {
+        if !matches!(m.kind, WKind::Q8_0 | WKind::Quant(0..=3)) {
+            return None;
+        }
+        Some(Self {
+            kind: m.kind,
+            rows: m.rows,
+            cols: m.cols,
+            fmt: act_fmt_code(m)?,
+        })
+    }
+}
+
+/// Gate, up and down of each layer.
+type IdLayers = Vec<[IdMat; 3]>;
+
+/// What routing on the card needs besides the pool: the device address of every expert matrix (`uvec2` at
+/// `(layer * n_expert + expert) * 3 + matrix`). It is valid for one pool generation.
+pub(crate) struct CardRoute {
+    generation: u64,
+    table: Buffer,
+    /// `None` when the experts cannot be selected on the card; the table is not filled then.
+    layers: Option<IdLayers>,
+}
+
+/// The layers and the address table of a full pool, or `None` when a layer has experts of a type without an id kernel,
+/// or experts that differ from each other in type or shape.
+fn address_table(pool: &ExpertPool<ExpertW>, n_layer: usize) -> Option<(IdLayers, Vec<u8>)> {
+    let mut layers = Vec::with_capacity(n_layer);
+    let mut table = Vec::with_capacity(n_layer * pool.n_expert() * 3 * 8);
+    for il in 0..n_layer {
+        let mut first = None;
+        for id in 0..pool.n_expert() {
+            let [gate, up, down] = pool.get(il, id)?.mats.as_slice() else {
+                return None;
+            };
+            let shape = [IdMat::of(gate)?, IdMat::of(up)?, IdMat::of(down)?];
+            if *first.get_or_insert(shape) != shape {
+                return None;
+            }
+            for m in [gate, up, down] {
+                let address = m.buf.device_address();
+                if address == 0 {
+                    return None;
+                }
+                table.extend_from_slice(&address.to_le_bytes());
+            }
+        }
+        layers.push(first?);
+    }
+    Some((layers, table))
+}
+
+/// The buffers of one id-indexed expert product, `y[slot][row]` of the expert `ids[slot]` over the `k` slots of one
+/// token.
+struct IdsProduct<'a> {
+    mat: IdMat,
+    /// The table entry of expert 0 of this layer and matrix.
+    base: usize,
+    /// Row `slot` of `x` feeds slot `slot`; otherwise the one row of `x` feeds every slot.
+    per_slot: bool,
+    x: &'a Buffer,
+    y: &'a Buffer,
+}
+
+impl RoutedLayer {
+    /// Records `p`. The activation is quantised when `fmt` does not already hold its format.
+    fn record_ids_matvec(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        card: &CardRoute,
+        p: &IdsProduct<'_>,
+        fmt: &mut Option<u8>,
+    ) -> Result<(), VkError> {
+        let k = self.routed()?.n_expert_used;
+        let m = p.mat;
+        if *fmt != Some(m.fmt) {
+            let rows = if p.per_slot { k } else { 1 };
+            quantize_act_for(dev, &self.scratch, rec, Bind::all(p.x), m.cols, rows, m.fmt)?;
+            *fmt = Some(m.fmt);
+        }
+        // one token of `k` slots: the grid of the row-batched kernels
+        let grid = [k as u32, (m.rows as u32).div_ceil(8).max(1), 1];
+        let binds = [
+            Bind::all(&self.cs.route_ids),
+            Bind::all(&card.table),
+            Bind::all(&self.scratch.q),
+            Bind::all(&self.scratch.d),
+            Bind::all(p.y),
+            Bind::all(&dev.pipes.kvt),
+        ];
+        match m.kind {
+            WKind::Q8_0 => d(
+                dev.vk,
+                rec,
+                need(&dev.pipes.q8_ids_rows, "matvec_q8_0_rows_ids")?,
+                &binds[..5],
+                &pc(&[
+                    m.rows as u32,
+                    (m.cols / 32) as u32,
+                    p.base as u32,
+                    u32::from(p.per_slot),
+                    k as u32,
+                ]),
+                grid,
+            ),
+            WKind::Quant(kind) => d(
+                dev.vk,
+                rec,
+                need(&dev.pipes.kquant_ids_rows, "kquant_matvec_rows_ids")?,
+                &binds,
+                &pc(&[
+                    m.rows as u32,
+                    m.cols as u32,
+                    kind | if p.per_slot { 0x100 } else { 0 },
+                    p.base as u32,
+                    k as u32,
+                ]),
+                grid,
+            ),
+            WKind::F32 => Err(err("F32 experts have no id kernel")),
+        }
+    }
+
+    /// The experts of one token selected by the router's ids on the card, and the combine step into `hidden`: the
+    /// arithmetic of [`Self::record_moe_routed`], with the slot of an expert being its rank in the route.
+    fn record_moe_on_card(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        card: &CardRoute,
+        il: usize,
+        mats: &[IdMat; 3],
+        hidden: &Buffer,
+    ) -> Result<(), VkError> {
+        let r = self.routed()?;
+        let cs = &self.cs;
+        let base = il * r.n_expert * 3;
+        let [gate, up, down] = *mats;
+        let mut fmt = None;
+        for (matrix, mat, y) in [(0, gate, &cs.g), (1, up, &cs.u)] {
+            let p = IdsProduct {
+                mat,
+                base: base + matrix,
+                per_slot: false,
+                x: &cs.norm2,
+                y,
+            };
+            self.record_ids_matvec(dev, rec, card, &p, &mut fmt)?;
+        }
+        silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, r.n_expert_used * r.ff)?;
+        let p = IdsProduct {
+            mat: down,
+            base: base + 2,
+            per_slot: true,
+            x: &cs.act,
+            y: &cs.down_all,
+        };
+        self.record_ids_matvec(dev, rec, card, &p, &mut None)?;
+        self.record_combine(dev, rec, 1, hidden)
+    }
+}
+
 /// The per-architecture numbers the shared engine needs. Each public type fills this from its hyper-parameters.
 pub(crate) struct Dims {
     /// The architecture's name in error texts (`"qwen3"` for `qwen3moe` and dense `qwen3`).
@@ -876,6 +1072,8 @@ pub(crate) struct RoutedGqaVk<'a> {
     pub(crate) hidden: Buffer,
     /// The RoPE table of the chunk in flight (`head_dim` values per row), the same for every layer.
     pub(crate) rope: Buffer,
+    /// Filled by the first token that finds every expert resident.
+    pub(crate) card: Option<CardRoute>,
 }
 
 impl RoutedGqaVk<'_> {
@@ -1000,8 +1198,126 @@ impl RoutedGqaVk<'_> {
         Ok(logits)
     }
 
+    /// Whether the next token can be routed on the card: every expert is resident now and of a type with an id kernel.
+    /// Fills the address table again after the pool has changed, since an address of a dropped expert points at freed
+    /// memory.
+    fn card_route_ready(&mut self, vk: &Vulkan) -> Result<bool, VkError> {
+        let Some(experts) = &self.experts else {
+            return Ok(false);
+        };
+        if !vk.buffer_device_address()
+            || self.pipes.q8_ids_rows.is_none()
+            || self.pipes.kquant_ids_rows.is_none()
+        {
+            return Ok(false);
+        }
+        let pool = experts.pool();
+        if !pool.is_full() {
+            return Ok(false);
+        }
+        if self
+            .card
+            .as_ref()
+            .is_none_or(|c| c.generation != pool.generation())
+        {
+            let n_layer = self.layers.len();
+            let table = match self.card.take() {
+                Some(old) => old.table,
+                // a card with no room for the table keeps routing on the host
+                None => match vk.buffer((n_layer * pool.n_expert() * 3 * 8).max(8) as u64) {
+                    Err(e) if e.out_of_memory() => return Ok(false),
+                    other => other?,
+                },
+            };
+            let layers = match address_table(&pool, n_layer) {
+                Some((layers, bytes)) => {
+                    vk.upload(&table, &bytes)?;
+                    Some(layers)
+                }
+                None => None,
+            };
+            self.card = Some(CardRoute {
+                generation: pool.generation(),
+                table,
+                layers,
+            });
+        }
+        Ok(self.card.as_ref().is_some_and(|c| c.layers.is_some()))
+    }
+
+    /// One token in one submission: every layer's prefix, experts and combine, then the head. The command buffer is
+    /// recorded anew for each token. The route ids of all layers are read back afterwards for the pool's counts and
+    /// recency; `pos` advances only when they are a route the host path would have accepted.
+    fn run_token_on_card(
+        &mut self,
+        vk: &Vulkan,
+        head: Option<u64>,
+        rows: &(Vec<u8>, Vec<u8>),
+    ) -> Result<Option<Vec<f32>>, VkError> {
+        let dev = Dev {
+            vk,
+            pipes: &self.pipes,
+        };
+        let (Some(experts), Some(card)) = (&self.experts, &self.card) else {
+            return Err(err("routing on the card was not prepared"));
+        };
+        let Some(mats) = &card.layers else {
+            return Err(err("routing on the card was not prepared"));
+        };
+        submit_with(vk, |rec| {
+            vk.record_upload(
+                rec,
+                &[
+                    (&self.hidden, 0u64, rows.0.as_slice()),
+                    (&self.rope, 0u64, rows.1.as_slice()),
+                ],
+            )?;
+            for (il, (layer, mats)) in self.layers.iter().zip(mats).enumerate() {
+                layer.record_prefix(&dev, rec, 1, &self.hidden, &self.rope)?;
+                layer.record_moe_on_card(&dev, rec, card, il, mats, &self.hidden)?;
+            }
+            match head {
+                Some(offset) => {
+                    self.head
+                        .record_rows(&dev, rec, &self.hidden, offset, self.dims.eps)
+                }
+                None => Ok(()),
+            }
+        })?;
+        let (k, n_expert) = (self.dims.n_expert_used, self.dims.n_expert);
+        let mut routes = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let ids = layer.read_route_ids(1)?;
+            let routed = Routed::new(&ids, k, n_expert)?;
+            // a router row that is not finite repeats expert 0: the host path refuses that, so this one does too
+            if let Some(id) = ids
+                .iter()
+                .flatten()
+                .find(|&&id| routed.choice_of(id).is_none())
+            {
+                return Err(err(format!("expert {id} was not routed to once")));
+            }
+            routes.push(routed);
+        }
+        // every expert is resident, so this only counts the routes and hits and marks the experts as used
+        for (il, routed) in routes.iter().enumerate() {
+            experts.run_batches(vk, self.set, il, routed, |_, _| Ok(()))?;
+        }
+        let logits = match head {
+            Some(_) => Some(self.head.read_logits()?),
+            None => None,
+        };
+        for layer in &mut self.layers {
+            layer.pos += 1;
+        }
+        self.pos += 1;
+        Ok(logits)
+    }
+
     /// Runs every layer over the `t` rows whose bytes `rows` came from [`Self::row_bytes`]; the output stays in `hidden`.
     /// With `head`, the head then runs over the row at that byte offset and its logits are returned.
+    ///
+    /// One row of a routed model goes to [`Self::run_token_on_card`] when that can run. Otherwise:
     ///
     /// A dense model's layers and head go into one submission, which first copies `rows` in: nothing is read back
     /// between them, and the scratch buffers are per layer. A routed model takes one host wait per layer (ADR 0064,
@@ -1015,6 +1331,9 @@ impl RoutedGqaVk<'_> {
         head: Option<u64>,
         rows: &(Vec<u8>, Vec<u8>),
     ) -> Result<Option<Vec<f32>>, VkError> {
+        if t == 1 && self.card_route_ready(vk)? {
+            return self.run_token_on_card(vk, head, rows);
+        }
         let dev = Dev {
             vk,
             pipes: &self.pipes,
@@ -1144,5 +1463,219 @@ impl RoutedGqaVk<'_> {
         }
         self.pos = pos;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use strata_gguf::GgmlType;
+    use strata_testkit::device::fixture::{Cfg, Family, write};
+    use strata_testkit::parity::set_of;
+    use strata_testkit::{self as testkit, faults};
+
+    use super::*;
+    use crate::pooled::TierPool;
+    use crate::{MixtralVk, Qwen2Vk, Qwen3Vk, VkEngine};
+
+    trait Engine<'a>: VkEngine + Sized {
+        fn open_full(set: &'a GgufSet) -> Self;
+        fn core(&self) -> &RoutedGqaVk<'a>;
+    }
+
+    macro_rules! engine {
+        ($($ty:ident),+) => {$(
+            impl<'a> Engine<'a> for $ty<'a> {
+                fn open_full(set: &'a GgufSet) -> Self {
+                    $ty::open_pooled(set, 64, u64::MAX).unwrap()
+                }
+                fn core(&self) -> &RoutedGqaVk<'a> {
+                    &self.core
+                }
+            }
+        )+};
+    }
+    engine!(Qwen3Vk, Qwen2Vk, MixtralVk);
+
+    const PROMPT: [u32; 3] = [7, 19, 3];
+    const NEXT: [u32; 4] = [42, 5, 11, 23];
+
+    /// The waits of one step and its logits.
+    fn timed(e: &mut dyn VkEngine, token: u32) -> (usize, Vec<f32>) {
+        let before = faults::waits();
+        let logits = e.step(token).unwrap();
+        (faults::waits() - before, logits)
+    }
+
+    /// The prompt, one step (which may fill the address table), then [`NEXT`] with the waits of each step.
+    fn run(e: &mut dyn VkEngine) -> Vec<(usize, Vec<f32>)> {
+        e.reset().unwrap();
+        e.prefill(&PROMPT).unwrap();
+        let first = (0, e.step(2).unwrap());
+        std::iter::once(first)
+            .chain(NEXT.map(|t| timed(e, t)))
+            .collect()
+    }
+
+    fn logits(steps: &[(usize, Vec<f32>)]) -> Vec<&Vec<f32>> {
+        steps.iter().map(|(_, l)| l).collect()
+    }
+
+    fn route_counts<'a>(e: &impl Engine<'a>) -> Vec<u64> {
+        e.core().experts.as_ref().unwrap().route_counts()
+    }
+
+    /// A full pool (routed on the card) against a pool one byte short (routed on the host).
+    fn card_matches_host<'a, E: Engine<'a>>(set: &'a GgufSet, what: &str) {
+        let mut card = E::open_full(set);
+        let mut host = E::open_full(set);
+        let total = host.expert_tier().unwrap().expert_total_bytes();
+        host.expert_tier_mut()
+            .unwrap()
+            .resize_expert_cache_bytes(total - 1)
+            .unwrap();
+        let (on_card, on_host) = (run(&mut card), run(&mut host));
+        assert!(
+            on_card[1..].iter().all(|(w, _)| *w == 1),
+            "{what}: a token routed on the card is one submission"
+        );
+        assert!(
+            on_host[1..].iter().all(|(w, _)| *w > card.layer_count()),
+            "{what}: a pool short of one expert routes on the host"
+        );
+        assert_eq!(logits(&on_card), logits(&on_host), "{what}");
+        assert_eq!(route_counts(&card), route_counts(&host), "{what}");
+        assert_eq!(card.core().positions(), host.core().positions());
+        let stats = card.expert_tier().unwrap().take_expert_stats();
+        assert_eq!(stats.misses, 0, "{what}");
+        assert!(stats.hits > 0, "{what}: the routed uses are counted");
+    }
+
+    fn q8_opts() -> testkit::MoeOpts {
+        testkit::MoeOpts {
+            quantised: true,
+            ..testkit::MoeOpts::default()
+        }
+    }
+
+    fn cfg(family: Family, ty: GgmlType) -> Cfg {
+        let mut c = Cfg::base(family, 5);
+        c.weight = ty;
+        c
+    }
+
+    const KQUANTS: [GgmlType; 4] = [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Iq4Xs];
+
+    // covers S19-R191
+    #[test]
+    fn synthetic_card_routed_q8_tokens_match_the_host_routed_ones() {
+        let bytes = testkit::tiny_qwen3moe_opts(11, &q8_opts());
+        card_matches_host::<Qwen3Vk>(&set_of(&bytes), "qwen3moe Q8_0");
+        let bytes = testkit::tiny_qwen2moe_opts(11, &q8_opts());
+        card_matches_host::<Qwen2Vk>(&set_of(&bytes), "qwen2moe Q8_0");
+        let bytes = testkit::tiny_mixtral_opts(11, &q8_opts());
+        card_matches_host::<MixtralVk>(&set_of(&bytes), "mixtral Q8_0");
+    }
+
+    // covers S19-R191
+    #[test]
+    fn synthetic_card_routed_kquant_tokens_match_the_host_routed_ones() {
+        for ty in KQUANTS {
+            let bytes = write(&cfg(Family::Qwen3Moe, ty));
+            card_matches_host::<Qwen3Vk>(&set_of(&bytes), &format!("qwen3moe {ty:?}"));
+        }
+        let bytes = write(&cfg(Family::Qwen2Moe, GgmlType::Q4K));
+        card_matches_host::<Qwen2Vk>(&set_of(&bytes), "qwen2moe Q4_K");
+        let bytes = write(&cfg(Family::Mixtral, GgmlType::Q5K));
+        card_matches_host::<MixtralVk>(&set_of(&bytes), "mixtral Q5_K");
+    }
+
+    // covers S19-R191: the type may differ between the matrices and between the layers
+    #[test]
+    fn synthetic_card_routed_mixed_types_match_the_host_routed_ones() {
+        let mut c = cfg(Family::Qwen3Moe, GgmlType::Q4K);
+        c.overrides = vec![
+            ("blk.0.ffn_up_exps.weight".into(), GgmlType::Q8_0),
+            ("blk.1.ffn_down_exps.weight".into(), GgmlType::Q8_0),
+        ];
+        let bytes = write(&c);
+        card_matches_host::<Qwen3Vk>(&set_of(&bytes), "qwen3moe mixed");
+    }
+
+    fn stays_on_the_host<'a, E: Engine<'a>>(set: &'a GgufSet, what: &str) {
+        let mut e = E::open_full(set);
+        let layers = e.layer_count();
+        assert!(
+            run(&mut e)[1..].iter().all(|(w, _)| *w == layers + 1),
+            "{what}: an expert type without an id kernel is routed on the host"
+        );
+    }
+
+    // covers S19-R191
+    #[test]
+    fn synthetic_uncovered_expert_types_stay_host_routed() {
+        let f32s = testkit::MoeOpts::default();
+        let bytes = testkit::tiny_qwen3moe_opts(11, &f32s);
+        stays_on_the_host::<Qwen3Vk>(&set_of(&bytes), "qwen3moe F32");
+        let bytes = write(&Cfg::mixtral_q2k(3));
+        stays_on_the_host::<MixtralVk>(&set_of(&bytes), "mixtral Q2_K");
+        let bytes = write(&cfg(Family::Qwen2Moe, GgmlType::Iq4Nl));
+        stays_on_the_host::<Qwen2Vk>(&set_of(&bytes), "qwen2moe IQ4_NL");
+    }
+
+    fn shrink_then_grow<'a, E: Engine<'a>>(set: &'a GgufSet, what: &str) {
+        let mut reference = E::open_full(set);
+        let want = run(&mut reference);
+        let mut e = E::open_full(set);
+        let total = e.expert_tier().unwrap().expert_total_bytes();
+        e.prefill(&PROMPT).unwrap();
+        assert_eq!(e.step(2).unwrap(), want[0].1, "{what}");
+        assert_eq!(e.step(NEXT[0]).unwrap(), want[1].1, "{what}");
+        let tier = e.expert_tier_mut().unwrap();
+        tier.resize_expert_cache_bytes(total / 2).unwrap();
+        let (waits, got) = timed(&mut e, NEXT[1]);
+        assert!(waits > 1, "{what}: a shrunk pool routes on the host");
+        assert_eq!(got, want[2].1, "{what}");
+        let tier = e.expert_tier_mut().unwrap();
+        tier.resize_expert_cache_bytes(total).unwrap();
+        tier.preload_hottest(&[], usize::MAX).unwrap();
+        // the experts have new addresses: this token fills the table again
+        assert_eq!(e.step(NEXT[2]).unwrap(), want[3].1, "{what}");
+        let (waits, got) = timed(&mut e, NEXT[3]);
+        assert_eq!(waits, 1, "{what}: a full pool routes on the card again");
+        assert_eq!(got, want[4].1, "{what}");
+    }
+
+    // covers S19-R191
+    #[test]
+    fn synthetic_card_routing_follows_a_shrink_and_a_grow() {
+        let bytes = write(&cfg(Family::Qwen3Moe, GgmlType::Q4K));
+        shrink_then_grow::<Qwen3Vk>(&set_of(&bytes), "qwen3moe Q4_K");
+        let bytes = testkit::tiny_qwen2moe_opts(11, &q8_opts());
+        shrink_then_grow::<Qwen2Vk>(&set_of(&bytes), "qwen2moe Q8_0");
+        let bytes = testkit::tiny_mixtral_opts(11, &q8_opts());
+        shrink_then_grow::<MixtralVk>(&set_of(&bytes), "mixtral Q8_0");
+    }
+
+    // covers S19-R191
+    #[test]
+    fn synthetic_card_routed_failed_token_keeps_the_position() {
+        let bytes = testkit::tiny_qwen3moe_opts(11, &q8_opts());
+        let set = set_of(&bytes);
+        let mut clean = Qwen3Vk::open_full(&set);
+        clean.step(7).unwrap();
+        let want = clean.step(19).unwrap();
+        let mut e = Qwen3Vk::open_full(&set);
+        e.step(7).unwrap();
+        let guard = faults::lock();
+        faults::arm(faults::Fault::Record, 0, 1);
+        let failed = e.step(19);
+        faults::disarm();
+        drop(guard);
+        assert!(
+            failed.is_err(),
+            "the injected recording failure must surface"
+        );
+        assert_eq!(e.core.positions(), 1, "a failed step must not advance");
+        assert_eq!(e.step(19).unwrap(), want);
     }
 }

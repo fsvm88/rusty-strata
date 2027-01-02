@@ -279,6 +279,7 @@ impl<'a> MixtralVk<'a> {
                 pos: 0,
                 hidden,
                 rope,
+                card: None,
             },
             vk,
         })
@@ -555,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_mixtral_step_has_one_wait_per_layer() {
+    fn synthetic_mixtral_step_with_every_expert_resident_has_one_wait() {
         let set = set_of(&model_bytes(true));
         let mut dev = MixtralVk::open(&set, 16).unwrap();
         assert!(dev.n_layer() >= 2, "the check needs more than one layer");
@@ -563,13 +564,11 @@ mod tests {
         let before = testkit::faults::waits();
         dev.step(19).unwrap();
         let waits = testkit::faults::waits() - before;
-        // the first submission (the rows copied in, then the prefix of layer 0), one submission per layer (the last of
-        // each also carries the next prefix, or the head for the last layer); the logits are read without a wait: none
-        // per routing step
+        // routed on the card (S19-R191): the rows, every layer and the head are one submission
         assert_eq!(
             waits,
-            dev.n_layer() + 1,
-            "a routed step waited {waits} times over {} layers",
+            1,
+            "a step waited {waits} times over {} layers",
             dev.n_layer()
         );
     }
