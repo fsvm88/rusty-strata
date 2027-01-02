@@ -168,8 +168,8 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
   The loader takes this layout when `blk.0.ffn_gate.0.weight` is present (a file with both layouts is refused); each expert is a slice
   of the file (`ExpertSet` holds one slice per expert, no bytes are copied). A missing expert tensor is an error naming it.
   Checked (`tests/mixtral.rs`): a per-expert file (F32 and Q8_0, same bytes as the stacks, split at the expert boundaries) gives
-  logits bit-identical to the stacked file token by token. Not checked against llama.cpp. `MixtralVk` (Vulkan) was not changed and its
-  load of this layout was not checked (no GPU runs this session). See U16 for the real file.
+  logits bit-identical to the stacked file token by token. Not checked against llama.cpp. The Vulkan engine takes
+  this layout too (R014). See U16 for the real file.
 - **S17d-R014 Per-expert tensors on the device:** `MixtralVk` takes both layouts of R013. An expert whose stack
   `blk.N.ffn_X_exps.weight` is absent is read from `blk.N.ffn_X.E.weight` (`strata_engine::mixtral::per_expert_name`), one
   2-D tensor, into the same pool slot.
@@ -199,6 +199,13 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 - R011 and R008(b): `crates/strata-engine/tests/mixtral_oracle.rs` (committed llama.cpp output for F32 and Q8_0, and the Q8_0 routing trace;
   regeneration in `tools/oracle/README.md` sections 6 and 7).
 - R012: unit tests in `crates/strata-engine/src/rope.rs`.
+- R014-R018, without a GPU: `crates/strata-gguf/tests/repack.rs` (R016 bit equality; R017 a host mirror of the kernel's
+  block indexing against the CPU kernel), `crates/strata-engine/tests/mixtral.rs` (R018 names; the device fixture
+  `Cfg::mixtral_q2k` runs on the CPU, per-expert bit-identical to stacked).
+- R014-R017, **written, not yet run** (need the `strata-vulkan` tests, and all but the first need the card):
+  `weights.rs::mixtral_preparation_keeps_q2_k_repacks_q3_k_and_widens_an_f16_router` (device-free),
+  `tests/kquant_matvec_t.rs` (kind 7), `mixtral.rs::synthetic_mixtral_q2k_*` (parity with the CPU engine, tolerance
+  1e-3 unmeasured).
 - R013: `crates/strata-engine/tests/mixtral.rs`: `the_per_expert_layout_gives_the_stacked_layouts_logits_bit_for_bit` (F32 and Q8_0),
   `the_per_expert_layout_is_bit_identical_through_the_batch_path`, `a_per_expert_layout_with_a_missing_expert_tensor_names_it` (a whole
   projection, then single experts), `a_file_with_both_layouts_is_refused_by_name`. Fixture: `MoeOpts::per_expert` in `strata-testkit`.
@@ -248,6 +255,9 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 
 ## Vulkan engine
 `MixtralVk` (`strata-vulkan/src/mixtral.rs`): the same graph with the experts in a resizable pool (ADR 0063), f32 KV only, 64-token prompt
-chunks, the CPU engine's slot kind 5; a file with rope scaling is refused. Parity with the CPU engine is tested on
-synthetic files only: the real Q2_K file cannot load there (Q2_K/Q3_K weights are not supported). See
-[vulkan-engines.md](../research/vulkan-engines.md).
+chunks, the CPU engine's slot kind 5; a file with rope scaling is refused. It takes both expert layouts, an F16 router,
+Q2_K and Q3_K (R014-R017). Parity with the CPU engine on F32/Q8_0 synthetic files was tested before R014-R017. **The real
+Q2_K file has not been loaded on the card, and the R014-R017 device code is compiled but not run.** From the file's tensor
+sizes (not measured): the routed experts are about 14.8 GB, so the pool cannot hold them all under the 13.5 GB cap, and
+the Q3_K repack makes the 32 output projections about 210 MB larger on the card than in the file, which the server's
+load estimate does not count (its fixed allowance is 2.5 GB). See [vulkan-engines.md](../research/vulkan-engines.md).

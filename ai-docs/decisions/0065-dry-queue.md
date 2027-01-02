@@ -89,4 +89,4 @@ public type as a thin constructor that builds a description of the differences.
 - Order: (1) move the scratch struct and `record_attn`, (2) the routed path, (3) the engine struct and `run_chunk`. Each
   step keeps all three public types and is committed alone.
 - Check: same bits as before on each engine's synthetic parity, slot and wait-count tests, and the real `qwen3-4b`,
-  `qwen3moe` and `qwen2moe` files. The Mixtral file on disk is refused at load, so Mixtral stays synthetic. (Update 2027-01-02: the CPU engine loads that file's per-expert layout since S17d-R013; the Vulkan engine still refuses it.)
+  `qwen3moe` and `qwen2moe` files. The Mixtral file on disk is refused at load, so Mixtral stays synthetic. (Update 2027-01-02: the CPU engine loads that file's per-expert layout since S17d-R013; the Vulkan engine takes it since S17d-R014, not yet run on a GPU.)
