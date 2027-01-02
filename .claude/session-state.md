@@ -29,13 +29,8 @@ Only item 2 installs; later installs are the user's call.
 Ranked by effort, lowest first (the user's order; effort is a judgement). Re-ranked 2027-01-01. IDs: P and M in the
 execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
-Items 1-11, 13, 14 and 16 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
+Items 1-14 and 16 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
 
-12. **Refused files**, what is left: Mixtral 8x7B on Vulkan is written (S17d-R014..R018) but not run on a GPU: run,
-    one at a time, `cargo test -p strata-vulkan <filter> -- --test-threads=1` for `--lib mixtral`,
-    `--test kquant_matvec_t`, `--test kquant_matvec`, `--test conformance_engines`, then load the real file. Nemotron 3 Nano and `gemma4` 26B load on Vulkan but run
-    slower than on the CPU (their `Q5_1`/`Q5_0` experts take far more than their file size on the card): an exact compact
-    form for both (`Q5_0` repack plus a per-block offset) is the way out.
 15. **ADR 0064 step B** (user: queued): route on the card when every expert is resident. Rerun its profile first.
 17. **Work item 6** chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron` (start with `gemma4`).
 18. **KV cache window kept on the card** (`--kv-resident`, S07-R005; user: added). Spec first.
@@ -49,6 +44,8 @@ Items 1-11, 13, 14 and 16 are done (branches deleted; `50dba1d5` installed; deco
 ### Later, if needed
 
 - Device/CPU layer split (S19-R071, R094).
+- An exact compact form for `Q5_1` and `Q5_0` experts (`Q5_0` repack plus a per-block offset): Nemotron 3 Nano,
+  `gemma4` 26B and Mixtral 8x7B load on Vulkan since 2027-01-02 but run slower there than on the CPU. Not asked for.
 - Make the device tests pass on lavapipe (120 of 382 run fail: `research/vulkan-engines.md`). Not asked for.
 
 ### Not queued

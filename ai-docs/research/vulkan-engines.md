@@ -18,7 +18,7 @@ Without `glslc` the GLSL table is empty (the crate still builds).
 
 **Matrix weight kinds** (`weights.rs`, all engines except Bonsai): F32, F16, BF16, Q8_0, Q5_0 (repacked to the Q8_0
 layout), Q4_K, Q5_K, Q6_K, IQ4_XS, IQ4_NL. IQ2_XXS and IQ3_XXS only in the `qwen35` loader. Q2_K (kernel
-kind 7) and Q3_K (repacked exactly to Q6_K) only in the Mixtral loader (S17d-R016, R017; not yet run on a GPU). Q5_1,
+kind 7) and Q3_K (repacked exactly to Q6_K) only in the Mixtral loader (S17d-R016, R017; run on the card 2027-01-02). Q5_1,
 IQ1_S and TQ1_0 have no kernel. `gpt-oss` also runs MXFP4 experts.
 
 **KV cache.** `f32`, `f16`, `int8`, `q4_0`, `k8v4` for `qwen4exp` and folded Bonsai. Every other device engine is `f32`
@@ -72,7 +72,7 @@ A pass there says little about the card, and a failure there is not a bug on the
 | `qwen35` dense, `qwen35moe` | `qwen35.rs` | device | 64 | real |
 | `qwen3` dense, `qwen3moe` | `qwen3.rs` | device | 64 | `qwen3` real; `qwen3moe` synthetic parity (real file: chat and speed only) |
 | `qwen2moe` | `qwen2.rs` | device | 64 | real |
-| `mixtral` | `mixtral.rs` | device | 64 | synthetic |
+| `mixtral` | `mixtral.rs` | device | 64 | real (one short reply) |
 | `gpt-oss` | `gptoss.rs` | device | 64 | real |
 | `deepseek2`, `deepseek32` | `deepseek2.rs` | split, see below | 128, or 1 | `deepseek2` real; `deepseek32` synthetic |
 | `deepseek4`, `deepseek41` | `deepseek4_offload.rs` | CPU graph, F32 matvecs on device | 1 | synthetic |
@@ -130,7 +130,8 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
   11.7 of 31.5 GB (hit rate 72%). `--device auto` picks Vulkan all the same: use `--device cpu` for this file.
 - `gemma4-26b` loads since 2027-01-02 (a 512-wide attention kernel; `Q5_1` experts uploaded as f32, 36.5 GB of which the
   pool holds 9.9): a correct greedy reply at 3.5 tok/s against the CPU's 5.6, and `--device auto` picks Vulkan.
-- Present, not yet run on Vulkan: Mixtral 8x7B `Q2_K` (the code takes it, S17d-R014..R017).
+- Mixtral 8x7B `Q2_K` loads since 2027-01-02: the same greedy sentence as the CPU, 2.6 tok/s against 3.7 (expert hit
+  rate 72%).
 - Present, cannot run on Vulkan: the second Qwen1.5-MoE file (Q2_K/Q3_K; only the Mixtral loader takes those).
 - `qwen3moe-30b` (18.6 GB) was listed here before; on 2026-12-31 it loaded and answered without a VRAM cap. The log's
   "48 of 48 layers" is the model's layer count, not a measurement of what is in video memory.
@@ -163,8 +164,8 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
   multiplied on the card. Quantised matrices stay on the CPU, so the real packs gain nothing that has been measured.
 - **`gemma4`, `nemotron_h_moe`, `lfm2moe`, `granitehybrid`.** Token-by-token prefill and one host route-id readback per
   MoE layer. LFM2's large rel comes from activation quantisation (~4e-3 per matrix) amplified by sigmoid routing.
-- **Mixtral 8x7B `Q2_K`** (one tensor per expert, `F16` router, `Q3_K` output projections): the loader takes it since
-  S17d-R014..R018, compiled but not run on a GPU. Its Vulkan evidence stays synthetic until it is.
+- **Mixtral 8x7B `Q2_K`** (one tensor per expert, `F16` router, `Q3_K` output projections): loads on both engines since
+  2027-01-02; see above.
 - **`bailingmoe3`.** One submit-and-wait per matrix product (804 a token on Ling), hence the speed. Sequence state is host memory.
 - **`nemochonk`.** `VkOffload` computes with the CPU engine's bits; the expert store (`experts.rs`, MXFP4 only) is sized
   to free memory with its own guard (ADR [0058](../decisions/0058-nemochonk-on-hip.md) for the decisions;

@@ -48,7 +48,7 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
 | Qwen3.5 / Qwen3.6 MoE, Qwen3 and Qwen3.5 dense | Checked against llama.cpp on the CPU engine; Vulkan checked on synthetic models and on a short real-file prompt (Qwen3.6-35B-A3B, Qwen3-4B). |
 | DeepSeek V2 to V4.1 | **Implemented, barely tested.** V2-Lite checked on a real file, on the CPU and Vulkan; V3 never run; V3.2 partly, on a 4-layer file (CPU), Vulkan synthetic-only; V4-Flash on five tokens; V4.1 up to 1,100 tokens against llama.cpp. V4 and V4.1 have a host-stateful Vulkan matvec offload, synthetic-only. |
 | gpt-oss, Qwen1.5/2 MoE | Barely tested: one real file each (gpt-oss 20B; a small Qwen1.5-MoE), on the CPU and a short Vulkan run. |
-| Qwen3 MoE, Mixtral | Checked on the CPU against llama.cpp; the Vulkan engines only on synthetic models. |
+| Qwen3 MoE, Mixtral | Checked on the CPU against llama.cpp; on Vulkan synthetic models and short real-file replies. |
 | Ling 3, Granite 4.0-H, LFM2.5 | Barely tested: one real file each, a short check on the CPU and on Vulkan. |
 | Nemotron-H, Gemma 4 | Barely tested: one real file each; on Vulkan a short reply, slower there than on the CPU. |
 
