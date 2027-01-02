@@ -1,0 +1,17 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+// The functions of exact.glsl on arrays, for their parity test (S27-R028): out[i] = (expf(a), logf(a), sqrt(a), a / b).
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint n; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufA { float a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufB { float b[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufO { float o[]; };
+#include "exact.glsl"
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) { return; }
+    o[4u * i] = expf_libm(a[i]);
+    o[4u * i + 1u] = logf_libm(a[i]);
+    o[4u * i + 2u] = sqrt_exact(a[i]);
+    o[4u * i + 3u] = div_exact(a[i], b[i]);
+}

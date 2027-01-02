@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+// `Q8_0` quantisation of signed values with the CPU's bits (`vecdot::quantize_q8_0`, S27-R029), one invocation per block of 32:
+// scale = max|a| / 127 (stored rounded to f16), q = round(a * (1 / scale)), half away from zero, saturated. Grid [ceil(blocks / 64), 1, 1].
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint blocks; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufH { float h[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer BufQ { uint xq[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufD { float xd[]; };
+#include "exact.glsl"
+
+// the nearest f16 (ties to even) of a value that is not negative, as a float
+float round_f16(float v) {
+    if (v < 6.103515625e-05) { return roundEven(v * 16777216.0) / 16777216.0; }
+    const uint bits = floatBitsToUint(v);
+    const uint up = (bits + 0x0FFFu + ((bits >> 13u) & 1u)) & 0xFFFFE000u;
+    return up >= 0x47800000u ? uintBitsToFloat(0x7F800000u) : uintBitsToFloat(up);
+}
+
+void main() {
+    const uint b = gl_GlobalInvocationID.x;
+    if (b >= pc.blocks) { return; }
+    float amax = 0.0;
+    for (uint j = 0u; j < 32u; ++j) { amax = max(amax, abs(h[b * 32u + j])); }
+    const float scale = div_exact(amax, 127.0);
+    const float inv = scale != 0.0 ? div_exact(1.0, scale) : 0.0;
+    xd[b] = round_f16(scale);
+    for (uint w = 0u; w < 8u; ++w) {
+        uint word = 0u;
+        for (uint j = 0u; j < 4u; ++j) {
+            precise float v = h[b * 32u + w * 4u + j] * inv;
+            const float t = trunc(v);
+            precise float frac = v - t;
+            float r = abs(frac) >= 0.5 ? t + sign(v) : t;
+            if (isnan(r)) { r = 0.0; }
+            const int q = int(clamp(r, -128.0, 127.0));
+            word |= (uint(q) & 0xFFu) << (8u * j);
+        }
+        xq[b * 8u + w] = word;
+    }
+}

@@ -104,7 +104,7 @@ pub struct VkOffload {
 
 /// The stored blocks of a matrix as the shaders read them: per row, `cols / 32` f32 scale bits followed by the
 /// packed int8 words (eight per block, so each row starts aligned and the words of a block are contiguous).
-fn repack(data: &[u8], cols: usize) -> Vec<u8> {
+pub(crate) fn repack(data: &[u8], cols: usize) -> Vec<u8> {
     let nb = cols / 32;
     let rows = data.len() / BLOCK / nb.max(1);
     let mut out = Vec::with_capacity(data.len() / BLOCK * PACKED_WORDS * 4);

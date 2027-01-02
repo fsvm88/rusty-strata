@@ -2,8 +2,8 @@
 
 The CPU engine runs the model; with `--device vulkan` (or `auto`) the dense matrices and a store of routed experts are on the
 card ([ADR 0058](../decisions/0058-nemochonk-on-hip.md) "Interim stage I1"). The file name keeps the retired backend's name
-because code cites these ids. There is no whole-model device engine for this architecture (ADR 0058 D11 N1-N7 are not built
-and have no requirements). Every figure here is marked measured or estimated.
+because code cites these ids. There is no whole-model device engine for this architecture (ADR 0058 D11 N1-N7); its first
+stage, a test-only GDP mixer, is the last section. Every figure here is marked measured or estimated.
 
 ## N0 - routing trace and the hit-rate curve (CPU engine)
 
@@ -325,3 +325,25 @@ The projections that share an activation go to the device in one submission (`ma
     2-5% of the first 256 tokens on Vulkan (code only), and with the load counted loses 0-6% (ADR 0058, "The expert kernel for a
     token alone, and the profile's counts"). Other halving periods (128, 256) and margins (0, 6) were no better than 64 and 2.
   - The rules for an unset size are tested on synthetic models only; no profile was timed with an automatic store.
+
+## N-graph stage 1 - the gated delta mixer on the device (test-only)
+
+Design of the whole graph: [nemochonk-device-graph.md](../research/nemochonk-device-graph.md). Only this stage has
+requirements. It is not reachable from the server, the CLI or the matvec offload; their behaviour is unchanged. The kernels
+are GLSL (an ADR 0061 exception: they need `shaderFloat64`, and rust-gpu's capabilities are crate-wide).
+
+- **S27-R028 Scalar maths of the C library in shaders.** `shaders/exact.glsl` gives `expf` and `logf` with glibc's results
+  (its double-precision algorithm and tables) and a correctly rounded `f32` division and square root. A Rust twin of the
+  algorithm, reading the tables from the shader file, equals `f32::exp` and `f32::ln` (sampled by default; every `f32` with
+  `--ignored`). The shader itself is compared with the CPU on a sample of bit patterns. Results or operands that are
+  subnormal are outside this requirement: the shaders set no denormal mode.
+- **S27-R029 GDP mixer graph.** `strata_vulkan::nemochonk::GdpGraph` runs one GDP block's mixer for 1 to 32 tokens in one
+  submission: six `Q8_0` products, convolution and SiLU, L2 norm of q and k, beta and decay, the three-step delta rule, output
+  gate and head norm, `Q8_0` quantisation and the output product. Output, recurrent state and convolution history have the CPU
+  engine's bits, with the state carried from call to call; so has each intermediate buffer (inputs, gates, delta output,
+  normed heads), which is how a failure is located.
+- **S27-R030 State layout.** The device state is `LayerState::Linear`'s: `s` `[head][dv][dk]` and the raw projections of the
+  last `conv_kernel - 1` tokens `[lag][q | k | v]`, both `f32`; a state moves between the CPU and the device by copying bytes.
+- **S27-R031 Refusals.** `GdpGraph::new` refuses, naming the reason: a device without `shaderFloat64`, a build without shaders,
+  `dk` or `dv` above 256, `h * dv` or `n_embd` not a multiple of 32, a matrix that is not `Q8_0`; `run` refuses an input that
+  is not 1 to 32 rows.

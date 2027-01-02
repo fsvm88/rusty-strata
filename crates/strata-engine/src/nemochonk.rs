@@ -30,7 +30,7 @@ use crate::model_support::{
     check_expert_used, check_finite, check_positive, check_tokens, reject_zero, set_rope_scaling_fn,
 };
 use crate::moe::{ExpertSet, sum_slots, top_k};
-use crate::offload::Stack;
+use crate::offload::{Stack, Stored};
 use crate::ops::{axpy, axpy4, dot, l2_norm, rms_norm_weighted, sigmoid, silu, softmax, softplus};
 use crate::prof::{self, Phase};
 use crate::rope::RopeScaling;
@@ -580,12 +580,68 @@ const HEADS_PER_TASK: usize = 4;
 const PARALLEL_CELLS: usize = 8192;
 
 /// One token's inputs to the delta rule.
-struct GdpStep {
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    beta: Vec<f32>,
-    decay: Vec<f32>,
+#[doc(hidden)]
+pub struct GdpStep {
+    /// Normalised queries `[head][dk]`.
+    pub q: Vec<f32>,
+    /// Normalised keys `[step][head][dk]`.
+    pub k: Vec<f32>,
+    /// Values `[step][head][dv]`.
+    pub v: Vec<f32>,
+    /// Update rates `[step][head]`.
+    pub beta: Vec<f32>,
+    /// Decay of each head.
+    pub decay: Vec<f32>,
+}
+
+/// What one GDP block's mixer reads, for a device form of it (S27-R029).
+#[doc(hidden)]
+pub struct GdpBlock<'m> {
+    /// `q`, `k`, `v`, `beta`, `alpha`, `gate` and the output projection `o`, as stored.
+    pub q: Stored<'m>,
+    /// See [`Self::q`].
+    pub k: Stored<'m>,
+    /// See [`Self::q`].
+    pub v: Stored<'m>,
+    /// See [`Self::q`].
+    pub beta: Stored<'m>,
+    /// See [`Self::q`].
+    pub alpha: Stored<'m>,
+    /// See [`Self::q`].
+    pub gate: Stored<'m>,
+    /// See [`Self::q`].
+    pub o: Stored<'m>,
+    /// Convolution weights, lag by lag: `[kernel][conv_dim]`.
+    pub conv: &'m [f32],
+    /// `ssm_a`, one a head.
+    pub a: &'m [f32],
+    /// `ssm_dt.bias`, one a head.
+    pub dt_b: &'m [f32],
+    /// `ssm_norm`, `h * dv` values.
+    pub norm: &'m [f32],
+}
+
+/// The output gate, per-head RMS norm and scale of `n` tokens' delta-rule output (`out`, `gate`: `n` rows of `h * dv`).
+fn gate_norm(norm: &[f32], dv: usize, eps: f32, out: &mut [f32], gate: &[f32]) -> Vec<f32> {
+    let width = norm.len();
+    let mut normed = vec![0f32; out.len()];
+    let ones = vec![1f32; dv];
+    for ((out, normed), gate) in out
+        .chunks_mut(width)
+        .zip(normed.chunks_mut(width))
+        .zip(gate.chunks(width))
+    {
+        for (o, &gt) in out.iter_mut().zip(gate) {
+            *o *= silu(gt);
+        }
+        for (head, c) in out.chunks(dv).enumerate() {
+            rms_norm_weighted(c, &ones, eps, &mut normed[head * dv..(head + 1) * dv]);
+        }
+        for (o, &w) in normed.iter_mut().zip(norm) {
+            *o *= w;
+        }
+    }
+    normed
 }
 
 /// What a GDP block keeps of a verify window: the convolution's inputs, with the history before the window in front, and every
@@ -1192,23 +1248,7 @@ impl<'a> NemoChonk<'a> {
             keep.push(GdpWindow { raw, steps });
         }
         // output gate, per-head RMS norm, scale
-        let mut normed = vec![0f32; n * h * dv];
-        let ones = vec![1f32; dv];
-        for ((out, normed), gate) in out
-            .chunks_mut(h * dv)
-            .zip(normed.chunks_mut(h * dv))
-            .zip(gate.chunks(h * dv))
-        {
-            for (o, &gt) in out.iter_mut().zip(gate) {
-                *o *= silu(gt);
-            }
-            for (head, c) in out.chunks(dv).enumerate() {
-                rms_norm_weighted(c, &ones, hp.eps, &mut normed[head * dv..(head + 1) * dv]);
-            }
-            for (o, &w) in normed.iter_mut().zip(&g.norm) {
-                *o *= w;
-            }
-        }
+        let normed = gate_norm(&g.norm, dv, hp.eps, &mut out, &gate);
         let mut res = vec![0f32; n * hp.n_embd];
         Matrix::matvec_batch(&mut [(&g.o, &mut res)], &normed);
         res
@@ -1303,6 +1343,91 @@ impl<'a> NemoChonk<'a> {
                     out[j] = dot(row, qh) * scale;
                 }
             }
+        }
+    }
+
+    /// The tensors of block `il`'s GDP mixer; `None` for another kind of block or a matrix that is not as stored.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn gdp_block(&self, il: usize) -> Option<GdpBlock<'_>> {
+        let Mixer::Gdp(g) = &self.blocks.get(il)?.mixer else {
+            return None;
+        };
+        Some(GdpBlock {
+            q: g.q.stored()?,
+            k: g.k.stored()?,
+            v: g.v.stored()?,
+            beta: g.beta.stored()?,
+            alpha: g.alpha.stored()?,
+            gate: g.gate.stored()?,
+            o: g.o.stored()?,
+            conv: &g.conv,
+            a: &g.a,
+            dt_b: &g.dt_b,
+            norm: &g.norm,
+        })
+    }
+
+    /// [`Self::gdp_mix`] on block `il`, the reference of a device form (S27-R029): `cur` is `n` normed rows.
+    #[doc(hidden)]
+    pub fn gdp_mix_reference(
+        &self,
+        il: usize,
+        st: &mut LinearState,
+        cur: &[f32],
+    ) -> Option<Vec<f32>> {
+        match &self.blocks.get(il)?.mixer {
+            Mixer::Gdp(g) => Some(self.gdp_mix(g, st, cur, None)),
+            Mixer::Attn(_) => None,
+        }
+    }
+
+    /// [`Self::gdp_inputs`] on block `il`: `window` is `conv_kernel` rows of raw projections, oldest first.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn gdp_inputs_reference(
+        &self,
+        il: usize,
+        window: &[f32],
+        beta: &[f32],
+        alpha: &[f32],
+    ) -> Option<GdpStep> {
+        match &self.blocks.get(il)?.mixer {
+            Mixer::Gdp(g) => Some(self.gdp_inputs(g, window, beta, alpha, None)),
+            Mixer::Attn(_) => None,
+        }
+    }
+
+    /// The delta rule of every head over `steps` on the state `s` (`[head][dv][dk]`): `n` rows of `h * dv`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn gdp_delta_reference(&self, steps: &[GdpStep], s: &mut [f32]) -> Vec<f32> {
+        let (h, dk, dv) = (self.hp.gdp_heads, self.hp.gdp_dk, self.hp.gdp_dv);
+        let mut out = vec![0f32; steps.len() * h * dv];
+        for (step, out) in steps.iter().zip(out.chunks_mut(h * dv)) {
+            for (head, (s, out)) in s.chunks_mut(dv * dk).zip(out.chunks_mut(dv)).enumerate() {
+                self.delta_rule(head, step, s, out);
+            }
+        }
+        out
+    }
+
+    /// The gate and head norm of block `il` on the delta rule's output.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn gdp_head_reference(&self, il: usize, out: &[f32], gate: &[f32]) -> Option<Vec<f32>> {
+        match &self.blocks.get(il)?.mixer {
+            Mixer::Gdp(g) => {
+                let mut out = out.to_vec();
+                Some(gate_norm(
+                    &g.norm,
+                    self.hp.gdp_dv,
+                    self.hp.eps,
+                    &mut out,
+                    gate,
+                ))
+            }
+            Mixer::Attn(_) => None,
         }
     }
 

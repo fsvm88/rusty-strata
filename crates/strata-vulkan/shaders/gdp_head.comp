@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+// The GDP mixer's output gate and head norm (S27-R029): per head, out * silu(gate), RMS norm, times the norm weight.
+// One workgroup per (head, token), one invocation doing it: grid [h, tokens, 1].
+layout(local_size_x = 1) in;
+layout(push_constant) uniform Pc { uint h; uint dv; float eps; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufI { float x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufG { float gate[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufO { float o[]; };
+#include "exact.glsl"
+
+void main() {
+    const uint head = gl_WorkGroupID.x;
+    const uint at = (gl_WorkGroupID.y * pc.h + head) * pc.dv;
+    float v[256];
+    precise double sum = 0.0lf;
+    for (uint j = 0u; j < pc.dv; ++j) {
+        precise float y = x[at + j] * silu_libm(gate[at + j]);
+        v[j] = y;
+        precise float sq = y * y;
+        sum = sum + double(sq);
+    }
+    const float s = rms_scale_of(sum, pc.dv, pc.eps);
+    for (uint j = 0u; j < pc.dv; ++j) {
+        precise float y = v[j] * s;
+        precise float z = y * w[head * pc.dv + j];
+        o[at + j] = z;
+    }
+}

@@ -1,0 +1,81 @@
+#version 450
+// The delta rule of `NemoChonk::delta_rule` over T tokens (S27-R029): one invocation per state row (head, j), which takes the tokens in
+// order: decay, three Householder updates, the read on the last. `dot` is `vecdot::dot_f32`'s order (four 8-lane fma accumulators, the
+// fixed reduction, then eights unfused and the rest fused); the update is unfused. Push: scale = 1 / sqrt(dk), taken on the CPU.
+// Grid [ceil(h * dv / 64), 1, 1].
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint h; uint dk; uint dv; uint n; float scale; } pc;
+layout(set = 0, binding = 0, std430) buffer BufS { float st[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufI { float inp[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufG { float gates[]; };
+layout(set = 0, binding = 3, std430) writeonly buffer BufO { float o[]; };
+
+const uint R = 3u;
+const uint DK_MAX = 256u;
+float s[DK_MAX];
+
+float dot_state(uint b) {
+    const uint np = pc.dk & ~31u;
+    precise float acc[32];
+    for (uint l = 0u; l < 32u; ++l) { acc[l] = 0.0; }
+    for (uint i = 0u; i < np; i += 32u) {
+        for (uint l = 0u; l < 32u; ++l) { acc[l] = fma(s[i + l], inp[b + i + l], acc[l]); }
+    }
+    precise float r[8];
+    for (uint l = 0u; l < 8u; ++l) {
+        precise float a = acc[l] + acc[16u + l];
+        precise float c = acc[8u + l] + acc[24u + l];
+        r[l] = a + c;
+    }
+    precise float p0 = r[0] + r[4];
+    precise float p1 = r[1] + r[5];
+    precise float p2 = r[2] + r[6];
+    precise float p3 = r[3] + r[7];
+    precise float e = p0 + p1;
+    precise float f = p2 + p3;
+    precise float sum = e + f;
+    uint i = np;
+    for (; i + 8u <= pc.dk; i += 8u) {
+        for (uint j = 0u; j < 8u; ++j) {
+            precise float m = s[i + j] * inp[b + i + j];
+            sum = sum + m;
+        }
+    }
+    for (; i < pc.dk; ++i) { sum = fma(s[i], inp[b + i], sum); }
+    return sum;
+}
+
+void main() {
+    const uint id = gl_GlobalInvocationID.x;
+    if (id >= pc.h * pc.dv) { return; }
+    const uint head = id / pc.dv;
+    const uint j = id % pc.dv;
+    const uint cd = pc.h * (pc.dk + R * (pc.dk + pc.dv));
+    const uint ng = pc.h * R + pc.h;
+    const uint sb = (head * pc.dv + j) * pc.dk;
+    for (uint c = 0u; c < pc.dk; ++c) { s[c] = st[sb + c]; }
+    for (uint t = 0u; t < pc.n; ++t) {
+        const uint row = t * cd;
+        const float decay = gates[t * ng + pc.h * R + head];
+        for (uint c = 0u; c < pc.dk; ++c) {
+            precise float v = s[c] * decay;
+            s[c] = v;
+        }
+        for (uint i = 0u; i < R; ++i) {
+            const uint kb = row + pc.h * pc.dk + (i * pc.h + head) * pc.dk;
+            const float vv = inp[row + pc.h * pc.dk * (1u + R) + (i * pc.h + head) * pc.dv + j];
+            const float beta = gates[t * ng + i * pc.h + head];
+            const float sk = dot_state(kb);
+            precise float diff = vv - sk;
+            precise float d = diff * beta;
+            for (uint c = 0u; c < pc.dk; ++c) {
+                precise float m = inp[kb + c] * d;
+                precise float v = s[c] + m;
+                s[c] = v;
+            }
+        }
+        precise float out_ = dot_state(row + head * pc.dk) * pc.scale;
+        o[(t * pc.h + head) * pc.dv + j] = out_;
+    }
+    for (uint c = 0u; c < pc.dk; ++c) { st[sb + c] = s[c]; }
+}

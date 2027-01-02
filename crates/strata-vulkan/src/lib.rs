@@ -16,6 +16,8 @@ mod make_room;
 pub mod slab_plan;
 pub mod vram_gate;
 pub use experts::{EXPERT_KINDS, act_q8_on_device, relu_sq_on_device};
+#[doc(hidden)]
+pub mod nemochonk;
 pub mod offload;
 #[cfg(test)]
 mod offload_fault_tests;

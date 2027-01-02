@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+// The delta rule's update rates and decays (S27-R029): per token h * r values sigmoid(beta), then h decays
+// exp(softplus(alpha + dt_b) * a), clamped to [decay_min, 0] before the exp when decay_min is negative.
+// Grid [ceil((h * r + h) / 64), tokens, 1].
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint h; uint r; float decay_min; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufB { float beta[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufA { float alpha[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufDt { float dt_b[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufSa { float sa[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer BufO { float o[]; };
+#include "exact.glsl"
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint t = gl_WorkGroupID.y;
+    const uint nb = pc.h * pc.r;
+    if (i >= nb + pc.h) { return; }
+    const uint at = t * (nb + pc.h) + i;
+    if (i < nb) {
+        o[at] = sigmoid_libm(beta[t * nb + i]);
+        return;
+    }
+    const uint h = i - nb;
+    precise float z = alpha[t * pc.h + h] + dt_b[h];
+    precise float g = softplus_libm(z) * sa[h];
+    if (pc.decay_min < 0.0) {
+        if (g < pc.decay_min) { g = pc.decay_min; }
+        if (g > 0.0) { g = 0.0; }
+    }
+    o[at] = expf_libm(g);
+}

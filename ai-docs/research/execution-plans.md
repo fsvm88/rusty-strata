@@ -37,7 +37,7 @@ Effort is a judgement of code size and risk. Gains are estimates until the "Resu
 | 7 | Tiled k-quant prompt GEMM and large chunks | large | `qwen3`, `qwen2moe`, `qwen35` | 3x or more prompt speed | **built, not run on a card** (S19-R194): `kquant_matvec_tiled` (8 rows a weight decode, integer-exact; not the coopmat kernel of 6.3, whose f16 weights cannot give the same bits) Pieces stay at 64 rows: 128 was tried in code (`7acb6a31`, reverted) and needs a depth-dependent cap on a submission first; above 128 also needs chunk scratch shared across layers. Gain not measured |
 | 8 | CPU computes missed experts behind a flag and event | large | `qwen3moe` | unknown, measure first | |
 | 9 | `bailingmoe3` device graph | rewrite | Ling | 55 ms to a few ms | **done** (S19-R192): one wait per routed layer, Ling decode 11 to 58 tok/s (17 ms a token) |
-| 10 | `nemochonk` native device graph | very large | NemoChonk | 2-3x decode, more for prompts | |
+| 10 | `nemochonk` native device graph | very large | NemoChonk | 2-3x decode, more for prompts | **designed, stage 1 of 6 built and not yet run on a card** (GDP mixer, test-only): [design](nemochonk-device-graph.md) |
 
 **Item 4 results** (2027-01-01; `strata bench`, 256-token prompt, 64 generated, no cap; decode tok/s before and after):
 `qwen3-4b` 57 to 88, `qwen3moe` 30B 21 to 25, `qwen2moe` 52-54 to 72, `qwen35` 9B 61 to 72, `qwen35` 35B 32 to 44

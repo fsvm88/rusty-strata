@@ -66,6 +66,8 @@ Retired entries are stubs: code and specs still cite their numbers.
   work list
 - [execution-audit-2027-01-01.md](research/execution-audit-2027-01-01.md): that analysis checked against the code, and
   the queue it produced
+- [nemochonk-device-graph.md](research/nemochonk-device-graph.md): the design of `nemochonk`'s device graph and its stages;
+  stage 1 (GDP mixer) built, not run on a card
 - [lessons.md](research/lessons.md): rules and negative results worth not repeating
 - [shared-abstractions.md](research/shared-abstractions.md): shared structs and traits, partly built (its header says what)
 - [qwen4-35b-a3b.md](research/qwen4-35b-a3b.md), [qwen4exp-ssd-queue.md](research/qwen4exp-ssd-queue.md),

@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+// The GDP mixer's causal depthwise convolution and SiLU (S27-R029), as `NemoChonk::gdp_inputs`: for token t and channel c, over the
+// rows t .. t + kernel - 1 of [history | this run's raw projections q | k | v], lag by lag, unfused. Mode 1 writes the history the next
+// run reads (the last kernel - 1 rows) into a separate buffer.
+// Grid [cd / 64, mode 0: tokens, mode 1: kernel - 1, 1].
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint cd; uint kernel; uint n; uint nq; uint nk; uint nv; uint mode; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufPq { float pq[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufPk { float pk[]; };
+layout(set = 0, binding = 2, std430) readonly buffer BufPv { float pv[]; };
+layout(set = 0, binding = 3, std430) readonly buffer BufH { float hist[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer BufO { float o[]; };
+#include "exact.glsl"
+
+float row(uint r, uint c) {
+    const uint past = pc.kernel - 1u;
+    if (r < past) { return hist[r * pc.cd + c]; }
+    const uint t = r - past;
+    if (c < pc.nq) { return pq[t * pc.nq + c]; }
+    if (c < pc.nq + pc.nk) { return pk[t * pc.nk + c - pc.nq]; }
+    return pv[t * pc.nv + c - pc.nq - pc.nk];
+}
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.cd) { return; }
+    const uint y = gl_WorkGroupID.y;
+    if (pc.mode == 1u) {
+        o[y * pc.cd + c] = row(pc.n + y, c);
+        return;
+    }
+    precise float m = 0.0;
+    for (uint l = 0u; l < pc.kernel; ++l) {
+        precise float p = row(y + l, c) * w[l * pc.cd + c];
+        m = m + p;
+    }
+    o[y * pc.cd + c] = silu_libm(m);
+}
