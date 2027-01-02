@@ -34,6 +34,9 @@ to the HIP engines and are retired. `deepseek4` / `deepseek41` have a matvec off
   32k is out of reach on this card.
 - **S24-R032 gemma4 head widths up to 512** run a sink-attention kernel whose threads own two dimensions each
   (synthetic parity at 512; the real 26B file answers on the card).
+- **S24-R033 `IQ4_NL` experts on the id kernels.** The one-row kernel steps each slot's activation by 32-value blocks
+  (until 2027-01-02 by 256, so every slot after the first read another's activations; device parity test). The batched
+  kernel has no `IQ4_NL` branch, so a `deepseek2` file with such experts takes its prompt token by token.
 - **S24-R017 lfm2moe on the device.** The whole model runs on the Vulkan device with the CPU engine's greedy tokens (synthetic
   file); non-f32 KV and `qwen4exp`-only options are refused.
 - **S24-R018 granitehybrid on the device.** As R017.

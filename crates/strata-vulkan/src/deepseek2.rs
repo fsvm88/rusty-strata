@@ -955,7 +955,13 @@ impl<'a> Deepseek2Vk<'a> {
         } else {
             None
         };
+        let batched_ids = crate::plan::batched_id_kernel_takes(
+            set.tensor_names()
+                .filter(|n| n.contains("_exps."))
+                .filter_map(|n| set.tensor_info(n).map(|i| i.ty)),
+        );
         let chunk_prefill = hp.indexer.is_none()
+            && batched_ids
             && !layers.is_empty()
             && layers
                 .iter()

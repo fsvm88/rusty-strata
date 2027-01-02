@@ -31,8 +31,7 @@ execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution
 
 Items 1-19, 21 and 22 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
 
-Suspected, not reproduced (found by reading, 2027-01-02): `kquant_matvec_ids.comp` steps activations by `cols / 256` a
-slot, but `IQ4_NL` has 32-value blocks, so a `deepseek2` file with an `IQ4_NL` down matrix would read the wrong ones.
+The `IQ4_NL` id-kernel bug found by reading is reproduced and fixed (S24-R033).
 
 20. **Work item 8** (user: do it, in this order) the CPU computes missed experts. M6 found a CPU expert (680-790 us)
     slower than loading it (about 560 us): measure again before and after.

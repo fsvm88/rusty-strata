@@ -21,6 +21,14 @@ pub(crate) fn device_mla_fits(need: u64, room: Option<u64>, experts: u64) -> boo
             }))
 }
 
+/// Whether a prompt chunk's experts may be picked by the card: the batched id kernel (`kquant_matvec_rows_ids`) has no
+/// `IQ4_NL` branch and would write zeros (S24-R033).
+pub(crate) fn batched_id_kernel_takes(
+    mut experts: impl Iterator<Item = strata_gguf::GgmlType>,
+) -> bool {
+    !experts.any(|ty| ty == strata_gguf::GgmlType::Iq4Nl)
+}
+
 /// The rewind points that a chunk of `rows` tokens leaves: one after each row but the last of a verify window, none for a longer chunk.
 pub(crate) fn snap_rows(rows: usize) -> usize {
     if rows <= SNAP_ROWS + 1 {
@@ -305,5 +313,17 @@ mod tests {
         assert!(!device_mla_fits(2 * G, Some(11 * G), 9 * G));
         // over the cap: never
         assert!(!device_mla_fits(5 * G / 2 + 1, Some(100 * G), 0));
+    }
+
+    // covers S24-R033
+    #[test]
+    fn iq4_nl_experts_keep_the_prompt_off_the_batched_id_kernel() {
+        use strata_gguf::GgmlType as T;
+        assert!(super::batched_id_kernel_takes(
+            [T::Q4K, T::Iq4Xs, T::Q8_0].into_iter()
+        ));
+        assert!(!super::batched_id_kernel_takes(
+            [T::Q4K, T::Iq4Nl].into_iter()
+        ));
     }
 }
