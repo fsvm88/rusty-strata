@@ -4,7 +4,8 @@
 //! per-expert down scale, the post-FFW norms, the residual and an optional per-layer output scale; CPU embedding lookup
 //! (scaled by sqrt(n_embd)), output norm/head and host logit soft-capping. One token at a time for now; slots use the
 //! CPU engine's `gemma4` kind (`Slot::encode_gemma4`). Matrix kinds: F32/F16/BF16, Q8_0, Q5_0 repack and
-//! Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (Q5_1 and remaining IQ kinds are refused; the fetched Gemma 4 26B file uses Q5_1).
+//! Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (the remaining IQ kinds are refused; Q5_1 is uploaded as f32). The fetched Gemma 4 26B file's head width of 512 is
+//! refused.
 //!
 //! The attention kernel is the shared `gptoss::attention_sink_window` with a `-inf` sink and scale 1; `gemma4::gelu_mul`
 //! and `gemma4::scale` are the two new rust-gpu kernels.
@@ -235,9 +236,9 @@ impl<'a> Gemma4Vk<'a> {
         let model = Gemma4::load(set).map_err(|e| err(format!("model: {e}")))?;
         let hp = model.hp.clone();
         let hd_max = hp.head_dim.max(hp.head_dim_swa);
-        if hd_max > 256 {
+        if hd_max > 512 {
             return Err(err(format!(
-                "gemma4 head width {hd_max} exceeds the 256 the attention kernel holds"
+                "gemma4 head width {hd_max} exceeds the 512 the attention kernel holds"
             )));
         }
         if hp.n_expert > 0 && (hp.n_expert > 256 || hp.n_expert_used == 0 || hp.n_expert_used > 8) {
@@ -821,7 +822,11 @@ impl RoutedRow for Gemma4Vk<'_> {
                 &pc(&[kvdim as u32, kvdim as u32, pos as u32]),
                 [(kvdim as u32).div_ceil(256).max(1), 1, 1],
             )?;
-            let attn_pipe = need(&dev.pipes.gptoss_attention, "gemma4 attention")?;
+            let attn_pipe = if hd > 256 {
+                need(&dev.pipes.gptoss_attention_wide, "gemma4 wide attention")?
+            } else {
+                need(&dev.pipes.gptoss_attention, "gemma4 attention")?
+            };
             let window = if layer.swa { hp.window } else { 0 };
             d(
                 dev.vk,
@@ -1134,6 +1139,23 @@ mod tests {
         let err = worst(&got_prefill, &want_prefill);
         assert!(err < 2e-4, "gemma4 prefill error {err:e}");
         eprintln!("gemma4 decode worst rel {worst_rel:e}, prefill {err:e}");
+    }
+
+    // covers S24-R032: the real 26B file's global head width, past one thread a dimension
+    #[test]
+    fn a_512_wide_head_matches_cpu() {
+        let bytes = testkit::tiny_gemma4_wide(11, 512);
+        let set = set_of(&bytes);
+        let model = Gemma4::load(&set).unwrap();
+        let tokens = [7u32, 19, 3, 42, 5, 11];
+        let want = cpu_logits(&model, &tokens);
+        let mut dev = Gemma4Vk::open(&set, 64).unwrap();
+        for (&tok, w) in tokens.iter().zip(&want) {
+            let got = dev.step(tok).unwrap();
+            assert_eq!(argmax(&got), argmax(w), "greedy after {tok}");
+            let err = worst(&got, w);
+            assert!(err < 2e-4, "gemma4 wide head: {err:e}");
+        }
     }
 
     #[test]

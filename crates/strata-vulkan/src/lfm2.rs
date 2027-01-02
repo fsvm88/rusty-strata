@@ -4,7 +4,7 @@
 //! head via the shared GLSL `rope_neox` kernel, and the shared sink attention kernel with a `-inf` sink. Routing uses the
 //! new one-thread `lfm2::route_lfm2` (sigmoid or softmax with selection bias, renormalised, optional scale). One token at
 //! a time for now; slots use the CPU engine's `lfm2moe` kind (`Slot::encode_lfm2`). Matrix kinds: F32/F16/BF16, Q8_0,
-//! Q5_0 repack and Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (Q5_1 refused; the real LFM2.5-8B-A1B Q4_K_M file uses Q4_K/Q6_K/F32).
+//! Q5_0 repack and Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (Q5_1 is uploaded as f32; the real LFM2.5-8B-A1B Q4_K_M file uses Q4_K/Q6_K/F32).
 
 use strata_engine::lfm2::Lfm2Moe;
 use strata_engine::model::SeqState;

@@ -32,6 +32,8 @@ to the HIP engines and are retired. `deepseek4` / `deepseek41` have a matvec off
   0.35 s a submission. Real V2-Lite (2027-01-02, 16 GB card, desktop in use): at a 12,300 context a 12,099-token prompt
   took 155 s with the longest submission 0.77 s; 16,384 (1,325 MiB) does not fit beside the 10,296 MiB of experts, so
   32k is out of reach on this card.
+- **S24-R032 gemma4 head widths up to 512** run a sink-attention kernel whose threads own two dimensions each
+  (synthetic parity at 512; the real 26B file answers on the card).
 - **S24-R017 lfm2moe on the device.** The whole model runs on the Vulkan device with the CPU engine's greedy tokens (synthetic
   file); non-f32 KV and `qwen4exp`-only options are refused.
 - **S24-R018 granitehybrid on the device.** As R017.

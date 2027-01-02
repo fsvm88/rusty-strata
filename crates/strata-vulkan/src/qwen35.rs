@@ -153,6 +153,8 @@ pub(crate) struct Pipes {
     pub(crate) copy_rows: Option<Pipeline>,
     pub(crate) attention: Option<Pipeline>,
     pub(crate) gptoss_attention: Option<Pipeline>,
+    /// For a head width above 256 (`gemma4`).
+    pub(crate) gptoss_attention_wide: Option<Pipeline>,
     pub(crate) gptoss_attention_fast: Option<Pipeline>,
     pub(crate) gptoss_attention_split: Option<Pipeline>,
     pub(crate) sigmoid_gate: Option<Pipeline>,
@@ -229,6 +231,14 @@ impl Pipes {
             copy_rows: opt(vk, attn, "copy_rows", 2, 12, None)?,
             attention: opt(vk, attn, "attention_prompt", 4, 24, None)?,
             gptoss_attention: opt_rust(vk, attn, "gptoss::attention_sink_window", 5, 28, None)?,
+            gptoss_attention_wide: opt_rust(
+                vk,
+                attn,
+                "gptoss::attention_sink_window_wide",
+                5,
+                28,
+                None,
+            )?,
             gptoss_attention_fast: opt_rust(
                 vk,
                 attn,

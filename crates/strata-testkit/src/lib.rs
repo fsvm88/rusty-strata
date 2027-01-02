@@ -2903,16 +2903,21 @@ fn tiny_lfm2moe_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8> {
 /// gate and up), layer 1 dense only; final logit softcap 30; tied output; vocabulary [`N_VOCAB`]. `extra` adds metadata
 /// (`tokenizer.*` and `general.*` as they are, other keys get the `gemma4.` prefix).
 pub fn tiny_gemma4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {
-    tiny_gemma4_impl(seed, extra, false)
+    tiny_gemma4_impl(seed, extra, false, 32)
 }
 
 /// [`tiny_gemma4_with`] with 32-wide routed experts stored as Q8_0 (signed quants), so a device engine runs them through its quantised
 /// expert-indexed kernels (ADR 0035).
 pub fn tiny_gemma4_q8(seed: u64) -> Vec<u8> {
-    tiny_gemma4_impl(seed, &[], true)
+    tiny_gemma4_impl(seed, &[], true, 32)
 }
 
-fn tiny_gemma4_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8> {
+/// [`tiny_gemma4_with`] with `head` values per head in the global layer (the real 26B file has 512).
+pub fn tiny_gemma4_wide(seed: u64, head: u32) -> Vec<u8> {
+    tiny_gemma4_impl(seed, &[], false, head)
+}
+
+fn tiny_gemma4_impl(seed: u64, extra: &[(&str, Value)], q8: bool, global: u32) -> Vec<u8> {
     let mut r = Rng(seed | 1);
     let ffe: u64 = if q8 { 32 } else { 16 };
     let kv = |k: &str, v: Value| (k.to_owned(), v);
@@ -2940,11 +2945,11 @@ fn tiny_gemma4_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8> {
             Value::Array(swa.iter().map(|&b| Value::Bool(b)).collect()),
         ),
         kv(&p("attention.sliding_window"), Value::U32(4)),
-        kv(&p("attention.key_length"), Value::U32(32)),
-        kv(&p("attention.value_length"), Value::U32(32)),
+        kv(&p("attention.key_length"), Value::U32(global)),
+        kv(&p("attention.value_length"), Value::U32(global)),
         kv(&p("attention.key_length_swa"), Value::U32(16)),
         kv(&p("attention.value_length_swa"), Value::U32(16)),
-        kv(&p("rope.dimension_count"), Value::U32(32)),
+        kv(&p("rope.dimension_count"), Value::U32(global)),
         kv(&p("rope.dimension_count_swa"), Value::U32(16)),
         kv(&p("rope.freq_base"), Value::F32(1.0e6)),
         kv(&p("rope.freq_base_swa"), Value::F32(1.0e4)),
@@ -2968,10 +2973,20 @@ fn tiny_gemma4_impl(seed: u64, extra: &[(&str, Value)], q8: bool) -> Vec<u8> {
         0.0,
     );
     add("output_norm.weight".into(), &[e], &mut r, 0.1, 1.0);
-    add("rope_freqs.weight".into(), &[16], &mut r, 0.2, 1.0);
+    add(
+        "rope_freqs.weight".into(),
+        &[u64::from(global) / 2],
+        &mut r,
+        0.2,
+        1.0,
+    );
     for (il, &is_swa) in swa.iter().enumerate() {
         let t = |s: &str| format!("blk.{il}.{s}");
-        let (hd, nkv) = if is_swa { (16u64, 2u64) } else { (32, 1) };
+        let (hd, nkv) = if is_swa {
+            (16u64, 2u64)
+        } else {
+            (u64::from(global), 1)
+        };
         add(t("attn_norm.weight"), &[e], &mut r, 0.1, 1.0);
         add(t("attn_q.weight"), &[e, 4 * hd], &mut r, 0.25, 0.0);
         add(t("attn_k.weight"), &[e, nkv * hd], &mut r, 0.25, 0.0);

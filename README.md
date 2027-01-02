@@ -50,7 +50,7 @@ We studied upstream Strata, llama.cpp, a llama.cpp fork tuned for Qwen4 on a 12 
 | gpt-oss, Qwen1.5/2 MoE | Barely tested: one real file each (gpt-oss 20B; a small Qwen1.5-MoE), on the CPU and a short Vulkan run. |
 | Qwen3 MoE, Mixtral | Checked on the CPU against llama.cpp; the Vulkan engines only on synthetic models. |
 | Ling 3, Granite 4.0-H, LFM2.5 | Barely tested: one real file each, a short check on the CPU and on Vulkan. |
-| Nemotron-H, Gemma 4 | Barely tested: one real file each on the CPU; the Vulkan engines are synthetic-only. |
+| Nemotron-H, Gemma 4 | Barely tested: one real file each; on Vulkan a short reply, slower there than on the CPU. |
 
 - **Speculative decoding** (drafting several tokens ahead with MTP) works and gives the same text, but it is
   slower than plain decoding on this machine, so it is off unless a draft file or `--lookup-draft` is given.

@@ -134,6 +134,127 @@ pub fn attention_sink_window(
     }
 }
 
+/// [`attention_sink_window`] for a head width up to 512: each thread owns two dimensions (`gemma4`'s global layers).
+#[spirv(compute(threads(256)))]
+pub fn attention_sink_window_wide(
+    #[spirv(workgroup_id)] wg: UVec3,
+    #[spirv(local_invocation_id)] lid: UVec3,
+    #[spirv(push_constant)] pc: &AttnPc,
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] q: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] kc: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] vc: &[f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 3)] out: &mut [f32],
+    #[spirv(storage_buffer, descriptor_set = 0, binding = 4)] sinks: &[f32],
+    #[spirv(workgroup)] qs: &mut [f32; 512],
+    #[spirv(workgroup)] pr: &mut [f32; 256],
+    #[spirv(workgroup)] red: &mut [f32; 256],
+) {
+    let h = wg.x;
+    let tok = wg.y;
+    let i = lid.x;
+    let kvh = h / (pc.n_head / pc.n_kv);
+    let ncell = pc.pos0 + tok + 1;
+    let lo = if pc.window > 0 && ncell > pc.window {
+        ncell - pc.window
+    } else {
+        0
+    };
+    let qb = (tok * pc.n_head + h) * pc.hd;
+    let kvs = pc.n_kv * pc.hd;
+    // this thread's two dimensions
+    let i2 = i + 256;
+    qs[i as usize] = if i < pc.hd {
+        q[(qb + i) as usize]
+    } else {
+        0.0
+    };
+    qs[i2 as usize] = if i2 < pc.hd {
+        q[(qb + i2) as usize]
+    } else {
+        0.0
+    };
+    barrier_wg();
+    let sink = sinks[h as usize];
+    let mut m = sink;
+    let mut sum = 1.0f32;
+    let mut acc = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut c0 = lo;
+    while c0 < ncell {
+        let cell = c0 + i;
+        let mut sc = -3.0e38f32;
+        if cell < ncell {
+            let row = (cell * kvs + kvh * pc.hd) as usize;
+            let mut a = 0.0f32;
+            let mut d = 0u32;
+            while d < pc.hd {
+                a += qs[d as usize] * kc[row + d as usize];
+                d += 1;
+            }
+            sc = a * f32::from_bits(pc.scale);
+        }
+        red[i as usize] = sc;
+        barrier_wg();
+        let mut k = 128u32;
+        while k > 0 {
+            if i < k {
+                let a = red[i as usize];
+                let b = red[(i + k) as usize];
+                red[i as usize] = if b > a { b } else { a };
+            }
+            barrier_wg();
+            k >>= 1;
+        }
+        let mx = if red[0] > m { red[0] } else { m };
+        barrier_wg();
+        let e = if cell < ncell {
+            (sc - mx).exp()
+        } else {
+            0.0
+        };
+        pr[i as usize] = e;
+        red[i as usize] = e;
+        barrier_wg();
+        let mut k = 128u32;
+        while k > 0 {
+            if i < k {
+                red[i as usize] = red[i as usize] + red[(i + k) as usize];
+            }
+            barrier_wg();
+            k >>= 1;
+        }
+        let resc = (m - mx).exp();
+        sum = sum * resc + red[0];
+        acc *= resc;
+        acc2 *= resc;
+        if i < pc.hd {
+            let n = if ncell - c0 < 256 { ncell - c0 } else { 256 };
+            let mut j = 0u32;
+            while j < n {
+                acc += pr[j as usize] * vc[((c0 + j) * kvs + kvh * pc.hd + i) as usize];
+                j += 1;
+            }
+        }
+        if i2 < pc.hd {
+            let n = if ncell - c0 < 256 { ncell - c0 } else { 256 };
+            let mut j = 0u32;
+            while j < n {
+                acc2 += pr[j as usize] * vc[((c0 + j) * kvs + kvh * pc.hd + i2) as usize];
+                j += 1;
+            }
+        }
+        m = mx;
+        barrier_wg();
+        c0 += 256;
+    }
+    if i < pc.hd {
+        out[(qb + i) as usize] = acc / sum;
+    }
+    if i2 < pc.hd {
+        out[(qb + i2) as usize] = acc2 / sum;
+    }
+}
+
 /// GQA-grouped one-wave online-softmax attention with a sink and optional sliding window, for head width `<= 64`
 /// and GQA group `<= 8`: one 256-thread workgroup per (KV head, token), one 32-lane subgroup per query head sharing
 /// that KV head (unused subgroups return when the group is smaller). Each lane owns dims `lane` and `lane + 32`

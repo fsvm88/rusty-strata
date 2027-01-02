@@ -31,8 +31,10 @@ execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution
 
 Items 1-11 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
 
-12. **Refused files:** `gemma4` 26B head width 512 on Vulkan; Nemotron 3 Nano `Q5_1` on Vulkan; the Mixtral 8x7B file's
-    one-tensor-per-expert layout on both engines.
+12. **Refused files**, what is left: the Mixtral 8x7B file (per-expert tensor layout on both engines, then a `Q2_K`
+    kernel, an `F16` router and a `Q3_K` to `Q6_K` repack on Vulkan). Nemotron 3 Nano and `gemma4` 26B load since
+    2027-01-02 but run slower than on the CPU (their `Q5_1`/`Q5_0` experts take far more than their file size on the
+    card): an exact compact form for both (`Q5_0` repack plus a per-block offset) is the way out.
 13. **Dense weights** are one allocation each: pool them as the experts are.
 14. **Cleanup 8** steps 2-3: one routed GQA engine for `qwen2moe`, Mixtral, `qwen3` (design in ADR 0065).
 15. **ADR 0064 step B** (user: queued): route on the card when every expert is resident. Rerun its profile first.

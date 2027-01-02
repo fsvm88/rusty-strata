@@ -75,7 +75,7 @@ A pass there says little about the card, and a failure there is not a bug on the
 | `gpt-oss` | `gptoss.rs` | device | 64 | real |
 | `deepseek2`, `deepseek32` | `deepseek2.rs` | split, see below | 128, or 1 | `deepseek2` real; `deepseek32` synthetic |
 | `deepseek4`, `deepseek41` | `deepseek4_offload.rs` | CPU graph, F32 matvecs on device | 1 | synthetic |
-| `gemma4` | `gemma4.rs` | device | 1 | synthetic |
+| `gemma4` | `gemma4.rs` | device | 1 | real (one short reply) |
 | `nemotron_h_moe` | `nemotron.rs` | device | 1 | synthetic |
 | `lfm2moe` | `lfm2.rs` | device | 1 | real |
 | `granitehybrid` | `granite.rs` | device | 1 | real |
@@ -125,8 +125,11 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
 
 - Run on Vulkan: the files in the table above (`bonsai25/` also holds PQ2_0 and PTQ1_0 packs).
 - `nemotron-3-nano` loads since 2027-01-02 (its `Q5_1` shared expert is uploaded as f32): greedy replies follow the CPU
-  engine's (one of two differed in spacing), at 3.8 tok/s against the CPU's 6.9; why is not looked into.
-- Present, cannot run on Vulkan: `gemma4-26b` (head width 512, the attention kernel holds 256; also Q5_1), Mixtral (the file has no `blk.0.ffn_gate_exps.weight`; also Q2_K/Q3_K) and the
+  engine's (one of two differed in spacing), at 3.8 tok/s against the CPU's 6.9: its `Q5_0` experts take 1.6 times their file size once repacked, so the pool holds
+  11.7 of 31.5 GB (hit rate 72%). `--device auto` picks Vulkan all the same: use `--device cpu` for this file.
+- `gemma4-26b` loads since 2027-01-02 (a 512-wide attention kernel; `Q5_1` experts uploaded as f32, 36.5 GB of which the
+  pool holds 9.9): a correct greedy reply at 3.5 tok/s against the CPU's 5.6, and `--device auto` picks Vulkan.
+- Present, cannot run on Vulkan: Mixtral (the file has no `blk.0.ffn_gate_exps.weight`; also Q2_K/Q3_K) and the
   second Qwen1.5-MoE file (Q2_K/Q3_K).
 - `qwen3moe-30b` (18.6 GB) was listed here before; on 2026-12-31 it loaded and answered without a VRAM cap. The log's
   "48 of 48 layers" is the model's layer count, not a measurement of what is in video memory.
@@ -159,10 +162,9 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
   multiplied on the card. Quantised matrices stay on the CPU, so the real packs gain nothing that has been measured.
 - **`gemma4`, `nemotron_h_moe`, `lfm2moe`, `granitehybrid`.** Token-by-token prefill and one host route-id readback per
   MoE layer. LFM2's large rel comes from activation quantisation (~4e-3 per matrix) amplified by sigmoid routing.
-- **Two real files on disk are refused at load** (checked 2027-01-01 with `moe_real`; Nemotron 3 Nano, the third then,
-  loads since 2027-01-02): `gemma4` 26B on Vulkan (head
-  width 512, the attention kernel holds 256), and the Mixtral 8x7B `Q2_K` file on both engines (the old llama.cpp layout with one tensor per expert,
-  `ffn_gate.0.weight`). Their Vulkan evidence stays synthetic.
+- **One real file on disk is refused at load:** the Mixtral 8x7B `Q2_K` file, on both engines (the old llama.cpp layout
+  with one tensor per expert, `ffn_gate.0.weight`; `Q2_K` also has no device kernel, and its router is `F16`). Its Vulkan
+  evidence stays synthetic.
 - **`bailingmoe3`.** One submit-and-wait per matrix product (804 a token on Ling), hence the speed. Sequence state is host memory.
 - **`nemochonk`.** `VkOffload` computes with the CPU engine's bits; the expert store (`experts.rs`, MXFP4 only) is sized
   to free memory with its own guard (ADR [0058](../decisions/0058-nemochonk-on-hip.md) for the decisions;
