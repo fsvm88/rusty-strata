@@ -1,7 +1,7 @@
 //! `qwen35moe` on the native Vulkan layer (queue item 3, V1-V3a): a whole model on one shared device: each layer is RMS
 //! norm + gated delta-net (SiLU out-gate) or gated full attention (Q/K norm, IMRoPE, output gate), residual, post-norm,
 //! then a routed MoE FFN with a sigmoid-gated shared expert or the dense SwiGLU FFN; the engine adds CPU embedding-row
-//! lookup, output norm and head. `prefill` runs chunks of up to 128 tokens. Matrices are F32/F16/BF16 (dequantised, with activation rounding) or Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/
+//! lookup, output norm and head. `prefill` runs chunks of up to 64 tokens. Matrices are F32/F16/BF16 (dequantised, with activation rounding) or Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/
 //! IQ4_NL with the existing quantised activation + exact/k-quant matvec kernels.
 
 use std::cell::RefCell;
@@ -22,7 +22,7 @@ use crate::weights::{Q35Role, WKind, kquant_tables_words, q35_prep_rows};
 use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader};
 
 /// Maximum tokens in one batched prefill chunk.
-const CHUNK35: usize = 128;
+const CHUNK35: usize = 64;
 /// Rows allocated in chunk scratch: the cooperative GEMM tiles store 128 rows even for a partial chunk.
 pub(crate) const PAD_ROWS: usize = 128;
 
@@ -3891,13 +3891,13 @@ mod tests {
         let mut st = model.new_state();
         let want = model.forward_batch(&mut st, &tokens).unwrap();
         let want_next = model.forward(&mut st, 5, None).unwrap();
-        let mut dev = Qwen35Vk::open(&set, 256).unwrap();
+        let mut dev = Qwen35Vk::open(&set, 128).unwrap();
         let got = dev.prefill(&tokens).unwrap();
         let prefill_err = worst(&got, &want);
         assert_eq!(dev.positions(), tokens.len());
         let got_next = dev.step(5).unwrap();
         let next_err = worst(&got_next, &want_next);
-        let mut seq_dev = Qwen35Vk::open(&set, 256).unwrap();
+        let mut seq_dev = Qwen35Vk::open(&set, 128).unwrap();
         let mut seq_last = Vec::new();
         for &tok in &tokens {
             seq_last = seq_dev.step(tok).unwrap();
@@ -3993,8 +3993,8 @@ mod tests {
         let tokens: Vec<u32> = (0..CHUNK35 + 2)
             .map(|i| ((i * 7 + 3) % cfg.vocab) as u32)
             .collect();
-        let mut fast = Qwen35Vk::open(&set, 256).unwrap();
-        let mut slow = Qwen35Vk::open(&set, 256).unwrap();
+        let mut fast = Qwen35Vk::open(&set, 128).unwrap();
+        let mut slow = Qwen35Vk::open(&set, 128).unwrap();
         assert_eq!(
             fast.prefill(&tokens).unwrap(),
             prefill_layerwise(&mut slow, &tokens),
@@ -4066,7 +4066,7 @@ mod tests {
     #[test]
     fn synthetic_qwen35_dense_prefill_waits_once_per_chunk() {
         let set = set_of(&dense_cfg());
-        let mut dev = Qwen35Vk::open(&set, 256).unwrap();
+        let mut dev = Qwen35Vk::open(&set, 128).unwrap();
         assert!(dev.n_layer() >= 2, "the check needs more than one layer");
         let tokens: Vec<u32> = (0..CHUNK35 + 2).map(|i| (i % 31) as u32).collect();
         let before = strata_testkit::faults::waits();

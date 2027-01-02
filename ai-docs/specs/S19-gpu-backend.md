@@ -230,8 +230,6 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
   one-token kernel (S19-R107), for every row count, and nothing past the last row is written. Fewer than 4 rows run
   `kquant_matvec_t`. A cooperative-matrix product on weights rounded to f16 is not used here: it cannot give the same
   bits. GLSL, by the integer dot product exception of ADR 0061.
-  `qwen3`, `qwen3moe`, `qwen2moe`, Mixtral, `qwen35` and `qwen35moe` take a prompt in pieces of at most 128 rows (64
-  before; whether 128 is faster than 64 is unmeasured). Their chunk scratch already held 128 rows.
 - **S19-R109 Prefill parity.** The chunk path gives the token path's last logits within 1e-4 (not bit for bit).
 - **S19-R193 Chunked prefill of the one-row engines.** `gemma4`, `lfm2moe`, `granitehybrid` and `nemotron_h_moe` take a
   prompt in pieces of at most 64 rows, and report that as their prefill piece, so the governor still acts between pieces

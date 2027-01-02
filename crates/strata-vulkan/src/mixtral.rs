@@ -1,6 +1,6 @@
 //! `mixtral` on the native Vulkan layer (queue item 6): ungated GQA attention with optional QKV biases and NORM RoPE (no
 //! QK-norm), then a softmax-routed MoE feed-forward whose selected weights are renormalised, with no shared expert. One
-//! shared device and pipeline set for the whole model; batched 128-token chunks for prefill and single-token decode both
+//! shared device and pipeline set for the whole model; batched 64-token chunks for prefill and single-token decode both
 //! run through the same layer path. The matrices are F32/F16/BF16, Q8_0, Q2_K, Q3_K (as Q6_K) or
 //! Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (router F32 or F16); experts are stacked or one tensor each (S17d-R013..R017);
 //! cooperative prompt GEMMs run on production widths. Slots use the CPU engine's Mixtral kind (`Slot::encode_mixtral`),
@@ -22,7 +22,7 @@ use crate::seq::{Head, Role, release_uploaded, upload_prepared};
 use crate::weights::{PreparedMat, mixtral_prep_rows};
 use crate::{Buffer, VkError, Vulkan};
 
-const CHUNKMX: usize = 128;
+const CHUNKMX: usize = 64;
 
 /// The types of a projection or expert: the shared ones, and Q2_K and Q3_K ([`mixtral_prep_rows`]).
 fn matrix_type(ty: GgmlType) -> bool {
@@ -548,7 +548,7 @@ mod tests {
             .collect();
         let mut st = model.new_state();
         let want = model.forward_batch(&mut st, &tokens).unwrap();
-        let mut dev = MixtralVk::open(&set, 256).unwrap();
+        let mut dev = MixtralVk::open(&set, 128).unwrap();
         let got = dev.prefill(&tokens).unwrap();
         assert_eq!(argmax(&got), argmax(&want));
         let err = worst(&got, &want);
@@ -617,7 +617,7 @@ mod tests {
             let mut st = model.new_state();
             let want = model.forward_batch(&mut st, &tokens).unwrap();
             let want_next = model.forward(&mut st, 42).unwrap();
-            let mut dev = MixtralVk::open(&set, 256).unwrap();
+            let mut dev = MixtralVk::open(&set, 128).unwrap();
             let got = dev.prefill(&tokens).unwrap();
             let next = dev.step(42).unwrap();
             assert_eq!(argmax(&got), argmax(&want));

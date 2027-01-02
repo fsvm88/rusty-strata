@@ -1,6 +1,6 @@
 //! `qwen3moe` (queue item 4) and dense `qwen3` (queue item 7) on the native Vulkan layer: ungated GQA attention with
 //! QK-norm and NEOX RoPE, then either a softmax-routed MoE feed-forward with no shared expert or a dense SwiGLU FFN. One
-//! shared device and pipeline set for the whole model; batched 128-token chunks for prefill and single-token decode both
+//! shared device and pipeline set for the whole model; batched 64-token chunks for prefill and single-token decode both
 //! run through the same layer path. The matrices are F32/F16/BF16 or Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (router F32);
 //! cooperative prompt GEMMs run on production widths. Slots use the CPU engine's `qwen3` kind (`Slot::encode_qwen3`), so
 //! sessions move between the CPU and Vulkan engines.
@@ -20,7 +20,7 @@ use crate::routed_gqa::{
 use crate::seq::{Head, MatShape, Role, load_role};
 use crate::{VkError, Vulkan};
 
-const CHUNK3: usize = 128;
+const CHUNK3: usize = 64;
 
 fn load_mat(
     vk: &Vulkan,
@@ -511,7 +511,7 @@ mod tests {
         let tokens: Vec<u32> = (0..CHUNK3 + 2).map(|i| ((i * 7 + 3) % 96) as u32).collect();
         let mut st = model.new_state();
         let want = model.forward_batch(&mut st, &tokens).unwrap();
-        let mut dev = Qwen3Vk::open(&set, 256).unwrap();
+        let mut dev = Qwen3Vk::open(&set, 128).unwrap();
         let got = dev.prefill(&tokens).unwrap();
         assert_eq!(argmax(&got), argmax(&want));
         let err = worst(&got, &want);
@@ -595,7 +595,7 @@ mod tests {
         let long: Vec<u32> = (0..CHUNK3 + 2).map(|i| ((i * 7 + 3) % 96) as u32).collect();
         let mut st = model.new_state();
         let want = model.forward_batch(&mut st, &long).unwrap();
-        let mut dev = Qwen3Vk::open(&set, 256).unwrap();
+        let mut dev = Qwen3Vk::open(&set, 128).unwrap();
         let got = dev.prefill(&long).unwrap();
         assert_eq!(argmax(&got), argmax(&want));
         let err = worst(&got, &want);

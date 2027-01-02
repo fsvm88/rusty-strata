@@ -151,8 +151,9 @@ Under `/var/lib/strata/Strata-data/models/`. A file on disk is not evidence that
 - **`qwen3`, `qwen3moe`, `qwen2moe`, `mixtral`.** One path for prefill and decode. Tied output is supported except in
   `qwen2moe`, which requires `output.weight` as the CPU engine does.
 - **K-quant prompt products (S19-R194).** On the shared layer path, 4 or more rows of a k-quant matrix go to
-  `kquant_matvec_tiled`, which decodes a weight item once for 8 rows; these engines and `qwen35`/`qwen35moe` take pieces
-  of 128 rows (64 before). **Not run on a card:** neither the bit parity with the one-token kernel nor any speed.
+  `kquant_matvec_tiled`, which decodes a weight item once for 8 rows; Prompt pieces stay at 64
+  rows: 128 (commit `7acb6a31`, reverted) doubles the attention work of a submission, which dense files record for all
+  layers with no depth cap like `deepseek2`'s (S24-R031). **Not run on a card:** neither the bit parity with the one-token kernel nor any speed.
 - **`gpt-oss`.** All-MXFP4 files with every expert resident record a whole decode token or prefill chunk in one command
   buffer, routing on the device. F32/mixed experts, or a pool that is short, use the host-grouped path. Decode slows as context grows.
 - **`deepseek2`.** With device-routed experts (Q8_0 or Q4_K/Q5_K/Q6_K/IQ4_XS and `bufferDeviceAddress`) prefill is
