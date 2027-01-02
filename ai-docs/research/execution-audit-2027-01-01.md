@@ -172,6 +172,14 @@ text, prompts read 6-12% slower. Not run near 12k. The 1 GiB cap stays.
 **Since 2027-01-02** (the user asked for a higher cap): up to 2.5 GiB where the experts still fit beside it, and a
 chunk budget of 0.35 s instead of 0.5 (figures in S24-R031).
 
+### P6, second part, done 2027-01-02
+
+Two alternating server runs of three rounds each, the same reply before and after. `qwen35moe` decode: every routed slot
+has its own scratch, so the experts of a layer share one activation quantise and four barriers instead of four each:
+Qwen3.6-35B IQ2_M 42.7-46.4 to 51.8-58.5 tok/s (mean +23%). `gpt-oss` all-resident decode: gate and up share a barrier,
+and their biases one: 124.7-130.6 to 134.4-135.1 tok/s (+5%). Left, not measured, each estimated at 2% or less: the
+`qwen35` dense mixer (gates beside convolution), `deepseek2` device MoE, the barrier after a readback copy.
+
 ### P2, done 2027-01-01
 
 `gpt-oss` layers share one chunk and activation scratch; only the KV cache is per layer. Real 20B MXFP4, 13.5 GB VRAM

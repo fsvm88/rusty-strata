@@ -195,9 +195,29 @@ fn mx_mv_ids(
     per_slot: u32,
     y: &Buffer,
 ) -> Result<(), VkError> {
+    mx_mv_ids_dispatch(dev, rec, scratch, ids, m, k, x_first, per_slot, y)?;
+    dev.vk.barrier(rec);
+    Ok(())
+}
+
+/// [`mx_mv_ids`] without the barrier after it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device, scratch, ids buffer, matrix, slot count, modes and output buffer are in scope"
+)]
+fn mx_mv_ids_dispatch(
+    dev: &Dev,
+    rec: &mut Recorder,
+    scratch: &ActScratch,
+    ids: &Buffer,
+    m: &MxMat,
+    k: usize,
+    x_first: u32,
+    per_slot: u32,
+    y: &Buffer,
+) -> Result<(), VkError> {
     let pipe = need(&dev.pipes.mxfp4_ids, "expert_mxfp4_ids")?;
-    d(
-        dev.vk,
+    dev.vk.dispatch(
         rec,
         pipe,
         &[
@@ -227,10 +247,24 @@ fn bias_ids(
     rows: usize,
     k: usize,
 ) -> Result<(), VkError> {
+    bias_ids_dispatch(dev, rec, x, bias, ids, rows, k)?;
+    dev.vk.barrier(rec);
+    Ok(())
+}
+
+/// [`bias_ids`] without the barrier after it.
+fn bias_ids_dispatch(
+    dev: &Dev,
+    rec: &mut Recorder,
+    x: &Buffer,
+    bias: &Buffer,
+    ids: &Buffer,
+    rows: usize,
+    k: usize,
+) -> Result<(), VkError> {
     let pipe = need(&dev.pipes.expert_bias_ids, "gptoss expert_bias_ids")?;
     let total = rows * k;
-    d(
-        dev.vk,
+    dev.vk.dispatch(
         rec,
         pipe,
         &[Bind::all(x), Bind::all(bias), Bind::all(ids)],
@@ -1155,30 +1189,15 @@ impl<'a> GptOssLayer<'a> {
             &pc(&[nb_e as u32, 0, 0, 0]),
             [nb_e as u32, 1, 1],
         )?;
-        mx_mv_ids(
-            dev,
-            rec,
-            &self.scratch,
-            &cs.route_ids,
-            &mx.gate,
-            k,
-            0,
-            0,
-            &cs.g,
-        )?;
-        bias_ids(dev, rec, &cs.g, &self.gate_b, &cs.route_ids, ff, k)?;
-        mx_mv_ids(
-            dev,
-            rec,
-            &self.scratch,
-            &cs.route_ids,
-            &mx.up,
-            k,
-            0,
-            0,
-            &cs.u,
-        )?;
-        bias_ids(dev, rec, &cs.u, &self.up_b, &cs.route_ids, ff, k)?;
+        // gate and up read one input and write apart: one barrier for the products, one for the biases
+        for (m, y) in [(&mx.gate, &cs.g), (&mx.up, &cs.u)] {
+            mx_mv_ids_dispatch(dev, rec, &self.scratch, &cs.route_ids, m, k, 0, 0, y)?;
+        }
+        dev.vk.barrier(rec);
+        for (y, bias) in [(&cs.g, &self.gate_b), (&cs.u, &self.up_b)] {
+            bias_ids_dispatch(dev, rec, y, bias, &cs.route_ids, ff, k)?;
+        }
+        dev.vk.barrier(rec);
         let swi = need(&dev.pipes.swiglu_oai, "swiglu_oai")?;
         let n_act = k * ff;
         d(

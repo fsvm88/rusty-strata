@@ -502,7 +502,17 @@ struct MoeW {
     ff: usize,
 }
 
+/// The scratch of one routed slot on the decode path: every routed expert has its own, so that their dispatches overlap.
+struct Lane {
+    g: Buffer,
+    u: Buffer,
+    act: Buffer,
+    scratch: ActScratch,
+}
+
 struct MoeScratch {
+    /// One per routed slot.
+    lanes: Vec<Lane>,
     logits: Buffer,
     probs: Buffer,
     ids: Buffer,
@@ -589,7 +599,6 @@ pub(crate) struct Qwen35Layer<'a> {
     g: Buffer,
     u: Buffer,
     act: Buffer,
-    temp_down: Buffer,
     ffn_out: Buffer,
     scratch: ActScratch,
     chunk: ChunkScratch,
@@ -783,6 +792,21 @@ fn quantize_act_rows(
     rows: usize,
     fmt: ActFmt,
 ) -> Result<(), VkError> {
+    quantize_act_dispatch(dev, scratch, rec, x, cols, rows, fmt)?;
+    dev.vk.barrier(rec);
+    Ok(())
+}
+
+/// [`quantize_act_rows`] without the barrier after it.
+fn quantize_act_dispatch(
+    dev: &Dev,
+    scratch: &ActScratch,
+    rec: &mut Recorder,
+    x: Bind<'_>,
+    cols: usize,
+    rows: usize,
+    fmt: ActFmt,
+) -> Result<(), VkError> {
     let nb = match fmt {
         ActFmt::Q8_0 => cols / 32,
         ActFmt::Q8K => cols / 256,
@@ -792,8 +816,7 @@ fn quantize_act_rows(
         ActFmt::Q8_0 => &dev.pipes.quant_q8_0,
         ActFmt::Q8K => &dev.pipes.quant_q8_k,
     };
-    d(
-        dev.vk,
+    dev.vk.dispatch(
         rec,
         pipe,
         &[x, Bind::all(&scratch.q), Bind::all(&scratch.d)],
@@ -947,6 +970,50 @@ pub(crate) fn matvec_rows(
             )
         }
     }
+}
+
+/// One-row products that have nothing in common but the recording: each has its own scratch, input and output. When all
+/// are k-quants the activation quantisations overlap and then the products; otherwise they run one at a time. The same
+/// bits either way.
+fn matvec_joined(
+    dev: &Dev,
+    rec: &mut Recorder,
+    items: &[(&ActScratch, &Mat, &Buffer, Bind<'_>)],
+) -> Result<(), VkError> {
+    if !items
+        .iter()
+        .all(|(_, m, _, _)| matches!(m.kind, WKind::Quant(_)))
+    {
+        for &(scratch, m, x, y) in items {
+            matvec_rows(dev, scratch, rec, m, Bind::all(x), y, 1)?;
+        }
+        return Ok(());
+    }
+    for &(scratch, m, x, _) in items {
+        let fmt = act_fmt(m.kind).ok_or_else(|| err("a matrix changed its kind"))?;
+        quantize_act_dispatch(dev, scratch, rec, Bind::all(x), m.cols, 1, fmt)?;
+    }
+    dev.vk.barrier(rec);
+    for &(scratch, m, _, y) in items {
+        let WKind::Quant(kind) = m.kind else {
+            return Err(err("a matrix changed its kind"));
+        };
+        dev.vk.dispatch(
+            rec,
+            &dev.pipes.kquant,
+            &[
+                Bind::all(&m.buf),
+                Bind::all(&scratch.q),
+                Bind::all(&scratch.d),
+                y,
+                Bind::all(&dev.pipes.kvt),
+            ],
+            &pc(&[m.rows as u32, m.cols as u32, kind, 1]),
+            [(m.rows as u32).div_ceil(8).max(1), 1, 1],
+        )?;
+    }
+    dev.vk.barrier(rec);
+    Ok(())
 }
 
 /// [`matvec_rows`] of several matrices over one input. When they are all k-quants that read the same activation format,
@@ -1271,6 +1338,16 @@ impl<'a> Qwen35Layer<'a> {
                     ff,
                 },
                 MoeScratch {
+                    lanes: (0..k)
+                        .map(|_| {
+                            Ok(Lane {
+                                g: b(ff)?,
+                                u: b(ff)?,
+                                act: b(ff)?,
+                                scratch: ActScratch::new(vk, ff, 1)?,
+                            })
+                        })
+                        .collect::<Result<_, VkError>>()?,
                     logits: b(ne)?,
                     probs: b(ne)?,
                     ids: b(k)?,
@@ -1315,7 +1392,6 @@ impl<'a> Qwen35Layer<'a> {
             g: b(max_ff)?,
             u: b(max_ff)?,
             act: b(max_ff)?,
-            temp_down: b(e)?,
             ffn_out: b(e)?,
             scratch,
             chunk,
@@ -1714,30 +1790,44 @@ impl<'a> Qwen35Layer<'a> {
             matvec(dev, &self.scratch, rec, &m.sh_down, &self.act, &s.sh_out)?;
             matvec(dev, &self.scratch, rec, &m.sh_gate_inp, &self.cur2, &s.sg)?;
         }
+        let mut routed = Vec::with_capacity(held.len());
         for &(id, ex) in held {
             let slot = ids
                 .iter()
                 .position(|&i| i == id)
                 .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
-            let gate_up = [(&ex.mats[0], &self.g), (&ex.mats[1], &self.u)];
-            matvec_rows_shared(dev, &self.scratch, rec, &gate_up, &self.cur2, 1)?;
-            self.silu_mul(dev, rec, ff)?;
-            matvec(
-                dev,
-                &self.scratch,
-                rec,
-                &ex.mats[2],
-                &self.act,
-                &self.temp_down,
-            )?;
-            dev.vk.copy_range(
-                rec,
-                Bind::all(&self.temp_down),
-                Bind::range(&s.down_all, (slot * e * 4) as u64, (e * 4) as u64),
-                (e * 4) as u64,
-            );
-            dev.vk.barrier(rec);
+            let lane = s
+                .lanes
+                .get(slot)
+                .ok_or_else(|| err("more routed experts than slots"))?;
+            routed.push((slot, ex, lane));
         }
+        // gate and up of every expert read one input, quantised once
+        let gate_up: Vec<(&Mat, &Buffer)> = routed
+            .iter()
+            .flat_map(|&(_, ex, lane)| [(&ex.mats[0], &lane.g), (&ex.mats[1], &lane.u)])
+            .collect();
+        matvec_rows_shared(dev, &self.scratch, rec, &gate_up, &self.cur2, 1)?;
+        for &(_, _, lane) in &routed {
+            dev.vk.dispatch(
+                rec,
+                &dev.pipes.silu_mul,
+                &[Bind::all(&lane.g), Bind::all(&lane.u), Bind::all(&lane.act)],
+                &pc(&[ff as u32]),
+                [(ff as u32).div_ceil(64).max(1), 1, 1],
+            )?;
+        }
+        dev.vk.barrier(rec);
+        // down of each, straight into its slot of the combine's input
+        let slot_bytes = (e * 4) as u64;
+        let downs: Vec<(&ActScratch, &Mat, &Buffer, Bind<'_>)> = routed
+            .iter()
+            .map(|&(slot, ex, lane)| {
+                let out = Bind::range(&s.down_all, slot as u64 * slot_bytes, slot_bytes);
+                (&lane.scratch, &ex.mats[2], &lane.act, out)
+            })
+            .collect();
+        matvec_joined(dev, rec, &downs)?;
         if !last {
             return Ok(());
         }
