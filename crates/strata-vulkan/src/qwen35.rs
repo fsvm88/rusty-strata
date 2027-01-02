@@ -16,6 +16,7 @@ use strata_gguf::GgufSet;
 
 use crate::pooled::{ExpertW, Experts, LayerExperts, Routed};
 use crate::seq::{submit_with, upload_prepared, validate_tokens};
+use crate::topk::TopOut;
 use crate::weights::{Q35Role, WKind, kquant_tables_words, q35_prep_rows};
 use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, rust_shader, shader};
 
@@ -2638,9 +2639,10 @@ pub struct Qwen35Vk<'a> {
     head_x: Buffer,
     head_normed: Buffer,
     head_scratch: ActScratch,
-    logits: Buffer,
+    pub(crate) logits: Buffer,
     /// `logits` as the host reads them, copied by the head's own recording.
     logits_host: HostBuffer,
+    pub(crate) top: TopOut,
     /// The hidden rows of the step or chunk in flight: uploaded once per call, updated in place by every layer and read
     /// by the head.
     hidden: Buffer,
@@ -2649,7 +2651,7 @@ pub struct Qwen35Vk<'a> {
     max_ctx: usize,
     pos: usize,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
-    vk: Vulkan,
+    pub(crate) vk: Vulkan,
 }
 
 impl<'a> Qwen35Vk<'a> {
@@ -2704,6 +2706,7 @@ impl<'a> Qwen35Vk<'a> {
         let head_scratch = ActScratch::new(&vk, e, 1)?;
         let logits = zero(&vk, 4 * hp.n_vocab as u64)?;
         let logits_host = vk.host_readback_mapped(4 * hp.n_vocab as u64)?;
+        let top = TopOut::new(&vk, hp.n_vocab)?;
         let rows = CHUNK35.max(PAD_ROWS);
         let hidden = vk.buffer(4 * (rows * e) as u64)?;
         let rope = vk.buffer(4 * (rows * hp.n_rot).max(1) as u64)?;
@@ -2730,6 +2733,7 @@ impl<'a> Qwen35Vk<'a> {
             head_scratch,
             logits,
             logits_host,
+            top,
             hidden,
             rope,
             max_ctx,
@@ -3093,18 +3097,15 @@ impl<'a> Qwen35Vk<'a> {
             &self.head_normed,
             &self.logits,
         )?;
-        crate::seq::record_logits_readback(
-            dev.vk,
-            rec,
-            &self.logits,
-            &self.logits_host,
-            hp.n_vocab,
-        );
-        Ok(())
+        self.top
+            .record(dev.vk, rec, &self.logits, &self.logits_host)
     }
 
     /// The logits the head last wrote to `logits`.
     fn read_logits(&self) -> Result<Vec<f32>, VkError> {
+        if self.top.wants() {
+            return Ok(Vec::new());
+        }
         let raw = self.logits_host.read(0, 4 * self.model.hp.n_vocab)?;
         Ok(raw
             .as_chunks::<4>()

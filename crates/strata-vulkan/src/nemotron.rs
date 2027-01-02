@@ -167,11 +167,11 @@ pub struct NemotronVk<'a> {
     work: Work,
     cs: Buffer,
     neg_sinks: Buffer,
-    head: Head,
+    pub(crate) head: Head,
     max_ctx: usize,
     pos: usize,
     /// Declared last: buffers and pipelines above free themselves on drop and need the device alive.
-    vk: Vulkan,
+    pub(crate) vk: Vulkan,
 }
 
 impl<'a> NemotronVk<'a> {

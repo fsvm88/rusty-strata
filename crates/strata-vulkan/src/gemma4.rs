@@ -202,11 +202,11 @@ pub struct Gemma4Vk<'a> {
     cs_full: Buffer,
     ones: Buffer,
     neg_sinks: Buffer,
-    head: Head,
+    pub(crate) head: Head,
     max_ctx: usize,
     pos: usize,
     /// Declared last: buffers and pipelines above free themselves on drop and need the device alive.
-    vk: Vulkan,
+    pub(crate) vk: Vulkan,
 }
 
 impl<'a> Gemma4Vk<'a> {
@@ -364,7 +364,11 @@ impl<'a> Gemma4Vk<'a> {
             "token_embd.weight"
         };
         let output = load_mat(&vk, set, out_name, e, hp.n_vocab)?;
-        let head = Head::load(&vk, set, output, e)?;
+        let mut head = Head::load(&vk, set, output, e)?;
+        if hp.softcap != 0.0 {
+            head.top
+                .set_finish(crate::topk::Finish::Softcap(hp.softcap));
+        }
         // the experts last: what they may take is what the rest has left
         let (e, ff) = (hp.n_embd, hp.n_ff_exp);
         let tensors = (0..hp.n_layer)

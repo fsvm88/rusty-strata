@@ -268,6 +268,27 @@ fn slots(case: &Case, set: &GgufSet) {
     );
 }
 
+/// The candidates taken on the card are the head of the row [`VkEngine::step`] returns, the row can still be read, and
+/// the next token is unaffected.
+// covers S05-R014
+fn device_top(case: &Case, set: &GgufSet) {
+    const K: usize = 5;
+    let mut e = (case.open)(set, 16).unwrap();
+    let rows: Vec<Vec<f32>> = PROMPT.iter().map(|&t| e.step(t).unwrap()).collect();
+    let next = e.step(NEXT).unwrap();
+    e.reset().unwrap();
+    for (&token, row) in PROMPT.iter().zip(&rows) {
+        let top = e.device_top_mut().unwrap().step_top(token, K).unwrap();
+        let mut want: Vec<(f32, u32)> = row.iter().copied().zip(0..).collect();
+        want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        want.truncate(K);
+        assert_eq!(top.candidates, want, "token {token}");
+        assert!(top.first_bad.is_none());
+        assert_eq!(&e.device_top().unwrap().last_row().unwrap(), row);
+    }
+    assert_eq!(e.step(NEXT).unwrap(), next, "a whole row after candidates");
+}
+
 fn contract(case: Case) {
     let set = GgufSet::from_bytes(case.bytes.clone()).unwrap();
     refusals(&case, &set);
@@ -275,6 +296,9 @@ fn contract(case: Case) {
     if case.logits {
         feeding(&case, &set);
         slots(&case, &set);
+        if case.caps.device_top && case.cpu.is_some() {
+            device_top(&case, &set);
+        }
     }
 }
 
@@ -555,31 +579,31 @@ contract_tests! {
         },
         ..layered(testkit::tiny_qwen4_bytes(SEED), open!(Qwen4Vk::open), None, Kv::Device)
     };
-    qwen35moe => Case { recurrent: true, caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
+    qwen35moe => Case { recurrent: true, caps: Caps { expert_tier: true, device_top: true, ..Caps::default() }, ..layered(
         write(&qwen35_config()),
         open!(Qwen35Vk::open),
         cpu!(Qwen35Moe),
         Kv::Device,
     ) };
-    qwen3moe => Case { caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
+    qwen3moe => Case { caps: Caps { expert_tier: true, device_top: true, ..Caps::default() }, ..layered(
         testkit::tiny_qwen3moe_opts(SEED, &testkit::Qwen3Opts { quantised: false, ..Default::default() }),
         open!(Qwen3Vk::open),
         cpu!(Qwen3Moe),
         Kv::Device,
     ) };
-    qwen2moe => Case { caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
+    qwen2moe => Case { caps: Caps { expert_tier: true, device_top: true, ..Caps::default() }, ..layered(
         testkit::tiny_qwen2moe_opts(SEED, &testkit::Qwen2Opts { quantised: false, ..Default::default() }),
         open!(Qwen2Vk::open),
         cpu!(Qwen2Moe),
         Kv::Device,
     ) };
-    mixtral => Case { caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
+    mixtral => Case { caps: Caps { expert_tier: true, device_top: true, ..Caps::default() }, ..layered(
         testkit::tiny_mixtral_opts(SEED, &testkit::MixtralOpts { quantised: false, ..Default::default() }),
         open!(MixtralVk::open),
         cpu!(Mixtral),
         Kv::Device,
     ) };
-    gptoss => Case { caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
+    gptoss => Case { caps: Caps { expert_tier: true, device_top: true, ..Caps::default() }, ..layered(
         testkit::tiny_gptoss_opts(SEED, &testkit::GptOssOpts::default()),
         open!(GptOssVk::open),
         cpu!(GptOss),
@@ -603,25 +627,25 @@ contract_tests! {
         cpu!(Deepseek41),
         Kv::Host,
     );
-    gemma4 => Case { caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
+    gemma4 => Case { caps: Caps { expert_tier: true, device_top: true, ..Caps::default() }, ..layered(
         testkit::tiny_gemma4_with(SEED, &[]),
         open!(Gemma4Vk::open),
         cpu!(Gemma4),
         Kv::Device,
     ) };
-    nemotron_h => Case { recurrent: true, caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
+    nemotron_h => Case { recurrent: true, caps: Caps { expert_tier: true, device_top: true, ..Caps::default() }, ..layered(
         testkit::tiny_nemotron_h_with(SEED, &[]),
         open!(NemotronVk::open),
         cpu!(NemotronH),
         Kv::Device,
     ) };
-    lfm2moe => Case { recurrent: true, caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
+    lfm2moe => Case { recurrent: true, caps: Caps { expert_tier: true, device_top: true, ..Caps::default() }, ..layered(
         testkit::tiny_lfm2moe_with(SEED, &[]),
         open!(Lfm2Vk::open),
         cpu!(Lfm2Moe),
         Kv::Device,
     ) };
-    granitehybrid => Case { recurrent: true, caps: Caps { expert_tier: true, ..Caps::default() }, ..layered(
+    granitehybrid => Case { recurrent: true, caps: Caps { expert_tier: true, device_top: true, ..Caps::default() }, ..layered(
         testkit::tiny_granitehybrid_with(SEED, &[]),
         open!(GraniteVk::open),
         cpu!(GraniteHybrid),

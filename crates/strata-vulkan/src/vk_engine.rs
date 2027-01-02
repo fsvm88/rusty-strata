@@ -497,13 +497,25 @@ impl PooledEngine for GptOssVk<'_> {
 
 /// An engine with chunked prefill and its KV cells in one place, `device` or `host`.
 macro_rules! chunked_engine {
-    ($ty:ident, $encode:ident, $place:ident $(, $recurrent:ident)? $(; pooled $tier:ident)?) => {
+    ($ty:ident, $encode:ident, $place:ident $(, $recurrent:ident)? $(; pooled $tier:ident)? $(; top $($top:tt)+)?) => {
         #[deny(unconditional_recursion)]
         impl VkEngine for $ty<'_> {
             forward_layered!($ty, $encode);
             fn prefill_piece(&self) -> usize {
                 self.chunk_rows()
             }
+            $(
+                fn device_top(&self) -> Option<&dyn DeviceTopK> {
+                    self.$($top)+.available().then_some(self as &dyn DeviceTopK)
+                }
+                fn device_top_mut(&mut self) -> Option<&mut dyn DeviceTopK> {
+                    if self.$($top)+.available() {
+                        Some(self)
+                    } else {
+                        None
+                    }
+                }
+            )?
             $(
                 fn expert_tier(&self) -> Option<&dyn ExpertTier> {
                     self.pooled().is_some().then_some(self as &dyn ExpertTier)
@@ -534,21 +546,46 @@ macro_rules! chunked_engine {
                 }
             )?
         }
+        top_impl!($ty $(, $($top)+)?);
     };
 }
 
-chunked_engine!(Qwen35Vk, encode_qwen35, device, recurrent_usage; pooled expert_tier_mut);
-chunked_engine!(Qwen3Vk, encode_qwen3, device; pooled expert_tier_mut);
-chunked_engine!(Qwen2Vk, encode_qwen2, device; pooled expert_tier_mut);
-chunked_engine!(MixtralVk, encode_mixtral, device; pooled expert_tier_mut);
-chunked_engine!(GptOssVk, encode_gptoss, device; pooled expert_tier_mut);
+/// [`DeviceTopK`] of an engine whose head ends in a [`crate::topk::TopOut`] at `self.$top`.
+macro_rules! top_impl {
+    ($ty:ident) => {};
+    ($ty:ident, head.top) => {
+        top_impl!(@ $ty, head.top, head.logits);
+    };
+    ($ty:ident, top) => {
+        top_impl!(@ $ty, top, logits);
+    };
+    (@ $ty:ident, $($top:ident).+, $($logits:ident).+) => {
+        #[deny(unconditional_recursion)]
+        impl DeviceTopK for $ty<'_> {
+            fn step_top(&mut self, token: u32, k: usize) -> Result<Top, VkError> {
+                self.$($top).+.ask(k)?;
+                let done = self.step(token);
+                self.$($top).+.take(&self.vk, &self.$($logits).+, done)
+            }
+            fn last_row(&self) -> Result<Vec<f32>, VkError> {
+                self.$($top).+.row(&self.vk, &self.$($logits).+)
+            }
+        }
+    };
+}
+
+chunked_engine!(Qwen35Vk, encode_qwen35, device, recurrent_usage; pooled expert_tier_mut; top top);
+chunked_engine!(Qwen3Vk, encode_qwen3, device; pooled expert_tier_mut; top head.top);
+chunked_engine!(Qwen2Vk, encode_qwen2, device; pooled expert_tier_mut; top head.top);
+chunked_engine!(MixtralVk, encode_mixtral, device; pooled expert_tier_mut; top head.top);
+chunked_engine!(GptOssVk, encode_gptoss, device; pooled expert_tier_mut; top head.top);
 chunked_engine!(Deepseek2Vk, encode_deepseek2, host; pooled expert_tier_mut);
 chunked_engine!(Deepseek4Vk, encode_deepseek4, host);
 chunked_engine!(Deepseek41Vk, encode_deepseek41, host);
-chunked_engine!(Gemma4Vk, encode_gemma4, device; pooled expert_tier_mut);
-chunked_engine!(NemotronVk, encode_nemotron_h, device, recurrent_usage; pooled expert_tier_mut);
-chunked_engine!(Lfm2Vk, encode_lfm2, device, recurrent_usage; pooled expert_tier_mut);
-chunked_engine!(GraniteVk, encode_granitehybrid, device, recurrent_usage; pooled expert_tier_mut);
+chunked_engine!(Gemma4Vk, encode_gemma4, device; pooled expert_tier_mut; top head.top);
+chunked_engine!(NemotronVk, encode_nemotron_h, device, recurrent_usage; pooled expert_tier_mut; top head.top);
+chunked_engine!(Lfm2Vk, encode_lfm2, device, recurrent_usage; pooled expert_tier_mut; top head.top);
+chunked_engine!(GraniteVk, encode_granitehybrid, device, recurrent_usage; pooled expert_tier_mut; top head.top);
 chunked_engine!(BailingVk, encode_bailingmoe3, host, recurrent_usage; pooled expert_tier_mut);
 
 #[deny(unconditional_recursion)]

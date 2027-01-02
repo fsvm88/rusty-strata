@@ -9,6 +9,7 @@ use crate::HostBuffer;
 use crate::qwen35::{
     ActScratch, Dev, Mat, bytes_f32, err, f32s, matvec_rows, rmsnorm, vec_f32, zero,
 };
+use crate::topk::TopOut;
 use crate::weights::{PreparedKind, PreparedMat, WKind, prep_rows};
 use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
 
@@ -351,6 +352,8 @@ pub(crate) struct Head {
     pub(crate) logits: Buffer,
     /// `logits` as the host reads them: the head's recording copies the row here, so reading needs no submission.
     host: HostBuffer,
+    /// Token selection on the device instead of that copy (S05-R014).
+    pub(crate) top: TopOut,
 }
 
 impl Head {
@@ -375,6 +378,7 @@ impl Head {
             scratch: ActScratch::new(vk, e, 1)?,
             logits: zero(vk, 4 * n_vocab as u64)?,
             host: vk.host_readback_mapped(4 * n_vocab as u64)?,
+            top: TopOut::new(vk, n_vocab)?,
             output,
         })
     }
@@ -447,12 +451,15 @@ impl Head {
             Bind::all(&self.logits),
             1,
         )?;
-        record_logits_readback(dev.vk, rec, &self.logits, &self.host, self.output.rows);
-        Ok(())
+        self.top.record(dev.vk, rec, &self.logits, &self.host)
     }
 
     /// The logits last written by [`Self::record_rows`] or [`Self::run`] once their submission has finished.
+    /// Empty when the recording took candidates instead of the row.
     pub(crate) fn read_logits(&self) -> Result<Vec<f32>, VkError> {
+        if self.top.wants() {
+            return Ok(Vec::new());
+        }
         Ok(bytes_f32(&self.host.read(0, 4 * self.output.rows)?))
     }
 }

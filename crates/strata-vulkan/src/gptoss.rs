@@ -1403,7 +1403,7 @@ pub struct GptOssVk<'a> {
     set: &'a GgufSet,
     layers: Vec<GptOssLayer<'a>>,
     pipes: Pipes,
-    head: Head,
+    pub(crate) head: Head,
     /// Host-mapped embedding upload, RoPE table and logits readback for the one-submission MXFP4 decode path.
     embed_host: HostBuffer,
     cs_host: HostBuffer,
@@ -1415,7 +1415,7 @@ pub struct GptOssVk<'a> {
     max_ctx: usize,
     pos: usize,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
-    vk: Vulkan,
+    pub(crate) vk: Vulkan,
 }
 
 impl<'a> GptOssVk<'a> {
@@ -1738,13 +1738,9 @@ impl<'a> GptOssVk<'a> {
                     Bind::all(&self.head.logits),
                     1,
                 )?;
-                dev.vk.barrier(&mut rec);
-                dev.vk.copy_range(
-                    &mut rec,
-                    Bind::all(&self.head.logits),
-                    Bind::all(self.logits_host.buffer()),
-                    (4 * vocab) as u64,
-                );
+                self.head
+                    .top
+                    .record(dev.vk, &mut rec, &self.head.logits, &self.logits_host)?;
                 dev.vk.finish(&rec)
             })();
             if let Err(err) = res {
@@ -1754,7 +1750,11 @@ impl<'a> GptOssVk<'a> {
             let sub = self.vk.submit(&rec);
             self.vk.free_recorder(rec);
             sub?;
-            self.logits_host.read_f32(vocab)?
+            if self.head.top.wants() {
+                Vec::new()
+            } else {
+                self.logits_host.read_f32(vocab)?
+            }
         };
         self.pos += 1;
         for layer in &mut self.layers {

@@ -1,7 +1,9 @@
 //! Host side of the device top-K (S05-R014): dispatches `topk::topk` over a logits row and merges the per-slice lists.
 //! The kernel's order and layout are in `shaders/rust/src/topk.rs`.
 
-use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, rust_shader};
+use std::cell::Cell;
+
+use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, rust_shader};
 
 /// Values per workgroup of the kernel.
 const SLICE: usize = 2048;
@@ -136,4 +138,149 @@ impl TopK {
         }
         Ok(top)
     }
+}
+/// The last step of a head's recording (S05-R014): the logit row goes to the host, or through the top-K kernel when a
+/// `k` was asked for, and only its candidates do.
+/// What an engine does to a logit on the host after reading it. Both keep the order, so the candidates chosen on the
+/// device are the right ones and only their values change.
+#[derive(Clone, Copy)]
+pub(crate) enum Finish {
+    None,
+    /// `v * factor`, `factor > 0` (`granite`).
+    Scale(f32),
+    /// `tanh(v / c) * c`, `c > 0` (`gemma4`).
+    Softcap(f32),
+}
+
+impl Finish {
+    fn of(self, v: f32) -> f32 {
+        match self {
+            Self::None => v,
+            Self::Scale(f) => v * f,
+            Self::Softcap(c) => (v / c).tanh() * c,
+        }
+    }
+}
+
+pub(crate) struct TopOut {
+    /// `None` without the kernel (a build with no Rust shaders): the engine then has no device top-K.
+    topk: Option<TopK>,
+    host: HostBuffer,
+    /// The `k` of the token being recorded; 0 for the whole row.
+    want: Cell<usize>,
+    n: usize,
+    finish: Finish,
+}
+
+impl TopOut {
+    pub(crate) fn new(vk: &Vulkan, n: usize) -> Result<Self, VkError> {
+        Ok(Self {
+            topk: TopK::new(vk, n).ok(),
+            host: vk.host_readback_mapped(TopK::out_bytes(n, TopK::MAX_K))?,
+            want: Cell::new(0),
+            n,
+            finish: Finish::None,
+        })
+    }
+
+    /// A transform that would not keep the order turns the device path off.
+    pub(crate) fn set_finish(&mut self, finish: Finish) {
+        if let Finish::Scale(f) | Finish::Softcap(f) = finish
+            && (!f.is_finite() || f <= 0.0)
+        {
+            self.topk = None;
+        }
+        self.finish = finish;
+    }
+
+    /// The whole row of `logits`, as the engine's `step` returns it.
+    pub(crate) fn row(&self, vk: &Vulkan, logits: &Buffer) -> Result<Vec<f32>, VkError> {
+        let mut out = row(vk, logits, self.n)?;
+        out.iter_mut().for_each(|v| *v = self.finish.of(*v));
+        Ok(out)
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        self.topk.is_some()
+    }
+
+    /// Whether the token being recorded takes candidates: the row is then not copied out.
+    pub(crate) fn wants(&self) -> bool {
+        self.want.get() != 0
+    }
+
+    /// Records where the row in `logits` goes, after the dispatches that write it: into `row_host`, or the candidates.
+    pub(crate) fn record(
+        &self,
+        vk: &Vulkan,
+        rec: &mut Recorder,
+        logits: &Buffer,
+        row_host: &HostBuffer,
+    ) -> Result<(), VkError> {
+        let (k, Some(topk)) = (self.want.get(), self.topk.as_ref()) else {
+            crate::seq::record_logits_readback(vk, rec, logits, row_host, self.n);
+            return Ok(());
+        };
+        if k == 0 {
+            crate::seq::record_logits_readback(vk, rec, logits, row_host, self.n);
+            return Ok(());
+        }
+        vk.barrier(rec);
+        topk.record(vk, rec, logits, self.n, k)?;
+        vk.barrier(rec);
+        vk.copy_range(
+            rec,
+            Bind::all(topk.output()),
+            Bind::all(self.host.buffer()),
+            TopK::out_bytes(self.n, k),
+        );
+        vk.barrier(rec);
+        Ok(())
+    }
+
+    /// Asks the next recording for `k` candidates; [`Self::take`] reads them and asks for whole rows again.
+    pub(crate) fn ask(&self, k: usize) -> Result<(), VkError> {
+        if !self.available() || k == 0 || k > TopK::MAX_K {
+            return Err(VkError::new(format!("top-{k} is not available")));
+        }
+        self.want.set(k);
+        Ok(())
+    }
+
+    /// The candidates of the token just run (`done` is its outcome), with the value of a first non-finite id read from
+    /// `logits`.
+    pub(crate) fn take<T>(
+        &self,
+        vk: &Vulkan,
+        logits: &Buffer,
+        done: Result<T, VkError>,
+    ) -> Result<Top, VkError> {
+        let k = self.want.replace(0);
+        done?;
+        let words = (TopK::out_bytes(self.n, k) / 4) as usize;
+        let words: Vec<u32> = self
+            .host
+            .read_f32(words)?
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        let mut top = TopK::merge(&words, k);
+        for (v, _) in &mut top.candidates {
+            *v = self.finish.of(*v);
+        }
+        if let Some((i, v)) = &mut top.first_bad {
+            *v = self.row(vk, logits)?[*i];
+        }
+        Ok(top)
+    }
+}
+
+fn row(vk: &Vulkan, logits: &Buffer, n: usize) -> Result<Vec<f32>, VkError> {
+    Ok(vk
+        .download(logits, 4 * n as u64)?
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect())
 }

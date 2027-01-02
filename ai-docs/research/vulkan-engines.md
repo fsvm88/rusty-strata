@@ -49,6 +49,15 @@ against the free figure and refused below a 768 MiB floor; a reserve below the f
 Expert pools then give way and retry; what has nothing to give back fails its load or request. Most figures on this
 page are older than this rule and its larger reserve.
 
+## Without the card (lavapipe)
+
+`vulkan-swrast` (2027-01-02: Mesa 26.3.3, installed on testbox) runs part of the device code on the CPU:
+`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json cargo nextest run -p strata-vulkan`. The engine takes a discrete
+card first, so the installed driver does not change what a normal run uses. One run: 262 passed, 120 failed, 53
+skipped in 400 s. The failures are not sorted out. Seen most: storage offsets that are not multiples of 16 (lavapipe
+requires it, RADV does not), routed expert ids read as -1.0's bits, and lost devices; its subgroups are 8 wide, not 64.
+A pass there says little about the card, and a failure there is not a bug on the card.
+
 ## Coverage and evidence
 
 "Synthetic" means tiny generated files compared with the CPU engine (tests in the module or `tests/`, and

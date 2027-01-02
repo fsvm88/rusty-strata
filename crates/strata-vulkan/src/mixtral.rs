@@ -356,7 +356,7 @@ pub struct MixtralVk<'a> {
     experts: Experts,
     set: &'a GgufSet,
     pipes: Pipes,
-    head: Head,
+    pub(crate) head: Head,
     max_ctx: usize,
     pos: usize,
     /// The hidden rows of the chunk in flight: uploaded once per call, updated in place by every layer, read by the head.
@@ -364,7 +364,7 @@ pub struct MixtralVk<'a> {
     /// The RoPE table of the chunk in flight (`head_dim` values per row), the same for every layer.
     rope: Buffer,
     /// Declared last: every buffer and pipeline above frees itself on drop and needs the device alive.
-    vk: Vulkan,
+    pub(crate) vk: Vulkan,
 }
 
 impl<'a> MixtralVk<'a> {

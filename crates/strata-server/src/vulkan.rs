@@ -1331,7 +1331,7 @@ impl Engine for VulkanBackedEngine {
         if self.arch != Arch::Qwen4Exp && !has_expert_pool(self.arch) {
             return None;
         }
-        let qwen4 = self.arch == Arch::Qwen4Exp;
+        let steps = self.device_top_steps.load(Ordering::Relaxed);
         Some(DeviceCounters {
             governor_resizes: self
                 .governs_vram()
@@ -1340,8 +1340,10 @@ impl Engine for VulkanBackedEngine {
                 .options
                 .expert_adapt_every
                 .map(|_| self.expert_swaps.load(Ordering::Relaxed)),
-            device_top_k_steps: (qwen4 && self.device_top_k.load(Ordering::Relaxed))
-                .then(|| self.device_top_steps.load(Ordering::Relaxed)),
+            // `qwen4exp` always reports it; the others once their engine has taken a step
+            device_top_k_steps: ((self.arch == Arch::Qwen4Exp || steps > 0)
+                && self.device_top_k.load(Ordering::Relaxed))
+            .then_some(steps),
         })
     }
     fn governs_vram(&self) -> bool {

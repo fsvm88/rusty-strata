@@ -174,11 +174,11 @@ pub struct GraniteVk<'a> {
     work: Work,
     cs: Buffer,
     neg_sinks: Buffer,
-    head: Head,
+    pub(crate) head: Head,
     max_ctx: usize,
     pos: usize,
     /// Declared last: buffers and pipelines above free themselves on drop and need the device alive.
-    vk: Vulkan,
+    pub(crate) vk: Vulkan,
 }
 
 impl<'a> GraniteVk<'a> {
@@ -318,7 +318,11 @@ impl<'a> GraniteVk<'a> {
             "token_embd.weight"
         };
         let output = load_mat(&vk, set, out_name, e, hp.n_vocab)?;
-        let head = Head::load(&vk, set, output, e)?;
+        let mut head = Head::load(&vk, set, output, e)?;
+        if hp.logit_scale != 0.0 {
+            head.top
+                .set_finish(crate::topk::Finish::Scale(1.0 / hp.logit_scale));
+        }
         // the experts last: what they may take is what the rest has left
         let (e, ff) = (hp.n_embd, hp.n_ff);
         let tensors = (0..hp.n_layer)
