@@ -115,3 +115,14 @@ counters, and `POST /v1/vram`.
 
 Open risks: subnormals (no denormal mode set; attention weights below the smallest normal are excluded, S27-R039); the double → float conversion is assumed to round to nearest; prefill cannot
 use cooperative matrices and keep the bits.
+
+## Real file (2027-01-02)
+
+Stage 5 on the Q4_K_XL file, card in desktop use. Crate test, 13.5 GB cap, 4,096 cells: logits of four tokens after a
+40-token prompt and the state equal the CPU engine's bit for bit; planned and allocated 4,815 MiB, expert store
+8,201 MiB (2,184 experts). Server, 4k context, 16 threads, two alternations: the same reply as the offload path, decode
+11.5 tok/s against 28.7-31.7, time to first token (22 tokens) 49-58 ms against 12. So the graph stays opt-in
+(`STRATA_NEMOCHONK_GRAPH=1`). Where the time goes is **not known**: in a separate profiled run (decode 5.9-14 tok/s)
+host waits on the card took most of a sampled window, but the sample does not add up to the per-token time. Profile
+before building stage 6 or the speed work.
+

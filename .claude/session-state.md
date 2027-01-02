@@ -14,7 +14,7 @@ sub-agents get no GPU access. Neither of the day's two desktop crashes is explai
 `main` was pushed up to the queue commit (`580b2153`); later commits are local. The `hip60-*` opencode worktrees hold
 commits found nowhere else (retired backend): do not remove them without asking.
 
-`strata.service` runs `50dba1d5`, installed 2027-01-02 (previous binaries: `/usr/local/bin/strata.bak-ba8eccd9` with the
+`strata.service` runs `50dba1d5`, installed 2027-01-02 (everything after it on `main` is not installed) (previous binaries: `/usr/local/bin/strata.bak-ba8eccd9` with the
 governor, `strata.bak-2027-01-01` without it). It loads and answers with 1,024 MiB kept.
 
 ## Running the queue (user's goal, 2027-01-01)
@@ -33,11 +33,10 @@ Items 1-22 are done (item 20 with no gain: S19-R196, off by default) (branches d
 
 The `IQ4_NL` id-kernel bug found by reading is reproduced and fixed (S24-R033).
 
-23. **Work item 10** `nemochonk` native device graph: stages 1 to 4 pass on the card. Stage 5 (whole model, slots, rewind,
-    failure handling, opt-in server selection) is built, **not run on a card**: run
-    `crates/strata-vulkan/tests/nemochonk_whole.rs` (and its ignored real-file test) before setting
-    `STRATA_NEMOCHONK_GRAPH=1`. Left: 6, chunked prefill, and speed work (listed in `research/nemochonk-device-graph.md`).
-    Nothing is timed.
+23. **Work item 10** `nemochonk` native device graph: stages 1-5 built, opt-in (`STRATA_NEMOCHONK_GRAPH=1` with
+    `--device vulkan`). Real file: bit-identical to the CPU, but decode 11.5 tok/s against the offload's 29-32. Left, all
+    unbuilt: profile it first; then expert hits combined on the card, the fence waits replaced by flag/event, candidates
+    picked on the card, and stage 6 (chunked prefill). `research/nemochonk-device-graph.md`.
 
 ### Later, if needed
 

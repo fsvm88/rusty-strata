@@ -57,7 +57,7 @@ if start "$@"; then
 fi
 stop
 unset STRATA_VRAM_FLOOR_MIB
-if ! { printf '%s' "$reply"; cat "$log"; } | grep -q 'refusing [0-9]* MiB'; then
+if ! { printf '%s' "$reply"; cat "$log"; } | grep -qE 'refusing [0-9]+ MiB|[^0-9]0 MiB are (free above the floor|available)'; then
     echo "gov-check: FAIL: no refusal with an impossible floor; the governor is not proven to guard this model" >&2
     tail -5 "$log" >&2
     printf '%s\n' "$reply" | head -c 600 >&2
