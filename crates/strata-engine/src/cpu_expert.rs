@@ -1,16 +1,25 @@
 //! Routed experts a device engine computes on the host during a decode token, because they are not resident (S19-R196):
 //! which files that is allowed for, and the experts' feed-forwards with this engine's kernels. No device code.
 
-use rayon::prelude::*;
+use std::sync::OnceLock;
+
 use strata_gguf::{Dims, GgmlType, GgufSet};
 
+use crate::linear::{Matrix, QAct};
 use crate::mixtral::per_expert_name;
 use crate::moe::ExpertSet;
 use crate::ops::silu_mul;
+use crate::spin_pool::SpinPool;
 
-/// The experts whose three matrices together are at most this many bytes run one per task; larger ones keep the
-/// per-matrix parallelism (the same split as the CPU engine's MoE).
-const EXPERT_TASK_MAX_BYTES: usize = 8 << 20;
+/// Output rows one task of the pool computes.
+const ROWS: usize = 64;
+
+/// The spinning threads the experts run on, besides the caller: a token asks once a layer, too often and too briefly
+/// for a sleeping pool's wake-ups. As many as `qwen4exp`'s pool (not measured here).
+fn pool() -> &'static SpinPool {
+    static POOL: OnceLock<SpinPool> = OnceLock::new();
+    POOL.get_or_init(|| SpinPool::new(crate::threads::workers().saturating_sub(1).min(7)))
+}
 
 /// Whether the host and a device agree on a routed expert matrix of type `ty`: `Q8_0` rows are the same bits
 /// (S19-R004) and these k-quants are within 1e-5 (S19-R023). The type is the file's, not the form a device loader
@@ -62,30 +71,90 @@ impl<'a> CpuExperts<'a> {
     #[must_use]
     pub fn outputs(&self, il: usize, ids: &[usize], x: &[f32]) -> Vec<f32> {
         let [gate, up, down] = &self.layers[il];
-        let one = |id: usize, out: &mut [f32]| {
-            let (gate, up, down) = (gate.get(id), up.get(id), down.get(id));
-            let mut g = vec![0f32; gate.rows];
-            let mut u = vec![0f32; up.rows];
-            let small = gate.stored_bytes() + up.stored_bytes() + down.stored_bytes()
-                <= EXPERT_TASK_MAX_BYTES;
-            if small {
-                gate.matvec_seq(x, &mut g);
-                up.matvec_seq(x, &mut u);
-                silu_mul(&mut g, &u);
-                down.matvec_seq(&g, out);
-            } else {
-                gate.matvec(x, &mut g);
-                up.matvec(x, &mut u);
-                silu_mul(&mut g, &u);
-                down.matvec(&g, out);
-            }
-        };
-        let mut outs = vec![0f32; ids.len() * self.e];
-        outs.par_chunks_mut(self.e.max(1))
-            .zip(ids.par_iter())
-            .for_each(|(out, &id)| one(id, out));
-        outs
+        let gates: Vec<Matrix<'_>> = ids.iter().map(|&id| gate.get(id)).collect();
+        let ups: Vec<Matrix<'_>> = ids.iter().map(|&id| up.get(id)).collect();
+        let downs: Vec<Matrix<'_>> = ids.iter().map(|&id| down.get(id)).collect();
+        pooled(&gates, &ups, &downs, x, self.e)
+            .unwrap_or_else(|| one_by_one(&gates, &ups, &downs, x, self.e))
     }
+}
+
+/// [`CpuExperts::outputs`] on the pool: one region for the rows of every gate and up, one for every down. The matrices
+/// are spread over the threads however many experts there are. `None` where a width is not a whole number of tasks.
+fn pooled(
+    gates: &[Matrix<'_>],
+    ups: &[Matrix<'_>],
+    downs: &[Matrix<'_>],
+    x: &[f32],
+    e: usize,
+) -> Option<Vec<f32>> {
+    let ff = gates.first()?.rows;
+    if !ff.is_multiple_of(ROWS) || !e.is_multiple_of(ROWS) {
+        return None;
+    }
+    // gate then up of each expert, `ff` values each
+    let mats: Vec<Matrix<'_>> = gates.iter().zip(ups).flat_map(|(&g, &u)| [g, u]).collect();
+    // the row is quantised once for each type that reads it
+    let mut types: Vec<GgmlType> = mats.iter().map(Matrix::ty).collect();
+    types.sort_by_key(|&t| t as u32);
+    types.dedup();
+    let acts: Vec<(GgmlType, QAct)> = types
+        .into_iter()
+        .map(|t| Some((t, QAct::for_type(t, x)?)))
+        .collect::<Option<_>>()?;
+    let act_of: Vec<&QAct> = mats
+        .iter()
+        .map(|m| acts.iter().find(|(t, _)| *t == m.ty()).map(|(_, a)| a))
+        .collect::<Option<_>>()?;
+    let mut gu = vec![0f32; mats.len() * ff];
+    let per = ff / ROWS;
+    pool().par_for_chunks_mut(&mut gu, ROWS, &|i, out| {
+        let m = i / per;
+        let ok = mats[m].rows_with(act_of[m], (i % per) * ROWS, out);
+        debug_assert!(ok, "a checked gate or up refused its rows");
+    });
+    for pair in gu.chunks_mut(2 * ff) {
+        let (g, u) = pair.split_at_mut(ff);
+        silu_mul(g, u);
+    }
+    let down_acts: Vec<QAct> = downs
+        .iter()
+        .zip(gu.chunks(2 * ff))
+        .map(|(d, pair)| QAct::for_type(d.ty(), &pair[..ff]))
+        .collect::<Option<_>>()?;
+    let mut outs = vec![0f32; downs.len() * e];
+    let per = e / ROWS;
+    pool().par_for_chunks_mut(&mut outs, ROWS, &|i, out| {
+        let m = i / per;
+        let ok = downs[m].rows_with(&down_acts[m], (i % per) * ROWS, out);
+        debug_assert!(ok, "a checked down refused its rows");
+    });
+    Some(outs)
+}
+
+/// Each expert's three products after one another, each spread over the rows.
+fn one_by_one(
+    gates: &[Matrix<'_>],
+    ups: &[Matrix<'_>],
+    downs: &[Matrix<'_>],
+    x: &[f32],
+    e: usize,
+) -> Vec<f32> {
+    let mut outs = vec![0f32; downs.len() * e];
+    for (((gate, up), down), out) in gates
+        .iter()
+        .zip(ups)
+        .zip(downs)
+        .zip(outs.chunks_mut(e.max(1)))
+    {
+        let mut g = vec![0f32; gate.rows];
+        let mut u = vec![0f32; up.rows];
+        gate.matvec(x, &mut g);
+        up.matvec(x, &mut u);
+        silu_mul(&mut g, &u);
+        down.matvec(&g, out);
+    }
+    outs
 }
 
 /// One expert stack of `rows` by `cols` matrices.

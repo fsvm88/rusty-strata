@@ -94,6 +94,24 @@ fn cpu_experts_give_the_cpu_engines_expert_outputs() {
     }
 }
 
+// covers S19-R196: one missing expert, and gate and up that read the row quantised in two ways
+#[test]
+fn cpu_experts_give_the_same_bits_alone_and_with_mixed_types() {
+    let mut c = cfg(Family::Qwen3Moe, GgmlType::Q4K);
+    c.overrides = vec![("blk.0.ffn_up_exps.weight".into(), GgmlType::Q8_0)];
+    let set = set_of(&write(&c));
+    let cpu = open(&set, &c).unwrap();
+    let x = row(c.e);
+    for il in 0..c.n_layer {
+        let (ids, want) = reference(&set, &c, il, &x);
+        assert_eq!(bits(&cpu.outputs(il, &ids, &x)), bits(&want), "layer {il}");
+        for (&id, want) in ids.iter().zip(want.chunks(c.e)) {
+            assert_eq!(bits(&cpu.outputs(il, &[id], &x)), bits(want), "expert {id}");
+        }
+    }
+    assert!(cpu.outputs(0, &[], &x).is_empty());
+}
+
 // covers S19-R196
 #[test]
 fn cpu_experts_read_the_per_expert_layout_as_the_stacked_one() {

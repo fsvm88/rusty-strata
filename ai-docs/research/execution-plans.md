@@ -35,7 +35,7 @@ Effort is a judgement of code size and risk. Gains are estimates until the "Resu
 | 5 | One command buffer per token, routing on the card | medium per engine | the same, resident files | to within barriers of the floor | **done for dense files only** (`qwen3`, `qwen35`): see below. Routed models and `lfm2`/`granite`/`gemma4`/`nemotron`: one wait per routed layer, routing on the host (ADR 0064 step A); routing on the card not started |
 | 6 | Chunked prefill (scan shaders, chunk router and combine) | large | `lfm2`, `granite`, `gemma4`, `nemotron` | 10x or more prompt speed | **done** (S19-R193): time to first token on a 1.5k-token prompt 7 to 8x lower on `lfm2` and `granite`, 1.8x on `gemma4` and Nemotron, whose expert misses dominate |
 | 7 | Tiled k-quant prompt GEMM and large chunks | large | `qwen3`, `qwen2moe`, `qwen35` | 3x or more prompt speed | **kernel done** (S19-R194), pieces still 64 rows: 1.9k-token prompt, time to first token 8.5 to 6.2 s (`qwen3-4b`), 7.8 to 3.8 s (`qwen35` 9B), about 8-10% better on `qwen2moe` and `qwen3moe` |
-| 8 | CPU computes missed experts behind a flag and event | large | `qwen3moe` | unknown, measure first | **built, off by default, not run on a card** (S19-R196, `STRATA_VK_CPU_MISSES=1`): `qwen3moe`, `qwen2moe`, Mixtral decode. Audit M6 measured one expert slower on the CPU (680-790 us) than loading it (about 560 us); the work overlaps the resident experts, whose worth is unmeasured |
+| 8 | CPU computes missed experts behind a flag and event | large | `qwen3moe` | unknown, measure first | **built, off by default, not run on a card** (S19-R196, `STRATA_VK_CPU_MISSES=1`): `qwen3moe`, `qwen2moe`, Mixtral decode. Only the event was built: no route flag, still one host wait a layer. Audit M6 measured one expert slower on the CPU (680-790 us) than loading it (about 560 us); the work overlaps the resident experts, whose worth is unmeasured |
 | 9 | `bailingmoe3` device graph | rewrite | Ling | 55 ms to a few ms | **done** (S19-R192): one wait per routed layer, Ling decode 11 to 58 tok/s (17 ms a token) |
 | 10 | `nemochonk` native device graph | very large | NemoChonk | 2-3x decode, more for prompts | stages 1, 2 and 3a of 6 (GDP mixer, GDP blocks with experts on the host, head; test-only); design in `research/nemochonk-device-graph.md` |
 
@@ -466,7 +466,8 @@ the 1 GiB device-MLA cap and others.
 
 - No per-dispatch GPU timing: the unexplained residuals (`gpt-oss`, `granite`, V2-Lite) stay open.
 - Kernel efficiency (bytes per second reached by each quantised matvec and GEMM) was not measured per kind.
-- A second compute queue, overlap of copies, and CPU-miss against upload for `qwen3moe` are unmeasured.
+- A second compute queue and overlap of copies are unmeasured. CPU-miss against upload for `qwen3moe` was measured
+  later (audit M6); the overlapped form of S19-R196 is not.
 - The engine descriptions come from code reads (partly by sub-agents); spot checks confirmed the chunk-size and
   layer-major limits and the logit buffer, not every submit count. The counts mostly explain the measured times of the
   dense engines (section 4); they under-predict the MoE engines and over-predict Ling. The

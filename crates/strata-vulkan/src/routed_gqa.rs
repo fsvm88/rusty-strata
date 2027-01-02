@@ -2273,15 +2273,27 @@ mod tests {
     ) {
         let tokens: Vec<u32> = (0..27).map(|i| (7 + 13 * i) % 96).collect();
         let want = E::cpu_engine(set, &tokens);
-        let mut e = E::open_full(set);
+        let open = || {
+            let mut e = E::open_full(set);
+            let total = e.expert_tier().unwrap().expert_total_bytes();
+            let experts = (e.expert_tier().unwrap().n_expert() * e.layer_count()) as u64;
+            e.expert_tier_mut()
+                .unwrap()
+                .resize_expert_cache_bytes(budget(total, experts))
+                .unwrap();
+            e.prefill(&tokens[..3]).unwrap();
+            e
+        };
+        // the same pool with the mode off, to tell a miss of the bounds that this mode causes from one it does not
+        let mut off = open();
+        let (mut off_worst, mut off_above) = (0f64, 0);
+        for (i, &token) in tokens.iter().enumerate().skip(3) {
+            let rel = worst_of_row(&off.step(token).unwrap(), &want[i]);
+            off_worst = off_worst.max(rel);
+            off_above += usize::from(rel > 2e-2);
+        }
+        let mut e = open();
         assert!(e.cpu_on(), "{what}");
-        let total = e.expert_tier().unwrap().expert_total_bytes();
-        let experts = (e.expert_tier().unwrap().n_expert() * e.layer_count()) as u64;
-        e.expert_tier_mut()
-            .unwrap()
-            .resize_expert_cache_bytes(budget(total, experts))
-            .unwrap();
-        e.prefill(&tokens[..3]).unwrap();
         e.expert_tier().unwrap().take_expert_stats();
         let residency = e.expert_tier().unwrap().expert_residency().0;
         let layers = e.layer_count();
@@ -2310,8 +2322,11 @@ mod tests {
                 );
             }
         }
-        eprintln!("S19-R196 {what}: worst {worst:e}, {above} above 2e-2");
-        assert!(worst <= 5e-2 && above <= 2, "{what}");
+        let figures = format!(
+            "{what}: worst {worst:e}, {above} above 2e-2 (mode off: {off_worst:e}, {off_above})"
+        );
+        eprintln!("S19-R196 {figures}");
+        assert!(worst <= 5e-2 && above <= 2, "{figures}");
         let c = e.expert_tier().unwrap().cpu_miss_counts().unwrap();
         let k = e.core().dims.n_expert_used as u64;
         assert_eq!(c.layers, (24 * layers) as u64, "{what}");

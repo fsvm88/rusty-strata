@@ -227,7 +227,8 @@ prefetches the next layer's experts. The governor then keeps 800 MiB extra free.
 3. **SSD:** experts stay in the mapped GGUF. PLE streaming is the CPU engine's (`STRATA_PLE_STREAM`, on by default).
 
 `STRATA_CPU_EXPERTS=k` runs `k` experts per layer synchronously on the host; the server default is off because it was
-slower. `STRATA_VK_SLOTS=0` disables the slot-indexed expert kernels. `STRATA_DEVICE_TOPK` (on) selects sampling
+slower. For the routed GQA engines (`qwen3moe`, `qwen2moe`, Mixtral), `STRATA_VK_CPU_MISSES=1` computes the experts
+missing at decode on the host beside the card (S19-R196; off by default, not run on a card). `STRATA_VK_SLOTS=0` disables the slot-indexed expert kernels. `STRATA_DEVICE_TOPK` (on) selects sampling
 candidates on the card (S05-R014): 72.3 to 74.4 tok/s decode with equal reply hashes.
 
 ### Measured speed (UD-Q5_K_XL)

@@ -232,7 +232,7 @@ differ between the runs because decode follows expert placement. Not measured ab
 |---|---|
 | 6 (chunked prefill, hybrids) | No constraint against it found. Needs shared scratch from the start |
 | 7 (k-quant prompt GEMM) | Needs the kernel **and** shared scratch before large chunks; more work than listed |
-| 8 (CPU misses, `qwen3moe`) | Do P3 and M6 first |
+| 8 (CPU misses, `qwen3moe`) | Do P3 and M6 first. Since done; the item is built, off by default and not run on a card (S19-R196) although M6 predicts no gain per expert |
 | 9 (`bailingmoe3` graph) | Confirmed: 804 waits a token. The 57 ms measured means 71 us a wait, not the 120 us of the cost model |
 | 10 (`nemochonk` graph) | Prompt gain is against 79-114 tok/s measured, not 35, so about 20x at the ceiling rather than 60x; bit identity and the second device raise the effort |
 | ADR 0064 step B | Nothing here argues against deferring it |
