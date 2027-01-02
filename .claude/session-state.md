@@ -36,8 +36,10 @@ slot, but `IQ4_NL` has 32-value blocks, so a `deepseek2` file with an `IQ4_NL` d
 
 20. **Work item 8** (user: do it, in this order) the CPU computes missed experts. M6 found a CPU expert (680-790 us)
     slower than loading it (about 560 us): measure again before and after.
-23. **Work item 10** `nemochonk` native device graph: stage 1 of 6 built (the GDP mixer, test-only). Stages 2-5 about
-    3,700 lines by the design's estimate, stage 6 not sized (`research/nemochonk-device-graph.md`).
+23. **Work item 10** `nemochonk` native device graph: test-only stages 1, 2 and 3a (GDP blocks, head, routed blocks
+    with experts on the CPU) pass on the card. Left: 3b (expert store on the graph's device, about 600 lines), 4
+    attention (about 900), 5 whole model and selection (about 1,500), 6 chunked prefill (not sized).
+    `research/nemochonk-device-graph.md`.
 
 ### Later, if needed
 
