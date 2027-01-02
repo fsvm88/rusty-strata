@@ -52,6 +52,8 @@ struct Mat {
 
 struct Pipes {
     matvec: Pipeline,
+    /// The same products and bits for four activations from one read of the weights (S27-R008).
+    matvec4: Pipeline,
     conv: Pipeline,
     norm: Pipeline,
     gates: Pipeline,
@@ -224,6 +226,7 @@ impl Pipes {
     fn new(vk: &Vulkan) -> Result<Self, VkError> {
         Ok(Self {
             matvec: vk.pipeline(code("matvec_q8_0_exact")?, 4, 8, None)?,
+            matvec4: vk.pipeline(code("matvec_q8_0_exact4")?, 4, 12, None)?,
             conv: vk.pipeline(code("gdp_conv")?, 6, 28, None)?,
             norm: vk.pipeline(code("gdp_norm")?, 2, 20, None)?,
             gates: vk.pipeline(code("gdp_gates")?, 5, 12, None)?,
@@ -243,18 +246,24 @@ impl Pipes {
         y: &Buffer,
         n: usize,
     ) -> Result<(), VkError> {
-        vk.dispatch(
-            rec,
-            &self.matvec,
-            &[
-                Bind::all(&m.w),
-                Bind::all(&x.q),
-                Bind::all(&x.d),
-                Bind::all(y),
-            ],
-            &push(&[word(m.rows)?, word(m.cols / 32)?]),
-            [word(m.rows.div_ceil(64))?, word(n)?, 1],
-        )
+        let binds = [
+            Bind::all(&m.w),
+            Bind::all(&x.q),
+            Bind::all(&x.d),
+            Bind::all(y),
+        ];
+        let (rows, nb, groups) = (
+            word(m.rows)?,
+            word(m.cols / 32)?,
+            word(m.rows.div_ceil(64))?,
+        );
+        // a prompt chunk: four tokens an invocation share one read of the weights
+        if n.is_multiple_of(4) {
+            let push = push(&[rows, nb, 0]);
+            return vk.dispatch(rec, &self.matvec4, &binds, &push, [word(n / 4)?, groups, 1]);
+        }
+        let push = push(&[rows, nb]);
+        vk.dispatch(rec, &self.matvec, &binds, &push, [groups, word(n)?, 1])
     }
 
     /// `values` values of `from` (a multiple of 32) quantised into `x`.

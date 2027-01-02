@@ -29,18 +29,16 @@ Only item 2 installs; later installs are the user's call.
 Ranked by effort, lowest first (the user's order; effort is a judgement). Re-ranked 2027-01-01. IDs: P and M in the
 execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
-Items 1-22 are done (item 20 with no gain: S19-R196, off by default) (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
+The queue of 2027-01-01 is worked through. Two items ended without their gain: 20 (CPU computes missed experts,
+S19-R196, off) and 23 (`nemochonk` card graph, opt-in, half the offload's speed) (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
 
 The `IQ4_NL` id-kernel bug found by reading is reproduced and fixed (S24-R033).
-
-23. **Work item 10** `nemochonk` native device graph: **open**. Stages 1-5 built, opt-in (`STRATA_NEMOCHONK_GRAPH=1`
-    with `--device vulkan`). Real file: bit-identical to the CPU, decode 11.5 tok/s against the offload's 29-32; the
-    card work of the 28 routed blocks alone is about 55 ms a token. Decide whether to relax bit-exactness before more
-    work; stage 6 (chunked prefill) is unbuilt. `research/nemochonk-device-graph.md`.
 
 ### Later, if needed
 
 - Device/CPU layer split (S19-R071, R094).
+- `nemochonk` card graph: worth more work only if it may give up the CPU's bits; tiled attention and the round-trip
+  work are unbuilt (`research/nemochonk-device-graph.md`).
 - An exact compact form for `Q5_1` and `Q5_0` experts (`Q5_0` repack plus a per-block offset): Nemotron 3 Nano,
   `gemma4` 26B and Mixtral 8x7B load on Vulkan since 2027-01-02 but run slower there than on the CPU. Not asked for.
 - Make the device tests pass on lavapipe (120 of 382 run fail: `research/vulkan-engines.md`). Not asked for.

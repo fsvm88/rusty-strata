@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : enable
 // `ops::l2_norm` of every query and key group of `dk` values (S27-R029): a row of `cd` channels holds h query groups, then r * h key
 // groups, then the values, which are copied. Push: eps_n = eps / dk, tail = 1 / sqrt(dk), both taken on the CPU.
-// Grid [ceil((groups + 1) / 64), tokens, 1]; invocation `groups` of a row copies the values.
+// Grid [ceil((groups + 1) / 64), tokens, 1]; the values are copied by all invocations of a row.
 layout(local_size_x = 64) in;
 layout(push_constant) uniform Pc { uint cd; uint dk; uint groups; float eps_n; float tail; } pc;
 layout(set = 0, binding = 0, std430) readonly buffer BufI { float x[]; };
@@ -12,11 +12,10 @@ layout(set = 0, binding = 1, std430) writeonly buffer BufO { float o[]; };
 void main() {
     const uint g = gl_GlobalInvocationID.x;
     const uint base = gl_WorkGroupID.y * pc.cd;
-    if (g == pc.groups) {
-        for (uint c = pc.groups * pc.dk; c < pc.cd; ++c) { o[base + c] = x[base + c]; }
-        return;
-    }
-    if (g > pc.groups) { return; }
+    // the values are copied by every invocation of the row, not by one
+    const uint step = gl_NumWorkGroups.x * 64u;
+    for (uint c = pc.groups * pc.dk + g; c < pc.cd; c += step) { o[base + c] = x[base + c]; }
+    if (g >= pc.groups) { return; }
     const uint at = base + g * pc.dk;
     precise double sum = 0.0lf;
     for (uint i = 0u; i < pc.dk; ++i) {

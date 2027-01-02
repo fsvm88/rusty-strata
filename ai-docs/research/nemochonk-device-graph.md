@@ -128,3 +128,15 @@ whole token. Inferred, not measured: it is the bit-exact kernels (f64 and emulat
 offload unless those blocks get about three times cheaper, and none of the remaining stages does that: whether to relax
 bit-exactness is the open decision.
 
+## Where it stands (2027-01-02, after three exact speed-ups)
+
+Per-kernel card times (temporary timestamps): `stream_read` was 31% (183 us a call, one thread adding about 3,000 squares
+in f64) and now 12% (52 us: added in parallel, the serial order only near an f32 rounding boundary, S27-R032);
+`gdp_norm` copied the row's values with one thread and now with all of them; prompt chunks multiply four rows from one
+read of the weights. Same bits throughout. Server, real file, same reply as the offload path: decode 14.6 to 17.5-17.7
+tok/s against the offload's 28-34; a 1,527-token prompt 60 to 65 tok/s against 107-123. The exact `Q8_0` products are
+about half of the card time, about as long as the offload's whole token, so **in exact form the graph is not expected to
+beat the offload** (inferred from the profile). It stays opt-in. Not built: tiled attention for a chunk (the rest of
+stage 6), hits combined on the card, the flag/event round trip, candidates picked on the card. Any of the approximate
+kernels that could change the picture would give up the CPU's bits: a separate decision.
+

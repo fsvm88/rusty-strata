@@ -37,7 +37,7 @@ Effort is a judgement of code size and risk. Gains are estimates until the "Resu
 | 7 | Tiled k-quant prompt GEMM and large chunks | large | `qwen3`, `qwen2moe`, `qwen35` | 3x or more prompt speed | **kernel done** (S19-R194), pieces still 64 rows: 1.9k-token prompt, time to first token 8.5 to 6.2 s (`qwen3-4b`), 7.8 to 3.8 s (`qwen35` 9B), about 8-10% better on `qwen2moe` and `qwen3moe` |
 | 8 | CPU computes missed experts behind a flag and event | large | `qwen3moe` | unknown, measure first | **built, no gain** (S19-R196, `STRATA_VK_CPU_MISSES=1`, off by default): `qwen3moe` 30B, three alternations, 49.8-51.9 tok/s off against 47.9-50.7 on, 7% of routed experts on the CPU, another reply |
 | 9 | `bailingmoe3` device graph | rewrite | Ling | 55 ms to a few ms | **done** (S19-R192): one wait per routed layer, Ling decode 11 to 58 tok/s (17 ms a token) |
-| 10 | `nemochonk` native device graph | very large | NemoChonk | 2-3x decode, more for prompts | **stages 1-5 built, opt-in, slower**: real file bit-identical to the CPU, decode 11.5 tok/s against the offload's 29-32. Stage 6 (chunked prefill) and the speed work not built (`research/nemochonk-device-graph.md`) |
+| 10 | `nemochonk` native device graph | very large | NemoChonk | 2-3x decode, more for prompts | **built (opt-in), gain not met**: same bits as the CPU; decode 17.6 tok/s against the offload's 28-34, prompts 65 against 107-123. Tiled attention not built (`research/nemochonk-device-graph.md`) |
 
 **Item 4 results** (2027-01-01; `strata bench`, 256-token prompt, 64 generated, no cap; decode tok/s before and after):
 `qwen3-4b` 57 to 88, `qwen3moe` 30B 21 to 25, `qwen2moe` 52-54 to 72, `qwen35` 9B 61 to 72, `qwen35` 35B 32 to 44
