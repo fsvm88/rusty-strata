@@ -355,22 +355,24 @@ are GLSL (an ADR 0061 exception: they need `shaderFloat64`, and rust-gpu's capab
   stream by stream, unfused; the sum of the `f32` squares is taken in `f64` element by element in order. Checked at
   `n_embd` 3072 on its own (`strata_vulkan::nemochonk::stream_probe`).
 - **S27-R033 Dense blocks and head.** `strata_vulkan::nemochonk::BlockGraph` runs a list of GDP blocks (with a dense FFN or
-  none) and optionally the output head over 1 to 32 tokens in one submission. Streams, recurrent state, convolution history
+  none; routed FFNs S27-R035, attention blocks S27-R037) and optionally the output head over 1 to 32 tokens in one submission. Streams, recurrent state, convolution history
   and logits have the CPU engine's bits, chunk after chunk. The head can select the top-K of the last token's logits in the
   same submission, ties to the lower id (the kernel's ties are covered by `strata-vulkan/tests/topk.rs`; the graph's test
   compares candidates on random logits, which do not tie). Test-only: no server or offload path uses it.
-- **S27-R034 Block graph refusals.** `BlockGraph::new` refuses, naming the reason: a device without `shaderFloat64`, an
-  attention block, more than 8 streams, `n_embd` above 4064, a dense or shared FFN matrix or output matrix that
+- **S27-R034 Block graph refusals.** `BlockGraph::new` refuses, naming the reason: a device without `shaderFloat64`, a
+  folded mixer matrix, for an attention block an `indexer.top_k` of 0 or above 2,048 or a cache of 0 or more than 2^20
+  cells, more than 8 streams, `n_embd` above 4064, a dense or shared FFN matrix or output matrix that
   is not `Q8_0`, a router or latent matrix that is neither `Q8_0` nor `F32`, a latent width above 4064, a dense or shared FFN width that is not a multiple of 32, and what S27-R031 refuses for the mixer. A stream buffer
-  that is not 1 to 32 rows of `streams x n_embd` is refused. Tested: the attention block, the FFN width, a mixer matrix
-  that is not `Q8_0`, the stream length and `shaderFloat64`; the refusals for streams, widths, the router and latent types
-  and the dense, shared and output matrix types are untested.
+  that is not 1 to 32 rows of `streams x n_embd` is refused. Tested: `top_k` above 2,048, the FFN width, a mixer matrix
+  that is not `Q8_0`, the stream length and `shaderFloat64`; the refusals for folded mixers, the cache size, `top_k` 0, streams, widths,
+  the router and latent types and the dense, shared and output matrix types are untested.
 - **S27-R035 Routed blocks, experts on the host.** `BlockGraph` also runs a GDP block with a routed FFN. The device reads
   the streams from before the mixer's update, and does the router product (`F32` in `ops::dot`'s order, or `Q8_0`), the latent
   projection, the mixer, the shared FFN, then the slot-order weighted sum (slot 0 assigns), the routed norm, the projection
   back, the sum with the shared FFN and the stream write. The host takes the router logits and the latent vectors, selects,
   and computes **every** expert with the CPU kernels. Streams and state have the CPU engine's bits. Each routed block so
-  ends a submission. Not built: expert hits on the device, and the flag and event round trip that replaces the fence wait.
+  ends a submission. Expert hits on the device are S27-R036. Not built: the flag and event
+  round trip that replaces the fence wait.
 - **S27-R036 Routed blocks with the expert store on the graph's device.** `BlockGraph` can be given the expert store of
   S27-R019 on its own device (`add_expert_store`), as allocations of its own. `run_stored` then routes on the host from the
   device's router logits; the resident experts are computed on the card and the others with the CPU kernels, at the same

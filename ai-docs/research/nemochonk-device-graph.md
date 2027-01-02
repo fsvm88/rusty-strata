@@ -98,8 +98,8 @@ Decode estimate 12-16 ms a token against 37 ms ([execution plans 6.9](execution-
 | 5 | Whole-model forward, chaining, slots, rewind, failure handling, selection | ~1,500 lines | |
 | 6 | Chunked prefill with long passes | GEMMs in the CPU's float order; may not be reachable with cooperative matrices (their sums differ) | |
 
-Left over from 3b, for stage 5: the hits' outputs are read back to the host before the weighted sum (30 x 768 values a
-token at the real shape), and each routed block still ends in a fence wait; the flag and event round trip is not built.
+Left over from 3b, for stage 5: the hits' outputs are read back to the host before the weighted sum (up to 10 x 768 values a
+token in each of the 28 routed blocks of the real shape), and each routed block still ends in a fence wait; the flag and event round trip is not built.
 Left over from 4: the caches have a fixed room (4,096 cells unless asked for), they cannot be uploaded (slots, restore),
 tokens of a chunk are attended one dispatch after the other, and one invocation lists the selected cells.
 

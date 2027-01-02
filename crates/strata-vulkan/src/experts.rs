@@ -69,7 +69,9 @@ pub(crate) struct Store {
     profile_done: bool,
 }
 
-// SAFETY: as for the offload's device: the handles are only reached through the `Mutex` around this struct.
+// SAFETY: as for the offload's device: the handles of a store from `new` are only reached through the `Mutex` around this
+// struct. A store from `on` shares its holder's device and must stay on the holder's thread: its holder, `BlockGraph`, is not
+// `Send`, because of its `Arc<Vulkan>`.
 #[allow(unsafe_code)]
 unsafe impl Send for Store {}
 

@@ -1,4 +1,4 @@
-//! The `nemochonk` device graph (spec S27-R029..R035, `ai-docs/research/nemochonk-device-graph.md`), with the CPU engine's bits:
+//! The `nemochonk` device graph (spec S27-R029..R039, `ai-docs/research/nemochonk-device-graph.md`), with the CPU engine's bits:
 //! one GDP block's mixer on its own ([`GdpGraph`]) and whole blocks with the output head ([`BlockGraph`]). Test-only: nothing
 //! in the server or the matvec offload uses it.
 
