@@ -350,7 +350,7 @@ come back to the host, which records the expert batch with the right bindings.
   CPU path also stops the eviction churn (estimate; which wins needs a measurement).
 - Prefill: chunk 64 with host-grouped experts and repeated matvec (K-quants have no prompt GEMM here). Target 5.3 with
   `kquant_matvec_coop`/slot kernels, which `qwen4exp` already has, and chunks of 512-4,096.
-- Mixtral: the file on disk does not load (Q2_K, tensor layout). Not worth work without a usable file.
+- Mixtral: the file on disk does not load on Vulkan (Q2_K, per-expert tensor layout). The CPU engine loads it since 2027-01-02 (S17d-R013). Not worth Vulkan work without a usable file.
 
 ### 6.4 `gpt-oss`
 

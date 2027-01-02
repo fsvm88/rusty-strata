@@ -136,14 +136,21 @@ fn load_routed_mixtral<'a>(
     nff: usize,
     ne: usize,
 ) -> Result<RoutedMoe<'a>, ModelError> {
-    let per_expert = set.tensor_info(&t("ffn_gate.0.weight")).is_some();
+    let has = |name: &str| set.tensor_info(&t(name)).is_some();
+    let per_expert = ["ffn_gate", "ffn_up", "ffn_down"]
+        .iter()
+        .any(|s| has(&format!("{s}.0.weight")));
     if !per_expert {
         return load_routed(set, t, e, nff, ne);
     }
-    if set.tensor_info(&t("ffn_gate_exps.weight")).is_some() {
+    if let Some(stack) = ["ffn_gate", "ffn_up", "ffn_down"]
+        .iter()
+        .map(|s| format!("{s}_exps.weight"))
+        .find(|n| has(n))
+    {
         return Err(ModelError::Unsupported(format!(
             "{} has both the stacked experts and one tensor per expert",
-            t("ffn_gate_exps.weight")
+            t(&stack)
         )));
     }
     // one set of expert matrices `{stem}.{ex}.weight`, each `rows x cols`; all the same type

@@ -379,12 +379,46 @@ fn the_per_expert_layout_gives_the_stacked_layouts_logits_bit_for_bit() {
 // covers S17d-R013
 #[test]
 fn a_per_expert_layout_with_a_missing_expert_tensor_names_it() {
+    // a whole projection missing
     let e = load_error(&MixtralOpts {
         per_expert: true,
         omit: vec!["blk.1.ffn_up_exps.weight".to_owned()],
         ..MixtralOpts::default()
     });
     assert!(e.contains("blk.1.ffn_up.0.weight"), "{e}");
+    // single experts, the first gate and a middle down expert
+    for name in ["blk.1.ffn_gate.0.weight", "blk.2.ffn_down.5.weight"] {
+        let e = load_error(&MixtralOpts {
+            per_expert: true,
+            omit: vec![name.to_owned()],
+            ..MixtralOpts::default()
+        });
+        assert!(e.contains(name), "{e}");
+    }
+}
+
+// covers S17d-R013
+#[test]
+fn a_file_with_both_layouts_is_refused_by_name() {
+    let e = load_error(&MixtralOpts {
+        extra: vec![("blk.0.ffn_gate.0.weight".to_owned(), vec![64, 32])],
+        ..MixtralOpts::default()
+    });
+    assert!(e.contains("both the stacked experts"), "{e}");
+    assert!(e.contains("blk.0.ffn_gate_exps.weight"), "{e}");
+}
+
+// covers S17d-R013
+#[test]
+fn the_per_expert_layout_is_bit_identical_through_the_batch_path() {
+    let bytes = common::tiny_mixtral_opts(
+        58,
+        &MixtralOpts {
+            per_expert: true,
+            ..MixtralOpts::default()
+        },
+    );
+    moe_engine::any_chunking_is_bit_identical::<MixtralArch>(&bytes);
 }
 
 // covers S17d-R008

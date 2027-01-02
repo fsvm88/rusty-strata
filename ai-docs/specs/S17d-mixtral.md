@@ -186,8 +186,9 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 - R011 and R008(b): `crates/strata-engine/tests/mixtral_oracle.rs` (committed llama.cpp output for F32 and Q8_0, and the Q8_0 routing trace;
   regeneration in `tools/oracle/README.md` sections 6 and 7).
 - R012: unit tests in `crates/strata-engine/src/rope.rs`.
-- R013: `crates/strata-engine/tests/mixtral.rs` (`the_per_expert_layout_gives_the_stacked_layouts_logits_bit_for_bit` for F32 and Q8_0,
-  `a_per_expert_layout_with_a_missing_expert_tensor_names_it`). Fixture: `MoeOpts::per_expert` in `strata-testkit`.
+- R013: `crates/strata-engine/tests/mixtral.rs`: `the_per_expert_layout_gives_the_stacked_layouts_logits_bit_for_bit` (F32 and Q8_0),
+  `the_per_expert_layout_is_bit_identical_through_the_batch_path`, `a_per_expert_layout_with_a_missing_expert_tensor_names_it` (a whole
+  projection, then single experts), `a_file_with_both_layouts_is_refused_by_name`. Fixture: `MoeOpts::per_expert` in `strata-testkit`.
 
 ## Unverified items (honest list)
 - **U1** ggml `argsort_top_k` tie order: this engine breaks ties by lower index (as S17b-U1). Not checked against ggml.
@@ -205,10 +206,11 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
   activations differs by 27% of the largest logit here (8.5% on `qwen3moe`, 7.5% on `qwen2moe`). Such a reference is only
   a check of F32 weights, or of Q8_0 weights with the rule applied. An activation flip (one int8 value rounded the other
   way because the upstream f32 value differs by float-summation order) can move a logit by ~1e-3 of its scale (S17c U12).
-- **U7** One real file checked: Mixtral-8x7B-Instruct-v0.1 Q2_K (mradermacher's conversion, `ffn_*_exps.weight` layout)
-  with `tests/mixtral_real_oracle.rs` (ignored): five prompt tokens, all 32,000 logits per row, top-1 equal on every
+- **U7** One real file checked: Mixtral-8x7B-Instruct-v0.1 Q2_K (mradermacher's conversion, recorded with `ffn_*_exps.weight` layout;
+  see U16 for the file on disk now) with `tests/mixtral_real_oracle.rs` (ignored): five prompt tokens, all 32,000 logits per row, top-1 equal on every
   token, worst relative error 5.685e-2 = 0.32x the file's own float-order floor (1.804e-1). Conversions with the
-  pre-2024 3-D expert layout (`blk.N.ffn_gate.weight`, e.g. TheBloke's) do not load, here or in the reference fork. The
+  pre-2024 3-D expert layout (`blk.N.ffn_gate.weight`, e.g. TheBloke's) do not load, here or in the reference fork (the CPU engine reads
+  only the stacks and the per-expert tensors, R013). The
   SPM tokenizer is implemented (S02-R025..R045) and served through `strata-server/tests/spm_mixtral.rs` on a synthetic
   model; a real Mixtral file has not been served through the server. Stop and turn tokens come from the metadata
   (S02-R020..R024).
@@ -224,9 +226,10 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
 - **U14** `ffn_gate_exps.weight` is `TENSOR_NOT_REQUIRED` in the reference; a file with fused `ffn_gate_up_exps` (and no `ffn_gate_exps`) is
   refused here as a missing tensor, and that case is named explicitly in R003.
 - **U15** llama.cpp's default configuration (F16 KV, flash attention on) is not compared (as S17c-U11).
-- **U16** The real file `Mixtral-8x7B-Instruct-v0.1.Q2_K.gguf` (mtime 2026-12-29) has the per-expert layout (`blk.N.ffn_{gate,up,down}.E.weight`,
-  256 of each), not the stacked `ffn_*_exps.weight` that U7 describes for the file `tests/mixtral_real_oracle.rs` reads. Which is current is
-  unresolved. On 2027-01-02 the CPU CLI loaded the file with the per-expert loader (R013) and generated 3 greedy tokens for the prompt
+- **U16** The real file `Mixtral-8x7B-Instruct-v0.1.Q2_K.gguf` on disk (mtime 2026-12-29) has the per-expert layout (`blk.N.ffn_{gate,up,down}.E.weight`,
+  256 of each). U7's stacked layout was recorded in commit 3fe19c18 (2026-11-01); the file was probably replaced on 2026-12-29, but
+  this is not checked. Vulkan's notes and ADR 0065 already say the file on disk is per-expert and refused. Consequence: `tests/mixtral_real_oracle.rs`
+  (which reads this path) was not run against the current file, and its layout assumption is unverified. On 2027-01-02 the CPU CLI loaded the file with the per-expert loader (R013) and generated 3 greedy tokens for the prompt
   "The capital of France is" (`generate --n 3`, prompt tokens `[1, 415, 5565, 302, 4843, 349]`, output "Paris and it", 5.0 s to the first
   token, 2.1 tok/s after). That is a load-and-answer check only: no logits compared with llama.cpp, and `mixtral_real_oracle.rs` was not run.
 

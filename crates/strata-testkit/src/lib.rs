@@ -1046,7 +1046,7 @@ pub struct MoeOpts {
     pub quantised: bool,
     /// Write each routed expert stack as one tensor per expert (`blk.N.ffn_{gate,up,down}.E.weight`, the old llama.cpp
     /// Mixtral layout) instead of `blk.N.ffn_{gate,up,down}_exps.weight`. The bytes are the stack's, split at the expert
-    /// boundaries, so the model is the same.
+    /// boundaries, so the model is the same. `omit` then also names single experts (`blk.N.ffn_gate.E.weight`).
     pub per_expert: bool,
 }
 
@@ -1228,6 +1228,10 @@ fn moe_fixture(shape: &MoeShape, seed: u64, o: &MoeOpts) -> Vec<u8> {
             let per = data.len() / n_expert;
             let stem = name.trim_end_matches("_exps.weight");
             for ex in 0..n_expert {
+                let part = format!("{stem}.{ex}.weight");
+                if o.omit.contains(&part) {
+                    continue;
+                }
                 ts.push(TensorSpec {
                     name: format!("{stem}.{ex}.weight"),
                     dims: dims[..dims.len() - 1].to_vec(),
