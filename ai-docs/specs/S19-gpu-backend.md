@@ -354,7 +354,8 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   every later request failing). A
   refused size is retried with fewer slots; every layer always has a stack. Card runs: ADR 0067; freeing first is tested on a card with injected refusals only.
 - **S19-R185 A miss makes room.** A routed expert that cannot be allocated evicts experts the step does not read, whole
-  slabs first, and is loaded again; a batch that does not fit beside itself runs in halves. Tested on a card with a raised floor and a synthetic model; a batch run in halves is untested there.
+  slabs first, and is loaded again; a batch that does not fit beside itself runs in halves. Tested on a card with a raised floor and a synthetic model, and seen on real Qwen3.6-35B under a second process's memory
+  (ADR 0067); a batch run in halves is untested there.
 - **S19-R186 Sizing keeps the floor.** What sizes a buffer or a pool against free memory keeps the floor, and 256 MiB of
   slack for what follows (the slack is not measured). A configured reserve below that is raised. Card runs: ADR 0067.
 - **S19-R187 A shrink starts from what is held.** The governor takes a shortfall off the memory the pool holds, not off

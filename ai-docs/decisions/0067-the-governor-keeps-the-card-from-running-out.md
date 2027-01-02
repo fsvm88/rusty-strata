@@ -56,9 +56,11 @@ than the floor free:
 The miss that evicts and retries (S19-R185) runs in a device test with a raised floor on a synthetic `qwen3moe` file;
 that test found that a refused full slab was not asked for again as one slot, since fixed.
 
-**Not seen on a card:** that path on a real file, the give-back after an
-allocation (S19-R188), and whether a `gpt-oss` shrink took the free-first path outside injected faults. Decode speed at
-the new reserve was not measured.
+**Seen later (2027-01-02):** on Qwen3.6-35B with a second process holding 5 GiB and the between-request governor off,
+the card refused expert slabs during a reply, experts were evicted and loaded again (16 times), and both replies were the
+same as without pressure. The in-request shrink ran on real `gpt-oss` and DeepSeek V2-Lite.
+**Not seen on a card:** the give-back after an allocation (S19-R188; it needs another program to allocate between the
+check and the allocation).
 
 Installed in `strata.service` (2027-01-01): the 35B `qwen4exp` loaded and answered with 14,499 MiB in use; four short
 requests decoded at 37.9 (cold), 62, 69 and 73 tok/s. There is no old-binary figure for the same requests.

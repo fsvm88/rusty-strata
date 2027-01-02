@@ -29,9 +29,8 @@ Only item 2 installs; later installs are the user's call.
 Ranked by effort, lowest first (the user's order; effort is a judgement). Re-ranked 2027-01-01. IDs: P and M in the
 execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
-Items 1-7 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
+Items 1-8 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
 
-8. **Governor on a real file:** a shortage inside a request (evict and retry), and the give-back of S19-R188.
 9. **P6** remainder: other needless barriers.
 10. **Governor margin:** measure a pass's own scratch against the 256 MiB above the floor, and reserve it if it does not
     fit.
