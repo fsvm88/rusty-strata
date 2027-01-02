@@ -1,9 +1,11 @@
-//! Whole GDP blocks and the output head in one submission (spec S27-R032..R034): stream read, mixer, stream write, dense FFN,
-//! and `output_norm`, output product and top-K. Streams are the CPU engine's `[token][stream][n_embd]`.
+//! Whole GDP blocks and the output head (spec S27-R032..R035): stream read, mixer, stream write, dense or routed FFN, and
+//! `output_norm`, output product and top-K. Streams are the CPU engine's `[token][stream][n_embd]`. Without routed blocks a
+//! run is one submission; a routed block ends a submission, because the host selects and computes its experts.
 
 use strata_engine::deltanet::LinearState;
 use strata_engine::nemochonk::{FfnParts, HcParts, NemoChonk, RELU_CLAMP};
-use strata_engine::offload::BATCH_MAX;
+use strata_engine::offload::{BATCH_MAX, Stored};
+use strata_gguf::GgmlType;
 
 use super::{
     Dims, GdpScratch, GdpWeights, Mat, Pipes, Quantised, bytes, check_dims, code, filled, floats,
@@ -24,6 +26,7 @@ struct StreamPipes {
     read: Pipeline,
     write: Pipeline,
     act: Pipeline,
+    matvec_f32: Pipeline,
 }
 
 impl StreamPipes {
@@ -32,6 +35,7 @@ impl StreamPipes {
             read: vk.pipeline(code("stream_read")?, 4, 20, None)?,
             write: vk.pipeline(code("stream_write")?, 4, 12, None)?,
             act: vk.pipeline(code("expert_act_q8")?, 3, 12, None)?,
+            matvec_f32: vk.pipeline(code("matvec_f32_exact")?, 3, 8, None)?,
         })
     }
 
@@ -114,11 +118,91 @@ struct Dense {
     down: Mat,
 }
 
+/// A matrix of the router or a latent projection, in either type the CPU engine takes the product of.
+enum Product {
+    Q8(Mat),
+    F32(Mat),
+}
+
+impl Product {
+    fn new(
+        vk: &Vulkan,
+        m: Stored<'_>,
+        rows: usize,
+        cols: usize,
+        name: &str,
+    ) -> Result<Self, VkError> {
+        if m.ty == GgmlType::Q8_0 {
+            return Ok(Self::Q8(matrix(vk, m, rows, cols, name)?));
+        }
+        if m.ty != GgmlType::F32
+            || m.rows != rows
+            || m.cols != cols
+            || m.data.len() != rows * cols * 4
+        {
+            return Err(VkError::new(format!(
+                "{name}: a {} x {} {} matrix where a {rows} x {cols} Q8_0 or F32 one is needed",
+                m.rows,
+                m.cols,
+                m.ty.name()
+            )));
+        }
+        let w = vk.buffer(m.data.len() as u64)?;
+        vk.upload(&w, m.data)?;
+        Ok(Self::F32(Mat { w, rows, cols }))
+    }
+}
+
+/// A routed FFN's weights; the experts stay with the host.
+struct Moe {
+    /// The block's number in the model, as the host knows it.
+    il: usize,
+    read: Buffer,
+    norm: Buffer,
+    router: Product,
+    latent_down: Product,
+    latent_up: Product,
+    routed_norm: Buffer,
+    shared: Dense,
+}
+
+enum Ffn {
+    None,
+    Dense(Box<Dense>),
+    Moe(Box<Moe>),
+}
+
 struct Block {
     hc: Hc,
     mixer: GdpWeights,
-    ffn: Option<Dense>,
+    ffn: Ffn,
 }
+
+/// The routed FFNs' buffers.
+struct MoeScratch {
+    /// The shortcut read, `[token][n_embd]`.
+    read: Buffer,
+    /// `[token][n_expert]`.
+    logits: Buffer,
+    /// `[token][latent]`.
+    latent: Buffer,
+    /// The host's expert outputs `[token][slot][latent]`.
+    rows: Buffer,
+    /// `[token][slot]`.
+    weights: Buffer,
+    /// Their normed weighted sum `[token][latent]`, and it quantised.
+    normed: Buffer,
+    normed_x: Quantised,
+    /// The projection back, `[token][n_embd]`.
+    up: Buffer,
+    n_expert: usize,
+    used: usize,
+    width: usize,
+}
+
+/// The host's half of a routed block: from the block's number, the router logits (`[token][n_expert]`) and the latent vectors
+/// (`[token][latent]`), the chosen experts' outputs (`[token][slot][latent]`) and weights (`[token][slot]`).
+pub type Experts<'a> = dyn FnMut(usize, &[f32], &[f32]) -> Option<(Vec<f32>, Vec<f32>)> + 'a;
 
 struct Head {
     read: Buffer,
@@ -145,6 +229,7 @@ pub struct BlockGraph {
     head: Option<Head>,
     s: GdpScratch,
     dense: Option<DenseScratch>,
+    moe: Option<MoeScratch>,
     /// `[token][stream][n_embd]`.
     streams: Buffer,
     /// A read's output, `[token][n_embd]`.
@@ -181,6 +266,7 @@ impl BlockGraph {
         }
         let mut held = Vec::with_capacity(blocks.len());
         let mut hidden = 0;
+        let mut routed = false;
         for &il in blocks {
             let (Some(parts), gdp) = (model.block_parts(il), model.gdp_block(il)) else {
                 return Err(VkError::new(format!("there is no block {il}")));
@@ -195,26 +281,60 @@ impl BlockGraph {
                     }
                 )));
             };
-            let ffn = match &parts.ffn {
-                FfnParts::None => None,
-                FfnParts::Moe => {
+            let dense = |vk: &Vulkan,
+                         hidden: &mut usize,
+                         hc: &HcParts<'_>,
+                         up: Stored<'_>,
+                         down: Stored<'_>| {
+                let width = up.rows;
+                if !width.is_multiple_of(ACT_BLOCK) {
                     return Err(VkError::new(format!(
-                        "block {il}: routed experts are not in the graph"
+                        "block {il}: an FFN width of {width} is not a multiple of {ACT_BLOCK}"
                     )));
                 }
+                *hidden = (*hidden).max(width);
+                Ok(Dense {
+                    hc: Hc::new(vk, hc, ns, e)?,
+                    up: matrix(vk, up, width, e, "ffn up")?,
+                    down: matrix(vk, down, e, width, "ffn down")?,
+                })
+            };
+            let ffn = match &parts.ffn {
+                FfnParts::None => Ffn::None,
                 FfnParts::Dense { hc, up, down } => {
-                    let width = up.rows;
-                    if !width.is_multiple_of(ACT_BLOCK) {
+                    Ffn::Dense(Box::new(dense(&vk, &mut hidden, hc, *up, *down)?))
+                }
+                FfnParts::Moe {
+                    hc,
+                    read,
+                    norm,
+                    router,
+                    latent_down,
+                    latent_up,
+                    routed_norm,
+                    up,
+                    down,
+                } => {
+                    let (nx, width) = (model.hp.n_expert, model.hp.moe_latent);
+                    if width == 0 || width > E_MAX {
                         return Err(VkError::new(format!(
-                            "block {il}: an FFN width of {width} is not a multiple of {ACT_BLOCK}"
+                            "block {il}: a latent width of {width}, at most {E_MAX}"
                         )));
                     }
-                    hidden = hidden.max(width);
-                    Some(Dense {
-                        hc: Hc::new(&vk, hc, ns, e)?,
-                        up: matrix(&vk, *up, width, e, "ffn up")?,
-                        down: matrix(&vk, *down, e, width, "ffn down")?,
-                    })
+                    if read.len() != ns || norm.len() != e || routed_norm.len() != width {
+                        return Err(VkError::new("routed vectors of another shape".into()));
+                    }
+                    routed = true;
+                    Ffn::Moe(Box::new(Moe {
+                        il,
+                        read: filled(&vk, read)?,
+                        norm: filled(&vk, norm)?,
+                        router: Product::new(&vk, *router, nx, e, "router")?,
+                        latent_down: Product::new(&vk, *latent_down, width, e, "latent down")?,
+                        latent_up: Product::new(&vk, *latent_up, e, width, "latent up")?,
+                        routed_norm: filled(&vk, routed_norm)?,
+                        shared: dense(&vk, &mut hidden, hc, *up, *down)?,
+                    }))
                 }
             };
             held.push(Block {
@@ -251,6 +371,26 @@ impl BlockGraph {
         } else {
             None
         };
+        let moe = if routed {
+            let (nx, used) = (model.hp.n_expert, model.hp.n_expert_used);
+            let width = model.hp.moe_latent;
+            Some(MoeScratch {
+                read: floats_of(BATCH_MAX * e)?,
+                logits: floats_of(BATCH_MAX * nx)?,
+                latent: floats_of(BATCH_MAX * width)?,
+                rows: floats_of(BATCH_MAX * used * width)?,
+                weights: floats_of(BATCH_MAX * used)?,
+                normed: floats_of(BATCH_MAX * width)?,
+                // only a Q8_0 projection back reads it, and its width is a multiple of 32
+                normed_x: Quantised::new(&vk, (BATCH_MAX * width).next_multiple_of(32))?,
+                up: floats_of(BATCH_MAX * e)?,
+                n_expert: nx,
+                used,
+                width,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             streams: floats_of(BATCH_MAX * ns * e)?,
             cur: floats_of(BATCH_MAX * e)?,
@@ -261,6 +401,7 @@ impl BlockGraph {
             blocks: held,
             head,
             dense,
+            moe,
             dims,
             ns,
             n: 0,
@@ -364,18 +505,27 @@ impl BlockGraph {
         Ok(TopK::merge(&words, self.top))
     }
 
-    /// The blocks, then the head, on the streams of [`Self::set_streams`], in one submission. The streams and the blocks'
-    /// states advance.
+    /// [`Self::run_with`] for a graph without routed blocks: one submission.
     ///
     /// # Errors
-    /// [`VkError`] without streams or on a device failure; after one the state is not to be trusted.
+    /// As [`Self::run_with`].
     pub fn run(&mut self) -> Result<(), VkError> {
+        self.run_with(&mut |_, _, _| None)
+    }
+
+    /// The blocks, then the head, on the streams of [`Self::set_streams`]. The streams and the blocks' states advance. A routed
+    /// block ends a submission, and `experts` is then asked for the host's half.
+    ///
+    /// # Errors
+    /// [`VkError`] without streams, when `experts` gives nothing or another shape, or on a device failure; after one the state
+    /// is not to be trusted.
+    pub fn run_with(&mut self, experts: &mut Experts<'_>) -> Result<(), VkError> {
         if self.n == 0 {
             return Err(VkError::new("no tokens".into()));
         }
         let mut rec = self.vk.record()?;
         let done = self
-            .record(&mut rec)
+            .record(&mut rec, experts)
             .and_then(|()| self.vk.finish(&rec))
             .and_then(|()| self.vk.submit(&rec));
         self.vk.free_recorder(rec);
@@ -399,58 +549,175 @@ impl BlockGraph {
         Ok(())
     }
 
-    fn record(&self, rec: &mut Recorder) -> Result<(), VkError> {
+    fn product(
+        &self,
+        rec: &mut Recorder,
+        m: &Product,
+        (floats_in, quantised): (&Buffer, &Quantised),
+        y: &Buffer,
+    ) -> Result<(), VkError> {
+        let (vk, n) = (&self.vk, self.n);
+        match m {
+            Product::Q8(m) => self.pipes.product(vk, rec, m, quantised, y, n),
+            Product::F32(m) => vk.dispatch(
+                rec,
+                &self.streams_pipes.matvec_f32,
+                &[Bind::all(&m.w), Bind::all(floats_in), Bind::all(y)],
+                &push(&[word(m.rows)?, word(m.cols)?]),
+                [word(m.rows.div_ceil(64))?, word(n)?, 1],
+            ),
+        }
+    }
+
+    /// `down * relu_sq(up * x)` of the FFN's own read of the streams, into `ffn_out`.
+    fn record_ffn(&self, rec: &mut Recorder, f: &Dense) -> Result<(), VkError> {
+        let (vk, n) = (&self.vk, self.n);
+        let Some(s) = &self.dense else {
+            return Err(VkError::new("no FFN buffers".into()));
+        };
+        self.record_read(rec, &f.hc.read, &f.hc.norm)?;
+        self.pipes
+            .product(vk, rec, &f.up, &self.s.x, &s.hidden, n)?;
+        vk.barrier(rec);
+        let blocks = n * f.up.rows / ACT_BLOCK;
+        vk.dispatch(
+            rec,
+            &self.streams_pipes.act,
+            &[
+                Bind::all(&s.hidden),
+                Bind::all(&s.hidden_x.q),
+                Bind::all(&s.hidden_x.d),
+            ],
+            &push(&[
+                word(blocks)?,
+                (1.0 / RELU_CLAMP).to_bits(),
+                RELU_CLAMP.to_bits(),
+            ]),
+            [word(blocks.div_ceil(64))?, 1, 1],
+        )?;
+        vk.barrier(rec);
+        self.pipes
+            .product(vk, rec, &f.down, &s.hidden_x, &self.ffn_out, n)?;
+        vk.barrier(rec);
+        Ok(())
+    }
+
+    /// The write of `update` (plus `second`) into the streams.
+    fn record_write(
+        &self,
+        rec: &mut Recorder,
+        hc: &Hc,
+        update: &Buffer,
+        second: Option<&Buffer>,
+    ) -> Result<(), VkError> {
+        self.streams_pipes.write(
+            &self.vk,
+            rec,
+            (&self.streams, &hc.write, update, second),
+            (self.dims.e, self.ns, self.n),
+        )?;
+        self.vk.barrier(rec);
+        Ok(())
+    }
+
+    fn record(&self, rec: &mut Recorder, experts: &mut Experts<'_>) -> Result<(), VkError> {
         let (vk, e, n) = (&self.vk, self.dims.e, self.n);
-        let shape = (e, self.ns, n);
         for b in &self.blocks {
+            // the routed half reads the streams as they are before the mixer's update
+            if let (Ffn::Moe(m), Some(s)) = (&b.ffn, &self.moe) {
+                self.streams_pipes.read(
+                    vk,
+                    rec,
+                    (&self.streams, &m.read, &m.norm, &s.read),
+                    (e, self.ns, n),
+                    (false, false),
+                    self.dims.eps,
+                )?;
+                vk.barrier(rec);
+                self.pipes.quantise(vk, rec, &s.read, &self.s.x, n * e)?;
+                vk.barrier(rec);
+                self.product(rec, &m.router, (&s.read, &self.s.x), &s.logits)?;
+                self.product(rec, &m.latent_down, (&s.read, &self.s.x), &s.latent)?;
+                vk.barrier(rec);
+            }
             self.record_read(rec, &b.hc.read, &b.hc.norm)?;
             record_mixer(vk, &self.pipes, rec, &b.mixer, &self.s, &self.dims, n)?;
-            self.streams_pipes.write(
-                vk,
-                rec,
-                (&self.streams, &b.hc.write, &self.s.out, None),
-                shape,
-            )?;
-            vk.barrier(rec);
-            let (Some(f), Some(s)) = (&b.ffn, &self.dense) else {
-                continue;
-            };
-            self.record_read(rec, &f.hc.read, &f.hc.norm)?;
-            self.pipes
-                .product(vk, rec, &f.up, &self.s.x, &s.hidden, n)?;
-            vk.barrier(rec);
-            let blocks = n * f.up.rows / ACT_BLOCK;
-            vk.dispatch(
-                rec,
-                &self.streams_pipes.act,
-                &[
-                    Bind::all(&s.hidden),
-                    Bind::all(&s.hidden_x.q),
-                    Bind::all(&s.hidden_x.d),
-                ],
-                &push(&[
-                    word(blocks)?,
-                    (1.0 / RELU_CLAMP).to_bits(),
-                    RELU_CLAMP.to_bits(),
-                ]),
-                [word(blocks.div_ceil(64))?, 1, 1],
-            )?;
-            vk.barrier(rec);
-            self.pipes
-                .product(vk, rec, &f.down, &s.hidden_x, &self.ffn_out, n)?;
-            vk.barrier(rec);
-            self.streams_pipes.write(
-                vk,
-                rec,
-                (&self.streams, &f.hc.write, &self.ffn_out, None),
-                shape,
-            )?;
-            vk.barrier(rec);
+            self.record_write(rec, &b.hc, &self.s.out, None)?;
+            match &b.ffn {
+                Ffn::None => {}
+                Ffn::Dense(f) => {
+                    self.record_ffn(rec, f)?;
+                    self.record_write(rec, &f.hc, &self.ffn_out, None)?;
+                }
+                Ffn::Moe(m) => {
+                    self.record_ffn(rec, &m.shared)?;
+                    self.host_experts(rec, m, experts)?;
+                    self.record_routed(rec, m)?;
+                }
+            }
         }
         if let Some(h) = &self.head {
             self.record_head(rec, h)?;
         }
         Ok(())
+    }
+
+    /// Runs what is recorded, lets the host select and compute the block's experts and starts `rec` again.
+    fn host_experts(
+        &self,
+        rec: &mut Recorder,
+        m: &Moe,
+        experts: &mut Experts<'_>,
+    ) -> Result<(), VkError> {
+        let (vk, n) = (&self.vk, self.n);
+        let Some(s) = &self.moe else {
+            return Err(VkError::new("no routed buffers".into()));
+        };
+        vk.finish(rec)?;
+        vk.submit(rec)?;
+        let logits = self.rows(&s.logits, s.n_expert)?;
+        let latent = self.rows(&s.latent, s.width)?;
+        let Some((rows, weights)) = experts(m.il, &logits, &latent) else {
+            return Err(VkError::new(format!(
+                "block {}: the host gave no experts",
+                m.il
+            )));
+        };
+        if rows.len() != n * s.used * s.width || weights.len() != n * s.used {
+            return Err(VkError::new(format!(
+                "block {}: expert outputs of another shape",
+                m.il
+            )));
+        }
+        vk.upload(&s.rows, &bytes(&rows))?;
+        vk.upload(&s.weights, &bytes(&weights))?;
+        vk.free_recorder(std::mem::replace(rec, vk.record()?));
+        Ok(())
+    }
+
+    /// The closing half of a routed FFN: weighted sum, norm, projection back, plus the shared FFN's output, into the streams.
+    fn record_routed(&self, rec: &mut Recorder, m: &Moe) -> Result<(), VkError> {
+        let (vk, n) = (&self.vk, self.n);
+        let Some(s) = &self.moe else {
+            return Err(VkError::new("no routed buffers".into()));
+        };
+        self.streams_pipes.read(
+            vk,
+            rec,
+            (&s.rows, &s.weights, &m.routed_norm, &s.normed),
+            (s.width, s.used, n),
+            (true, true),
+            self.dims.eps,
+        )?;
+        vk.barrier(rec);
+        if matches!(m.latent_up, Product::Q8(_)) {
+            self.pipes
+                .quantise(vk, rec, &s.normed, &s.normed_x, n * s.width)?;
+            vk.barrier(rec);
+        }
+        self.product(rec, &m.latent_up, (&s.normed, &s.normed_x), &s.up)?;
+        vk.barrier(rec);
+        self.record_write(rec, &m.shared.hc, &s.up, Some(&self.ffn_out))
     }
 
     fn record_head(&self, rec: &mut Recorder, h: &Head) -> Result<(), VkError> {

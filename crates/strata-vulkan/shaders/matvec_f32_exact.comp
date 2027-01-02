@@ -1,0 +1,45 @@
+#version 450
+// y[r] = W[r] . x for F32 weights in `vecdot::dot_f32`'s order, bit for bit (S27-R035): four 8-lane fma accumulators over 32 values
+// a step, the fixed reduction, then eights unfused and the rest fused. Dispatched [ceil(rows / 64), n, 1] for n activations:
+// workgroup row t reads activation t and writes output row t.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Pc { uint rows; uint cols; } pc;
+layout(set = 0, binding = 0, std430) readonly buffer BufW { float w[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer BufY { float y[]; };
+
+void main() {
+    const uint r = gl_GlobalInvocationID.x;
+    if (r >= pc.rows) { return; }
+    const uint t = gl_WorkGroupID.y;
+    const uint a = r * pc.cols;
+    const uint b = t * pc.cols;
+    const uint np = pc.cols & ~31u;
+    precise float acc[32];
+    for (uint l = 0u; l < 32u; ++l) { acc[l] = 0.0; }
+    for (uint i = 0u; i < np; i += 32u) {
+        for (uint l = 0u; l < 32u; ++l) { acc[l] = fma(w[a + i + l], x[b + i + l], acc[l]); }
+    }
+    precise float v[8];
+    for (uint l = 0u; l < 8u; ++l) {
+        precise float p = acc[l] + acc[16u + l];
+        precise float q = acc[8u + l] + acc[24u + l];
+        v[l] = p + q;
+    }
+    precise float p0 = v[0] + v[4];
+    precise float p1 = v[1] + v[5];
+    precise float p2 = v[2] + v[6];
+    precise float p3 = v[3] + v[7];
+    precise float e = p0 + p1;
+    precise float f = p2 + p3;
+    precise float sum = e + f;
+    uint i = np;
+    for (; i + 8u <= pc.cols; i += 8u) {
+        for (uint j = 0u; j < 8u; ++j) {
+            precise float m = w[a + i + j] * x[b + i + j];
+            sum = sum + m;
+        }
+    }
+    for (; i < pc.cols; ++i) { sum = fma(w[a + i], x[b + i], sum); }
+    y[t * pc.rows + r] = sum;
+}

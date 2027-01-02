@@ -648,8 +648,27 @@ pub enum FfnParts<'m> {
         /// See [`Self::Dense`].
         down: Stored<'m>,
     },
-    /// Routed experts.
-    Moe,
+    /// Routed experts and the shared FFN.
+    Moe {
+        /// The FFN's stream read and write.
+        hc: HcParts<'m>,
+        /// `hc_moe_read`, the routed half's read of the streams before the mixer.
+        read: &'m [f32],
+        /// `ffn_pre_exp_norm`, its norm.
+        norm: &'m [f32],
+        /// The router.
+        router: Stored<'m>,
+        /// The projection into the experts' space.
+        latent_down: Stored<'m>,
+        /// The projection back.
+        latent_up: Stored<'m>,
+        /// `ffn_routed_norm`.
+        routed_norm: &'m [f32],
+        /// The shared FFN.
+        up: Stored<'m>,
+        /// See [`Self::Moe`].
+        down: Stored<'m>,
+    },
 }
 
 /// What one block does around its mixer, for a device form (S27-R033).
@@ -1691,7 +1710,17 @@ impl<'a> NemoChonk<'a> {
                 up: f.up.stored()?,
                 down: f.down.stored()?,
             },
-            (Ffn::Moe(_), _) => FfnParts::Moe,
+            (Ffn::Moe(m), Some(h)) => FfnParts::Moe {
+                hc: hc_parts(h),
+                read: &m.shortcut.0,
+                norm: &m.shortcut.1,
+                router: m.router.stored()?,
+                latent_down: m.latent_down.stored()?,
+                latent_up: m.latent_up.stored()?,
+                routed_norm: &m.routed_norm,
+                up: m.shared.up.stored()?,
+                down: m.shared.down.stored()?,
+            },
             _ => FfnParts::None,
         };
         Some(BlockParts {
@@ -1717,6 +1746,34 @@ impl<'a> NemoChonk<'a> {
     #[doc(hidden)]
     pub fn block_reference(&self, il: usize, pos: usize, st: &mut LayerState, streams: &mut [f32]) {
         self.block_run(il, pos, st, streams, None);
+    }
+
+    /// The host's half of block `il`'s routed FFN for a device form (S27-R035): from the router logits (`[token][n_expert]`)
+    /// and the latent vectors (`[token][latent]`), every chosen expert's output (`[token][slot][latent]`) and its weight
+    /// (`[token][slot]`), with the CPU kernels.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn moe_host_reference(
+        &self,
+        il: usize,
+        logits: &[f32],
+        latent: &[f32],
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        let Ffn::Moe(m) = &self.blocks.get(il)?.ffn else {
+            return None;
+        };
+        let (ne, nl, k) = (self.hp.n_expert, m.latent_down.rows, self.hp.n_expert_used);
+        let picks: Vec<_> = logits.chunks(ne).map(|l| self.route(m, l)).collect();
+        let lats: Vec<&[f32]> = latent.chunks(nl).collect();
+        if picks.len() != lats.len() {
+            return None;
+        }
+        let mut rows = vec![0f32; picks.len() * k * nl];
+        for (t, slot, o) in expert_runs_chunk(m, &picks, &lats, &[]) {
+            rows[(t * k + slot) * nl..][..nl].copy_from_slice(&o);
+        }
+        let weights = picks.into_iter().flat_map(|(_, w)| w).collect();
+        Some((rows, weights))
     }
 
     /// The expert ids and final weights the router gives for one token.

@@ -1,7 +1,7 @@
 # `nemochonk` native device graph: design (work item 10)
 
-State: **stages 1 and 2 built, both test-only** ([S27](../specs/S27-nemochonk-hip.md) R028-R034). Stage 1's card tests pass;
-stage 2's have not been run. Everything else here is a plan. Figures are from the real `nemochonk-nano-q4` header or measurements named; the rest are
+State: **stages 1, 2 and 3a built, all test-only** ([S27](../specs/S27-nemochonk-hip.md) R028-R035). Stage 1's card tests
+pass; those of stages 2 and 3a have not been run. Everything else here is a plan. Figures are from the real `nemochonk-nano-q4` header or measurements named; the rest are
 estimates.
 
 ## Shape of the real file
@@ -42,9 +42,9 @@ another `exp` does not count.
 | `expf`/`logf`/sqrt/division as libm | built (stage 1) | `exact.glsl` |
 | GDP conv, norm, gates, delta, head norm | built (stage 1) | `gdp_conv`, `gdp_norm`, `gdp_gates`, `gdp_delta`, `gdp_head` (`gdn*`, `delta_*` have other orders: wrong bits) |
 | Stream read / write, RMS norm | built, unrun (stage 2) | `stream_read`, `stream_write` (`rmsnorm*`, `hc_*` have wrong bits) |
-| Router: f32 product, sigmoid, top-10, weights | missing | `matvec_f32_*`, `route*` exist with wrong bits; on the host it costs a 2 KiB readback |
+| Router: f32 product | built, unrun (3a) | `matvec_f32_exact` (`matvec_f32_*` have other orders); sigmoid, top-10 and weights stay on the host |
 | `latent_down` | exact, reuse | `matvec_q8_0_exact` (today on the CPU) |
-| Slot-order combine, routed norm | missing | |
+| Slot-order combine, routed norm | built, unrun (3a) | `stream_read` with slot 0 assigning |
 | LayerNorm, indexer score, top-2048 (ties to the lower cell, NaN loses) | missing | |
 | `expf_ggml` softmax and attention value sum in cell order | missing | `attention*` kernels: wrong bits. `expf_ggml` is `f32` fma only, a direct port |
 | Head top-K | wired, unrun (stage 2); ties to the lower id | `topk.rs`, on a copy of the last token's row |
@@ -90,7 +90,8 @@ Decode estimate 12-16 ms a token against 37 ms ([execution plans 6.9](execution-
 |---|---|---|---|
 | 1 | Exact libm maths, GDP mixer graph | 6 shaders, ~600 lines Rust + tests | built, card tests pass |
 | 2 | Stream read/write, dense FFN, head: GDP blocks with a dense FFN or none (`BlockGraph`) | 2 shaders, ~500 lines | built, unrun |
-| 3 | MoE block: router, combine, store on the same device, flag/event round trip | 4 shaders, ~900 lines; `experts.rs` rework | |
+| 3a | MoE block with every expert on the host: router, latent projections, combine; a fence wait per routed block | 1 shader, ~400 lines | built, unrun |
+| 3b | Expert store on the graph's device (hits on the card), flag/event round trip, miss rows beside the hits | ~2 shaders, ~600 lines; `experts.rs` rework (estimate) | |
 | 4 | Attention block: KV on the card, LayerNorm, indexer, top-k, exact softmax | 5 shaders, ~900 lines | |
 | 5 | Whole-model forward, chaining, slots, rewind, failure handling, selection | ~1,500 lines | |
 | 6 | Chunked prefill with long passes | GEMMs in the CPU's float order; may not be reachable with cooperative matrices (their sums differ) | |

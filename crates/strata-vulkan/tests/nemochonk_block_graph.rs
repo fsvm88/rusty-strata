@@ -110,7 +110,8 @@ fn chain(bytes: &[u8], blocks: &[usize], head: bool) {
         for n in [1, 1, 2, 31, 32, 1] {
             let mut streams = random(n * ns * e, 2.0, &mut seed);
             g.set_streams(&streams).unwrap();
-            g.run().unwrap();
+            g.run_with(&mut |il, logits, latent| m.moe_host_reference(il, logits, latent))
+                .unwrap();
             let what = |s: &str| format!("blocks {blocks:?}, {n} tokens: {s}");
             for (i, &il) in blocks.iter().enumerate() {
                 m.block_reference(il, pos, &mut st.layers[il], &mut streams);
@@ -174,10 +175,40 @@ fn c_blocks_without_an_ffn_and_the_head_have_the_cpu_bits() {
     chain(&common::tiny_nemochonk_dense(9, 64), &[], true);
 }
 
-// covers S27-R033: several blocks in one submission (2 and 4 are attention blocks, 3 is routed: both sides leave them out)
+// covers S27-R033: several blocks in one submission (2 and 4 are attention blocks: both sides leave them out)
 #[test]
 fn d_a_chain_of_blocks_and_the_head_has_the_cpu_bits() {
     chain(&common::tiny_nemochonk_dense(11, 128), &[0, 1, 5], true);
+}
+
+// covers S27-R035: an F32 router, a Q8_0 latent projection and a Q8_0 projection back (latent width 32, MXFP4 experts)
+#[test]
+fn f_a_routed_block_has_the_cpu_bits() {
+    chain(&common::tiny_nemochonk_mxfp4(7), &[3], false);
+}
+
+// covers S27-R035: a latent width of 24, so the projection back is F32; routed and dense blocks in one run, and the head
+#[test]
+fn g_dense_and_routed_blocks_chain_with_the_cpu_bits() {
+    chain(&common::tiny_nemochonk_dense(13, 64), &[0, 1, 3, 5], true);
+}
+
+// covers S27-R035
+#[test]
+fn h_a_routed_block_without_its_experts_fails() {
+    with_bytes(&common::tiny_nemochonk_mxfp4(5), |set| {
+        let m = NemoChonk::load(set).unwrap();
+        let Some(vk) = device() else { return };
+        let mut g = BlockGraph::new(vk, &m, &[3], false).unwrap();
+        g.set_streams(&vec![0.5; m.hp.n_stream * m.hp.n_embd])
+            .unwrap();
+        let e = g.run().unwrap_err();
+        assert!(e.to_string().contains("no experts"), "{e}");
+        let e = g
+            .run_with(&mut |_, _, _| Some((Vec::new(), Vec::new())))
+            .unwrap_err();
+        assert!(e.to_string().contains("another shape"), "{e}");
+    });
 }
 
 // covers S27-R034
@@ -193,7 +224,6 @@ fn e_what_the_block_graph_does_not_take_is_refused() {
     };
     let dense = common::tiny_nemochonk_dense(3, 64);
     refused(&dense, &[2], "attention");
-    refused(&dense, &[3], "routed");
     refused(&dense, &[9], "no block");
     refused(&common::tiny_nemochonk_q8(3), &[0], "multiple of 32");
     refused(&common::tiny_nemochonk_with(3, &[]), &[1], "Q8_0");

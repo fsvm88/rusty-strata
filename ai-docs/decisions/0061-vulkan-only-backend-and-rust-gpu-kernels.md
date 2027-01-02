@@ -33,7 +33,8 @@ build needs network. A Rust entry point must be named `main` (`entry_point_name 
 RADV's pipeline creation with no error. Capabilities are crate-wide, which did not block pipelines that use fewer.
 
 Exception added 2027-01-02: the `gdp_*` and `stream_*` kernels and `exact.glsl` of `nemochonk`'s device graph need `shaderFloat64`, and
-rust-gpu's capabilities are crate-wide, so asking for it there would change every Rust module.
+rust-gpu's capabilities are crate-wide, so asking for it there would change every Rust module. The graph's
+`matvec_f32_exact` needs no `shaderFloat64`; it is GLSL only to stay with the graph's other kernels.
 
 ## Alternatives
 GLSL only (rejected as the default, kept as the exception); `krnl` (old toolchain, no cooperative matrix); wgpu/WGSL

@@ -1,4 +1,4 @@
-//! The `nemochonk` device graph (spec S27-R029..R034, `ai-docs/research/nemochonk-device-graph.md`), with the CPU engine's bits:
+//! The `nemochonk` device graph (spec S27-R029..R035, `ai-docs/research/nemochonk-device-graph.md`), with the CPU engine's bits:
 //! one GDP block's mixer on its own ([`GdpGraph`]) and whole blocks with the output head ([`BlockGraph`]). Test-only: nothing
 //! in the server or the matvec offload uses it.
 
@@ -13,7 +13,7 @@ use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan, shader};
 
 mod graph;
 
-pub use graph::{BlockGraph, stream_probe};
+pub use graph::{BlockGraph, Experts, stream_probe};
 
 /// Householder steps of the delta rule.
 const R: usize = 3;
