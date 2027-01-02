@@ -35,7 +35,7 @@ Suspected, not reproduced (found by reading, 2027-01-02): `kquant_matvec_ids.com
 slot, but `IQ4_NL` has 32-value blocks, so a `deepseek2` file with an `IQ4_NL` down matrix would read the wrong ones.
 
 17. **Work item 6** chunked prefill (S19-R192): written for all four, compiled and clippy-clean only. Open: run the GPU
-    tests (`cargo test -p strata-vulkan --features vulkan _chunks -- --test-threads=1`, then the four engines' unit tests
+    tests (`cargo test -p strata-vulkan --lib _chunks -- --test-threads=1`, then the four engines' unit tests
     and `engine_contract`), measure prompt speed on the real `lfm2`, `granite` and `gemma4` files.
 18. **KV cache window kept on the card** (`--kv-resident`, S07-R005; user: added). Spec first.
 19. **Work item 7** tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); after cleanup 8.
