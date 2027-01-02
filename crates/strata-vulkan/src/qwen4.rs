@@ -4273,6 +4273,24 @@ impl<'a> Qwen4Vk<'a> {
         true
     }
 
+    /// Records the PLE step of layer 0 (adds the per-layer embedding to the residual streams) when the model has PLE.
+    /// Shared by the pipelined and plain decode paths; the caller decides that the layer is 0.
+    fn record_ple_layer0(
+        &self,
+        rec: &mut Recorder,
+        hp: &Hp4,
+        ple_emb: Option<&[f32]>,
+    ) -> Result<(), VkError> {
+        let (e, hc, he, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.eps);
+        if let (Some(ph), Some(l), Some(emb)) = (&hp.ple, self.w.layers.first(), ple_emb)
+            && ph.layer == 0
+            && let Some(p) = &l.ple
+        {
+            self.ple_apply(rec, p, emb, e, hc, he, eps)?;
+        }
+        Ok(())
+    }
+
     /// Records one layer of the pipelined decode path: optional event wait and CPU-miss copy into the previous
     /// layer's combine input, the barrier, the earlier layer's standalone combine when it is not fused, the layer
     /// prefix, a host-visible route flag, and the layer's experts (device-id routed + shared).
@@ -4287,7 +4305,7 @@ impl<'a> Qwen4Vk<'a> {
         seq: u32,
         join: Option<(&Signal, &[usize])>,
     ) -> Result<Recorder, VkError> {
-        let (e, hc, he, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.eps);
+        let e = hp.n_embd;
         let mut rec = self.vk.record()?;
         let built = (|| -> Result<(), VkError> {
             if let Some((ev, slots)) = join {
@@ -4299,12 +4317,8 @@ impl<'a> Qwen4Vk<'a> {
             if il > 0 && !self.fuses_moe_combine(il - 1, hp) {
                 self.moe_combine(&mut rec, il - 1, hp)?;
             }
-            if il == 0
-                && let (Some(ph), Some(l), Some(emb)) = (&hp.ple, self.w.layers.first(), ple_emb)
-                && ph.layer == 0
-                && let Some(p) = &l.ple
-            {
-                self.ple_apply(&mut rec, p, emb, e, hc, he, eps)?;
+            if il == 0 {
+                self.record_ple_layer0(&mut rec, hp, ple_emb)?;
             }
             self.layer_prefix(&mut rec, il, hp, pos, ple_emb)?;
             self.vk.barrier(&mut rec);
@@ -4934,7 +4948,7 @@ impl<'a> Qwen4Vk<'a> {
         want_residual: bool,
     ) -> Result<LogitsAndResidual, VkError> {
         let hp = self.cpu.hp.clone();
-        let (e, hc, he, eps) = (hp.n_embd, hp.hc, hp.n_embd * hp.hc, hp.eps);
+        let (e, he) = (hp.n_embd, hp.n_embd * hp.hc);
         if token as usize >= hp.n_vocab {
             return Err(VkError::new(format!("token {token} out of vocabulary")));
         }
@@ -4956,12 +4970,7 @@ impl<'a> Qwen4Vk<'a> {
         }
         let ple_emb = self.upload_token_inputs(token, pos, &hp)?;
         let mut rec = self.vk.record()?;
-        if let (Some(ph), Some(l), Some(emb)) = (&hp.ple, self.w.layers.first(), &ple_emb)
-            && ph.layer == 0
-            && let Some(p) = &l.ple
-        {
-            self.ple_apply(&mut rec, p, emb, e, hc, he, eps)?;
-        }
+        self.record_ple_layer0(&mut rec, &hp, ple_emb.as_deref())?;
         let full_kinds: Vec<(u32, u32)> =
             if self.vk.buffer_device_address() && self.cpu_experts == 0 && {
                 let c = self.cache.borrow();
