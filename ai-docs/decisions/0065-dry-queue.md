@@ -93,6 +93,6 @@ public type as a thin constructor that builds a description of the differences.
 
 **Item 9, left** (2027-01-02): `layer_prefix` against `layer_chunk_prefix`, `mv_ref` against `mv_chunk_any_at`, the QSA
 sparse batch, the `moe_chunk_*` bodies; the three prefix pre-recording sites and the two CPU-miss branches differ in
-cleanup or error order. Seen there, not fixed: both CPU-miss error paths return with a recording or a submission still
-held.
+cleanup or error order. A second pass found no further extraction that is plainly equivalent, so they stay. The two
+CPU-miss error paths, which returned with a recording or a submission still held, are fixed.
 
