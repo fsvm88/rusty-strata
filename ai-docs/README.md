@@ -41,6 +41,7 @@ Retired entries are stubs: code and specs still cite their numbers.
   [0065](decisions/0065-dry-queue.md) queue for removing duplicated code,
   [0066](decisions/0066-every-vram-allocation-is-admitted.md) every VRAM allocation is admitted,
   [0067](decisions/0067-the-governor-keeps-the-card-from-running-out.md) the governor makes room and retries,
+  [0068](decisions/0068-resident-kv-window.md) a resident KV window for the routed GQA engines,
   [0047](decisions/0047-native-vulkan-backend.md) the backend, [0015](decisions/0015-device-selection-and-server-engine.md)
   device selection, [0018](decisions/0018-expert-cache-on-the-device.md) and
   [0021](decisions/0021-hip-per-expert-placement.md) expert cache and slot pool,

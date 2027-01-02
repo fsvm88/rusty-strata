@@ -27,7 +27,7 @@ use strata_vulkan::{
     VkEngine, VkError,
 };
 
-use crate::device::{Refusal, has_expert_pool};
+use crate::device::{Refusal, has_expert_pool, has_kv_window};
 use crate::device_seq::{
     DeviceSeq, MtpSource, RequestCtx, SNAPSHOT_ENTRIES, TopStep, check_request, run_request,
     snapshot_budget,
@@ -129,6 +129,8 @@ pub struct VulkanOptions {
     /// `device.expert_segment_mib` (S08-R016): device segment buffer size of the expert slot pool (None keeps the
     /// default). Each segment holds `floor(bytes / slot bytes)` experts.
     pub expert_segment_mib: Option<u64>,
+    /// `device.kv_resident`: the cells of the resident KV window (S19-R195; `qwen3`, `qwen3moe`, `qwen2moe`, Mixtral).
+    pub kv_resident: Option<usize>,
 }
 
 /// The live sequence: the engine and the token history it holds (the engine keeps only positions).
@@ -329,6 +331,12 @@ impl VulkanBackedEngine {
                     .into(),
             ));
         }
+        if options.kv_resident.is_some() && !has_kv_window(arch) {
+            return Err(Refusal::Option(format!(
+                "device.kv_resident on the Vulkan engine ({} has no KV residency window, S07-R005)",
+                arch.name()
+            )));
+        }
         let set: &'static GgufSet = Box::leak(Box::new(set));
         let mtp: Option<&'static GgufSet> = match &options.mtp_path {
             Some(p) => {
@@ -475,9 +483,13 @@ impl VulkanBackedEngine {
     #[must_use]
     pub fn describe(&self) -> String {
         let layers = lock(&self.live).as_ref().map(|l| l.eng.layer_count());
+        let window = match self.options.kv_resident {
+            Some(n) if n < self.context => format!(", KV window of {n} cells"),
+            _ => String::new(),
+        };
         match layers {
             Some(n) => format!(
-                "{}: {} on the Vulkan engine (native), context {}, {} of {} layers on the device",
+                "{}: {} on the Vulkan engine (native), context {}{window}, {} of {} layers on the device",
                 self.name,
                 self.arch.name(),
                 self.context,
@@ -485,7 +497,7 @@ impl VulkanBackedEngine {
                 n
             ),
             None => format!(
-                "{}: {} on the Vulkan engine (native), context {} (not loaded)",
+                "{}: {} on the Vulkan engine (native), context {}{window} (not loaded)",
                 self.name,
                 self.arch.name(),
                 self.context
@@ -1003,7 +1015,9 @@ impl VulkanBackedEngine {
 
     #[inline(never)]
     fn build_qwen3(&self) -> Result<Box<dyn VkEngine>, Refusal> {
-        self.build_pooled(|budget| Qwen3Vk::open_pooled(self.set, self.context, budget))
+        self.build_pooled(|budget| {
+            Qwen3Vk::open_windowed(self.set, self.context, budget, self.options.kv_resident)
+        })
     }
 
     /// An engine with an expert pool. With the governor or a byte limit, the engine loads everything else first and
@@ -1065,12 +1079,16 @@ impl VulkanBackedEngine {
 
     #[inline(never)]
     fn build_qwen2(&self) -> Result<Box<dyn VkEngine>, Refusal> {
-        self.build_pooled(|budget| Qwen2Vk::open_pooled(self.set, self.context, budget))
+        self.build_pooled(|budget| {
+            Qwen2Vk::open_windowed(self.set, self.context, budget, self.options.kv_resident)
+        })
     }
 
     #[inline(never)]
     fn build_mixtral(&self) -> Result<Box<dyn VkEngine>, Refusal> {
-        self.build_pooled(|budget| MixtralVk::open_pooled(self.set, self.context, budget))
+        self.build_pooled(|budget| {
+            MixtralVk::open_windowed(self.set, self.context, budget, self.options.kv_resident)
+        })
     }
 
     #[inline(never)]

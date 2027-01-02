@@ -180,7 +180,7 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
   engines without a pool upload the whole model and fail if the allocation does.
 - **S19-R073 Refused on the device.** An option the device engine does not implement is refused naming it, never
   approximated: a KV format other than f32 (`qwen4exp` and folded `qwen35` also take f16, int8, q4_0 and k8v4),
-  `device.kv_resident`, `--mtp` outside `qwen4exp`, rope scaling, and the governor on an engine with neither the
+  `device.kv_resident` outside S19-R195, `--mtp` outside `qwen4exp`, rope scaling, and the governor on an engine with neither the
   `qwen4exp` expert cache nor an expert pool.
 - **S19-R117 `auto` order (ADR 0026, ADR 0061).** `--device auto` tries the Vulkan engine, then the CPU engine. Each backend
   tried and skipped is listed in order with its own reason; the CPU choice's reason is the last refusal. `--device vulkan`

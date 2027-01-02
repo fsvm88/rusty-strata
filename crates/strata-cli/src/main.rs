@@ -90,7 +90,8 @@ enum Cmd {
         #[arg(long)]
         kv: Option<String>,
         /// KV residency window in cells (S07-R005): keep only the newest N cells of each device layer on the card and
-        /// the older cells in host memory. Same text; a device-only memory option. Also config device.kv_resident.
+        /// the older cells in host memory. Same text; a device-only memory option (Vulkan qwen3, qwen3moe, qwen2moe and
+        /// mixtral). Also config device.kv_resident.
         #[arg(long, value_name = "N")]
         kv_resident: Option<usize>,
         /// Prompt tokens per prefill pass: a number, or `auto` (64). Same text for any value; speed and memory differ.

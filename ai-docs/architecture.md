@@ -66,6 +66,7 @@ Extend these instead of adding inline conditions:
 - `strata-vulkan/src/plan.rs`: cooperative tile sizes and memory policy.
 - `strata-engine/src/{expert_plan,indexer,ngram,le_bytes,model_support,deltanet}.rs`: placement, indexer selection,
   n-gram table extent, byte reads, shared model arithmetic.
+- `strata-engine/src/kv_window.rs`: which cells a resident KV window's card ring holds (ADR 0068).
 - `strata-vulkan/src/{offload,qwen4,qwen4_host_cache}.rs`: per-engine helpers.
 - `strata-engine/src/{budget,meminfo}.rs`: what to give back or take to keep a memory reserve free (card or host), and
   the one `/proc/meminfo` parser (ADR 0063).
@@ -78,7 +79,8 @@ Extend these instead of adding inline conditions:
   engines share, with the weight roles and their types (`Role`). An engine keeps only what differs (its recurrent
   state; `qwen35`'s wider types).
 - `strata-vulkan/src/routed_gqa.rs`: the engine of `qwen3`/`qwen3moe`, `qwen2moe` and Mixtral; their files keep the
-  loaders and the differences (ADR 0065 item 8).
+  loaders and the differences (ADR 0065 item 8). With `device.kv_resident` each layer's card KV is a ring, the full
+  cache is in host memory and older cells are staged per layer (ADR 0068).
 - `strata-vulkan/src/qwen35.rs` (`matvec_rows`, `matvec_rows_shared`): the matrix products of the shared layer path.
   `plan::kquant_grid` picks the k-quant kernel: `kquant_matvec_tiled` for 4 rows and more, `kquant_matvec_t` below
   (S19-R194).

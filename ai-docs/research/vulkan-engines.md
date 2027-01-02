@@ -23,6 +23,8 @@ IQ1_S and TQ1_0 have no kernel. `gpt-oss` also runs MXFP4 experts.
 
 **KV cache.** `f32`, `f16`, `int8`, `q4_0`, `k8v4` for `qwen4exp` and folded Bonsai. Every other device engine is `f32`
 only and refuses another `--kv`. `nemochonk` keeps its KV in the CPU engine, so it takes the CPU engine's formats.
+`qwen3`/`qwen3moe`, `qwen2moe` and Mixtral take `--kv-resident N` (newest `N` cells on the card, all cells in host
+memory; S19-R195, ADR 0068). Not run on a card: parity, speed and VRAM saved are unmeasured.
 
 **Server path.** All engines except `nemochonk` sit behind `VulkanBackedEngine` (`strata-server/src/vulkan.rs`) and the shared request path
 (`device_seq.rs`): lazy load, slot save/restore in the CPU engine's slot format, session reuse, prompt-lookup drafts,
@@ -32,7 +34,8 @@ snapshots. A lost device unloads the engine, which reloads on the next request; 
 CPU computes it.
 
 **Device selection** (`device.rs`): `--device cpu|auto|vulkan` (default `cpu`). `auto` tries Vulkan, then the CPU engine,
-and logs why Vulkan was skipped. Refused on `VulkanBackedEngine`: `device.kv_resident`, rope-scaling flags, and, outside `qwen4exp`,
+and logs why Vulkan was skipped. Refused on `VulkanBackedEngine`: `device.kv_resident` (except on the four architectures above), rope-scaling flags,
+and, outside `qwen4exp`,
 `--mtp` and the expert profile/segment/adapt keys. `device.expert_cache_mib`, `vram_budget_mib` and `vram_governor = true`
 are also accepted by the engines with an expert pool (`device.rs` `has_expert_pool`), where the governor is on by default.
 `nemochonk` differs: it accepts `device.expert_cache_mib` (store ceiling, 0 for no store), `vram_budget_mib`,

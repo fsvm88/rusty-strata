@@ -993,6 +993,34 @@ fn a_kv_window_on_a_recurrent_engine_is_refused() {
     assert!(r.to_string().contains("device.kv_resident"), "{r}");
 }
 
+// covers S19-R195: the routed GQA engines take a window, the others refuse it by name
+#[test]
+fn a_kv_window_is_taken_by_the_routed_gqa_engines_only() {
+    let d = tempfile::tempdir().unwrap();
+    let hook: Vec<String> = Vec::new();
+    for arch in ["qwen3", "qwen3moe", "qwen2moe"] {
+        let p = header_only(d.path(), arch);
+        let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+        spec.kv_resident = Some(64);
+        let r = reason(choose(&spec, Probe::Absent));
+        assert!(
+            matches!(r, Refusal::NoAdapter | Refusal::NotBuiltVulkan),
+            "{arch}: {r}"
+        );
+        spec.kv_resident = Some(0);
+        let r = reason(choose(&spec, Probe::Absent));
+        assert!(r.to_string().contains("at least one cell"), "{arch}: {r}");
+    }
+    for arch in ["gpt-oss", "gemma4", "qwen35moe", "deepseek2"] {
+        let p = header_only(d.path(), arch);
+        let mut spec = request(DeviceKind::Vulkan, &p, &hook);
+        spec.kv_resident = Some(64);
+        let r = reason(choose(&spec, Probe::Absent));
+        assert!(matches!(r, Refusal::Option(_)), "{arch}: {r:?}");
+        assert!(r.to_string().contains("device.kv_resident"), "{arch}: {r}");
+    }
+}
+
 /// The backends `auto` skipped on a CPU fallback, with the CPU choice's own reason.
 fn fallback(c: Result<Choice, Refusal>) -> (Refusal, Vec<Skipped>) {
     match c {

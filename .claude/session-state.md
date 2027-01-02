@@ -34,7 +34,9 @@ Items 1-17, 19, 21 and 22 are done (branches deleted; `50dba1d5` installed; deco
 Suspected, not reproduced (found by reading, 2027-01-02): `kquant_matvec_ids.comp` steps activations by `cols / 256` a
 slot, but `IQ4_NL` has 32-value blocks, so a `deepseek2` file with an `IQ4_NL` down matrix would read the wrong ones.
 
-18. **KV cache window kept on the card** (`--kv-resident`, S07-R005; user: added). Spec first.
+18. **KV cache window** (`--kv-resident`, ADR 0068, S19-R195): built for `qwen3`/`qwen3moe`, `qwen2moe`, Mixtral,
+    **not run on a card**. Open: the device tests (`cargo test -p strata-vulkan --lib kv_window_tests --
+    --test-threads=1`), a real file with and without the window (same greedy text, VRAM, tok/s).
 20. **Work item 8** (user: do it, in this order) the CPU computes missed experts. M6 found a CPU expert (680-790 us)
     slower than loading it (about 560 us): measure again before and after.
 23. **Work item 10** `nemochonk` native device graph: stage 1 of 6 built (the GDP mixer, test-only). Stages 2-5 about

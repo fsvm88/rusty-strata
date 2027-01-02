@@ -30,6 +30,14 @@ pub(crate) fn has_expert_pool(arch: Arch) -> bool {
     )
 }
 
+/// Whether the Vulkan engine of `arch` keeps a resident KV window (S07-R005, S19-R195, ADR 0068).
+pub(crate) fn has_kv_window(arch: Arch) -> bool {
+    matches!(
+        arch,
+        Arch::Qwen3 | Arch::Qwen3Moe | Arch::Qwen2Moe | Arch::Mixtral
+    )
+}
+
 /// What the user asked for (spec S19-R068).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeviceKind {
@@ -454,10 +462,17 @@ fn vulkan_attempt(
     if f32_only && req.kv != KvFormat::F32 {
         return Err(refuse("--kv", F32_ONLY));
     }
-    if req.kv_resident.is_some() {
+    if req.kv_resident.is_some() && !has_kv_window(arch) {
         return Err(refuse(
             "device.kv_resident",
-            "the engine has no KV residency window",
+            "the engine has no KV residency window: only qwen3, qwen3moe, qwen2moe and mixtral have one on Vulkan \
+             (S07-R005)",
+        ));
+    }
+    if req.kv_resident == Some(0) {
+        return Err(refuse(
+            "device.kv_resident",
+            "a window holds at least one cell",
         ));
     }
     if req.mtp_path.is_some() && !qwen4 {
@@ -666,6 +681,7 @@ fn vulkan_attempt(
                 expert_profile_save: req.expert_profile_save.map(Path::to_path_buf),
                 expert_profile_save_every: profile_save_every,
                 expert_segment_mib: req.expert_segment_mib,
+                kv_resident: req.kv_resident,
             },
             req.before_load,
         )?;
