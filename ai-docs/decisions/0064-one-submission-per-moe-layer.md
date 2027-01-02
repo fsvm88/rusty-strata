@@ -97,3 +97,12 @@ The `qwen2moe` rate in this run (90 tok/s, repetitions 81-99) is below the 105 a
 
 **Recommendation then** (the user has since queued step B): defer step B and write the chunked prefill spec next (`execution-plans.md` item 6,
 estimated 10x or more on prompt speed for `lfm2`, `granite`, `gemma4`, `nemotron`).
+
+## Profile again (2027-01-02, after the barrier joins)
+
+Host time inside `submit` against wall time, over 1,500 submissions during a 400-token decode (temporary counters, not
+committed): `qwen2moe` 91%, `lfm2` 91%, `granite` 93%; 41 to 55 us a submission outside. So about 7 to 9% of a token is
+outside submissions (25 of them), and step B can save that plus the latency inside each submission, which this does not
+measure. The estimate above (12 to 26%) is out of date; an upper bound near 15% is this page's judgement, not a
+measurement. Decode rates in this run: `qwen2moe` 84, `lfm2` 97 to 104, `granite` 38 to 40 tok/s.
+
