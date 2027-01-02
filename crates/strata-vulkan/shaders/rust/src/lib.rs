@@ -11,6 +11,7 @@
 #![allow(clippy::missing_docs, reason = "kernel crate, documented in the module header")]
 
 pub mod attention;
+pub mod bailing;
 pub mod attention_cells;
 pub mod ds2;
 pub mod bias;

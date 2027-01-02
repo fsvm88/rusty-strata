@@ -1,28 +1,30 @@
-//! `bailingmoe3` on the native Vulkan layer (queue item 16), exact host-stateful split: the matrix projections, the
-//! routed/shared/dense SwiGLU FFN matrices and the head run on the device through the shared matvec kernels; the Kimi
-//! Delta Attention (conv + delta-rule recurrence, L2 norms, per-key-channel decay, output norm/gate), the absorbed MLA
-//! attention core (latent cache, rope, per-head `attn_k_b`/`attn_v_b`, softmax, output gate) and the grouped/bias/
-//! normalised/scaled routing stay on the host using the CPU engine's public `deltanet`/`ops` functions, so those parts
-//! are exact by construction. One sync-pair per matrix product for now (simple, unoptimized; resident weights, f32 KV).
-//! Slots use the CPU engine's `bailingmoe3` kind (`Slot::encode_bailingmoe3`). Matrix kinds: F32/F16/BF16, Q8_0, Q5_0
-//! repack, Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL; per-head MLA matrices are dequantised to host f32.
+//! `bailingmoe3` on the native Vulkan layer (S19-R192): one token runs with one host wait per routed layer
+//! (ADR 0064, step A). Projections, the Kimi Delta Attention (convolution, recurrence, head norm and gate), the latent
+//! (MLA) attention, routing (`route_ds2`), the FFNs, the routed experts and the head run on the device. The KDA
+//! convolution windows and states and the latent caches live there; the host keeps a copy of every latent row and
+//! reads the KDA state back for [`BailingVk::state`]. Slots use the CPU engine's `bailingmoe3` kind
+//! (`Slot::encode_bailingmoe3`). One token at a time; f32 KV. Matrix kinds: F32/F16/BF16, Q8_0, Q5_0 repack,
+//! Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL.
 
-use std::cell::RefCell;
-use strata_engine::attention::KvFormat;
+use strata_engine::attention::{KvFormat, KvStore};
 use strata_engine::bailingmoe3::BailingMoe3;
-use strata_engine::deltanet::{conv_step, kda_step};
-use strata_engine::linear::Matrix as EngineMatrix;
 use strata_engine::model::{LayerState, SeqState};
-use strata_engine::ops::{dot, rms_norm_weighted, sigmoid, silu_mul, softmax};
-use strata_engine::rope::{RopeScaling, rope_text_interleaved_scaling};
+use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
-use crate::pooled::{Experts, LayerExperts, Routed, prepare_checked};
-use crate::qwen35::{ActScratch, Dev, Mat, Pipes, bytes_f32, err, f32s, matvec_rows};
-use crate::seq::{MatShape, Role, load_role, validate_tokens};
-use crate::weights::row_bytes;
-use crate::{Bind, Buffer, HostBuffer, VkError, Vulkan};
+use crate::hybrid::{RoutedRow, RowParts};
+use crate::mla::{AttendBufs, CacheBufs, LatentPipes, LatentShape, MAX_ROW, rust_pipe};
+use crate::pooled::{ExpertW, Experts, LayerExperts, prepare_checked};
+use crate::qwen35::{
+    ActScratch, Dev, Mat, Pipes, bytes_f32, d, err, f32s, matvec_rows, matvec_rows_shared, need,
+    pc, rmsnorm, silu_mul_flat, vec_f32, zero,
+};
+use crate::seq::{Head, MatShape, Role, load_role, validate_tokens};
+use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan};
+
+/// The widest KDA head `bailing::kda_step` takes.
+const MAX_HEAD: usize = 256;
 
 fn load_mat_ex(
     vk: &Vulkan,
@@ -51,50 +53,9 @@ fn load_mat(
     load_mat_ex(vk, set, name, cols, rows, None)
 }
 
-fn host_vec(set: &GgufSet, name: &str, len: usize) -> Result<Vec<f32>, VkError> {
-    set.values(name, len)
-        .map_err(|e| err(format!("{name}: {e}")))
-}
-
-/// Views one expert matrix (`[cols, rows, nexp]` or `[cols, rows]`) with the CPU engine's exact typed matvec.
-fn host_matrix_expert<'a>(
-    set: &'a GgufSet,
-    name: &str,
-    cols: usize,
-    rows: usize,
-    expert: Option<(usize, usize)>,
-) -> Result<EngineMatrix<'a>, VkError> {
-    let info = set
-        .tensor_info(name)
-        .ok_or_else(|| err(format!("missing tensor {name}")))?;
-    if !Role::Matrix.allowed(info.ty) {
-        return Err(err(format!(
-            "{name}: {:?} is not supported as a host matrix for bailingmoe3 on Vulkan",
-            info.ty
-        )));
-    }
-    let rb = row_bytes(info.ty, cols)?;
-    let data = set
-        .tensor_data(name)
-        .map_err(|e| err(format!("{name}: {e}")))?;
-    let (start, stride_rows) = match expert {
-        Some((e, nexp)) => {
-            if info.dims.len() < 3 || info.dims[2] as usize != nexp {
-                return Err(err(format!(
-                    "{name}: dims {:?}, want expert count {nexp}",
-                    info.dims
-                )));
-            }
-            let sr = info.dims[1] as usize;
-            (e * sr * rb, sr)
-        }
-        None => (0usize, rows),
-    };
-    if rows > stride_rows || start + rows * rb > data.len() {
-        return Err(err(format!("{name}: data ends before the requested rows")));
-    }
-    EngineMatrix::new(&data[start..start + rows * rb], info.ty, rows, cols)
-        .map_err(|e| err(format!("{name}: {e}")))
+/// A device buffer of `n` f32 or u32 values (at least one).
+fn values(vk: &Vulkan, n: usize) -> Result<Buffer, VkError> {
+    vk.buffer(4 * n.max(1) as u64)
 }
 
 struct DenseW {
@@ -107,35 +68,43 @@ struct KdaW {
     wq: Mat,
     wk: Mat,
     wv: Mat,
-    conv_w: Vec<f32>,
+    conv_w: Buffer,
     f_a: Mat,
-    dt_b: Vec<f32>,
-    a: Vec<f32>,
+    dt_b: Buffer,
+    a: Buffer,
     beta: Mat,
     g_a: Mat,
-    o_norm: Vec<f32>,
+    o_norm: Buffer,
     wo: Mat,
+    /// The layer's convolution window and recurrent state (the sequence state, laid out as the CPU engine's).
+    conv: Buffer,
+    s: Buffer,
 }
 
 #[allow(clippy::large_enum_variant)]
 enum QueryW {
     Plain(Mat),
-    Lora { a: Mat, norm: Vec<f32>, b: Mat },
+    Lora { a: Mat, norm: Buffer, b: Mat },
 }
 
-struct MlaW<'a> {
+struct MlaW {
     query: QueryW,
     wkv_a: Mat,
-    kv_a_norm: Vec<f32>,
-    wk_b: Vec<EngineMatrix<'a>>,
-    wv_b: Vec<EngineMatrix<'a>>,
+    kv_a_norm: Buffer,
+    /// One matrix per head.
+    wk_b: Vec<Mat>,
+    wv_b: Vec<Mat>,
     gate: Mat,
     wo: Mat,
+    /// `[max_ctx][kl + rp]` latent rows.
+    cache: Buffer,
+    /// This layer's place in [`Work::row_host`].
+    row: usize,
 }
 
 struct MoeW {
     router: Mat,
-    bias: Vec<f32>,
+    bias: Buffer,
     shared: DenseW,
 }
 
@@ -146,142 +115,73 @@ enum FfnW {
 }
 
 #[allow(clippy::large_enum_variant)]
-enum MixerW<'a> {
+enum MixerW {
     Kda(KdaW),
-    Mla(MlaW<'a>),
+    Mla(MlaW),
 }
 
-struct LayerW<'a> {
-    attn_norm: Vec<f32>,
-    mixer: MixerW<'a>,
-    ffn_norm: Vec<f32>,
+struct LayerW {
+    attn_norm: Buffer,
+    mixer: MixerW,
+    ffn_norm: Buffer,
     ffn: FfnW,
 }
 
-/// One matrix-vector product's buffers, with mapped host buffers on both sides: every product is one submission
-/// with no allocation. The driver's cost per allocation and submission grows with the engine's buffer count.
-struct DevBufs {
-    in_buf: Buffer,
-    out_buf: Buffer,
-    upload: RefCell<HostBuffer>,
-    readback: HostBuffer,
+/// The buffers of one token, shared by all layers.
+struct Work {
+    x: Buffer,
+    norm: Buffer,
+    /// `[q | k | v]` before and after the convolution.
+    qkv: Buffer,
+    conv_out: Buffer,
+    /// The snapshot output of the convolution kernel, never written here.
+    unused: Buffer,
+    fa: Buffer,
+    beta: Buffer,
+    og: Buffer,
+    kda_out: Buffer,
+    normed_d: Buffer,
+    a: Buffer,
+    an: Buffer,
+    q: Buffer,
+    kv: Buffer,
+    rope: Buffer,
+    qn: Buffer,
+    qpe: Buffer,
+    qa: Buffer,
+    scores: Buffer,
+    lat: Buffer,
+    lat_part: Buffer,
+    att: Buffer,
+    gl: Buffer,
+    mixed: Buffer,
+    residual: Buffer,
+    norm2: Buffer,
+    g: Buffer,
+    u: Buffer,
+    act: Buffer,
+    ffn: Buffer,
+    sh: Buffer,
+    router_logits: Buffer,
+    probs: Buffer,
+    route_scores: Buffer,
+    route_ids: Buffer,
+    wts: Buffer,
+    down_all: Buffer,
+    zero: Buffer,
+    /// A routed layer's expert ids, read after the submission that routed it.
+    route_host: HostBuffer,
+    /// The latent row each MLA layer wrote for this token.
+    row_host: HostBuffer,
 }
 
-fn dev_matvec(
-    vk: &Vulkan,
-    pipes: &Pipes,
-    scratch: &ActScratch,
-    bufs: &DevBufs,
-    m: &Mat,
-    x: &[f32],
-) -> Result<Vec<f32>, VkError> {
-    if x.len() != m.cols {
-        return Err(err(format!(
-            "matvec input has {} values, matrix {}x{}",
-            x.len(),
-            m.rows,
-            m.cols
-        )));
-    }
-    let (in_bytes, out_bytes) = ((4 * m.cols) as u64, (4 * m.rows) as u64);
-    bufs.upload.borrow_mut().write(0, &f32s(x))?;
-    let mut rec = vk.record()?;
-    vk.copy_range(
-        &mut rec,
-        Bind::all(bufs.upload.borrow().buffer()),
-        Bind::all(&bufs.in_buf),
-        in_bytes,
-    );
-    vk.barrier(&mut rec);
-    let res = matvec_rows(
-        &Dev { vk, pipes },
-        scratch,
-        &mut rec,
-        m,
-        Bind::all(&bufs.in_buf),
-        Bind::all(&bufs.out_buf),
-        1,
-    )
-    .and_then(|()| {
-        vk.barrier(&mut rec);
-        vk.copy_range(
-            &mut rec,
-            Bind::all(&bufs.out_buf),
-            Bind::all(bufs.readback.buffer()),
-            out_bytes,
-        );
-        vk.barrier(&mut rec);
-        vk.finish(&rec)
-    })
-    .and_then(|()| vk.submit(&rec));
-    vk.free_recorder(rec);
-    res?;
-    let raw = bufs.readback.read(0, 4 * m.rows)?;
-    Ok(bytes_f32(&raw))
+struct BailingPipes {
+    latent: LatentPipes,
+    kda: Pipeline,
+    head_gate: Pipeline,
 }
 
-fn top_k_ref(scores: &[f32], k: usize) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..scores.len()).collect();
-    idx.sort_by(|&a, &b| {
-        scores[b]
-            .partial_cmp(&scores[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(&b))
-    });
-    idx.truncate(k);
-    idx
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one routing rule: scores, bias, gate kind, groups, used, normalisation and scale"
-)]
-fn route_host(
-    logits: &[f32],
-    bias: &[f32],
-    sig: bool,
-    groups: (usize, usize),
-    used: usize,
-    norm: bool,
-    scale: f32,
-) -> (Vec<usize>, Vec<f32>) {
-    let mut probs = logits.to_vec();
-    if sig {
-        probs.iter_mut().for_each(|v| *v = sigmoid(*v));
-    } else {
-        softmax(&mut probs);
-    }
-    let mut scores = probs.clone();
-    for (s, b) in scores.iter_mut().zip(bias) {
-        *s += b;
-    }
-    let (n_groups, kept) = groups;
-    if n_groups > 1 {
-        let per = scores.len() / n_groups;
-        let group_scores: Vec<f32> = scores
-            .chunks(per)
-            .map(|g| top_k_ref(g, 2).iter().map(|&i| g[i]).sum())
-            .collect();
-        let keep = top_k_ref(&group_scores, kept);
-        for (g, s) in scores.chunks_mut(per).enumerate() {
-            if !keep.contains(&g) {
-                s.fill(f32::NEG_INFINITY);
-            }
-        }
-    }
-    let sel = top_k_ref(&scores, used);
-    let mut weights: Vec<f32> = sel.iter().map(|&e| probs[e]).collect();
-    if norm {
-        let sum = weights.iter().sum::<f32>().max(6.103_515_6e-5);
-        weights.iter_mut().for_each(|w| *w /= sum);
-    }
-    if scale != 0.0 && scale != 1.0 {
-        weights.iter_mut().for_each(|w| *w *= scale);
-    }
-    (sel, weights)
-}
-
-/// A loaded `bailingmoe3` model on one native Vulkan device (queue item 16).
+/// A loaded `bailingmoe3` model on one native Vulkan device.
 pub struct BailingVk<'a> {
     model: BailingMoe3<'a>,
     id: String,
@@ -289,17 +189,50 @@ pub struct BailingVk<'a> {
     /// `None` for a dense model.
     experts: Option<Experts>,
     set: &'a GgufSet,
-    layers: Vec<LayerW<'a>>,
+    layers: Vec<LayerW>,
+    /// The latent rows of the MLA layers; the delta-attention entries only keep their sizes (the values are on the
+    /// device, see [`Self::state`]).
     state: SeqState,
     pipes: Pipes,
+    own: BailingPipes,
+    work: Work,
     scratch: ActScratch,
-    bufs: DevBufs,
-    output_norm: Vec<f32>,
-    output: Mat,
+    head: Head,
     max_ctx: usize,
     pos: usize,
     /// Declared last: buffers and pipelines above free themselves on drop and need the device alive.
     vk: Vulkan,
+}
+
+/// Refuses, by name, what the device kernels cannot run.
+fn check_limits(model: &BailingMoe3<'_>) -> Result<(), VkError> {
+    let hp = &model.hp;
+    let has = |kda: bool| (0..hp.n_layer).any(|il| model.is_kda(il) == kda);
+    if has(true) && hp.head_dim > MAX_HEAD {
+        return Err(err(format!(
+            "kda.head_dim {} is above the {MAX_HEAD} the recurrence kernel takes",
+            hp.head_dim
+        )));
+    }
+    if has(false) && (hp.kv_lora + hp.rope > MAX_ROW || !hp.rope.is_multiple_of(2)) {
+        return Err(err(format!(
+            "a latent cache row of {} + {} values: the attention kernel takes at most {MAX_ROW}, with an even rope width",
+            hp.kv_lora, hp.rope
+        )));
+    }
+    let narrows = hp.n_group_used < hp.n_groups;
+    if hp.n_dense_lead < hp.n_layer
+        && (hp.n_expert > 512
+            || hp.n_expert_used > 16
+            || (narrows
+                && (hp.n_groups > 64 || hp.n_group_used > 16 || hp.n_expert / hp.n_groups < 2)))
+    {
+        return Err(err(format!(
+            "routing {} of {} experts over {} of {} groups is outside the routing kernel (512 experts, 16 used, 64 groups of at least 2, 16 kept)",
+            hp.n_expert_used, hp.n_expert, hp.n_group_used, hp.n_groups
+        )));
+    }
+    Ok(())
 }
 
 impl<'a> BailingVk<'a> {
@@ -325,6 +258,7 @@ impl<'a> BailingVk<'a> {
             return Err(err("context must be at least one cell"));
         }
         let model = BailingMoe3::load(set).map_err(|e| err(format!("model: {e}")))?;
+        check_limits(&model)?;
         let hp = model.hp.clone();
         let shape = model.linear_shape();
         let vk = Vulkan::new()?;
@@ -333,96 +267,91 @@ impl<'a> BailingVk<'a> {
         let di = shape.value_dim();
         let (nope, rp, kl, vd) = (hp.nope, hp.rope, hp.kv_lora, hp.v_dim);
         let qdim = nh * (nope + rp);
+        let w = model.cache_row_width();
         let moe = hp.n_expert > 0;
-        let pipes = Pipes::load(&vk, false, false, moe, e)?;
+        let pipes = Pipes::load(&vk, true, true, moe, e)?;
+        let own = BailingPipes {
+            latent: LatentPipes::load(&vk)?,
+            kda: rust_pipe(&vk, "bailing::kda_step", 7, 16, None)?,
+            head_gate: rust_pipe(&vk, "bailing::head_gate", 2, 8, None)?,
+        };
         let mut layers = Vec::with_capacity(hp.n_layer);
-        let mut max_rows = hp.n_vocab.max(e).max(di);
-        let mut max_cols = e.max(di);
+        let mut n_mla = 0usize;
         for il in 0..hp.n_layer {
             let t = |s: &str| format!("blk.{il}.{s}");
-            let attn_norm = host_vec(set, &t("attn_norm.weight"), e)?;
+            let attn_norm = vec_f32(&vk, set, &t("attn_norm.weight"), e)?;
             let mixer = if model.is_kda(il) {
-                let mut conv_w = Vec::with_capacity(3 * di * hp.d_conv);
+                let mut taps = Vec::with_capacity(3 * di * hp.d_conv);
                 for n in ["ssm_conv1d_q", "ssm_conv1d_k", "ssm_conv1d_v"] {
-                    conv_w.extend(host_vec(set, &t(&format!("{n}.weight")), di * hp.d_conv)?);
+                    let name = t(&format!("{n}.weight"));
+                    taps.extend(
+                        set.values(&name, di * hp.d_conv)
+                            .map_err(|e| err(format!("{name}: {e}")))?,
+                    );
                 }
+                let conv_w = values(&vk, taps.len())?;
+                vk.upload(&conv_w, &f32s(&taps))?;
                 MixerW::Kda(KdaW {
                     wq: load_mat(&vk, set, &t("attn_q.weight"), e, di)?,
                     wk: load_mat(&vk, set, &t("attn_k.weight"), e, di)?,
                     wv: load_mat(&vk, set, &t("attn_v.weight"), e, di)?,
                     conv_w,
                     f_a: load_mat(&vk, set, &t("ssm_f_a.weight"), e, di)?,
-                    dt_b: host_vec(set, &t("ssm_dt.bias"), di)?,
-                    a: host_vec(set, &t("ssm_a"), nh)?,
+                    dt_b: vec_f32(&vk, set, &t("ssm_dt.bias"), di)?,
+                    a: vec_f32(&vk, set, &t("ssm_a"), nh)?,
                     beta: load_mat(&vk, set, &t("ssm_beta.weight"), e, nh)?,
                     g_a: load_mat(&vk, set, &t("ssm_g_a.weight"), e, di)?,
-                    o_norm: host_vec(set, &t("ssm_norm.weight"), hp.head_dim)?,
+                    o_norm: vec_f32(&vk, set, &t("ssm_norm.weight"), hp.head_dim)?,
                     wo: load_mat(&vk, set, &t("attn_output.weight"), di, e)?,
+                    conv: zero(&vk, 4 * shape.window_len() as u64)?,
+                    s: zero(&vk, 4 * shape.state_len() as u64)?,
                 })
             } else {
                 let query = if hp.q_lora > 0 {
                     QueryW::Lora {
                         a: load_mat(&vk, set, &t("attn_q_a.weight"), e, hp.q_lora)?,
-                        norm: host_vec(set, &t("attn_q_a_norm.weight"), hp.q_lora)?,
+                        norm: vec_f32(&vk, set, &t("attn_q_a_norm.weight"), hp.q_lora)?,
                         b: load_mat(&vk, set, &t("attn_q_b.weight"), hp.q_lora, qdim)?,
                     }
                 } else {
                     QueryW::Plain(load_mat(&vk, set, &t("attn_q.weight"), e, qdim)?)
                 };
-                let mut wk_b = Vec::with_capacity(nh);
-                let mut wv_b = Vec::with_capacity(nh);
-                for h in 0..nh {
-                    wk_b.push(host_matrix_expert(
-                        set,
-                        &t("attn_k_b.weight"),
-                        nope,
-                        kl,
-                        Some((h, nh)),
-                    )?);
-                    wv_b.push(host_matrix_expert(
-                        set,
-                        &t("attn_v_b.weight"),
-                        kl,
-                        vd,
-                        Some((h, nh)),
-                    )?);
-                }
-                max_rows = max_rows.max(qdim).max(kl + rp).max(nh).max(nh * vd);
-                max_cols = max_cols.max(hp.q_lora).max(kl + rp).max(nh * vd).max(qdim);
+                let heads = |name: &str, cols, rows| -> Result<Vec<Mat>, VkError> {
+                    (0..nh)
+                        .map(|h| load_mat_ex(&vk, set, &t(name), cols, rows, Some((h, nh))))
+                        .collect()
+                };
+                n_mla += 1;
                 MixerW::Mla(MlaW {
                     query,
                     wkv_a: load_mat(&vk, set, &t("attn_kv_a_mqa.weight"), e, kl + rp)?,
-                    kv_a_norm: host_vec(set, &t("attn_kv_a_norm.weight"), kl)?,
-                    wk_b,
-                    wv_b,
+                    kv_a_norm: vec_f32(&vk, set, &t("attn_kv_a_norm.weight"), kl)?,
+                    wk_b: heads("attn_k_b.weight", nope, kl)?,
+                    wv_b: heads("attn_v_b.weight", kl, vd)?,
                     gate: load_mat(&vk, set, &t("attn_gate.weight"), e, nh)?,
                     wo: load_mat(&vk, set, &t("attn_output.weight"), nh * vd, e)?,
+                    cache: values(&vk, max_ctx.saturating_mul(w))?,
+                    row: n_mla - 1,
                 })
             };
-            let ffn_norm = host_vec(set, &t("ffn_norm.weight"), e)?;
-            let ffn = if il < hp.n_dense_lead {
-                let ff = hp.n_ff;
-                max_rows = max_rows.max(ff);
-                max_cols = max_cols.max(ff);
-                FfnW::Dense(DenseW {
-                    gate: load_mat(&vk, set, &t("ffn_gate.weight"), e, ff)?,
-                    up: load_mat(&vk, set, &t("ffn_up.weight"), e, ff)?,
-                    down: load_mat(&vk, set, &t("ffn_down.weight"), ff, e)?,
+            let ffn_norm = vec_f32(&vk, set, &t("ffn_norm.weight"), e)?;
+            let dense = |suffix: &str, ff: usize| -> Result<DenseW, VkError> {
+                let m = |n: &str, cols, rows| {
+                    load_mat(&vk, set, &t(&format!("ffn_{n}{suffix}.weight")), cols, rows)
+                };
+                Ok(DenseW {
+                    gate: m("gate", e, ff)?,
+                    up: m("up", e, ff)?,
+                    down: m("down", ff, e)?,
                 })
+            };
+            let ffn = if il < hp.n_dense_lead {
+                FfnW::Dense(dense("", hp.n_ff)?)
             } else {
-                let ne = hp.n_expert;
-                let nff = hp.n_ff_exp;
-                let she = hp.n_ff_shexp;
-                max_rows = max_rows.max(nff).max(she).max(ne);
-                max_cols = max_cols.max(nff).max(she);
                 FfnW::Moe(MoeW {
-                    router: load_mat(&vk, set, &t("ffn_gate_inp.weight"), e, ne)?,
-                    bias: host_vec(set, &t("exp_probs_b.bias"), ne)?,
-                    shared: DenseW {
-                        gate: load_mat(&vk, set, &t("ffn_gate_shexp.weight"), e, she)?,
-                        up: load_mat(&vk, set, &t("ffn_up_shexp.weight"), e, she)?,
-                        down: load_mat(&vk, set, &t("ffn_down_shexp.weight"), she, e)?,
-                    },
+                    router: load_mat(&vk, set, &t("ffn_gate_inp.weight"), e, hp.n_expert)?,
+                    bias: vec_f32(&vk, set, &t("exp_probs_b.bias"), hp.n_expert)?,
+                    shared: dense("_shexp", hp.n_ff_shexp)?,
                 })
             };
             layers.push(LayerW {
@@ -432,20 +361,61 @@ impl<'a> BailingVk<'a> {
                 ffn,
             });
         }
+        let ff = hp.n_ff.max(hp.n_ff_exp).max(hp.n_ff_shexp);
+        let (ne, k) = (hp.n_expert, hp.n_expert_used);
+        let max_cols = [e, di, hp.q_lora, nope, kl + rp, nh * vd, ff]
+            .into_iter()
+            .fold(1, usize::max);
         let scratch = ActScratch::new(&vk, max_cols, 1)?;
-        let bufs = DevBufs {
-            in_buf: vk.buffer((4 * max_cols) as u64)?,
-            out_buf: vk.buffer((4 * max_rows) as u64)?,
-            upload: RefCell::new(vk.host_buffer_mapped((4 * max_cols) as u64)?),
-            readback: vk.host_readback_mapped((4 * max_rows) as u64)?,
+        let work = Work {
+            x: values(&vk, e)?,
+            norm: values(&vk, e)?,
+            qkv: values(&vk, 3 * di)?,
+            conv_out: values(&vk, 3 * di)?,
+            unused: values(&vk, 1)?,
+            fa: values(&vk, di)?,
+            beta: values(&vk, nh)?,
+            og: values(&vk, di)?,
+            kda_out: values(&vk, di)?,
+            normed_d: values(&vk, di)?,
+            a: values(&vk, hp.q_lora)?,
+            an: values(&vk, hp.q_lora)?,
+            q: values(&vk, qdim)?,
+            kv: values(&vk, kl + rp)?,
+            rope: values(&vk, rp)?,
+            qn: values(&vk, nh * nope)?,
+            qpe: values(&vk, nh * rp)?,
+            qa: values(&vk, nh * kl)?,
+            scores: values(&vk, nh.saturating_mul(max_ctx))?,
+            lat: values(&vk, nh * kl)?,
+            lat_part: values(&vk, 32 * nh * kl)?,
+            att: values(&vk, nh * vd)?,
+            gl: values(&vk, nh)?,
+            mixed: values(&vk, e)?,
+            residual: values(&vk, e)?,
+            norm2: values(&vk, e)?,
+            g: values(&vk, ff)?,
+            u: values(&vk, ff)?,
+            act: values(&vk, ff)?,
+            ffn: values(&vk, e)?,
+            sh: values(&vk, e)?,
+            router_logits: values(&vk, ne)?,
+            probs: values(&vk, ne)?,
+            route_scores: values(&vk, ne)?,
+            route_ids: values(&vk, k)?,
+            wts: values(&vk, k)?,
+            down_all: values(&vk, k * e)?,
+            zero: zero(&vk, 4 * e as u64)?,
+            route_host: vk.host_readback_mapped(4 * k.max(1) as u64)?,
+            row_host: vk.host_readback_mapped(4 * (n_mla * w).max(1) as u64)?,
         };
-        let output_norm = host_vec(set, "output_norm.weight", e)?;
         let out_name = if set.tensor_info("output.weight").is_some() {
             "output.weight"
         } else {
             "token_embd.weight"
         };
         let output = load_mat(&vk, set, out_name, e, hp.n_vocab)?;
+        let head = Head::load(&vk, set, output, e)?;
         // the experts last: what they may take is what the rest has left
         let experts = if hp.n_expert > 0 {
             let (e, ff) = (hp.n_embd, hp.n_ff_exp);
@@ -487,10 +457,10 @@ impl<'a> BailingVk<'a> {
             layers,
             state,
             pipes,
+            own,
+            work,
             scratch,
-            bufs,
-            output_norm,
-            output,
+            head,
             max_ctx,
             pos: 0,
             vk,
@@ -533,7 +503,7 @@ impl<'a> BailingVk<'a> {
         1
     }
 
-    /// Device bytes of the sequence state (host-side state; reported as host memory by the server).
+    /// Bytes of latent cache rows at the current position (on the device, with a host copy of the same size).
     #[must_use]
     pub fn kv_bytes(&self) -> usize {
         let attention = self
@@ -574,7 +544,16 @@ impl<'a> BailingVk<'a> {
     }
 
     /// Starts a new sequence: fresh recurrent states and caches.
+    ///
+    /// # Errors
+    /// [`VkError`] when a clear fails.
     pub fn reset(&mut self) -> Result<(), VkError> {
+        for layer in &self.layers {
+            if let MixerW::Kda(k) = &layer.mixer {
+                self.vk.fill_zero(&k.conv)?;
+                self.vk.fill_zero(&k.s)?;
+            }
+        }
         self.state = self.model.new_state_with(KvFormat::F32);
         self.pos = 0;
         Ok(())
@@ -584,223 +563,234 @@ impl<'a> BailingVk<'a> {
         validate_tokens(tokens, self.model.hp.n_vocab, self.pos, self.max_ctx)
     }
 
-    fn run_token(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, VkError> {
-        let logits = {
-            let model = &self.model;
-            let hp = model.hp.clone();
-            let shape = model.linear_shape();
-            let pos = self.pos as u32;
-            let vk = &self.vk;
-            let pipes = &self.pipes;
-            let scratch = &self.scratch;
-            let bufs = &self.bufs;
-            let rope_scaling = &self.rope_scaling;
-            let layers = &self.layers;
-            let experts = &self.experts;
-            let set = self.set;
-            let state = &mut self.state;
-            let e = hp.n_embd;
-            let eps = hp.eps;
-            let mut x = model.embed(token).map_err(|e| err(format!("embed: {e}")))?;
-            let mut cur = vec![0f32; e];
-            for (il, layer) in layers.iter().enumerate() {
-                rms_norm_weighted(&x, &layer.attn_norm, eps, &mut cur);
-                let mixed = match (&layer.mixer, &mut state.layers[il]) {
-                    (MixerW::Kda(k), LayerState::Linear(st)) => {
-                        let di = shape.value_dim();
-                        let mut qkv = vec![0f32; 3 * di];
-                        let (q, rest) = qkv.split_at_mut(di);
-                        let (kk, vv) = rest.split_at_mut(di);
-                        q.copy_from_slice(&dev_matvec(vk, pipes, scratch, bufs, &k.wq, &cur)?);
-                        kk.copy_from_slice(&dev_matvec(vk, pipes, scratch, bufs, &k.wk, &cur)?);
-                        vv.copy_from_slice(&dev_matvec(vk, pipes, scratch, bufs, &k.wv, &cur)?);
-                        let mut conv_out = vec![0f32; 3 * di];
-                        conv_step(&shape, st, &qkv, &k.conv_w, &mut conv_out);
-                        let fa = dev_matvec(vk, pipes, scratch, bufs, &k.f_a, &cur)?;
-                        let mut g = vec![0f32; di];
-                        let dk = hp.head_dim;
-                        for i in 0..di {
-                            g[i] = hp.gate_lower_bound * sigmoid((fa[i] + k.dt_b[i]) * k.a[i / dk]);
-                        }
-                        let beta_raw = dev_matvec(vk, pipes, scratch, bufs, &k.beta, &cur)?;
-                        let b: Vec<f32> = beta_raw.iter().map(|v| sigmoid(*v)).collect();
-                        let mut out = vec![0f32; di];
-                        kda_step(&shape, st, &conv_out, &g, &b, eps, &mut out);
-                        let mut normed = vec![0f32; di];
-                        for h in 0..hp.n_head {
-                            rms_norm_weighted(
-                                &out[h * dk..(h + 1) * dk],
-                                &k.o_norm,
-                                eps,
-                                &mut normed[h * dk..(h + 1) * dk],
-                            );
-                        }
-                        let og = dev_matvec(vk, pipes, scratch, bufs, &k.g_a, &cur)?;
-                        for (n, &o) in normed.iter_mut().zip(&og) {
-                            *n *= sigmoid(o);
-                        }
-                        dev_matvec(vk, pipes, scratch, bufs, &k.wo, &normed)?
-                    }
-                    (MixerW::Mla(m), LayerState::Attn(cache)) => {
-                        let (nh, nope, rp, kl, vd) =
-                            (hp.n_head, hp.nope, hp.rope, hp.kv_lora, hp.v_dim);
-                        let kd = nope + rp;
-                        let mut q = match &m.query {
-                            QueryW::Plain(w) => dev_matvec(vk, pipes, scratch, bufs, w, &cur)?,
-                            QueryW::Lora { a, norm, b } => {
-                                let av = dev_matvec(vk, pipes, scratch, bufs, a, &cur)?;
-                                let mut an = vec![0f32; hp.q_lora];
-                                rms_norm_weighted(&av, norm, eps, &mut an);
-                                dev_matvec(vk, pipes, scratch, bufs, b, &an)?
-                            }
-                        };
-                        let mut kv = dev_matvec(vk, pipes, scratch, bufs, &m.wkv_a, &cur)?;
-                        let (c_raw, k_pe) = kv.split_at_mut(kl);
-                        rope_text_interleaved_scaling(k_pe, rp, rp, pos, rope_scaling);
-                        let mut c = vec![0f32; kl];
-                        rms_norm_weighted(c_raw, &m.kv_a_norm, eps, &mut c);
-                        let mut qa = vec![0f32; nh * (kl + rp)];
-                        let w = kl + rp;
-                        for h in 0..nh {
-                            let qh = &mut q[h * kd..(h + 1) * kd];
-                            rope_text_interleaved_scaling(
-                                &mut qh[nope..],
-                                rp,
-                                rp,
-                                pos,
-                                rope_scaling,
-                            );
-                            let out = &mut qa[h * w..(h + 1) * w];
-                            m.wk_b[h].matvec_seq(&qh[..nope], &mut out[..kl]);
-                            out[kl..].copy_from_slice(&qh[nope..]);
-                        }
-                        let mut krow = c;
-                        krow.extend_from_slice(k_pe);
-                        cache.k.push(&krow, w);
-                        let n = cache.k.len() / w;
-                        let mut kbuf = vec![0f32; n * w];
-                        cache.k.read(0, &mut kbuf, w);
-                        let scale = 1.0 / ((nope + rp) as f32).sqrt();
-                        let mut att = vec![0f32; nh * vd];
-                        for h in 0..nh {
-                            let qh = &qa[h * w..(h + 1) * w];
-                            let mut scores: Vec<f32> = (0..n)
-                                .map(|p| dot(qh, &kbuf[p * w..(p + 1) * w]) * scale)
-                                .collect();
-                            softmax(&mut scores);
-                            let mut lat = vec![0f32; kl];
-                            for p in 0..n {
-                                for d in 0..kl {
-                                    lat[d] += scores[p] * kbuf[p * w + d];
-                                }
-                            }
-                            m.wv_b[h].matvec_seq(&lat, &mut att[h * vd..(h + 1) * vd]);
-                        }
-                        let gl = dev_matvec(vk, pipes, scratch, bufs, &m.gate, &cur)?;
-                        for h in 0..nh {
-                            let s = sigmoid(gl[h]);
-                            for v in &mut att[h * vd..(h + 1) * vd] {
-                                *v *= s;
-                            }
-                        }
-                        dev_matvec(vk, pipes, scratch, bufs, &m.wo, &att)?
-                    }
-                    _ => {
-                        return Err(err(format!(
-                            "layer {il} state kind does not match its mixer"
-                        )));
-                    }
-                };
-                let mut resid = vec![0f32; e];
-                for i in 0..e {
-                    resid[i] = mixed[i] + x[i];
-                }
-                let mut normed = vec![0f32; e];
-                rms_norm_weighted(&resid, &layer.ffn_norm, eps, &mut normed);
-                let ffn = match &layer.ffn {
-                    FfnW::Dense(d) => {
-                        let mut g = dev_matvec(vk, pipes, scratch, bufs, &d.gate, &normed)?;
-                        let u = dev_matvec(vk, pipes, scratch, bufs, &d.up, &normed)?;
-                        silu_mul(&mut g, &u);
-                        dev_matvec(vk, pipes, scratch, bufs, &d.down, &g)?
-                    }
-                    FfnW::Moe(m) => {
-                        let logits = dev_matvec(vk, pipes, scratch, bufs, &m.router, &normed)?;
-                        let (ids, wts) = route_host(
-                            &logits,
-                            &m.bias,
-                            hp.sigmoid_gating,
-                            (hp.n_groups, hp.n_group_used),
-                            hp.n_expert_used,
-                            hp.weights_norm,
-                            hp.weights_scale,
-                        );
-                        let experts = experts
-                            .as_ref()
-                            .ok_or_else(|| err("a routed layer has no experts"))?;
-                        // checks the ids, and counts the route
-                        let routed =
-                            Routed::new(std::slice::from_ref(&ids), hp.n_expert_used, hp.n_expert)?;
-                        let mut parts = vec![Vec::new(); ids.len()];
-                        experts.run_batches(vk, set, il, &routed, |held, _| {
-                            for &(id, ex) in held {
-                                let slot = ids
-                                    .iter()
-                                    .position(|&i| i == id)
-                                    .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
-                                let [gate, up, down] = [&ex.mats[0], &ex.mats[1], &ex.mats[2]];
-                                let mut g = dev_matvec(vk, pipes, scratch, bufs, gate, &normed)?;
-                                let u = dev_matvec(vk, pipes, scratch, bufs, up, &normed)?;
-                                silu_mul(&mut g, &u);
-                                parts[slot] = dev_matvec(vk, pipes, scratch, bufs, down, &g)?;
-                            }
-                            Ok(())
-                        })?;
-                        // summed in route order, whatever the batches were
-                        let mut out = vec![0f32; e];
-                        for (slot, (d, &wt)) in parts.iter().zip(&wts).enumerate() {
-                            if slot == 0 {
-                                for i in 0..e {
-                                    out[i] = d[i] * wt;
-                                }
-                            } else {
-                                for i in 0..e {
-                                    out[i] += d[i] * wt;
-                                }
-                            }
-                        }
-                        let mut g = dev_matvec(vk, pipes, scratch, bufs, &m.shared.gate, &normed)?;
-                        let u = dev_matvec(vk, pipes, scratch, bufs, &m.shared.up, &normed)?;
-                        silu_mul(&mut g, &u);
-                        let sh = dev_matvec(vk, pipes, scratch, bufs, &m.shared.down, &g)?;
-                        for i in 0..e {
-                            out[i] += sh[i];
-                        }
-                        out
-                    }
-                };
-                for i in 0..e {
-                    x[i] = ffn[i] + resid[i];
-                }
+    /// The delta-attention mixer over `work.norm`, into `work.mixed`.
+    fn record_kda(&self, dev: &Dev, rec: &mut Recorder, k: &KdaW) -> Result<(), VkError> {
+        let hp = &self.model.hp;
+        let (nh, dk) = (hp.n_head, hp.head_dim);
+        let di = nh * dk;
+        let w = &self.work;
+        let part = (4 * di) as u64;
+        for (i, m) in [&k.wq, &k.wk, &k.wv].into_iter().enumerate() {
+            let y = Bind::range(&w.qkv, i as u64 * part, part);
+            matvec_rows(dev, &self.scratch, rec, m, Bind::all(&w.norm), y, 1)?;
+        }
+        let conv = need(&dev.pipes.delta_conv, "delta_conv")?;
+        d(
+            dev.vk,
+            rec,
+            conv,
+            &[
+                Bind::all(&k.conv),
+                Bind::all(&w.qkv),
+                Bind::all(&k.conv_w),
+                Bind::all(&w.conv_out),
+                Bind::all(&w.unused),
+            ],
+            &pc(&[3 * di as u32, hp.d_conv as u32, 1, 0]),
+            [(3 * di as u32).div_ceil(64).max(1), 1, 1],
+        )?;
+        self.mv(dev, rec, &k.f_a, &w.norm, Bind::all(&w.fa))?;
+        self.mv(dev, rec, &k.beta, &w.norm, Bind::all(&w.beta))?;
+        self.mv(dev, rec, &k.g_a, &w.norm, Bind::all(&w.og))?;
+        d(
+            dev.vk,
+            rec,
+            &self.own.kda,
+            &[
+                Bind::all(&k.s),
+                Bind::all(&w.conv_out),
+                Bind::all(&w.fa),
+                Bind::all(&k.dt_b),
+                Bind::all(&k.a),
+                Bind::all(&w.beta),
+                Bind::all(&w.kda_out),
+            ],
+            &pc(&[
+                nh as u32,
+                dk as u32,
+                hp.gate_lower_bound.to_bits(),
+                hp.eps.to_bits(),
+            ]),
+            [nh as u32, 1, 1],
+        )?;
+        rmsnorm(
+            dev.vk,
+            rec,
+            &dev.pipes.rmsnorm,
+            &w.kda_out,
+            &k.o_norm,
+            &w.normed_d,
+            dk,
+            nh,
+            hp.eps,
+        )?;
+        let gate = need(&dev.pipes.sigmoid_gate, "sigmoid_gate")?;
+        d(
+            dev.vk,
+            rec,
+            gate,
+            &[Bind::all(&w.normed_d), Bind::all(&w.og)],
+            &pc(&[di as u32]),
+            [(di as u32).div_ceil(64).max(1), 1, 1],
+        )?;
+        self.mv(dev, rec, &k.wo, &w.normed_d, Bind::all(&w.mixed))
+    }
+
+    /// The latent attention mixer over `work.norm`, into `work.mixed`; the new cache row is copied to `row_host`.
+    fn record_mla(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        m: &MlaW,
+        pos: usize,
+    ) -> Result<(), VkError> {
+        let hp = &self.model.hp;
+        let (nh, nope, rp, kl, vd) = (hp.n_head, hp.nope, hp.rope, hp.kv_lora, hp.v_dim);
+        let w = &self.work;
+        match &m.query {
+            QueryW::Plain(wq) => self.mv(dev, rec, wq, &w.norm, Bind::all(&w.q))?,
+            QueryW::Lora { a, norm, b } => {
+                self.mv(dev, rec, a, &w.norm, Bind::all(&w.a))?;
+                rmsnorm(
+                    dev.vk,
+                    rec,
+                    &dev.pipes.rmsnorm,
+                    &w.a,
+                    norm,
+                    &w.an,
+                    hp.q_lora,
+                    1,
+                    hp.eps,
+                )?;
+                self.mv(dev, rec, b, &w.an, Bind::all(&w.q))?;
             }
-            if want_logits {
-                let mut head_in = vec![0f32; e];
-                rms_norm_weighted(&x, &self.output_norm, eps, &mut head_in);
-                Some(dev_matvec(
-                    &self.vk,
-                    &self.pipes,
-                    &self.scratch,
-                    &self.bufs,
-                    &self.output,
-                    &head_in,
-                )?)
-            } else {
-                None
-            }
+        }
+        self.mv(dev, rec, &m.wkv_a, &w.norm, Bind::all(&w.kv))?;
+        let shape = LatentShape {
+            nh,
+            nope,
+            rp,
+            kl,
+            t: 1,
+            pos0: pos,
+            max_ctx: self.max_ctx,
         };
+        self.own.latent.record_cache_and_query(
+            dev.vk,
+            rec,
+            &shape,
+            hp.eps,
+            &CacheBufs {
+                kv_in: &w.kv,
+                kv_norm: &m.kv_a_norm,
+                rope: &w.rope,
+                cache: &m.cache,
+                q_in: &w.q,
+                qn: &w.qn,
+                qpe: &w.qpe,
+            },
+        )?;
+        // the per-head matrices go through the shared matvec kernels, which round the activation as the CPU does
+        let head = |buf, h: usize, n: usize| Bind::range(buf, (4 * h * n) as u64, (4 * n) as u64);
+        for (h, wk) in m.wk_b.iter().enumerate() {
+            let (x, y) = (head(&w.qn, h, nope), head(&w.qa, h, kl));
+            matvec_rows(dev, &self.scratch, rec, wk, x, y, 1)?;
+        }
+        self.own.latent.record_attend(
+            dev.vk,
+            rec,
+            &shape,
+            1.0 / ((nope + rp) as f32).sqrt(),
+            &AttendBufs {
+                qa: &w.qa,
+                qpe: &w.qpe,
+                cache: &m.cache,
+                scores: &w.scores,
+                lat: &w.lat,
+                lat_part: &w.lat_part,
+            },
+        )?;
+        for (h, wv) in m.wv_b.iter().enumerate() {
+            let (x, y) = (head(&w.lat, h, kl), head(&w.att, h, vd));
+            matvec_rows(dev, &self.scratch, rec, wv, x, y, 1)?;
+        }
+        self.mv(dev, rec, &m.gate, &w.norm, Bind::all(&w.gl))?;
+        let n = (nh * vd) as u32;
+        d(
+            dev.vk,
+            rec,
+            &self.own.head_gate,
+            &[Bind::all(&w.att), Bind::all(&w.gl)],
+            &pc(&[n, vd as u32]),
+            [n.div_ceil(64).max(1), 1, 1],
+        )?;
+        self.mv(dev, rec, &m.wo, &w.att, Bind::all(&w.mixed))?;
+        let row = self.model.cache_row_width();
+        let bytes = (4 * row) as u64;
+        dev.vk.copy_range(
+            rec,
+            Bind::range(&m.cache, (4 * pos * row) as u64, bytes),
+            Bind::range(w.row_host.buffer(), (4 * m.row * row) as u64, bytes),
+            bytes,
+        );
+        dev.vk.barrier(rec);
+        Ok(())
+    }
+
+    /// `out = down(silu(gate(x)) * up(x))`.
+    fn record_swiglu(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        f: &DenseW,
+        x: &Buffer,
+        out: &Buffer,
+    ) -> Result<(), VkError> {
+        let w = &self.work;
+        let gate_up = [(&f.gate, &w.g), (&f.up, &w.u)];
+        matvec_rows_shared(dev, &self.scratch, rec, &gate_up, x, 1)?;
+        silu_mul_flat(dev, rec, &w.g, &w.u, &w.act, f.down.cols)?;
+        self.mv(dev, rec, &f.down, &w.act, Bind::all(out))
+    }
+
+    fn run_token(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, VkError> {
+        let x = self
+            .model
+            .embed(token)
+            .map_err(|e| err(format!("embed: {e}")))?;
+        let pos = self.pos;
+        let table: Vec<f32> =
+            rope_pair_cos_sin(self.model.hp.rope, pos as u32, &self.rope_scaling, None)
+                .iter()
+                .flat_map(|&(c, s)| [c, s])
+                .collect();
+        let (xb, table) = (f32s(&x), f32s(&table));
+        let dev = Dev {
+            vk: &self.vk,
+            pipes: &self.pipes,
+        };
+        let mut upload: Vec<(&Buffer, u64, &[u8])> = vec![(&self.work.x, 0, xb.as_slice())];
+        if !table.is_empty() {
+            upload.push((&self.work.rope, 0, table.as_slice()));
+        }
+        self.run_layers(&dev, pos, want_logits, &upload)?;
+        let logits = if want_logits {
+            self.head.read_logits()?
+        } else {
+            Vec::new()
+        };
+        // the host's copy of the new latent rows, only now that every submission of the token has finished
+        let width = self.model.cache_row_width();
+        for (layer, st) in self.layers.iter().zip(&mut self.state.layers) {
+            let (MixerW::Mla(m), LayerState::Attn(cache)) = (&layer.mixer, st) else {
+                continue;
+            };
+            let raw = self.work.row_host.read(4 * m.row * width, 4 * width)?;
+            cache.k.push(&bytes_f32(&raw), width);
+        }
         self.pos += 1;
         self.state.pos = self.pos as u32;
-        Ok(logits.unwrap_or_default())
+        Ok(logits)
     }
 
     /// What [`crate::ExpertTier`] works on.
@@ -830,20 +820,43 @@ impl<'a> BailingVk<'a> {
         Ok(last)
     }
 
-    /// The sequence as the CPU engine's state (recurrent KDA states and MLA key caches).
+    /// The sequence as the CPU engine's state (recurrent KDA states, read from the device, and MLA key caches).
     ///
     /// # Errors
-    /// None today; retained for the shared engine interface.
+    /// [`VkError`] when the read fails.
     pub fn state(&self) -> Result<SeqState, VkError> {
-        Ok(self.state.clone())
+        let mut st = self.state.clone();
+        let shape = self.model.linear_shape();
+        let (conv, s) = (4 * shape.window_len() as u64, 4 * shape.state_len() as u64);
+        let parts: Vec<(&Buffer, u64)> = self
+            .layers
+            .iter()
+            .filter_map(|l| match &l.mixer {
+                MixerW::Kda(k) => Some([(&k.conv, conv), (&k.s, s)]),
+                MixerW::Mla(_) => None,
+            })
+            .flatten()
+            .collect();
+        let mut read = self.vk.download_many(&parts)?.into_iter();
+        for ls in &mut st.layers {
+            if let LayerState::Linear(l) = ls {
+                let (Some(c), Some(s)) = (read.next(), read.next()) else {
+                    return Err(err(
+                        "the device holds fewer recurrent layers than the state",
+                    ));
+                };
+                l.conv = bytes_f32(&c);
+                l.s = bytes_f32(&s);
+            }
+        }
+        Ok(st)
     }
 
     /// Replaces the sequence state after checking every layer's kind and sizes.
     ///
     /// # Errors
-    /// [`VkError`] for a state that does not fit this model.
+    /// [`VkError`] for a state that does not fit this model, or a failed upload.
     pub fn install_state(&mut self, st: &SeqState) -> Result<(), VkError> {
-        let hp = &self.model.hp;
         let shape = self.model.linear_shape();
         let width = self.model.cache_row_width();
         let pos = st.pos as usize;
@@ -860,30 +873,41 @@ impl<'a> BailingVk<'a> {
                 self.layers.len()
             )));
         }
-        for (il, ls) in st.layers.iter().enumerate() {
-            match (&self.layers[il].mixer, ls) {
-                (MixerW::Kda(_), LayerState::Linear(s)) => {
+        let mut bytes: Vec<(&Buffer, Vec<u8>)> = Vec::new();
+        for (il, (layer, ls)) in self.layers.iter().zip(&st.layers).enumerate() {
+            match (&layer.mixer, ls) {
+                (MixerW::Kda(k), LayerState::Linear(s)) => {
                     if s.conv.len() != shape.window_len() || s.s.len() != shape.state_len() {
                         return Err(err(format!("the KDA state of layer {il} does not fit")));
                     }
+                    bytes.push((&k.conv, f32s(&s.conv)));
+                    bytes.push((&k.s, f32s(&s.s)));
                 }
-                (MixerW::Mla(_), LayerState::Attn(c)) => {
+                (MixerW::Mla(m), LayerState::Attn(c)) => {
                     if c.index.dim != 0 || !c.index.raw.is_empty() || !c.index.pooled.is_empty() {
                         return Err(err(format!(
                             "attention layer {il} carries indexer keys this model has no use for"
                         )));
                     }
                     let n = pos * width;
-                    if c.k.as_f32().len() != n || !c.v.as_f32().is_empty() {
+                    if !matches!(c.k, KvStore::F32(_))
+                        || c.k.as_f32().len() != n
+                        || !c.v.as_f32().is_empty()
+                    {
                         return Err(err(format!(
-                            "the MLA cache of layer {il} does not hold {pos} key rows of {width}"
+                            "the MLA cache of layer {il} does not hold {pos} f32 key rows of {width}"
                         )));
+                    }
+                    if n > 0 {
+                        bytes.push((&m.cache, f32s(&c.k.as_f32())));
                     }
                 }
                 _ => return Err(err(format!("layer {il} has the wrong state kind"))),
             }
         }
-        let _ = hp;
+        let parts: Vec<(&Buffer, u64, &[u8])> =
+            bytes.iter().map(|(b, v)| (*b, 0, v.as_slice())).collect();
+        self.vk.upload_many(&parts)?;
         self.state = st.clone();
         self.pos = pos;
         Ok(())
@@ -892,9 +916,14 @@ impl<'a> BailingVk<'a> {
     /// The session as a `bailingmoe3` slot file (the CPU engine's own kind).
     ///
     /// # Errors
-    /// [`VkError`] when the state cannot encode.
+    /// [`VkError`] when the state cannot be read or encoded.
     pub fn slot_bytes(&self, ids: &[u32], logits: &[f32]) -> Result<Vec<u8>, VkError> {
-        Ok(Slot::encode_bailingmoe3(&self.id, ids, &self.state, logits))
+        Ok(Slot::encode_bailingmoe3(
+            &self.id,
+            ids,
+            &self.state()?,
+            logits,
+        ))
     }
 
     /// Installs a slot file; returns its token ids and stored logits.
@@ -909,6 +938,139 @@ impl<'a> BailingVk<'a> {
             .map_err(|e| err(e.to_string()))?;
         self.install_state(&st)?;
         Ok((ids, logits))
+    }
+}
+
+impl RoutedRow for BailingVk<'_> {
+    const ARCH: &'static str = "bailingmoe3";
+
+    fn parts(&self) -> RowParts<'_> {
+        let hp = &self.model.hp;
+        RowParts {
+            vk: &self.vk,
+            set: self.set,
+            experts: self.experts.as_ref(),
+            scratch: &self.scratch,
+            route_host: &self.work.route_host,
+            x: &self.work.x,
+            head: &self.head,
+            zero: &self.work.zero,
+            down_all: &self.work.down_all,
+            wts: &self.work.wts,
+            width: hp.n_embd,
+            eps: hp.eps,
+            n_layer: self.layers.len(),
+            n_expert: hp.n_expert,
+            n_expert_used: hp.n_expert_used,
+        }
+    }
+
+    /// The mixer and its residual, the FFN norm, then a dense FFN in full, or a routed layer's router, shared expert,
+    /// route and the copy of its ids for the host.
+    fn record_block(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        il: usize,
+        pos: usize,
+    ) -> Result<bool, VkError> {
+        let hp = &self.model.hp;
+        let (e, eps) = (hp.n_embd, hp.eps);
+        let layer = &self.layers[il];
+        let w = &self.work;
+        let norm = |rec: &mut Recorder, x: &Buffer, g: &Buffer, y: &Buffer| {
+            rmsnorm(dev.vk, rec, &dev.pipes.rmsnorm, x, g, y, e, 1, eps)
+        };
+        norm(rec, &w.x, &layer.attn_norm, &w.norm)?;
+        match &layer.mixer {
+            MixerW::Kda(k) => self.record_kda(dev, rec, k)?,
+            MixerW::Mla(m) => self.record_mla(dev, rec, m, pos)?,
+        }
+        self.add(dev, rec, &w.mixed, &w.x, &w.residual)?;
+        norm(rec, &w.residual, &layer.ffn_norm, &w.norm2)?;
+        match &layer.ffn {
+            FfnW::Dense(f) => {
+                self.record_swiglu(dev, rec, f, &w.norm2, &w.ffn)?;
+                self.add(dev, rec, &w.ffn, &w.residual, &w.x)?;
+                Ok(false)
+            }
+            FfnW::Moe(m) => {
+                self.mv(dev, rec, &m.router, &w.norm2, Bind::all(&w.router_logits))?;
+                let route = need(&dev.pipes.route_ds2, "route_ds2")?;
+                let narrows = hp.n_group_used < hp.n_groups;
+                let (groups, kept) = if narrows {
+                    (hp.n_groups, hp.n_group_used)
+                } else {
+                    (0, 0)
+                };
+                d(
+                    dev.vk,
+                    rec,
+                    route,
+                    &[
+                        Bind::all(&w.router_logits),
+                        Bind::all(&m.bias),
+                        Bind::all(&w.probs),
+                        Bind::all(&w.route_scores),
+                        Bind::all(&w.route_ids),
+                        Bind::all(&w.wts),
+                    ],
+                    &pc(&[
+                        hp.n_expert as u32,
+                        hp.n_expert_used as u32,
+                        u32::from(hp.sigmoid_gating),
+                        groups as u32,
+                        kept as u32,
+                        u32::from(hp.weights_norm),
+                        hp.weights_scale.to_bits(),
+                        0,
+                    ]),
+                    [1, 1, 1],
+                )?;
+                let bytes = (4 * hp.n_expert_used) as u64;
+                dev.vk.copy_range(
+                    rec,
+                    Bind::range(&w.route_ids, 0, bytes),
+                    Bind::range(w.route_host.buffer(), 0, bytes),
+                    bytes,
+                );
+                dev.vk.barrier(rec);
+                // the shared expert does not wait for the route
+                self.record_swiglu(dev, rec, &m.shared, &w.norm2, &w.sh)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn record_routed(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        _il: usize,
+        ids: &[usize],
+        held: &[(usize, &ExpertW)],
+        _first: bool,
+        last: bool,
+    ) -> Result<(), VkError> {
+        let e = self.model.hp.n_embd;
+        let w = &self.work;
+        for &(id, ex) in held {
+            let slot = ids
+                .iter()
+                .position(|&i| i == id)
+                .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
+            let gate_up = [(&ex.mats[0], &w.g), (&ex.mats[1], &w.u)];
+            matvec_rows_shared(dev, &self.scratch, rec, &gate_up, &w.norm2, 1)?;
+            silu_mul_flat(dev, rec, &w.g, &w.u, &w.act, self.model.hp.n_ff_exp)?;
+            let y = Bind::range(&w.down_all, (4 * slot * e) as u64, (4 * e) as u64);
+            self.mv(dev, rec, &ex.mats[2], &w.act, y)?;
+        }
+        if last {
+            self.combine(dev, rec, &w.ffn, e)?;
+            self.add(dev, rec, &w.ffn, &w.sh, &w.mixed)?;
+            self.add(dev, rec, &w.mixed, &w.residual, &w.x)?;
+        }
+        Ok(())
     }
 }
 

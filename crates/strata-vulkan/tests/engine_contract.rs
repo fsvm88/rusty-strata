@@ -655,7 +655,7 @@ contract_tests! {
         testkit::tiny_bailingmoe3_with(SEED, &[]),
         open!(BailingVk::open),
         cpu!(BailingMoe3),
-        Kv::Host,
+        Kv::Device,
     ) };
 }
 

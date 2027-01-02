@@ -30,6 +30,7 @@ mod hybrid;
 mod lfm2;
 mod mamba_row;
 mod mixtral;
+mod mla;
 mod mx_pool;
 mod nemotron;
 mod plan;

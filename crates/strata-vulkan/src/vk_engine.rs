@@ -589,7 +589,7 @@ chunked_engine!(Gemma4Vk, encode_gemma4, device; pooled expert_tier_mut; top hea
 chunked_engine!(NemotronVk, encode_nemotron_h, device, recurrent_usage; pooled expert_tier_mut; top head.top);
 chunked_engine!(Lfm2Vk, encode_lfm2, device, recurrent_usage; pooled expert_tier_mut; top head.top);
 chunked_engine!(GraniteVk, encode_granitehybrid, device, recurrent_usage; pooled expert_tier_mut; top head.top);
-chunked_engine!(BailingVk, encode_bailingmoe3, host, recurrent_usage; pooled expert_tier_mut);
+chunked_engine!(BailingVk, encode_bailingmoe3, device, recurrent_usage; pooled expert_tier_mut);
 
 #[deny(unconditional_recursion)]
 impl VkEngine for Qwen4Vk<'_> {

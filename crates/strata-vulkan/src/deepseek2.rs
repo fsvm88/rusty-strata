@@ -15,6 +15,7 @@ use strata_engine::rope::{RopeScaling, rope_pair_cos_sin, rope_text_interleaved_
 use strata_engine::slotfile::Slot;
 use strata_gguf::{Dims, GgmlType, GgufSet};
 
+use crate::mla::{AttendBufs, CacheBufs, LatentPipes, LatentShape, rust_pipe};
 use crate::pooled::{Experts, LayerExperts, Routed, TierPool, prepare_checked};
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, act_fmt_code, bytes_f32, d, err, f32s, matvec_rows,
@@ -22,7 +23,7 @@ use crate::qwen35::{
 };
 use crate::seq::{MatShape, Role, load_role, validate_tokens};
 use crate::weights::WKind;
-use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan, rust_shader};
+use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan};
 
 /// Prompt chunk rows of the batched prefill path (below 32 so the shared matvec kernels stay on their exact single-row
 /// arithmetic instead of the cooperative prompt GEMMs).
@@ -373,14 +374,9 @@ struct MlaDevW {
 }
 
 struct MlaPipes {
-    cache_rows: Pipeline,
-    prepare_q: Pipeline,
+    latent: LatentPipes,
     absorb: Pipeline,
     expand: Pipeline,
-    score: Pipeline,
-    softmax: Pipeline,
-    value: Pipeline,
-    value_merge: Pipeline,
 }
 
 /// Device MLA attention state for non-indexer models: per-layer weights and f32 latent caches plus the chunk scratch
@@ -403,23 +399,9 @@ struct DeviceMla {
     nh: usize,
     nope: usize,
     rp: usize,
-    kd: usize,
     kl: usize,
     vd: usize,
     w: usize,
-}
-
-fn mla_pipe(
-    vk: &Vulkan,
-    key: &str,
-    nb: u32,
-    push: u32,
-    sg: Option<u32>,
-) -> Result<Pipeline, VkError> {
-    let spv = rust_shader(key).ok_or_else(|| err(format!("rust shader {key} was not built")))?;
-    let mut p = vk.pipeline_named(key, spv, nb, push, sg)?;
-    p.set_label(key);
-    Ok(p)
 }
 
 /// Device buffers of the batched prefill chunks (up to `CHUNK` token rows).
@@ -1060,14 +1042,9 @@ impl<'a> Deepseek2Vk<'a> {
                 // a refusal here (another program took the room) leaves attention on the host
                 let build = || -> Result<DeviceMla, VkError> {
                     let pipes = MlaPipes {
-                        cache_rows: mla_pipe(&vk, "ds2::cache_rows", 4, 24, None)?,
-                        prepare_q: mla_pipe(&vk, "ds2::prepare_q", 4, 16, None)?,
-                        absorb: mla_pipe(&vk, "ds2::absorb", 3, 16, Some(32))?,
-                        expand: mla_pipe(&vk, "ds2::expand", 3, 16, Some(32))?,
-                        score: mla_pipe(&vk, "ds2::attention_score", 4, 36, Some(32))?,
-                        softmax: mla_pipe(&vk, "ds2::attention_softmax", 1, 12, Some(32))?,
-                        value: mla_pipe(&vk, "ds2::attention_value", 4, 24, None)?,
-                        value_merge: mla_pipe(&vk, "ds2::attention_value_merge", 2, 8, None)?,
+                        latent: LatentPipes::load(&vk)?,
+                        absorb: rust_pipe(&vk, "ds2::absorb", 3, 16, Some(32))?,
+                        expand: rust_pipe(&vk, "ds2::expand", 3, 16, Some(32))?,
                     };
                     let lw_all = host_attn
                         .as_ref()
@@ -1136,7 +1113,6 @@ impl<'a> Deepseek2Vk<'a> {
                         nh: hp.n_head,
                         nope: hp.nope,
                         rp: hp.rope,
-                        kd: hp.nope + hp.rope,
                         kl: hp.kv_lora,
                         vd: hp.v_dim,
                         w,
@@ -2031,41 +2007,29 @@ impl<'a> Deepseek2Vk<'a> {
             .ok_or_else(|| err("device MLA state missing"))?;
         let wgt = &ml.weights[il];
         let cache = &ml.caches[il];
-        let w = ml.w as u32;
-        let pairs = (t * ml.nh) as u32;
-        let eps = hp.eps.to_bits();
-        d(
+        let shape = LatentShape {
+            nh: ml.nh,
+            nope: ml.nope,
+            rp: ml.rp,
+            kl: ml.kl,
+            t,
+            pos0,
+            max_ctx: ml.max_ctx,
+        };
+        ml.pipes.latent.record_cache_and_query(
             &self.vk,
             rec,
-            &ml.pipes.cache_rows,
-            &[
-                Bind::all(kv_in),
-                Bind::all(&wgt.kv_a_norm),
-                Bind::all(&ml.rope_dev),
-                Bind::all(cache),
-            ],
-            &pc(&[
-                ml.kl as u32,
-                ml.rp as u32,
-                (ml.kl + ml.rp) as u32,
-                w,
-                pos0 as u32,
-                eps,
-            ]),
-            [t as u32, 1, 1],
-        )?;
-        d(
-            &self.vk,
-            rec,
-            &ml.pipes.prepare_q,
-            &[
-                Bind::all(q_in),
-                Bind::all(&ml.rope_dev),
-                Bind::all(&ml.qn),
-                Bind::all(&ml.qpe),
-            ],
-            &pc(&[ml.nh as u32, ml.nope as u32, ml.rp as u32, ml.kd as u32]),
-            [pairs, 1, 1],
+            &shape,
+            hp.eps,
+            &CacheBufs {
+                kv_in,
+                kv_norm: &wgt.kv_a_norm,
+                rope: &ml.rope_dev,
+                cache,
+                q_in,
+                qn: &ml.qn,
+                qpe: &ml.qpe,
+            },
         )?;
         d(
             &self.vk,
@@ -2075,77 +2039,20 @@ impl<'a> Deepseek2Vk<'a> {
             &pc(&[ml.nh as u32, ml.nope as u32, ml.kl as u32, t as u32]),
             [(ml.kl as u32).div_ceil(8).max(1), ml.nh as u32, 1],
         )?;
-        let split_cells = if t == 1 {
-            ((pos0 + 1).div_ceil(64)).clamp(1, 32) as u32
-        } else {
-            1
-        };
-        d(
+        ml.pipes.latent.record_attend(
             &self.vk,
             rec,
-            &ml.pipes.score,
-            &[
-                Bind::all(&ml.qa),
-                Bind::all(&ml.qpe),
-                Bind::all(cache),
-                Bind::all(&ml.scores),
-            ],
-            &pc(&[
-                ml.nh as u32,
-                ml.kl as u32,
-                ml.rp as u32,
-                w,
-                t as u32,
-                pos0 as u32,
-                ml.max_ctx as u32,
-                self.attn_scale.to_bits(),
-                split_cells,
-            ]),
-            [pairs, split_cells, 1],
+            &shape,
+            self.attn_scale,
+            &AttendBufs {
+                qa: &ml.qa,
+                qpe: &ml.qpe,
+                cache,
+                scores: &ml.scores,
+                lat: &ml.lat,
+                lat_part: &ml.lat_part,
+            },
         )?;
-        d(
-            &self.vk,
-            rec,
-            &ml.pipes.softmax,
-            &[Bind::all(&ml.scores)],
-            &pc(&[ml.nh as u32, pos0 as u32, ml.max_ctx as u32]),
-            [pairs, 1, 1],
-        )?;
-        let n_splits = if t == 1 {
-            ((pos0 + 1).div_ceil(64)).clamp(1, 32) as u32
-        } else {
-            1
-        };
-        d(
-            &self.vk,
-            rec,
-            &ml.pipes.value,
-            &[
-                Bind::all(&ml.scores),
-                Bind::all(cache),
-                Bind::all(&ml.lat),
-                Bind::all(&ml.lat_part),
-            ],
-            &pc(&[
-                ml.nh as u32,
-                ml.kl as u32,
-                w,
-                pos0 as u32,
-                ml.max_ctx as u32,
-                n_splits,
-            ]),
-            [(ml.kl as u32).div_ceil(256).max(1), pairs, n_splits],
-        )?;
-        if n_splits > 1 {
-            d(
-                &self.vk,
-                rec,
-                &ml.pipes.value_merge,
-                &[Bind::all(&ml.lat_part), Bind::all(&ml.lat)],
-                &pc(&[ml.kl as u32, n_splits]),
-                [(ml.kl as u32).div_ceil(256).max(1), pairs, 1],
-            )?;
-        }
         d(
             &self.vk,
             rec,
