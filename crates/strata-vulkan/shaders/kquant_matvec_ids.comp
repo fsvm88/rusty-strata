@@ -3,7 +3,7 @@
 // routed experts need no host readback. Same item arithmetic and reduction as `kquant_matvec_slots`. Grid
 // [ceil(rows / 8), n_slots, 1]; bindings: ids, expert matrix addresses (uvec2 per (flat expert * 3 + mat)), qa, da, y,
 // kvt; push { rows, cols, kind | flags, base_and_mat } where bit 0x100 of kind selects per-slot activations
-// (block base = slot * (cols / 256)).
+// (block base = slot * (cols / 256), or slot * (cols / 32) for IQ4_NL, whose activation is Q8_0).
 
 #version 450
 #extension GL_EXT_integer_dot_product : require
@@ -35,7 +35,9 @@ void main() {
     const bool per_slot = (pc.kind & 0x100u) != 0u;
     const uint id = ids[g];
     W wbuf = W(addr[pc.base + id * 3u]);
-    const uint abase = per_slot ? g * (pc.cols >> 8u) : 0u;
+    // Activation blocks per slot: Q8_0 (32 values) for IQ4_NL (kind 4), Q8_K (256 values) for the other kinds.
+    const uint slot_blocks = kind == 4u ? (pc.cols >> 5u) : (pc.cols >> 8u);
+    const uint abase = per_slot ? g * slot_blocks : 0u;
     float acc = 0.0;
     const bool in_row = row < pc.rows;
     if (kind == 0u) {
