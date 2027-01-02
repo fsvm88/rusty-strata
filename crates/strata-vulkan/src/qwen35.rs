@@ -14,6 +14,7 @@ use strata_engine::rope::{RopeScalingType, Sections, pair_on_extra_track, theta_
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
+use crate::plan::{KqKernel, kquant_grid};
 use crate::pooled::{ExpertW, Experts, LayerExperts, Routed};
 use crate::seq::{submit_with, upload_prepared, validate_tokens};
 use crate::topk::TopOut;
@@ -197,6 +198,7 @@ pub(crate) struct Pipes {
     pub(crate) matvec_q8_0: Pipeline,
     pub(crate) matvec_q8_0_coalesced: Pipeline,
     pub(crate) kquant: Pipeline,
+    pub(crate) kquant_tiled: Pipeline,
     pub(crate) gemm_q8_0_coop: Pipeline,
     pub(crate) gemm_f32_coop: Pipeline,
     /// Use the cooperative-matrix prompt GEMMs on production-width models.
@@ -329,6 +331,7 @@ impl Pipes {
             matvec_q8_0: mk(vk, "matvec_q8_0_exact", 4, 8, None)?,
             matvec_q8_0_coalesced: mk(vk, "matvec_q8_0_coalesced", 4, 8, None)?,
             kquant: mk(vk, "kquant_matvec_t", 5, 16, None)?,
+            kquant_tiled: mk(vk, "kquant_matvec_tiled", 5, 16, None)?,
             gemm_q8_0_coop: mk(vk, "gemm_q8_0_coop", 3, 12, Some(32))?,
             gemm_f32_coop: mk(vk, "gemm_f32_coop", 3, 12, Some(32))?,
             coop: n_embd >= 1024,
@@ -976,22 +979,42 @@ pub(crate) fn matvec_rows(
             let fmt =
                 act_fmt(m.kind).ok_or_else(|| err("quantised matrix has no activation format"))?;
             quantize_act_rows(dev, scratch, rec, x, m.cols, rows, fmt)?;
-            d(
-                vk,
-                rec,
-                &pipes.kquant,
-                &[
-                    Bind::all(&m.buf),
-                    Bind::all(&scratch.q),
-                    Bind::all(&scratch.d),
-                    y,
-                    Bind::all(&pipes.kvt),
-                ],
-                &pc(&[m.rows as u32, m.cols as u32, kind, t]),
-                [(m.rows as u32).div_ceil(8).max(1), t, 1],
-            )
+            dispatch_kquant(dev, scratch, rec, m, kind, y, rows)?;
+            vk.barrier(rec);
+            Ok(())
         }
     }
+}
+
+/// The product of a k-quant matrix and the `rows` rows in `scratch.q`/`scratch.d`, without the barrier after it. Several
+/// rows go to the tiled kernel, which reads the weights once for a tile of them ([`kquant_grid`]); the bits are the same.
+fn dispatch_kquant(
+    dev: &Dev,
+    scratch: &ActScratch,
+    rec: &mut Recorder,
+    m: &Mat,
+    kind: u32,
+    y: Bind<'_>,
+    rows: usize,
+) -> Result<(), VkError> {
+    let (kernel, grid) = kquant_grid(m.rows, rows);
+    let pipe = match kernel {
+        KqKernel::PerRow => &dev.pipes.kquant,
+        KqKernel::Tiled => &dev.pipes.kquant_tiled,
+    };
+    dev.vk.dispatch(
+        rec,
+        pipe,
+        &[
+            Bind::all(&m.buf),
+            Bind::all(&scratch.q),
+            Bind::all(&scratch.d),
+            y,
+            Bind::all(&dev.pipes.kvt),
+        ],
+        &pc(&[m.rows as u32, m.cols as u32, kind, rows as u32]),
+        grid,
+    )
 }
 
 /// One-row products that have nothing in common but the recording: each has its own scratch, input and output. When all
@@ -1066,24 +1089,11 @@ pub(crate) fn matvec_rows_shared(
         return Ok(());
     };
     quantize_act_rows(dev, scratch, rec, Bind::all(x), cols, rows, fmt)?;
-    let t = rows as u32;
     for (m, y) in ms {
         let WKind::Quant(kind) = m.kind else {
             return Err(err("a matrix changed its kind"));
         };
-        dev.vk.dispatch(
-            rec,
-            &dev.pipes.kquant,
-            &[
-                Bind::all(&m.buf),
-                Bind::all(&scratch.q),
-                Bind::all(&scratch.d),
-                Bind::all(y),
-                Bind::all(&dev.pipes.kvt),
-            ],
-            &pc(&[m.rows as u32, m.cols as u32, kind, t]),
-            [(m.rows as u32).div_ceil(8).max(1), t, 1],
-        )?;
+        dispatch_kquant(dev, scratch, rec, m, kind, Bind::all(y), rows)?;
     }
     dev.vk.barrier(rec);
     Ok(())
@@ -3715,6 +3725,7 @@ mod tests {
     }
 
     // One quantise for a shared input, sibling products overlapping: the same bits as one matvec at a time.
+    // covers S19-R194, S19-R107
     #[test]
     fn matrices_sharing_an_input_give_the_same_bits_as_one_at_a_time() {
         let mut cfg = config(false);
@@ -3734,8 +3745,9 @@ mod tests {
             })
             .collect();
         assert!(act_fmt_code(&mats[0]).is_some(), "the fixture is quantised");
-        let scratch = ActScratch::new(&vk, e, 4).unwrap();
-        for rows in [1usize, 3] {
+        let scratch = ActScratch::new(&vk, e, PAD_ROWS).unwrap();
+        // 4 rows and more take the tiled kernel (S19-R194)
+        for rows in [1usize, 3, 4, 9, 17, 64] {
             let x: Vec<f32> = (0..rows * e)
                 .map(|i| (i % 37) as f32 / 37.0 - 0.5)
                 .collect();
@@ -3763,7 +3775,25 @@ mod tests {
                     .map(|b| vk.download(b, b.size()).unwrap())
                     .collect()
             };
-            assert_eq!(run(true), run(false), "{rows} rows");
+            let together = run(false);
+            assert_eq!(run(true), together, "{rows} rows");
+            // every row of a chunk against the one-token kernel on that row alone
+            for (t, row) in x.chunks(e).enumerate() {
+                let one = vk.buffer(4 * e as u64).unwrap();
+                vk.upload(&one, &f32s(row)).unwrap();
+                for (m, chunk) in mats.iter().zip(&together) {
+                    let y = vk.buffer(4 * m.rows as u64).unwrap();
+                    let mut rec = vk.record().unwrap();
+                    let (x, out) = (Bind::all(&one), Bind::all(&y));
+                    matvec_rows(&dev, &scratch, &mut rec, m, x, out, 1).unwrap();
+                    vk.finish(&rec).unwrap();
+                    vk.submit(&rec).unwrap();
+                    vk.free_recorder(rec);
+                    let got = vk.download(&y, 4 * m.rows as u64).unwrap();
+                    let at = t * got.len();
+                    assert_eq!(got, chunk[at..at + got.len()], "{rows} rows, row {t}");
+                }
+            }
         }
     }
 

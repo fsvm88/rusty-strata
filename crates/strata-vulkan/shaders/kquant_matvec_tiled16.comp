@@ -1,0 +1,6 @@
+#version 450
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : enable
+#define TILE 16
+#include "kquant_matvec_tiled.glsl"

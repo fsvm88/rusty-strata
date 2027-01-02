@@ -238,6 +238,8 @@ float iq3_xxs_item(uint blk, uint ab, uint g) {
     return 0.25 * dall * float(ls * t);
 }
 
+// `kquant_matvec_tiled.glsl` includes the bindings and helpers above with its own `main`.
+#ifndef KQ_NO_MAIN
 void main() {
     const uint t = gl_LocalInvocationID.x;
     const uint lane = t & 31u;
@@ -331,3 +333,4 @@ void main() {
         y[tok * pc.rows + row] = red[t];
     }
 }
+#endif
