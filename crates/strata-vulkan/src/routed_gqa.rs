@@ -4,9 +4,10 @@
 //! them is data and is carried as data here ([`QkStep`], [`RopeKind`], [`ChunkShape`]); each engine keeps its own layer
 //! and its own public type.
 
+use crate::pooled::{ExpertW, Routed};
 use crate::qwen35::{
     ActScratch, Dev, Mat, PAD_ROWS, d, err, matvec_rows, matvec_rows_shared, need, pc, rmsnorm,
-    zero,
+    silu_mul_flat, zero,
 };
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
 
@@ -376,4 +377,391 @@ pub(crate) fn record_attn(
         t,
         w.eps,
     )
+}
+
+/// The shared expert of a layer (Qwen2-MoE): its gated FFN, and the gate vector whose dot product with each row is read
+/// by the combine step.
+pub(crate) struct SharedFfn {
+    pub(crate) gate: Mat,
+    pub(crate) up: Mat,
+    pub(crate) down: Mat,
+    pub(crate) gate_inp: Mat,
+    /// Width of the shared expert.
+    pub(crate) ff: usize,
+}
+
+/// The routed feed-forward of a layer: the router, the expert widths, and the constants of the route and combine steps.
+pub(crate) struct RoutedFfn {
+    /// Model width.
+    pub(crate) e: usize,
+    pub(crate) router: Mat,
+    /// Width of one routed expert.
+    pub(crate) ff: usize,
+    /// Routed experts per layer.
+    pub(crate) n_expert: usize,
+    /// Experts each token is routed to.
+    pub(crate) n_expert_used: usize,
+    /// Whether the selected weights are renormalised (Qwen3, Mixtral). Qwen2-MoE keeps the softmax as it is.
+    pub(crate) renorm: bool,
+    /// Boxed so that a layer without a shared expert does not carry four matrices in the enum.
+    pub(crate) shared: Option<Box<SharedFfn>>,
+}
+
+/// The dense SwiGLU feed-forward of a dense Qwen3 layer.
+pub(crate) struct DenseFfn {
+    pub(crate) gate: Mat,
+    pub(crate) up: Mat,
+    pub(crate) down: Mat,
+}
+
+/// The feed-forward of one layer: dense (Qwen3 without experts), or routed.
+pub(crate) enum Ffn {
+    /// Both variants are boxed: each holds matrices, and clippy's `large_enum_variant` rejects a size gap between them.
+    Dense(Box<DenseFfn>),
+    Routed(Box<RoutedFfn>),
+}
+
+/// One layer of a routed GQA engine: the attention weights, the feed-forward, the chunk scratch and the KV cache.
+pub(crate) struct RoutedLayer {
+    pub(crate) attn: AttnWeights,
+    pub(crate) ffn: Ffn,
+    pub(crate) scratch: ActScratch,
+    pub(crate) cs: ChunkScratch,
+    /// Tokens in this layer's cache.
+    pub(crate) pos: usize,
+}
+
+impl RoutedFfn {
+    /// The route step of `t` rows: the router over `cs.norm2` into `router_logits`, the route kernel into `route_probs`,
+    /// `route_ids` and `wts`, then the shared expert (if any) into its output and gate buffers.
+    pub(crate) fn record_route(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        scratch: &ActScratch,
+        cs: &ChunkScratch,
+        t: usize,
+    ) -> Result<(), VkError> {
+        let tu = t as u32;
+        matvec_rows(
+            dev,
+            scratch,
+            rec,
+            &self.router,
+            Bind::all(&cs.norm2),
+            Bind::all(&cs.router_logits),
+            t,
+        )?;
+        let push = pc(&[
+            self.n_expert as u32,
+            self.n_expert_used as u32,
+            self.renorm as u32,
+            if t == 1 { 0 } else { tu },
+        ]);
+        if t == 1 {
+            let route = need(&dev.pipes.route, "route_fast")?;
+            d(
+                dev.vk,
+                rec,
+                route,
+                &[
+                    Bind::all(&cs.router_logits),
+                    Bind::all(&cs.route_probs),
+                    Bind::all(&cs.route_ids),
+                    Bind::all(&cs.wts),
+                ],
+                &push,
+                [1, 1, 1],
+            )?;
+        } else {
+            let route = need(&dev.pipes.route_t, "route_t")?;
+            d(
+                dev.vk,
+                rec,
+                route,
+                &[
+                    Bind::all(&cs.router_logits),
+                    Bind::all(&cs.route_probs),
+                    Bind::all(&cs.route_ids),
+                    Bind::all(&cs.wts),
+                ],
+                &push,
+                [tu, 1, 1],
+            )?;
+        }
+        if let Some(sh) = &self.shared {
+            matvec_rows_shared(
+                dev,
+                scratch,
+                rec,
+                &[(&sh.gate, &cs.g), (&sh.up, &cs.u)],
+                &cs.norm2,
+                t,
+            )?;
+            silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, t * sh.ff)?;
+            let bufs = cs.shared_bufs()?;
+            matvec_rows(
+                dev,
+                scratch,
+                rec,
+                &sh.down,
+                Bind::all(&cs.act),
+                Bind::all(&bufs.out),
+                t,
+            )?;
+            matvec_rows(
+                dev,
+                scratch,
+                rec,
+                &sh.gate_inp,
+                Bind::all(&cs.norm2),
+                Bind::all(&bufs.gate),
+                t,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl RoutedLayer {
+    /// Clears the KV cache and the position.
+    pub(crate) fn reset(&mut self, vk: &Vulkan) -> Result<(), VkError> {
+        vk.fill_zero(&self.cs.kc)?;
+        vk.fill_zero(&self.cs.vc)?;
+        self.pos = 0;
+        Ok(())
+    }
+
+    /// The routed feed-forward of this layer, or an error for a dense one.
+    fn routed(&self) -> Result<&RoutedFfn, VkError> {
+        match &self.ffn {
+            Ffn::Routed(r) => Ok(r),
+            Ffn::Dense(_) => Err(err("dense layer has no routed experts")),
+        }
+    }
+
+    /// One layer over `t` rows of `hidden` (updated in place): the attention block, then the feed-forward. Dense layers
+    /// write their output to `hidden`; routed layers stop after the route step (their expert batches follow).
+    pub(crate) fn record_layer(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
+        hidden: &Buffer,
+        table: &Buffer,
+    ) -> Result<(), VkError> {
+        record_attn(
+            dev,
+            rec,
+            &self.attn,
+            &self.scratch,
+            &self.cs,
+            self.pos,
+            t,
+            hidden,
+            table,
+        )?;
+        match &self.ffn {
+            Ffn::Dense(dense) => {
+                let cs = &self.cs;
+                let ff = dense.gate.rows;
+                matvec_rows_shared(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &[(&dense.gate, &cs.g), (&dense.up, &cs.u)],
+                    &cs.norm2,
+                    t,
+                )?;
+                silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, t * ff)?;
+                matvec_rows(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &dense.down,
+                    Bind::all(&cs.act),
+                    Bind::all(&cs.expert_out),
+                    t,
+                )?;
+                let n = t * self.attn.e;
+                d(
+                    dev.vk,
+                    rec,
+                    &dev.pipes.add,
+                    &[
+                        Bind::all(&cs.residual),
+                        Bind::all(&cs.expert_out),
+                        Bind::all(hidden),
+                    ],
+                    &pc(&[n as u32]),
+                    [(n as u32).div_ceil(64).max(1), 1, 1],
+                )
+            }
+            Ffn::Routed(r) => r.record_route(dev, rec, &self.scratch, &self.cs, t),
+        }
+    }
+
+    /// The prefix of a routed layer over `t` rows: the attention block, then the route step, then the route ids copied
+    /// to `route_host`. Nothing is submitted here; the caller ends and submits the recording.
+    pub(crate) fn record_prefix(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        t: usize,
+        hidden: &Buffer,
+        table: &Buffer,
+    ) -> Result<(), VkError> {
+        record_attn(
+            dev,
+            rec,
+            &self.attn,
+            &self.scratch,
+            &self.cs,
+            self.pos,
+            t,
+            hidden,
+            table,
+        )?;
+        let r = self.routed()?;
+        r.record_route(dev, rec, &self.scratch, &self.cs, t)?;
+        let cs = &self.cs;
+        let bytes = (4 * t * r.n_expert_used) as u64;
+        dev.vk.copy_range(
+            rec,
+            Bind::range(&cs.route_ids, 0, bytes),
+            Bind::range(cs.route_host.buffer(), 0, bytes),
+            bytes,
+        );
+        dev.vk.barrier(rec);
+        Ok(())
+    }
+
+    /// The route ids of the `t` rows of the last prefix, from `route_host`: valid once that submission has finished.
+    pub(crate) fn read_route_ids(&self, t: usize) -> Result<Vec<Vec<usize>>, VkError> {
+        let k = self.routed()?.n_expert_used;
+        let raw = self.cs.route_host.read(0, 4 * t * k)?;
+        let ids: Vec<usize> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c) as usize)
+            .collect();
+        Ok(ids.chunks(k).map(<[usize]>::to_vec).collect())
+    }
+
+    /// The experts of one batch of a routed chunk, and the combine step with the last one (which writes `hidden`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "device, recorder, routes, batch, row count, last flag and the hidden buffer are all in scope"
+    )]
+    pub(crate) fn record_moe_routed(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        routed: &Routed,
+        held: &[(usize, &ExpertW)],
+        t: usize,
+        last: bool,
+        hidden: &Buffer,
+    ) -> Result<(), VkError> {
+        let r = self.routed()?;
+        let cs = &self.cs;
+        let (e, k, ff) = (r.e, r.n_expert_used, r.ff);
+        let total_uses = routed.uses();
+        let rows = need(&dev.pipes.rows, "rows gather_scatter")?;
+        for &(id, ex) in held {
+            let (cursor, n_rows) = routed.span(id);
+            let n_vals = n_rows * e;
+            d(
+                dev.vk,
+                rec,
+                rows,
+                &[
+                    Bind::all(&cs.norm2),
+                    Bind::range(
+                        cs.expert_idx.buffer(),
+                        (cursor * 4) as u64,
+                        (n_rows * 4) as u64,
+                    ),
+                    Bind::all(&cs.expert_x),
+                ],
+                &pc(&[e as u32, n_rows as u32, 0, 0]),
+                [(n_vals as u32).div_ceil(256).max(1), 1, 1],
+            )?;
+            matvec_rows_shared(
+                dev,
+                &self.scratch,
+                rec,
+                &[(&ex.mats[0], &cs.g), (&ex.mats[1], &cs.u)],
+                &cs.expert_x,
+                n_rows,
+            )?;
+            silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, n_rows * ff)?;
+            matvec_rows(
+                dev,
+                &self.scratch,
+                rec,
+                &ex.mats[2],
+                Bind::all(&cs.act),
+                Bind::all(&cs.expert_out),
+                n_rows,
+            )?;
+            d(
+                dev.vk,
+                rec,
+                rows,
+                &[
+                    Bind::all(&cs.expert_out),
+                    Bind::range(
+                        cs.expert_idx.buffer(),
+                        ((total_uses + cursor) * 4) as u64,
+                        (n_rows * 4) as u64,
+                    ),
+                    Bind::all(&cs.down_all),
+                ],
+                &pc(&[e as u32, n_rows as u32, 1, 0]),
+                [(n_vals as u32).div_ceil(256).max(1), 1, 1],
+            )?;
+        }
+        if !last {
+            return Ok(());
+        }
+        // The combine reads the shared expert's output and gate when there is one, and a zero placeholder otherwise.
+        // Its flag push constant says which.
+        let (shared_out, shared_gate) = match &r.shared {
+            Some(_) => {
+                let bufs = cs.shared_bufs()?;
+                (&bufs.out, &bufs.gate)
+            }
+            None => {
+                let zero = cs.zero_buf()?;
+                (zero, zero)
+            }
+        };
+        let combine = need(&dev.pipes.moe_combine_t, "moe_combine_t")?;
+        d(
+            dev.vk,
+            rec,
+            combine,
+            &[
+                Bind::all(&cs.residual),
+                Bind::all(&cs.down_all),
+                Bind::all(&cs.wts),
+                Bind::all(shared_out),
+                Bind::all(shared_gate),
+                Bind::all(hidden),
+            ],
+            &pc(&[
+                e as u32,
+                k as u32,
+                r.shared.is_some() as u32,
+                1,
+                t as u32,
+                0,
+                0,
+                0,
+            ]),
+            [(e as u32).div_ceil(64).max(1), t as u32, 1],
+        )
+    }
 }

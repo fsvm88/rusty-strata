@@ -5,26 +5,23 @@
 //! GEMMs run on production widths. Slots use the CPU engine's `qwen2` kind (`Slot::encode_qwen2`), so sessions move
 //! between the CPU and Vulkan engines.
 
-use std::marker::PhantomData;
-
 use strata_engine::model::SeqState;
 use strata_engine::qwen2moe::{Qwen2Moe, Qwen2MoeHparams};
 use strata_engine::rope::RopeScalingType;
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
-use crate::pooled::{ExpertW, Experts, LayerExperts, Routed, prepare_checked};
-use crate::qwen35::{
-    ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_rows, matvec_rows_shared, need, pc,
-    rope_pairs, silu_mul_flat, vec_f32,
+use crate::pooled::{Experts, LayerExperts, Routed, prepare_checked};
+use crate::qwen35::{ActScratch, Dev, Mat, PAD_ROWS, Pipes, err, f32s, rope_pairs, vec_f32};
+use crate::routed_gqa::{
+    AttnWeights, ChunkScratch, ChunkShape, Ffn, QkStep, RopeKind, RoutedFfn, RoutedLayer, SharedFfn,
 };
-use crate::routed_gqa::{self, AttnWeights, ChunkScratch, ChunkShape, QkStep, RopeKind};
 use crate::seq::{
     AttnKv, Head, MatShape, Role, download_attn, install_attn, load_role, submit_with,
     validate_tokens,
 };
 use crate::weights::WKind;
-use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
+use crate::{Buffer, VkError, Vulkan};
 
 const CHUNK2: usize = 64;
 
@@ -45,24 +42,6 @@ fn load_mat(
     load_role(vk, set, "qwen2moe", role, name, shape)
 }
 
-struct Qwen2Layer<'a> {
-    attn: AttnWeights,
-    router: Mat,
-    ff: usize,
-    sh_gate: Mat,
-    sh_up: Mat,
-    sh_down: Mat,
-    sh_gate_inp: Mat,
-    n_ff_shexp: usize,
-    scratch: ActScratch,
-    cs: ChunkScratch,
-    e: usize,
-    n_expert: usize,
-    n_expert_used: usize,
-    pos: usize,
-    _set: PhantomData<&'a GgufSet>,
-}
-
 fn opt_vec_f32(
     vk: &Vulkan,
     set: &GgufSet,
@@ -76,316 +55,106 @@ fn opt_vec_f32(
     }
 }
 
-impl<'a> Qwen2Layer<'a> {
-    fn load(
-        vk: &Vulkan,
-        set: &'a GgufSet,
-        hp: &Qwen2MoeHparams,
-        il: usize,
-        max_ctx: usize,
-    ) -> Result<Self, VkError> {
-        let e = hp.n_embd;
-        let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
-        let qdim = nh * hd;
-        let kvdim = nkv * hd;
-        let ff = hp.n_ff_exp;
-        let ne = hp.n_expert;
-        let t = |s: &str| format!("blk.{il}.{s}");
-        let attn_norm = vec_f32(vk, set, &t("attn_norm.weight"), e)?;
-        let ffn_norm = vec_f32(vk, set, &t("ffn_norm.weight"), e)?;
-        let q = load_mat(vk, set, &t("attn_q.weight"), e, qdim, Role::Matrix)?;
-        let k = load_mat(vk, set, &t("attn_k.weight"), e, kvdim, Role::Matrix)?;
-        let v = load_mat(vk, set, &t("attn_v.weight"), e, kvdim, Role::Matrix)?;
-        let o = load_mat(vk, set, &t("attn_output.weight"), qdim, e, Role::Matrix)?;
-        let bq = opt_vec_f32(vk, set, &t("attn_q.bias"), qdim)?;
-        let bk = opt_vec_f32(vk, set, &t("attn_k.bias"), kvdim)?;
-        let bv = opt_vec_f32(vk, set, &t("attn_v.bias"), kvdim)?;
-        let attn = AttnWeights {
-            attn_norm,
-            ffn_norm,
-            q,
-            k,
-            v,
-            o,
-            qk: QkStep::Bias,
-            q_norm: None,
-            k_norm: None,
-            bq,
-            bk,
-            bv,
-            rope: RopeKind::Neox,
+fn load_layer(
+    vk: &Vulkan,
+    set: &GgufSet,
+    hp: &Qwen2MoeHparams,
+    il: usize,
+    max_ctx: usize,
+) -> Result<RoutedLayer, VkError> {
+    let e = hp.n_embd;
+    let (nh, nkv, hd) = (hp.n_head, hp.n_head_kv, hp.head_dim);
+    let qdim = nh * hd;
+    let kvdim = nkv * hd;
+    let ff = hp.n_ff_exp;
+    let ne = hp.n_expert;
+    let t = |s: &str| format!("blk.{il}.{s}");
+    let attn_norm = vec_f32(vk, set, &t("attn_norm.weight"), e)?;
+    let ffn_norm = vec_f32(vk, set, &t("ffn_norm.weight"), e)?;
+    let q = load_mat(vk, set, &t("attn_q.weight"), e, qdim, Role::Matrix)?;
+    let k = load_mat(vk, set, &t("attn_k.weight"), e, kvdim, Role::Matrix)?;
+    let v = load_mat(vk, set, &t("attn_v.weight"), e, kvdim, Role::Matrix)?;
+    let o = load_mat(vk, set, &t("attn_output.weight"), qdim, e, Role::Matrix)?;
+    let bq = opt_vec_f32(vk, set, &t("attn_q.bias"), qdim)?;
+    let bk = opt_vec_f32(vk, set, &t("attn_k.bias"), kvdim)?;
+    let bv = opt_vec_f32(vk, set, &t("attn_v.bias"), kvdim)?;
+    let attn = AttnWeights {
+        attn_norm,
+        ffn_norm,
+        q,
+        k,
+        v,
+        o,
+        qk: QkStep::Bias,
+        q_norm: None,
+        k_norm: None,
+        bq,
+        bk,
+        bv,
+        rope: RopeKind::Neox,
+        e,
+        n_head: nh,
+        n_head_kv: nkv,
+        head_dim: hd,
+        eps: hp.eps,
+    };
+    let router = load_mat(vk, set, &t("ffn_gate_inp.weight"), e, ne, Role::Router)?;
+    let shff = hp.n_ff_shexp;
+    let sh_gate = load_mat(vk, set, &t("ffn_gate_shexp.weight"), e, shff, Role::Matrix)?;
+    let sh_up = load_mat(vk, set, &t("ffn_up_shexp.weight"), e, shff, Role::Matrix)?;
+    let sh_down = load_mat(vk, set, &t("ffn_down_shexp.weight"), shff, e, Role::Matrix)?;
+    let sh_gate_inp = Mat {
+        buf: vec_f32(vk, set, &t("ffn_gate_inp_shexp.weight"), e)?,
+        rows: 1,
+        cols: e,
+        kind: WKind::F32,
+        round: None,
+    };
+    let max_cols = e.max(qdim).max(kvdim).max(ff).max(shff);
+    let scratch = ActScratch::new(vk, max_cols, PAD_ROWS)?;
+    let cs = ChunkScratch::new(
+        vk,
+        &ChunkShape {
+            chunk: CHUNK2,
+            max_ctx,
             e,
-            n_head: nh,
-            n_head_kv: nkv,
-            head_dim: hd,
-            eps: hp.eps,
-        };
-        let router = load_mat(vk, set, &t("ffn_gate_inp.weight"), e, ne, Role::Router)?;
-        let shff = hp.n_ff_shexp;
-        let sh_gate = load_mat(vk, set, &t("ffn_gate_shexp.weight"), e, shff, Role::Matrix)?;
-        let sh_up = load_mat(vk, set, &t("ffn_up_shexp.weight"), e, shff, Role::Matrix)?;
-        let sh_down = load_mat(vk, set, &t("ffn_down_shexp.weight"), shff, e, Role::Matrix)?;
-        let sh_gate_inp = Mat {
-            buf: vec_f32(vk, set, &t("ffn_gate_inp_shexp.weight"), e)?,
-            rows: 1,
-            cols: e,
-            kind: WKind::F32,
-            round: None,
-        };
-        let max_cols = e.max(qdim).max(kvdim).max(ff).max(shff);
-        let scratch = ActScratch::new(vk, max_cols, PAD_ROWS)?;
-        let cs = ChunkScratch::new(
-            vk,
-            &ChunkShape {
-                chunk: CHUNK2,
-                max_ctx,
-                e,
-                qdim,
-                kvdim,
-                ff,
-                ne,
-                k: hp.n_expert_used,
-                shared_ff: Some(shff),
-                qk_norm: false,
-            },
-        )?;
-        Ok(Self {
-            attn,
+            qdim,
+            kvdim,
+            ff,
+            ne,
+            k: hp.n_expert_used,
+            shared_ff: Some(shff),
+            qk_norm: false,
+        },
+    )?;
+    Ok(RoutedLayer {
+        attn,
+        ffn: Ffn::Routed(Box::new(RoutedFfn {
+            e,
             router,
             ff,
-            sh_gate,
-            sh_up,
-            sh_down,
-            sh_gate_inp,
-            n_ff_shexp: shff,
-            scratch,
-            cs,
-            e,
             n_expert: ne,
             n_expert_used: hp.n_expert_used,
-            pos: 0,
-            _set: PhantomData,
-        })
-    }
-
-    fn reset(&mut self, vk: &Vulkan) -> Result<(), VkError> {
-        vk.fill_zero(&self.cs.kc)?;
-        vk.fill_zero(&self.cs.vc)?;
-        self.pos = 0;
-        Ok(())
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "device, scratch, recorder, matrix, input/output and row count are in scope"
-    )]
-    fn mv(
-        &self,
-        dev: &Dev,
-        rec: &mut Recorder,
-        m: &Mat,
-        x: &Buffer,
-        y: &Buffer,
-        t: usize,
-    ) -> Result<(), VkError> {
-        matvec_rows(dev, &self.scratch, rec, m, Bind::all(x), Bind::all(y), t)
-    }
-
-    fn record_moe_prep(&self, dev: &Dev, rec: &mut Recorder, t: usize) -> Result<(), VkError> {
-        let cs = &self.cs;
-        let tu = t as u32;
-        self.mv(dev, rec, &self.router, &cs.norm2, &cs.router_logits, t)?;
-        let push = pc(&[
-            self.n_expert as u32,
-            self.n_expert_used as u32,
-            0,
-            if t == 1 { 0 } else { tu },
-        ]);
-        if t == 1 {
-            let route = need(&dev.pipes.route, "route_fast")?;
-            d(
-                dev.vk,
-                rec,
-                route,
-                &[
-                    Bind::all(&cs.router_logits),
-                    Bind::all(&cs.route_probs),
-                    Bind::all(&cs.route_ids),
-                    Bind::all(&cs.wts),
-                ],
-                &push,
-                [1, 1, 1],
-            )?;
-        } else {
-            let route = need(&dev.pipes.route_t, "route_t")?;
-            d(
-                dev.vk,
-                rec,
-                route,
-                &[
-                    Bind::all(&cs.router_logits),
-                    Bind::all(&cs.route_probs),
-                    Bind::all(&cs.route_ids),
-                    Bind::all(&cs.wts),
-                ],
-                &push,
-                [tu, 1, 1],
-            )?;
-        }
-        matvec_rows_shared(
-            dev,
-            &self.scratch,
-            rec,
-            &[(&self.sh_gate, &cs.g), (&self.sh_up, &cs.u)],
-            &cs.norm2,
-            t,
-        )?;
-        silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, t * self.n_ff_shexp)?;
-        let sh = cs.shared_bufs()?;
-        self.mv(dev, rec, &self.sh_down, &cs.act, &sh.out, t)?;
-        self.mv(dev, rec, &self.sh_gate_inp, &cs.norm2, &sh.gate, t)
-    }
-
-    /// The prefix of the layer over `t` rows: attention, then the router and the shared expert, then the route ids copied
-    /// to `route_host`. Nothing is submitted here; the caller ends and submits the recording.
-    fn record_prefix(
-        &self,
-        dev: &Dev,
-        rec: &mut Recorder,
-        t: usize,
-        hidden: &Buffer,
-        table: &Buffer,
-    ) -> Result<(), VkError> {
-        routed_gqa::record_attn(
-            dev,
-            rec,
-            &self.attn,
-            &self.scratch,
-            &self.cs,
-            self.pos,
-            t,
-            hidden,
-            table,
-        )?;
-        self.record_moe_prep(dev, rec, t)?;
-        let cs = &self.cs;
-        let bytes = (4 * t * self.n_expert_used) as u64;
-        dev.vk.copy_range(
-            rec,
-            Bind::range(&cs.route_ids, 0, bytes),
-            Bind::range(cs.route_host.buffer(), 0, bytes),
-            bytes,
-        );
-        dev.vk.barrier(rec);
-        Ok(())
-    }
-
-    /// The route ids of the `t` rows of the last prefix, from `route_host`: valid once that submission has finished.
-    fn read_route_ids(&self, t: usize) -> Result<Vec<Vec<usize>>, VkError> {
-        let k = self.n_expert_used;
-        let raw = self.cs.route_host.read(0, 4 * t * k)?;
-        let ids: Vec<usize> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c) as usize)
-            .collect();
-        Ok(ids.chunks(k).map(<[usize]>::to_vec).collect())
-    }
-
-    /// The experts of one batch of a routed chunk, and the combine step with the last one (which writes `hidden`).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "device, recorder, routes, batch, row count, last flag and the hidden buffer are all in scope"
-    )]
-    fn record_moe_routed(
-        &self,
-        dev: &Dev,
-        rec: &mut Recorder,
-        routed: &Routed,
-        held: &[(usize, &ExpertW)],
-        t: usize,
-        last: bool,
-        hidden: &Buffer,
-    ) -> Result<(), VkError> {
-        let cs = &self.cs;
-        let (e, k, ff) = (self.e, self.n_expert_used, self.ff);
-        let total_uses = routed.uses();
-        let rows = need(&dev.pipes.rows, "rows gather_scatter")?;
-        for &(id, ex) in held {
-            let (cursor, n_rows) = routed.span(id);
-            let n_vals = n_rows * e;
-            d(
-                dev.vk,
-                rec,
-                rows,
-                &[
-                    Bind::all(&cs.norm2),
-                    Bind::range(
-                        cs.expert_idx.buffer(),
-                        (cursor * 4) as u64,
-                        (n_rows * 4) as u64,
-                    ),
-                    Bind::all(&cs.expert_x),
-                ],
-                &pc(&[e as u32, n_rows as u32, 0, 0]),
-                [(n_vals as u32).div_ceil(256).max(1), 1, 1],
-            )?;
-            matvec_rows_shared(
-                dev,
-                &self.scratch,
-                rec,
-                &[(&ex.mats[0], &cs.g), (&ex.mats[1], &cs.u)],
-                &cs.expert_x,
-                n_rows,
-            )?;
-            silu_mul_flat(dev, rec, &cs.g, &cs.u, &cs.act, n_rows * ff)?;
-            self.mv(dev, rec, &ex.mats[2], &cs.act, &cs.expert_out, n_rows)?;
-            d(
-                dev.vk,
-                rec,
-                rows,
-                &[
-                    Bind::all(&cs.expert_out),
-                    Bind::range(
-                        cs.expert_idx.buffer(),
-                        ((total_uses + cursor) * 4) as u64,
-                        (n_rows * 4) as u64,
-                    ),
-                    Bind::all(&cs.down_all),
-                ],
-                &pc(&[e as u32, n_rows as u32, 1, 0]),
-                [(n_vals as u32).div_ceil(256).max(1), 1, 1],
-            )?;
-        }
-        if !last {
-            return Ok(());
-        }
-        let sh = cs.shared_bufs()?;
-        let combine = need(&dev.pipes.moe_combine_t, "moe_combine_t")?;
-        d(
-            dev.vk,
-            rec,
-            combine,
-            &[
-                Bind::all(&cs.residual),
-                Bind::all(&cs.down_all),
-                Bind::all(&cs.wts),
-                Bind::all(&sh.out),
-                Bind::all(&sh.gate),
-                Bind::all(hidden),
-            ],
-            &pc(&[e as u32, k as u32, 1, 1, t as u32, 0, 0, 0]),
-            [(e as u32).div_ceil(64).max(1), t as u32, 1],
-        )
-    }
+            renorm: false,
+            shared: Some(Box::new(SharedFfn {
+                gate: sh_gate,
+                up: sh_up,
+                down: sh_down,
+                gate_inp: sh_gate_inp,
+                ff: shff,
+            })),
+        })),
+        scratch,
+        cs,
+        pos: 0,
+    })
 }
 
 /// A `qwen2moe` model on one native Vulkan device (queue item 5).
 pub struct Qwen2Vk<'a> {
     model: Qwen2Moe<'a>,
     id: String,
-    layers: Vec<Qwen2Layer<'a>>,
+    layers: Vec<RoutedLayer>,
     experts: Experts,
     set: &'a GgufSet,
     pipes: Pipes,
@@ -441,7 +210,7 @@ impl<'a> Qwen2Vk<'a> {
         let output = load_mat(&vk, set, "output.weight", e, hp.n_vocab, Role::Matrix)?;
         let mut layers = Vec::with_capacity(hp.n_layer);
         for il in 0..hp.n_layer {
-            layers.push(Qwen2Layer::load(&vk, set, &hp, il, max_ctx)?);
+            layers.push(load_layer(&vk, set, &hp, il, max_ctx)?);
         }
         let head = Head::load(&vk, set, output, e)?;
         let rows = CHUNK2.max(PAD_ROWS);
