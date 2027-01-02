@@ -170,6 +170,19 @@ After the last layer: `z = RMSNorm(x; output_norm, eps)`, logits `= W_out z`, `W
   Checked (`tests/mixtral.rs`): a per-expert file (F32 and Q8_0, same bytes as the stacks, split at the expert boundaries) gives
   logits bit-identical to the stacked file token by token. Not checked against llama.cpp. `MixtralVk` (Vulkan) was not changed and its
   load of this layout was not checked (no GPU runs this session). See U16 for the real file.
+- **S17d-R014 Per-expert tensors on the device:** `MixtralVk` takes both layouts of R013. An expert whose stack
+  `blk.N.ffn_X_exps.weight` is absent is read from `blk.N.ffn_X.E.weight` (`strata_engine::mixtral::per_expert_name`), one
+  2-D tensor, into the same pool slot.
+- **S17d-R015 F16 router on the device:** `ffn_gate_inp.weight` may be F32 or F16. An F16 router is dequantised to f32 at
+  upload, and the activation is rounded to F16 before the product, as the CPU engine (ggml) does.
+- **S17d-R016 Q3_K on the device:** a Q3_K block is repacked at upload into a Q6_K block
+  (`strata_gguf::q3_k_to_q6_k`) with bit-identical values: same `d`, scale `field - 32` as i8, quant `level + 32`. The
+  device row takes 210 bytes per 256 values instead of 110.
+- **S17d-R017 Q2_K on the device:** the k-quant matvec kernels (`kquant_matvec`, `kquant_matvec_t`) have kind 7, Q2_K, read
+  from the stored 84-byte blocks. No other layout holds a Q2_K block exactly (Q6_K has no min, Q4_K has wider sub-blocks).
+  Only `MixtralVk` prepares Q2_K and Q3_K this way; other engines' loaders are unchanged.
+- **S17d-R018 Expert byte accounting:** the server counts per-expert tensors as routed experts
+  (`strata_engine::mixtral::is_routed_expert_tensor`), not as fixed weights.
 - **S17d-R012 NORM RoPE:** `rope::rope_text_interleaved` pairs `(2i, 2i+1)` with the angle of NEOX pair `i`. Unit tests (`strata_engine::rope`):
   position 0 is the identity; a hand-computed rotation; bit-identical to the NEOX rotation of the de-interleaved layout; elements beyond
   `n_rot` pass through. The NEOX path is unchanged (the existing bit tests pass).
