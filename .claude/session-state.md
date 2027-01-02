@@ -7,10 +7,7 @@ Short resume file: where things stand and what is open. Durable facts belong in 
 The user allowed GPU runs again on 2027-01-01; `feat/vram-gate` passed full CI and real-file runs with the desktop up
 (ADR 0067, "Card runs"). Still: one GPU job at a time, never a large model through an uncapped harness (`moe_real`),
 sub-agents get no GPU access. Neither of the day's two desktop crashes is explained.
-Seen in those runs, not looked into: the governor logs `others_mib=18` with about 2,200 MiB held by the desktop (the
-driver's budget seems to exclude other programs, so the grow margin cannot see it; shrinking uses the free figure);
-lowering the `gpt-oss` reserve from 1,500 to 768 made its pool smaller (perhaps `MxPool::resize` acts on a figure that
-does not yet show the old stacks as freed).
+`others_mib` and the `gpt-oss` pool oddities seen then are explained and fixed (S19-R184, R189).
 
 ## Branches and install
 
@@ -32,10 +29,8 @@ Only item 2 installs; later installs are the user's call.
 Ranked by effort, lowest first (the user's order; effort is a judgement). Re-ranked 2027-01-01. IDs: P and M in the
 execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
-Items 1-6 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
+Items 1-7 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
 
-7. **Governor oddities:** `others_mib=18` while the desktop holds about 2,200 MiB; a lower `gpt-oss` reserve once gave a
-   smaller pool; a refused `gpt-oss` grow leaves uneven layers.
 8. **Governor on a real file:** a shortage inside a request (evict and retry), and the give-back of S19-R188.
 9. **P6** remainder: other needless barriers.
 10. **Governor margin:** measure a pass's own scratch against the 256 MiB above the floor, and reserve it if it does not

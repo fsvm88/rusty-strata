@@ -349,7 +349,9 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   memory instead. Untested on a card: the fallback to host memory.
 - **S19-R183 `qwen4exp` resizes stay usable.** A shrink frees whole segments until the target is met, never below the
   slots a layer needs. A grow or rebuild that is refused keeps the segments that fit. Card runs: ADR 0067; a refused grow or rebuild is untested on a card.
-- **S19-R184 `gpt-oss` stacks give way.** A shrink that cannot hold both stacks of a layer frees the old one first. A
+- **S19-R184 `gpt-oss` stacks give way.** A resize, shrink or grow, that cannot hold both stacks of a layer frees the old
+  stacks of that layer and of those still to be resized first (until 2027-01-02 only that layer's, which could leave
+  every later request failing). A
   refused size is retried with fewer slots; every layer always has a stack. Card runs: ADR 0067; freeing first is tested on a card with injected refusals only.
 - **S19-R185 A miss makes room.** A routed expert that cannot be allocated evicts experts the step does not read, whole
   slabs first, and is loaded again; a batch that does not fit beside itself runs in halves. Tested on a card with a raised floor and a synthetic model; a batch run in halves is untested there.

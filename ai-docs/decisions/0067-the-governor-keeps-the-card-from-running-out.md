@@ -21,7 +21,8 @@ raised). On top of it, whoever can give memory back does so and tries again.
    may have advanced).
 4. One free-memory figure for the allocator and every wait: the smaller of the driver's and the kernel's.
 5. Host-visible memory on the card that is refused falls back to host memory, so that uploads go on.
-6. A pool that shrinks frees first when both sizes do not fit (`gpt-oss` stacks, `qwen4exp` segments), and rounds a
+6. A pool that shrinks frees first when both sizes do not fit (`gpt-oss` stacks, which also do so on a grow since
+   2027-01-02, `qwen4exp` segments), and rounds a
    shrink up to whole segments. A resize or fill that is refused keeps what fits; it never leaves a pool without a layer.
 7. A load that misses a routed expert for lack of memory evicts others and loads again.
 8. An allocation that turns out to have landed below the floor (another program in between) is given back.
@@ -34,7 +35,6 @@ raised). On top of it, whoever can give memory back does so and tries again.
   usable afterwards is **not verified**.
 - Dense models and `deepseek4` have nothing to give back: one that does not fit is refused at load (before ADR 0066 it
   loaded with a warning).
-- A refused `gpt-oss` grow can leave its first layers larger than the rest until the next resize.
 - Dense weights are still one allocation each; `qwen4exp`'s and the `gpt-oss` stacks' pools react to refusals in resizes
   and loads only.
 

@@ -267,55 +267,56 @@ impl MxPool {
     }
 
     /// Stacks of `slots` slots per layer, one layer at a time: the least recently used experts that no longer fit are
-    /// dropped and the others copied over on the card. A shrink that cannot hold both stacks frees the old one first,
-    /// and its experts load again on demand (S19-R184). A grow that is refused keeps what the layer has.
+    /// dropped and the others copied over on the card. A resize that cannot hold both stacks frees the old stacks of
+    /// this layer and of every layer still to be resized (one layer's may not cover what the card lacks), then gives
+    /// each what is admitted; their experts load again on demand (S19-R184).
     fn restack(&self, vk: &Vulkan, slots: usize) -> Result<(), VkError> {
         let mut layers = self.layers.borrow_mut();
-        for (layer, t) in layers.iter_mut().zip(&self.tensors) {
-            if layer.slots == slots && layer.stack.is_some() {
+        for il in 0..layers.len() {
+            let (done, t) = (&mut layers[il], &self.tensors[il]);
+            if done.slots == slots && done.stack.is_some() {
+                continue;
+            }
+            if done.stack.is_none() {
+                self.remake(vk, done, t, slots)?;
                 continue;
             }
             let bytes = expert_bytes(t);
-            let shrink = slots < layer.slots;
             // both stacks are held for the copy
             let copied = mx_stack(vk, t, slots).and_then(|new| {
-                layer.pool.set_budget(slots as u64 * bytes);
-                self.copy_experts(vk, layer, &new, slots)
-                    .map(|to| (new, to))
+                done.pool.set_budget(slots as u64 * bytes);
+                self.copy_experts(vk, done, &new, slots).map(|to| (new, to))
             });
             match copied {
                 Ok((new, to)) => {
                     let mut free: Vec<usize> = (0..slots).rev().collect();
                     free.retain(|s| !to.contains(s));
-                    for ((_, slot), to) in layer.pool.weights_mut().zip(to) {
+                    for ((_, slot), to) in done.pool.weights_mut().zip(to) {
                         *slot = to;
                     }
-                    layer.stack = Some(new);
-                    layer.slots = slots;
-                    layer.free = free;
+                    done.stack = Some(new);
+                    done.slots = slots;
+                    done.free = free;
                 }
-                Err(e) if e.out_of_memory() && (shrink || layer.stack.is_none()) => {
+                Err(e) if e.out_of_memory() => {
                     let before = vk.free_bytes_now();
-                    let old = if layer.stack.take().is_some() {
-                        layer.slots as u64 * bytes
-                    } else {
-                        0
-                    };
-                    layer.pool.set_budget(0);
-                    crate::pooled::wait_freed(vk, before, old);
-                    self.remake(vk, layer, t, slots)?;
+                    let mut given = 0;
+                    for (layer, t) in layers.iter_mut().zip(&self.tensors).skip(il) {
+                        if layer.slots != slots && layer.stack.take().is_some() {
+                            given += layer.slots as u64 * expert_bytes(t);
+                            layer.pool.set_budget(0);
+                        }
+                    }
+                    crate::pooled::wait_freed(vk, before, given);
+                    self.remake(vk, &mut layers[il], t, slots)?;
                 }
                 Err(e) => {
-                    layer.pool.set_budget(layer.slots as u64 * bytes);
-                    let held: Vec<usize> = layer.pool.weights_mut().map(|(_, s)| *s).collect();
-                    layer.free = (0..layer.slots)
+                    done.pool.set_budget(done.slots as u64 * bytes);
+                    let held: Vec<usize> = done.pool.weights_mut().map(|(_, s)| *s).collect();
+                    done.free = (0..done.slots)
                         .rev()
                         .filter(|s| !held.contains(s))
                         .collect();
-                    // a grow the card has no room for stops here
-                    if e.out_of_memory() {
-                        return Ok(());
-                    }
                     return Err(e);
                 }
             }
@@ -474,6 +475,7 @@ impl TierPool for MxPool {
             .borrow()
             .iter()
             .zip(&self.tensors)
+            .filter(|(l, _)| l.stack.is_some())
             .map(|(l, t)| l.slots as u64 * expert_bytes(t))
             .sum()
     }
@@ -488,7 +490,12 @@ impl TierPool for MxPool {
     fn resize(&self, vk: &Vulkan, budget: u64) -> Result<(u64, u64), VkError> {
         let slots = self.slots_for(budget);
         let before = self.capacity_bytes();
-        if self.layers.borrow().iter().all(|l| l.slots == slots) {
+        if self
+            .layers
+            .borrow()
+            .iter()
+            .all(|l| l.slots == slots && l.stack.is_some())
+        {
             return Ok((0, 0));
         }
         let free = vk.free_bytes_now();
@@ -655,6 +662,58 @@ mod tests {
             assert_eq!(tier.expert_cache_capacity_bytes(), total);
             same(&mut e, &want, "after the next resize");
         }
+    }
+
+    // covers S19-R184: a grow that cannot hold both stacks of a layer frees the old one and still gets there
+    #[test]
+    fn a_grow_refused_beside_the_old_stack_frees_it_first() {
+        if Vulkan::new().is_err() {
+            require::missing("vulkan", "no Vulkan device");
+            return;
+        }
+        let _one = faults::lock();
+        let opts = testkit::GptOssOpts {
+            mxfp4: true,
+            ..testkit::GptOssOpts::default()
+        };
+        let set = GgufSet::from_bytes(testkit::tiny_gptoss_opts(11, &opts)).unwrap();
+        let mut e = GptOssVk::open_pooled(&set, 32, u64::MAX).unwrap();
+        let want = rows(&mut e);
+        let total = e.expert_tier().unwrap().expert_total_bytes();
+        resize(&mut e, total / 3).unwrap();
+        faults::arm(Fault::ExpertNoMemory, 0, 1);
+        resize(&mut e, total).unwrap();
+        assert_eq!(faults::disarm(), 1, "the fault was not reached");
+        assert_eq!(
+            e.expert_tier().unwrap().expert_cache_capacity_bytes(),
+            total
+        );
+        same(&mut e, &want, "after the grow");
+    }
+
+    // covers S19-R184: nothing admitted for a while; the next resize to the same size gives every layer its stack back
+    #[test]
+    fn a_layer_left_without_a_stack_is_remade_by_the_next_resize() {
+        if Vulkan::new().is_err() {
+            require::missing("vulkan", "no Vulkan device");
+            return;
+        }
+        let _one = faults::lock();
+        let opts = testkit::GptOssOpts {
+            mxfp4: true,
+            ..testkit::GptOssOpts::default()
+        };
+        let set = GgufSet::from_bytes(testkit::tiny_gptoss_opts(11, &opts)).unwrap();
+        let mut e = GptOssVk::open_pooled(&set, 32, u64::MAX).unwrap();
+        let want = rows(&mut e);
+        let total = e.expert_tier().unwrap().expert_total_bytes();
+        faults::arm(Fault::ExpertNoMemory, 0, 1000);
+        assert!(resize(&mut e, total / 3).is_err());
+        assert!(faults::disarm() > 1);
+        // the memory of every layer still to be shrunk was given back, not only the first one's
+        assert_eq!(e.expert_tier().unwrap().expert_cache_capacity_bytes(), 0);
+        resize(&mut e, total / 3).unwrap();
+        same(&mut e, &want, "after the refusals stop");
     }
 
     // covers S19-R172, S19-R184
