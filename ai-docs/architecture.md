@@ -75,8 +75,8 @@ Extend these instead of adding inline conditions:
 - `strata-vulkan/src/seq.rs`: the token checks, matrix loading, attention-KV state and dense output head that several
   engines share, with the weight roles and their types (`Role`). An engine keeps only what differs (its recurrent
   state; `qwen35`'s wider types).
-- `strata-vulkan/src/routed_gqa.rs`: the chunk scratch and attention block of `qwen3`/`qwen3moe`, `qwen2moe` and
-  Mixtral (ADR 0065 item 8, step 1 of 3).
+- `strata-vulkan/src/routed_gqa.rs`: the engine of `qwen3`/`qwen3moe`, `qwen2moe` and Mixtral; their files keep the
+  loaders and the differences (ADR 0065 item 8).
 - `strata-vulkan/src/hybrid.rs` (`RoutedRow`): the one-row matrix product, residual add, head and routed-layer
   submissions of `granite`, `nemotron`, `lfm2` and `gemma4`; `mamba_row.rs`: the `Mamba2` mixer and attention of
   `granite` and `nemotron`; `row_state.rs`: sequence state of `granite`, `nemotron` and `lfm2`.
