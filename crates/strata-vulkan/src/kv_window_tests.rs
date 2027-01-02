@@ -141,13 +141,16 @@ fn state_moves<'a, E: Engine<'a>>(set: &'a GgufSet, what: &str) {
     let mut fresh = E::open_with(set, Some(9)).unwrap();
     fresh.load_slot(&long).unwrap();
     full.load_slot(&long).unwrap();
+    let after = fresh.step(5).unwrap();
     assert_eq!(
-        bits(&fresh.step(5).unwrap()),
+        bits(&after),
         bits(&full.step(5).unwrap()),
         "{what}: a restored session"
     );
     // a windowed engine's slot into a full one
-    let mine = fresh.slot_bytes(&all, &b).unwrap();
+    let mut longer = all.clone();
+    longer.push(5);
+    let mine = fresh.slot_bytes(&longer, &after).unwrap();
     full.load_slot(&mine).unwrap();
     win.load_slot(&mine).unwrap();
     assert_eq!(
