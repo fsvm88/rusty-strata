@@ -287,7 +287,7 @@ The projections that share an activation go to the device in one submission (`ma
   something missing. A backend whose cargo feature is off is never missing; one built as a stub, without its compiler, is. One
   helper, `strata-testkit/src/require.rs`.
   - *Who uses it:* the tests of this model only: `strata-vulkan` (`nemochonk_offload`, `nemochonk_expert_cache_vk`,
-    `vram_accounting`, `recorder`, `offload_fault_tests`), `strata-server` (`offload_device` unit tests, `offload_guard`,
+    `vram_accounting`, `recorder`, `offload_fault_tests`, `nemochonk_gdp_graph`), `strata-server` (`offload_device` unit tests, `offload_guard`,
     `offload_auto`) and `strata-cli` (`offload_auto`). Files run these tests again with the card hidden to check the switch.
   - *What still prints `SKIP`:* a card with too little free memory for the test; `nemochonk_real_oracle` and `strata-tok`'s
     `nemochonk_real` skip without their files, whatever the switch says. The other device tests of the repo skip too.
@@ -333,7 +333,9 @@ requirements. It is not reachable from the server, the CLI or the matvec offload
 are GLSL (an ADR 0061 exception: they need `shaderFloat64`, and rust-gpu's capabilities are crate-wide).
 
 - **S27-R028 Scalar maths of the C library in shaders.** `shaders/exact.glsl` gives `expf` and `logf` with glibc's results
-  (its double-precision algorithm and tables) and a correctly rounded `f32` division and square root. A Rust twin of the
+  (its double-precision algorithm and tables) and a correctly rounded `f32` division and square root. The match is with
+  glibc's FMA builds (`__expf_fma`, `__logf_fma`), which it picks on a CPU with FMA and AVX2: another CPU or C library can
+  round a few arguments otherwise. A Rust twin of the
   algorithm, reading the tables from the shader file, equals `f32::exp` and `f32::ln` (sampled by default; every `f32` with
   `--ignored`). The shader itself is compared with the CPU on a sample of bit patterns. Results or operands that are
   subnormal are outside this requirement: the shaders set no denormal mode.
@@ -346,4 +348,5 @@ are GLSL (an ADR 0061 exception: they need `shaderFloat64`, and rust-gpu's capab
   last `conv_kernel - 1` tokens `[lag][q | k | v]`, both `f32`; a state moves between the CPU and the device by copying bytes.
 - **S27-R031 Refusals.** `GdpGraph::new` refuses, naming the reason: a device without `shaderFloat64`, a build without shaders,
   `dk` or `dv` above 256, `h * dv` or `n_embd` not a multiple of 32, a matrix that is not `Q8_0`; `run` refuses an input that
-  is not 1 to 32 rows.
+  is not 1 to 32 rows. Tested: the matrix type, the input length and `shaderFloat64`; the width and multiple-of-32 refusals
+  are untested.

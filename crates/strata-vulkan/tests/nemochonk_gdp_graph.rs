@@ -92,16 +92,32 @@ fn step(m: &NemoChonk<'_>, il: usize, g: &mut GdpGraph, st: &mut LinearState, cu
 
     let out = g.run(cur).unwrap();
 
-    let inputs: Vec<f32> = steps
-        .iter()
-        .flat_map(|s| s.q.iter().chain(&s.k).chain(&s.v).copied())
-        .collect();
+    // the history holds the run's raw projections: the matrix products
     bits(
-        &g.intermediate(Stage::Inputs).unwrap(),
-        &inputs,
+        &g.state().unwrap().conv,
+        &raw[n * cd..],
         cd,
-        &what("inputs (conv, norm)"),
+        &what("matrix products (history)"),
     );
+    let got = g.intermediate(Stage::Inputs).unwrap();
+    let values = m.hp.gdp_heads * m.hp.gdp_dk * 4;
+    for (t, (got, s)) in got.chunks(cd).zip(&steps).enumerate() {
+        // the values are only copied by the norm: convolution and SiLU alone; then the normalised queries and keys
+        bits(
+            &got[values..],
+            &s.v,
+            dv,
+            &what(&format!("conv and SiLU, token {t}")),
+        );
+        let qk: Vec<f32> = s.q.iter().chain(&s.k).copied().collect();
+        bits(
+            &got[..values],
+            &qk,
+            m.hp.gdp_dk,
+            &what(&format!("L2 norm, token {t}")),
+        );
+    }
+
     let gates: Vec<f32> = steps
         .iter()
         .flat_map(|s| s.beta.iter().chain(&s.decay).copied())
@@ -197,18 +213,21 @@ fn a_1_shader_maths_has_the_cpu_bits() {
     // any bit pattern, then values where the mixer has them
     a.extend((0..200_000).map(|_| f32::from_bits(word())));
     a.extend((0..200_000).map(|_| (word() as f32 / u32::MAX as f32 - 0.5) * 60.0));
-    let b: Vec<f32> = (0..a.len())
-        .map(|i| {
-            if i % 2 == 0 {
-                f32::from_bits(word())
-            } else {
-                (word() as f32 / u32::MAX as f32) * 8.0 + 0.5
-            }
+    // any divisor, small ones as the mixer has them, and ones from 2^100 up (as `silu` of a large negative value divides by)
+    let mut b: Vec<f32> = (0..a.len())
+        .map(|i| match i % 3 {
+            0 => f32::from_bits(word()),
+            1 => (word() as f32 / u32::MAX as f32) * 8.0 + 0.5,
+            _ => f32::from_bits(0x7180_0000 + word() % 0x0E00_0000),
         })
         .collect();
+    for i in 0..1000u16 {
+        let x = -87.4 - 1.3 * f32::from(i) / 1000.0;
+        a.push(x);
+        b.push(1.0 + (-x).exp());
+    }
     let got = math_probe(&vk, &a, &b).unwrap();
-    let normal =
-        |v: f32| v == 0.0 || v.is_nan() || v.is_infinite() || (v.abs() > 1e-37 && v.abs() < 1e37);
+    let normal = |v: f32| v == 0.0 || v.is_nan() || v.is_infinite() || v.abs() > 1e-37;
     let names = ["expf", "logf", "sqrt", "divide"];
     let mut bad = [0usize; 4];
     let mut first = [String::new(), String::new(), String::new(), String::new()];
@@ -276,6 +295,14 @@ fn f_what_the_graph_does_not_take_is_refused() {
         let m = NemoChonk::load(set).unwrap();
         let Some(vk) = device() else { return };
         let mut g = GdpGraph::new(vk, &m.gdp_block(0).unwrap(), &m.hp).unwrap();
+        with_bytes(&common::tiny_nemochonk_with(3, &[]), |set| {
+            let f32s = NemoChonk::load(set).unwrap();
+            let Some(vk) = device() else { return };
+            let e = GdpGraph::new(vk, &f32s.gdp_block(0).unwrap(), &f32s.hp)
+                .err()
+                .unwrap();
+            assert!(e.to_string().contains("Q8_0"), "{e}");
+        });
         assert!(g.run(&[]).is_err());
         assert!(g.run(&vec![0.0; 33 * m.hp.n_embd]).is_err());
         assert!(g.run(&vec![0.0; m.hp.n_embd + 32]).is_err());

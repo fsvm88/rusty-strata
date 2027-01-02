@@ -4,6 +4,19 @@
 // (`__expf_fma`, `__logf_fma`), with the fused operations where those have them: a CPU without FMA rounds a few arguments
 // otherwise. Division and square root are corrected to the correctly
 // rounded result, which is what the CPU gives. A subnormal operand or result is not covered: no denormal mode is set.
+//
+// The algorithm and tables of `expf` and `logf` are from Arm's optimized-routines:
+//   MIT License. Copyright (c) 1999-2022, Arm Limited.
+//   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation
+//   files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy,
+//   modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+//   Software is furnished to do so, subject to the following conditions: The above copyright notice and this permission notice
+//   shall be included in all copies or substantial portions of the Software.
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+//   WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+//   COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+//   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//
 // The doubles are written as their bits (low word, high word); `strata-testkit/tests/glsl_exact_math.rs` reads them from this
 // file and checks a Rust twin of `expf` and `logf` against the C library.
 
@@ -96,8 +109,15 @@ float logf_libm(float x) {
 // remainder a - b q is the nearest to a / b, and that remainder is exact in double this close to the quotient.
 float div_exact(float a, float b) {
     const uint sign = (floatBitsToUint(a) ^ floatBitsToUint(b)) & 0x80000000u;
-    const float x = abs(a);
-    const float d = abs(b);
+    float x = abs(a);
+    float d = abs(b);
+    // A divisor from 2^100 on: the device may divide through a reciprocal, which would be subnormal. Both operands are scaled by
+    // 2^-64, which is exact; a dividend under 2^-62 over such a divisor is under the smallest normal float.
+    if (d >= 1.2676506e30 && floatBitsToUint(d) < F_INF) {
+        if (x < 2.1684043e-19) { return uintBitsToFloat(sign); }
+        x *= 5.421010862427522e-20;
+        d *= 5.421010862427522e-20;
+    }
     const float q0 = x / d;
     const uint at = floatBitsToUint(q0);
     // zero, infinite, NaN, and quotients too small or too large to have neighbours: the device's own

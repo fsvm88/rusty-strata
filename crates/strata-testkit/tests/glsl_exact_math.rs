@@ -108,6 +108,72 @@ impl Twin {
     }
 }
 
+/// `div_exact` of the shader from the device's estimate `at` (the bits of its `x / d`).
+fn div_twin(x: f32, d: f32, at: u32) -> f32 {
+    let mut best = at;
+    let mut left = 0.0f64;
+    for step in -3i32..=3 {
+        let c = at.wrapping_add_signed(step);
+        let r = (f64::from(x) - f64::from(d) * f64::from(f32::from_bits(c))).abs();
+        if step == -3 || r < left {
+            best = c;
+            left = r;
+        }
+    }
+    f32::from_bits(best)
+}
+
+/// `sqrt_exact` of the shader from the device's estimate `q`.
+fn sqrt_twin(a: f32, mut q: u32) -> f32 {
+    for _ in 0..4 {
+        let v = f64::from(f32::from_bits(q));
+        let down = (v + f64::from(f32::from_bits(q - 1))) * 0.5;
+        let up = (v + f64::from(f32::from_bits(q + 1))) * 0.5;
+        if down * down > f64::from(a) {
+            q -= 1;
+        } else if up * up < f64::from(a) {
+            q += 1;
+        } else {
+            break;
+        }
+    }
+    f32::from_bits(q)
+}
+
+// covers S27-R028
+#[test]
+fn the_corrections_of_division_and_root_find_the_rounded_result_from_a_poor_estimate() {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut word = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 16) as u32 & 0x7FFF_FFFF
+    };
+    for _ in 0..2_000_000 {
+        let (x, d) = (f32::from_bits(word()), f32::from_bits(word()));
+        let q = x / d;
+        // the range the shader corrects (outside it, it keeps the device's quotient)
+        if x.is_normal() && d.is_normal() && (1e-37..1e38).contains(&q) {
+            for off in -3i32..=3 {
+                let got = div_twin(x, d, q.to_bits().wrapping_add_signed(off));
+                assert_eq!(
+                    got.to_bits(),
+                    q.to_bits(),
+                    "{x:e} / {d:e}, estimate off {off}"
+                );
+            }
+        }
+        if x.is_normal() {
+            let r = x.sqrt();
+            for off in -3i32..=3 {
+                let got = sqrt_twin(x, r.to_bits().wrapping_add_signed(off));
+                assert_eq!(got.to_bits(), r.to_bits(), "sqrt {x:e}, estimate off {off}");
+            }
+        }
+    }
+}
+
 /// The twin is of glibc's FMA builds: on a CPU or a C library without them there is nothing to compare with.
 fn applies() -> bool {
     #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]

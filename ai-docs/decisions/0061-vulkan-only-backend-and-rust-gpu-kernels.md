@@ -14,7 +14,7 @@ to port everything to Vulkan, then retire both.
    then the CPU engine, and logs why it skipped Vulkan. The CPU engine and `strata-reference` stay as fallback and oracle.
 2. **Kernels: rust-gpu first, GLSL as the documented exception.** The host layer is Rust over `ash`. GLSL (`glslc`) is for
    what rust-gpu cannot express or validate on this target (integer dot product) or a measured regression.
-3. **Current state:** most kernels are still GLSL: 137 `.comp` files in `crates/strata-vulkan/shaders/` against 74 compute
+3. **Current state:** most kernels are still GLSL: 144 `.comp` files in `crates/strata-vulkan/shaders/` against 74 compute
    entry points in `shaders/rust/`. `build.rs` states that GLSL holds the exception list **and the kernels not yet
    ported**. Without `glslc` the GLSL table is empty; the Rust table is always required.
 
@@ -31,6 +31,9 @@ Consequences for the build: `cargo-gpu-install` and `spirv-builder` 0.11 in `bui
 own pinned nightly (installed by rustup, backend cached in `~/.cache/rust-gpu`); the workspace stays on stable. A cold
 build needs network. A Rust entry point must be named `main` (`entry_point_name = "main"`): a module without it crashed
 RADV's pipeline creation with no error. Capabilities are crate-wide, which did not block pipelines that use fewer.
+
+Exception added 2027-01-02: the `gdp_*` kernels and `exact.glsl` of `nemochonk`'s device graph need `shaderFloat64`, and
+rust-gpu's capabilities are crate-wide, so asking for it there would change every Rust module.
 
 ## Alternatives
 GLSL only (rejected as the default, kept as the exception); `krnl` (old toolchain, no cooperative matrix); wgpu/WGSL

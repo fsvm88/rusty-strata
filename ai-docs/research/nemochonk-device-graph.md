@@ -38,9 +38,9 @@ another `exp` does not count.
 | `Q8_0` products (all dense matrices, head) | exact, reuse | `matvec_q8_0_exact`, `_exact4` |
 | FFN activation + quantisation | exact, reuse | `expert_act_q8` (non-negative input only) |
 | MXFP4 experts | exact, reuse | `expert_mxfp4*` through `experts.rs` |
-| Quantise signed activations | exact, new (stage 1) | `gdp_quant` (`quant_q8_0_fast` rounds ties to even: other bits) |
-| `expf`/`logf`/sqrt/division as libm | new (stage 1) | `exact.glsl` |
-| GDP conv, norm, gates, delta, head norm | new (stage 1) | `gdp_conv`, `gdp_norm`, `gdp_gates`, `gdp_delta`, `gdp_head` (`gdn*`, `delta_*` have other orders: wrong bits) |
+| Quantise signed activations | built, unrun (stage 1) | `gdp_quant` (`quant_q8_0_fast` rounds ties to even: other bits) |
+| `expf`/`logf`/sqrt/division as libm | built, unrun (stage 1) | `exact.glsl` |
+| GDP conv, norm, gates, delta, head norm | built, unrun (stage 1) | `gdp_conv`, `gdp_norm`, `gdp_gates`, `gdp_delta`, `gdp_head` (`gdn*`, `delta_*` have other orders: wrong bits) |
 | Stream read / write, RMS norm | missing | `rmsnorm*`, `hc_*` exist with wrong bits |
 | Router: f32 product, sigmoid, top-10, weights | missing | `matvec_f32_*`, `route*` exist with wrong bits; on the host it costs a 2 KiB readback |
 | `latent_down` | exact, reuse | `matvec_q8_0_exact` (today on the CPU) |
