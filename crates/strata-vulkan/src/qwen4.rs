@@ -5281,17 +5281,7 @@ impl<'a> Qwen4Vk<'a> {
                     waited?;
                     reset?;
                     route_raw = self.sc.route_ids.read(0, hp.n_expert_used * 4)?;
-                    {
-                        let mut c = self.cache.borrow_mut();
-                        for &id in &ids {
-                            if c.slot_of[base + id].is_some() {
-                                c.hits += 1;
-                            } else {
-                                c.misses += 1;
-                                c.read_bytes += self.w.layers[il].moe.geom.stored_total;
-                            }
-                        }
-                    }
+                    self.count_selected_lookups(il, base, &ids);
                     pre_prefix = next_pre;
                     continue;
                 }
@@ -5406,17 +5396,7 @@ impl<'a> Qwen4Vk<'a> {
                         self.vk.free_recorder(re);
                         return Err(e);
                     }
-                    {
-                        let mut c = self.cache.borrow_mut();
-                        for &id in &ids {
-                            if c.slot_of[base + id].is_some() {
-                                c.hits += 1;
-                            } else {
-                                c.misses += 1;
-                                c.read_bytes += self.w.layers[il].moe.geom.stored_total;
-                            }
-                        }
-                    }
+                    self.count_selected_lookups(il, base, &ids);
                     rec_e = Some(re);
                 } else if miss_count > 0 && resident_count > 0 {
                     // Overlap the host staging of this layer's missing experts with the device computing the shared expert
@@ -11329,6 +11309,21 @@ impl<'a> Qwen4Vk<'a> {
         for &id in ids {
             if id < nexp && base + id < rc.len() {
                 rc[base + id] += 1;
+            }
+        }
+    }
+
+    /// Counts the selected experts of one CPU-miss layer as cache hits (resident) or misses (adding the miss's stored
+    /// bytes to `read_bytes`). `base` is the layer's first flat expert index. Unlike [`Self::touch_resident`] this
+    /// neither moves LRU ticks nor skips out-of-range ids; the CPU-miss paths of `run_token` rely on that.
+    fn count_selected_lookups(&self, il: usize, base: usize, ids: &[usize]) {
+        let mut c = self.cache.borrow_mut();
+        for &id in ids {
+            if c.slot_of[base + id].is_some() {
+                c.hits += 1;
+            } else {
+                c.misses += 1;
+                c.read_bytes += self.w.layers[il].moe.geom.stored_total;
             }
         }
     }
