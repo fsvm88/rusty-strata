@@ -36,7 +36,7 @@ Effort is a judgement of code size and risk. Gains are estimates until the "Resu
 | 6 | Chunked prefill (scan shaders, chunk router and combine) | large | `lfm2`, `granite`, `gemma4`, `nemotron` | 10x or more prompt speed | |
 | 7 | Tiled k-quant prompt GEMM and large chunks | large | `qwen3`, `qwen2moe`, `qwen35` | 3x or more prompt speed | |
 | 8 | CPU computes missed experts behind a flag and event | large | `qwen3moe` | unknown, measure first | |
-| 9 | `bailingmoe3` device graph | rewrite | Ling | 55 ms to a few ms | **built, not run on a card**: one wait per routed layer (S19-R192); routing on the host step, recording reuse and chunked prompts not started |
+| 9 | `bailingmoe3` device graph | rewrite | Ling | 55 ms to a few ms | **built, not run on a card**: one wait per routed layer (S19-R192); ADR 0064 step B (one submission a token), command-buffer reuse and chunked prompts not started |
 | 10 | `nemochonk` native device graph | very large | NemoChonk | 2-3x decode, more for prompts | |
 
 **Item 4 results** (2027-01-01; `strata bench`, 256-token prompt, 64 generated, no cap; decode tok/s before and after):

@@ -52,6 +52,6 @@ to the HIP engines and are retired. `deepseek4` / `deepseek41` have a matvec off
 
 ## Limits
 
-- There is no device/CPU layer split: apart from the expert pools (ADR 0063) and what `bailingmoe3` keeps on the host,
+- There is no device/CPU layer split: apart from the expert pools (ADR 0063) and the host copy of `bailingmoe3`'s latent rows,
   these engines hold the model on the device.
 - The evidence for the requirements above is synthetic files.

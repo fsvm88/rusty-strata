@@ -109,8 +109,8 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
 - **S19-R053 Budget before upload.** Before any device buffer, a lower bound of what the model needs on the card
   (non-expert weights as stored, without the draft block; the KV cache unless the heads differ by layer; one layer's
   routed experts) is checked against `device.vram_budget_mib` and the free memory above the floor, and a model over
-  either is refused naming both figures (`auto` then takes the CPU). Not bounded: `deepseek4`, `deepseek41` and
-  `bailingmoe3`, which keep part of the work on the host. **Not met:** it is a lower bound, not a plan of every buffer,
+  either is refused naming both figures (`auto` then takes the CPU). Not bounded: `deepseek4`, `deepseek41` (part of
+  the work stays on the host) and `bailingmoe3` (its estimate was not added with S19-R192). **Not met:** it is a lower bound, not a plan of every buffer,
   so a model just over the card can still fail during its load.
 - **S19-R056 Parity over greedy streams.** For `qwen3moe`, `qwen2moe` and `mixtral`, in F32 and quantised forms, 24 tokens
   teacher forced against the CPU: argmax agrees unless the CPU's top-two gap is inside the flip bound; F32 logits within 1e-3;
@@ -392,7 +392,7 @@ For the `qwen4exp` expert cache; `nemochonk`'s store is in [S27](S27-nemochonk-h
   files read the KDA state back. Slot files do not change. The per-head MLA matrices are multiplied by the shared matvec
   kernels, so their activations are rounded as the CPU engine rounds them. Routing is `route_ds2`. `open` refuses, by
   name, what the kernels cannot run: a KDA head wider than 256, an MLA cache row (`kv_lora + rope`) above 576, more
-  than 512 experts, more than 16 used or 16 kept groups, more than 64 groups, groups of fewer than 2 experts.
+  than 256 experts, more than 16 used or 16 kept groups, more than 64 groups, groups of fewer than 2 experts.
 
 ## Real-file evidence
 

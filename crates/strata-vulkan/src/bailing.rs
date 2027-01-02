@@ -26,6 +26,9 @@ use crate::{Bind, Buffer, HostBuffer, Pipeline, Recorder, VkError, Vulkan};
 /// The widest KDA head `bailing::kda_step` takes.
 const MAX_HEAD: usize = 256;
 
+/// The most experts `route_ds2` picks from correctly: its top-k rounds exclude a chosen id only below its 256 threads.
+const MAX_EXPERTS: usize = 256;
+
 fn load_mat_ex(
     vk: &Vulkan,
     set: &GgufSet,
@@ -222,13 +225,13 @@ fn check_limits(model: &BailingMoe3<'_>) -> Result<(), VkError> {
     }
     let narrows = hp.n_group_used < hp.n_groups;
     if hp.n_dense_lead < hp.n_layer
-        && (hp.n_expert > 512
+        && (hp.n_expert > MAX_EXPERTS
             || hp.n_expert_used > 16
             || (narrows
                 && (hp.n_groups > 64 || hp.n_group_used > 16 || hp.n_expert / hp.n_groups < 2)))
     {
         return Err(err(format!(
-            "routing {} of {} experts over {} of {} groups is outside the routing kernel (512 experts, 16 used, 64 groups of at least 2, 16 kept)",
+            "routing {} of {} experts over {} of {} groups is outside the routing kernel ({MAX_EXPERTS} experts, 16 used, 64 groups of at least 2, 16 kept)",
             hp.n_expert_used, hp.n_expert, hp.n_group_used, hp.n_groups
         )));
     }
@@ -890,12 +893,9 @@ impl<'a> BailingVk<'a> {
                         )));
                     }
                     let n = pos * width;
-                    if !matches!(c.k, KvStore::F32(_))
-                        || c.k.as_f32().len() != n
-                        || !c.v.as_f32().is_empty()
-                    {
+                    if c.k.as_f32().len() != n || !c.v.as_f32().is_empty() {
                         return Err(err(format!(
-                            "the MLA cache of layer {il} does not hold {pos} f32 key rows of {width}"
+                            "the MLA cache of layer {il} does not hold {pos} key rows of {width}"
                         )));
                     }
                     if n > 0 {
@@ -905,10 +905,18 @@ impl<'a> BailingVk<'a> {
                 _ => return Err(err(format!("layer {il} has the wrong state kind"))),
             }
         }
-        let parts: Vec<(&Buffer, u64, &[u8])> =
-            bytes.iter().map(|(b, v)| (*b, 0, v.as_slice())).collect();
-        self.vk.upload_many(&parts)?;
-        self.state = st.clone();
+        // one buffer at a time: a batched upload would keep a staging buffer as large as the whole state
+        for (buffer, data) in &bytes {
+            self.vk.upload(buffer, data)?;
+        }
+        let mut state = st.clone();
+        for ls in &mut state.layers {
+            if let LayerState::Attn(c) = ls {
+                // later rows are pushed as f32
+                c.k = KvStore::F32(c.k.as_f32().into_owned());
+            }
+        }
+        self.state = state;
         self.pos = pos;
         Ok(())
     }
