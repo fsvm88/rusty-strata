@@ -676,7 +676,7 @@ impl VulkanBackedEngine {
             .set
             .tensor_names()
             .filter(|n| {
-                !n.contains("_exps.")
+                !strata_engine::mixtral::is_routed_expert_tensor(n)
                     && !n.starts_with(&draft)
                     && !n.starts_with("per_layer_token_embd")
                     && !(self.set.tensor_info("output.weight").is_some()

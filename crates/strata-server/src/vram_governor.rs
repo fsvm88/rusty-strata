@@ -3,11 +3,13 @@
 //! device; the Vulkan Qwen4 engine (`vulkan.rs`) measures the card and applies the decisions with its in-place
 //! expert-cache resize (ADR 0021 D10, ADR 0061).
 
-#[cfg(feature = "vulkan")]
 use strata_engine::attention::KvFormat;
 pub use strata_engine::budget::{
     Verdict, grow_above_reserve, held_by_others, settle, to_reserve, up_to_reserve,
 };
+#[cfg(feature = "vulkan")]
+#[cfg(feature = "vulkan")]
+use strata_engine::mixtral::is_routed_expert_tensor;
 use strata_engine::offload::StoreState;
 #[cfg(feature = "vulkan")]
 use strata_gguf::GgufSet;
@@ -111,13 +113,14 @@ pub fn kv_bytes_estimate(shape: KvShape, context: u64, k_milli: u64, v_milli: u6
     per_token_milli.saturating_mul(context) / 1000
 }
 
-/// The bytes a model file's tensors hold, split as `(non-expert, routed experts)` (the `_exps.` tensors).
+/// The bytes a model file's tensors hold, split as `(non-expert, routed experts)` (`_exps` tensors, or one tensor per
+/// expert: [`is_routed_expert_tensor`], S17d-R018).
 #[cfg(feature = "vulkan")]
 pub(crate) fn expert_split_bytes(set: &GgufSet) -> (u64, u64) {
     let (mut non_expert, mut expert) = (0u64, 0u64);
     for name in set.tensor_names() {
         let bytes = set.tensor_data(name).map_or(0, |d| d.len() as u64);
-        if name.contains("_exps.") {
+        if is_routed_expert_tensor(name) {
             expert += bytes;
         } else {
             non_expert += bytes;
@@ -135,7 +138,7 @@ pub(crate) fn device_non_expert_bytes(set: &GgufSet) -> u64 {
     let separate_output = set.tensor_info("output.weight").is_some();
     set.tensor_names()
         .filter(|n| {
-            !n.contains("_exps.")
+            !is_routed_expert_tensor(n)
                 && !n.starts_with("per_layer_token_embd")
                 && !(separate_output && *n == "token_embd.weight")
         })
