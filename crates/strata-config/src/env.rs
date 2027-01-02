@@ -161,7 +161,7 @@ pub static REGISTRY: &[EnvVar] = &[
     EnvVar {
         name: "STRATA_NEMOCHONK_GRAPH",
         default: "unset: `--device vulkan` serves a `nemochonk` file with the CPU engine and its matrices on the card (matvec offload)",
-        doc: "Set to `1` to serve `nemochonk` under an explicit `--device vulkan` with the native device graph instead: every matrix, the recurrent state and the attention caches on the card, routed experts in a store of what memory is left, logits with the CPU engine's bits (S27-R040..R046). `auto` and `cpu` are unchanged. Run on the card for synthetic files only as far as the ignored real-file test says; speed is not measured.",
+        doc: "Set to `1` to serve `nemochonk` under an explicit `--device vulkan` with the native device graph instead: every matrix, the recurrent state and the attention caches on the card, routed experts in a store of what memory is left, logits with the CPU engine's bits (S27-R040..R046). `auto` and `cpu` are unchanged. The whole-model engine (stage 5) has not been run on a card; speed is not measured.",
     },
     EnvVar {
         name: "STRATA_DEVICE_TOPK",

@@ -2,8 +2,8 @@
 
 The CPU engine runs the model; with `--device vulkan` (or `auto`) the dense matrices and a store of routed experts are on the
 card ([ADR 0058](../decisions/0058-nemochonk-on-hip.md) "Interim stage I1"). The file name keeps the retired backend's name
-because code cites these ids. There is no whole-model device engine for this architecture (ADR 0058 D11 N1-N7); its first
-stage, a test-only GDP mixer, is the last section. Every figure here is marked measured or estimated.
+because code cites these ids. A whole-model device graph (ADR 0058 D11 N1-N7) is the
+last sections: opt-in (R045), not the default, and its whole-model form has not been run on a card. Every figure here is marked measured or estimated.
 
 ## N0 - routing trace and the hit-rate curve (CPU engine)
 
@@ -59,7 +59,7 @@ The CPU engine runs unchanged and the device computes the products of the dense 
   four at a time, each with accumulators of its own, from one read of the weights (`matvec_q8_0_exact4`); the first `n % 4` of
   them, and a token alone, go through the shader for one activation (`matvec_q8_0_exact`). Checked against the scalar CPU kernel
   for 1 to 32 activations, in groups and in FFNs (`strata-testkit/src/dense_chunks.rs`).
-- **S27-R009 Selection.** `--device vulkan` on a `nemochonk` file serves the CPU engine with the offload attached: slots,
+- **S27-R009 Selection.** `--device vulkan` on a `nemochonk` file (unless `STRATA_NEMOCHONK_GRAPH=1`, R045) serves the CPU engine with the offload attached: slots,
   prompt cache and lifecycle are the CPU path's; unloading frees the device memory. A device that cannot load refuses the request;
   it does not silently serve on the CPU (`auto` does, and says so: R011). Nor does a file without one `Q8_0` matrix of R006: the
   refusal names the kinds it has. (A file with only some in `Q8_0` is served with those; the load log gives their number.) The
@@ -414,7 +414,8 @@ are GLSL (an ADR 0061 exception: they need `shaderFloat64`, and rust-gpu's capab
   without a mark, or to a mark that a reset or an upload made stale, is refused.
 - **S27-R044 Failure.** The sequence is marked failed before the first submission of a call and cleared only after the last one
   succeeded, so a device error, a host error or a panic leaves it failed (the GDP states change in place, block by block). A
-  non-finite logit fails it too. While failed, feeding, reading the state, marking and rolling back are refused. Only a reset or
+  non-finite logit fails it too. Only logits are checked: the CPU engine checks every block's output, so the graph does not
+  see a non-finite value in a prompt chunk until a later token's logits, and may not see it at all. While failed, feeding, reading the state, marking and rolling back are refused. Only a reset or
   a complete upload clears it. A call refused before anything ran (context full, a bad token) does not fail the sequence.
 - **S27-R045 Selection.** With `STRATA_NEMOCHONK_GRAPH=1` and an explicit `--device vulkan`, a `nemochonk` file is served by
   the graph. With the variable unset (or anything but `1`), and always under `auto` and `cpu`, nothing changes: the matvec

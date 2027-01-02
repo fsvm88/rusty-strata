@@ -47,6 +47,8 @@ pub struct NemoVk {
     store_cap: u64,
     /// GDP states and caches, for the usage report.
     weights_plan: u64,
+    /// For tests: the routed block whose host half fails.
+    fail_at: Option<usize>,
 }
 
 // SAFETY: every clone of the graph's `Arc<Vulkan>` is inside this struct (the graph and its expert store), so a move takes
@@ -121,6 +123,9 @@ impl NemoVk {
         if takes && store_cap > 0 {
             let leave = vram_gate::kept_free(options.reserve, floor).saturating_add(STORE_MARGIN);
             graph.add_expert_store(store_cap, leave, u64::MAX)?;
+            if options.expert_cache.is_none() {
+                graph.set_expert_store_auto();
+            }
         }
         Ok(Self {
             // the packed form of a block is 20 bytes for the file's 17
@@ -128,6 +133,7 @@ impl NemoVk {
             seq: RefCell::new(Sequence::new(context)),
             id: set.model_id().to_string(),
             weights_plan: plan.total(),
+            fail_at: None,
             store_cap,
             graph,
             model,
@@ -141,6 +147,13 @@ impl NemoVk {
     pub fn add_test_store(&mut self, most: u64) -> Result<(), VkError> {
         self.store_cap = 64 << 20;
         self.graph.add_expert_store(self.store_cap, 0, most)
+    }
+
+    /// For tests: the following calls fail at routed block `il`, after the blocks before it ran, as a host error would make
+    /// them (S27-R044).
+    #[doc(hidden)]
+    pub fn fail_at(&mut self, il: Option<usize>) {
+        self.fail_at = il;
     }
 
     /// What the expert store counted; `None` without one.
@@ -220,7 +233,14 @@ impl NemoVk {
             }
             self.graph.set_head_rows(head);
             self.graph.set_streams(&streams)?;
-            if self.graph.expert_stats().is_some() {
+            if let Some(at) = self.fail_at {
+                let model = &self.model;
+                self.graph.run_with(&mut |il, logits, latent| {
+                    (il != at)
+                        .then(|| model.moe_host_reference(il, logits, latent))
+                        .flatten()
+                })?;
+            } else if self.graph.expert_stats().is_some() {
                 self.graph.run_stored(&self.model)?;
             } else {
                 let model = &self.model;

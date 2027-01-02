@@ -1,6 +1,7 @@
 //! The `nemochonk` device graph (spec S27-R029..R039, `ai-docs/research/nemochonk-device-graph.md`), with the CPU engine's bits:
-//! one GDP block's mixer on its own ([`GdpGraph`]) and whole blocks with the output head ([`BlockGraph`]). Test-only: nothing
-//! in the server or the matvec offload uses it.
+//! one GDP block's mixer on its own ([`GdpGraph`]), whole blocks with the output head ([`BlockGraph`]) and the whole model as
+//! one sequence ([`NemoVk`]). The server uses the last only under `STRATA_NEMOCHONK_GRAPH` (S27-R045); the matvec offload
+//! uses none of it.
 
 use strata_engine::deltanet::LinearState;
 use strata_engine::nemochonk::{GdpBlock, NemoChonkHparams};

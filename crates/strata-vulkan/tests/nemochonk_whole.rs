@@ -166,30 +166,41 @@ fn c_a_rollback_returns_to_the_mark() {
     assert!(gpu.rollback().is_err(), "a reset drops the mark");
 }
 
-// covers S27-R044: a NaN state in the last block makes non-finite logits
+// covers S27-R044: a failure at block 4, after the blocks before it ran and changed their states
 #[test]
-fn d_a_failed_call_leaves_the_sequence_failed_until_a_reset() {
+fn d_a_failed_call_leaves_the_sequence_failed_until_a_reset_or_an_upload() {
     let Some((mut gpu, cpu)) = pair(CONTEXT) else {
         return;
     };
+    let prompt = tokens(6, 3);
+    gpu.prefill(&prompt).unwrap();
     let mut st = cpu.new_state();
-    cpu.forward(&mut st, 3).unwrap();
-    let Some(LayerState::Linear(last)) = st.layers.last_mut() else {
-        panic!("the last block is a GDP one");
+    cpu.forward_batch(&mut st, &prompt).unwrap();
+    let id = leaked(&common::tiny_nemochonk_dense_mxfp4(13, 64))
+        .model_id()
+        .to_string();
+    let saved = Slot::encode_nemochonk(&id, &prompt, &st, &[]);
+    let fail = |gpu: &mut NemoVk| {
+        gpu.mark().unwrap();
+        gpu.fail_at(Some(4));
+        assert!(gpu.step(4).is_err());
+        gpu.fail_at(None);
+        assert!(gpu.is_failed());
+        for e in [
+            gpu.step(4).unwrap_err(),
+            gpu.state().err().unwrap(),
+            gpu.mark().unwrap_err(),
+            gpu.rollback().unwrap_err(),
+        ] {
+            assert!(e.to_string().contains("reset the sequence"), "{e}");
+        }
     };
-    last.s.fill(f32::NAN);
-    gpu.set_state(&st).unwrap();
-    gpu.mark().unwrap();
-    let e = gpu.step(4).unwrap_err().to_string();
-    assert!(e.contains("non-finite") && gpu.is_failed(), "{e}");
-    for e in [
-        gpu.step(4).unwrap_err(),
-        gpu.state().err().unwrap(),
-        gpu.mark().unwrap_err(),
-        gpu.rollback().unwrap_err(),
-    ] {
-        assert!(e.to_string().contains("reset the sequence"), "{e}");
-    }
+    fail(&mut gpu);
+    gpu.load_slot(&saved).unwrap();
+    let want = cpu.forward(&mut st, 4).unwrap();
+    same(&gpu.step(4).unwrap(), &want, "after the upload");
+    same_state(&gpu.state().unwrap(), &st, "after the upload");
+    fail(&mut gpu);
     gpu.reset().unwrap();
     let want = cpu.forward(&mut cpu.new_state(), 4).unwrap();
     same(&gpu.step(4).unwrap(), &want, "after the reset");
@@ -277,9 +288,11 @@ fn the_real_file_has_the_cpu_bits() {
     };
     let mut gpu = NemoVk::on(vk, set, 4096, options).unwrap();
     println!(
-        "room before {} MiB, planned {} MiB (13.5 GB cap, 4096 cells)",
+        "room before {} MiB, after the load {} MiB; planned {} MiB, allocated {} MiB (13.5 GB cap, 4096 cells)",
         mib(room),
-        gpu.planned_bytes() >> 20
+        mib(Vulkan::new().unwrap().room_bytes_now()),
+        gpu.planned_bytes() >> 20,
+        strata_vulkan::device_bytes().0 >> 20
     );
     let mut st = cpu.new_state();
     let prompt: Vec<u32> = (0..40).map(|i| 1000 + i * 37).collect();

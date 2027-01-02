@@ -511,6 +511,13 @@ impl BlockGraph {
         Ok(())
     }
 
+    /// The store's size was not asked for: an allocation that finds no memory is tried again (S27-R025).
+    pub fn set_expert_store_auto(&self) {
+        if let Some(x) = &self.experts {
+            x.counters.set_store_auto();
+        }
+    }
+
     /// What the expert store counted; `None` without one.
     #[must_use]
     pub fn expert_stats(&self) -> Option<OffloadStats> {

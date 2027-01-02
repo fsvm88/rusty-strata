@@ -70,8 +70,8 @@ pub(crate) struct Store {
 }
 
 // SAFETY: as for the offload's device: the handles of a store from `new` are only reached through the `Mutex` around this
-// struct. A store from `on` shares its holder's device and must stay on the holder's thread: its holder, `BlockGraph`, is not
-// `Send`, because of its `Arc<Vulkan>`.
+// struct. A store from `on` shares its holder's device and may only move together with its holder: `BlockGraph` is not `Send`,
+// because of its `Arc<Vulkan>`, and `NemoVk`, which is, owns every clone of it (`nemochonk/seq.rs`).
 #[allow(unsafe_code)]
 unsafe impl Send for Store {}
 
