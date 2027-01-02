@@ -4608,6 +4608,35 @@ impl<'a> Qwen4Vk<'a> {
         }
     }
 
+    /// Records the next submission of the pipelined decode token (layer `next`, or the output head when `next` is past
+    /// the last layer) with its optional join, and starts it. The caller keeps the recorder and the pending submission
+    /// until the token ends. On a start error the recorder is freed here.
+    #[allow(clippy::too_many_arguments)]
+    fn start_pipeline_step(
+        &self,
+        next: usize,
+        hp: &Hp4,
+        pos: u32,
+        ple_emb: Option<&[f32]>,
+        kinds: &[(u32, u32)],
+        seq: u32,
+        want_residual: bool,
+        join: Option<(&Signal, &[usize])>,
+    ) -> Result<(Recorder, Pending), VkError> {
+        let rec = if next < hp.n_layer {
+            self.record_pipeline_layer(next, hp, pos, ple_emb, kinds[next], seq, join)?
+        } else {
+            self.record_pipeline_head(hp, want_residual, join)?
+        };
+        match self.vk.start(&rec) {
+            Ok(p) => Ok((rec, p)),
+            Err(err) => {
+                self.vk.free_recorder(rec);
+                Err(err)
+            }
+        }
+    }
+
     /// Uploads one decode token's inputs in one submission: the residual streams, the rope table, the PLE embedding
     /// and the QSA query rope table. Returns the PLE embedding, which the layers' PLE step reads.
     fn upload_token_inputs(
@@ -4697,22 +4726,16 @@ impl<'a> Qwen4Vk<'a> {
         let mut pendings: Vec<Pending> = Vec::with_capacity(hp.n_layer + 1);
         let mut used_events: Vec<usize> = Vec::new();
         let result = (|| -> Result<LogitsAndResidual, VkError> {
-            let rec = self.record_pipeline_layer(
+            let (rec, p) = self.start_pipeline_step(
                 0,
                 hp,
                 pos,
                 ple_emb.as_deref(),
-                kinds[0],
+                &kinds,
                 base_seq.wrapping_add(1),
+                want_residual,
                 None,
             )?;
-            let p = match self.vk.start(&rec) {
-                Ok(p) => p,
-                Err(err) => {
-                    self.vk.free_recorder(rec);
-                    return Err(err);
-                }
-            };
             recorders.push(rec);
             pendings.push(p);
             for il in 0..hp.n_layer {
@@ -4828,26 +4851,16 @@ impl<'a> Qwen4Vk<'a> {
                         )
                     });
                     let join = Some((&self.layer_events[il], miss_slots.as_slice()));
-                    let rec = if il + 1 < hp.n_layer {
-                        self.record_pipeline_layer(
-                            il + 1,
-                            hp,
-                            pos,
-                            ple_emb.as_deref(),
-                            kinds[il + 1],
-                            base_seq.wrapping_add(il as u32 + 2),
-                            join,
-                        )?
-                    } else {
-                        self.record_pipeline_head(hp, want_residual, join)?
-                    };
-                    let p = match self.vk.start(&rec) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            self.vk.free_recorder(rec);
-                            return Err(err);
-                        }
-                    };
+                    let (rec, p) = self.start_pipeline_step(
+                        il + 1,
+                        hp,
+                        pos,
+                        ple_emb.as_deref(),
+                        &kinds,
+                        base_seq.wrapping_add(il as u32 + 2),
+                        want_residual,
+                        join,
+                    )?;
                     recorders.push(rec);
                     pendings.push(p);
                     let y = if let Some(job) = host_handle {
@@ -4871,26 +4884,16 @@ impl<'a> Qwen4Vk<'a> {
                     used_events.push(il);
                     Some(())
                 } else {
-                    let rec = if il + 1 < hp.n_layer {
-                        self.record_pipeline_layer(
-                            il + 1,
-                            hp,
-                            pos,
-                            ple_emb.as_deref(),
-                            kinds[il + 1],
-                            base_seq.wrapping_add(il as u32 + 2),
-                            None,
-                        )?
-                    } else {
-                        self.record_pipeline_head(hp, want_residual, None)?
-                    };
-                    let p = match self.vk.start(&rec) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            self.vk.free_recorder(rec);
-                            return Err(err);
-                        }
-                    };
+                    let (rec, p) = self.start_pipeline_step(
+                        il + 1,
+                        hp,
+                        pos,
+                        ple_emb.as_deref(),
+                        &kinds,
+                        base_seq.wrapping_add(il as u32 + 2),
+                        want_residual,
+                        None,
+                    )?;
                     recorders.push(rec);
                     pendings.push(p);
                     None
