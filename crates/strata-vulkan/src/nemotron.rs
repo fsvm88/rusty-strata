@@ -15,13 +15,13 @@ use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
-use crate::hybrid::{RoutedRow, RowParts};
+use crate::hybrid::{Batch, RouteBufs, RoutedRow, RowParts};
 use crate::mamba_row::{AttnW, Mamba2Row, MambaParts, MambaW};
-use crate::pooled::{ExpertW, Experts, LayerExperts, prepare_checked};
+use crate::pooled::{Experts, LayerExperts, prepare_checked};
 use crate::qwen35::{ActScratch, Dev, Mat, Pipes, d, err, f32s, need, pc, rmsnorm, vec_f32, zero};
 use crate::row_state::{self, LayerBufs};
 use crate::seq::{Head, MatShape, Role, load_role, validate_tokens};
-use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
+use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
 
 fn load_mat_ex(
     vk: &Vulkan,
@@ -98,8 +98,7 @@ struct Work {
     router_logits: Buffer,
     probs: Buffer,
     route_ids: Buffer,
-    /// The route ids, copied here by each routed layer's block: the host reads them once that submission has finished.
-    route_host: HostBuffer,
+    route: RouteBufs,
     wts: Buffer,
     down_all: Buffer,
     zero: Buffer,
@@ -144,7 +143,7 @@ impl Work {
             router_logits: b(ne)?,
             probs: b(ne)?,
             route_ids: b(k.max(1))?,
-            route_host: vk.host_readback_mapped((4 * k.max(1)) as u64)?,
+            route: RouteBufs::new(vk, 1, moe_e, k)?,
             wts: b(k.max(1))?,
             down_all: b(k.max(1) * moe_e)?,
             zero: zero(vk, (4 * max_zero) as u64)?,
@@ -507,9 +506,9 @@ impl<'a> NemotronVk<'a> {
         input: &Buffer,
         out: &Buffer,
     ) -> Result<(), VkError> {
-        self.mv(dev, rec, &f.up, input, Bind::all(&self.work.hid))?;
+        self.mv(dev, rec, &f.up, input, Bind::all(&self.work.hid), 1)?;
         self.relu_sq(dev, rec, &self.work.hid, f.width)?;
-        self.mv(dev, rec, &f.down, &self.work.hid, Bind::all(out))
+        self.mv(dev, rec, &f.down, &self.work.hid, Bind::all(out), 1)
     }
 
     /// Runs one token with one host wait per routed layer (ADR 0064, step A). The embedding and the rope table are copied in by
@@ -539,7 +538,7 @@ impl<'a> NemotronVk<'a> {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        self.run_layers(&dev, pos, want_logits, &parts)?;
+        self.run_layers(&dev, pos, 1, want_logits, &parts)?;
         let logits = if want_logits {
             self.head.read_logits()?
         } else {
@@ -630,7 +629,7 @@ impl RoutedRow for NemotronVk<'_> {
             set: self.set,
             experts: self.experts.as_ref(),
             scratch: &self.scratch,
-            route_host: &self.work.route_host,
+            route: &self.work.route,
             x: &self.work.x,
             head: &self.head,
             zero: &self.work.zero,
@@ -653,6 +652,7 @@ impl RoutedRow for NemotronVk<'_> {
         rec: &mut Recorder,
         il: usize,
         pos: usize,
+        _t: usize,
     ) -> Result<bool, VkError> {
         let hp = &self.model.hp;
         let (e, eps) = (hp.n_embd, hp.eps);
@@ -676,19 +676,20 @@ impl RoutedRow for NemotronVk<'_> {
                     &m.ssm_in,
                     &self.work.norm,
                     Bind::all(&self.work.zxbcdt),
+                    1,
                 )?;
                 self.mamba_step(dev, rec, m, eps)?;
-                self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x)?;
+                self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x, 1)?;
                 Ok(false)
             }
             Block::Attn(a) => {
                 self.attn_step(dev, rec, a, pos)?;
-                self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x)?;
+                self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x, 1)?;
                 Ok(false)
             }
             Block::Dense(f) => {
                 self.relu_ffn(dev, rec, f, &self.work.norm, &self.work.out)?;
-                self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x)?;
+                self.add(dev, rec, &self.work.out, &self.work.x, &self.work.x, 1)?;
                 Ok(false)
             }
             Block::Moe(m) => {
@@ -698,6 +699,7 @@ impl RoutedRow for NemotronVk<'_> {
                     &m.router,
                     &self.work.norm,
                     Bind::all(&self.work.router_logits),
+                    1,
                 )?;
                 let route = need(&dev.pipes.route_sigmoid, "nemotron route_sigmoid")?;
                 d(
@@ -723,7 +725,7 @@ impl RoutedRow for NemotronVk<'_> {
                 dev.vk.copy_range(
                     rec,
                     Bind::range(&self.work.route_ids, 0, bytes),
-                    Bind::range(self.work.route_host.buffer(), 0, bytes),
+                    Bind::range(self.work.route.host.buffer(), 0, bytes),
                     bytes,
                 );
                 dev.vk.barrier(rec);
@@ -737,11 +739,15 @@ impl RoutedRow for NemotronVk<'_> {
         dev: &Dev,
         rec: &mut Recorder,
         il: usize,
-        ids: &[usize],
-        held: &[(usize, &ExpertW)],
-        first: bool,
-        last: bool,
+        batch: &Batch<'_>,
     ) -> Result<(), VkError> {
+        let Batch {
+            ids,
+            held,
+            first,
+            last,
+            ..
+        } = *batch;
         let hp = &self.model.hp;
         let (e, nff) = (hp.n_embd, hp.n_ff_exp);
         let moe_e = if hp.moe_latent > 0 { hp.moe_latent } else { e };
@@ -754,14 +760,21 @@ impl RoutedRow for NemotronVk<'_> {
             &self.work.norm
         };
         if let (true, Some(down)) = (first, &m.latent_down) {
-            self.mv(dev, rec, down, &self.work.norm, Bind::all(&self.work.lat))?;
+            self.mv(
+                dev,
+                rec,
+                down,
+                &self.work.norm,
+                Bind::all(&self.work.lat),
+                1,
+            )?;
         }
         for &(id, ex) in held {
             let slot = ids
                 .iter()
                 .position(|&i| i == id)
                 .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
-            self.mv(dev, rec, &ex.mats[0], lat, Bind::all(&self.work.hid))?;
+            self.mv(dev, rec, &ex.mats[0], lat, Bind::all(&self.work.hid), 1)?;
             self.relu_sq(dev, rec, &self.work.hid, nff)?;
             self.mv(
                 dev,
@@ -773,14 +786,22 @@ impl RoutedRow for NemotronVk<'_> {
                     (slot * moe_e * 4) as u64,
                     (moe_e * 4) as u64,
                 ),
+                1,
             )?;
         }
         if last {
             if let Some(up) = &m.latent_up {
-                self.combine(dev, rec, &self.work.routed, moe_e)?;
-                self.mv(dev, rec, up, &self.work.routed, Bind::all(&self.work.out))?;
+                self.combine(dev, rec, &self.work.routed, moe_e, 1)?;
+                self.mv(
+                    dev,
+                    rec,
+                    up,
+                    &self.work.routed,
+                    Bind::all(&self.work.out),
+                    1,
+                )?;
             } else {
-                self.combine(dev, rec, &self.work.out, e)?;
+                self.combine(dev, rec, &self.work.out, e, 1)?;
             }
             self.relu_ffn(dev, rec, &m.shared, &self.work.norm, &self.work.tmp)?;
             self.add(
@@ -789,8 +810,9 @@ impl RoutedRow for NemotronVk<'_> {
                 &self.work.out,
                 &self.work.tmp,
                 &self.work.combined,
+                1,
             )?;
-            self.add(dev, rec, &self.work.combined, &self.work.x, &self.work.x)?;
+            self.add(dev, rec, &self.work.combined, &self.work.x, &self.work.x, 1)?;
         }
         Ok(())
     }

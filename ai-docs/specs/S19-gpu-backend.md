@@ -225,6 +225,15 @@ The CPU reference is `strata_gguf::vecdot::vec_dot_scalar` on the activation the
 - **S19-R108 Chunk-shaped layer path.** The batched row kernels of the chunk path are bit-identical to their single-token
   forms.
 - **S19-R109 Prefill parity.** The chunk path gives the token path's last logits within 1e-4 (not bit for bit).
+- **S19-R192 Chunked prefill of the one-row engines.** `gemma4`, `lfm2moe`, `granitehybrid` and `nemotron_h_moe` take a
+  prompt in pieces of at most 64 rows, and report that as their prefill piece, so the governor still acts between pieces
+  (S19-R159). A piece of one row records exactly the one-token work. A piece gives the token path's logits within 1e-4
+  (S19-R106) with the same positions and state: attention caches and sliding window, convolution window and recurrent
+  state carry over from piece to piece, and a slot saved after it restores. Every scratch buffer is shared by the layers
+  and sized once at load. The pool's size never changes the bits (S19-R173), a pool too small for the routed experts runs
+  them in batches, and a route that names an expert twice for one row fails the piece. A failed piece does not advance
+  the position; the in-place recurrent state of the layers already run is not rolled back (as for a failed token), and
+  the sequence is not reused (S19-R105). Not run on a card and the gain not measured.
 
 ## Sparse (QSA) attention
 

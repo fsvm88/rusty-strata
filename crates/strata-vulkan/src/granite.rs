@@ -14,15 +14,15 @@ use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
-use crate::hybrid::{GatedBufs, RoutedRow, RowParts, gated_experts};
+use crate::hybrid::{Batch, RouteBufs, RoutedRow, RowParts, gated_experts};
 use crate::mamba_row::{AttnW, Mamba2Row, MambaParts, MambaW};
-use crate::pooled::{ExpertW, Experts, LayerExperts, prepare_checked};
+use crate::pooled::{Experts, LayerExperts, prepare_checked};
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, d, err, f32s, need, pc, rmsnorm, silu_mul_flat, vec_f32, zero,
 };
 use crate::row_state::{self, LayerBufs};
 use crate::seq::{Head, MatShape, Role, load_role, validate_tokens};
-use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
+use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
 
 fn load_mat_ex(
     vk: &Vulkan,
@@ -104,8 +104,7 @@ struct Work {
     router_logits: Buffer,
     probs: Buffer,
     route_ids: Buffer,
-    /// The route ids, copied here by each routed layer's block: the host reads them once that submission has finished.
-    route_host: HostBuffer,
+    route: RouteBufs,
     wts: Buffer,
     down_all: Buffer,
     zero: Buffer,
@@ -151,7 +150,7 @@ impl Work {
             router_logits: b(ne)?,
             probs: b(ne)?,
             route_ids: b(k.max(1))?,
-            route_host: vk.host_readback_mapped((4 * k.max(1)) as u64)?,
+            route: RouteBufs::new(vk, 1, e, k)?,
             wts: b(k.max(1))?,
             down_all: b(k.max(1) * e)?,
             zero: zero(vk, (4 * max_zero) as u64)?,
@@ -498,10 +497,10 @@ impl<'a> GraniteVk<'a> {
         out: &Buffer,
         width: usize,
     ) -> Result<(), VkError> {
-        self.mv(dev, rec, &d.gate, input, Bind::all(&self.work.g))?;
-        self.mv(dev, rec, &d.up, input, Bind::all(&self.work.u))?;
+        self.mv(dev, rec, &d.gate, input, Bind::all(&self.work.g), 1)?;
+        self.mv(dev, rec, &d.up, input, Bind::all(&self.work.u), 1)?;
         silu_mul_flat(dev, rec, &self.work.g, &self.work.u, &self.work.act, width)?;
-        self.mv(dev, rec, &d.down, &self.work.act, Bind::all(out))
+        self.mv(dev, rec, &d.down, &self.work.act, Bind::all(out), 1)
     }
 
     /// Runs one token with one host wait per routed layer (ADR 0064, step A). The embedding and the rope table are copied in by
@@ -531,7 +530,7 @@ impl<'a> GraniteVk<'a> {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        self.run_layers(&dev, pos, want_logits, &parts)?;
+        self.run_layers(&dev, pos, 1, want_logits, &parts)?;
         let mut logits = if want_logits {
             self.head.read_logits()?
         } else {
@@ -625,7 +624,7 @@ impl RoutedRow for GraniteVk<'_> {
             set: self.set,
             experts: self.experts.as_ref(),
             scratch: &self.scratch,
-            route_host: &self.work.route_host,
+            route: &self.work.route,
             x: &self.work.x,
             head: &self.head,
             zero: &self.work.zero,
@@ -648,6 +647,7 @@ impl RoutedRow for GraniteVk<'_> {
         rec: &mut Recorder,
         il: usize,
         pos: usize,
+        _t: usize,
     ) -> Result<bool, VkError> {
         let hp = &self.model.hp;
         let (e, eps, rs) = (hp.n_embd, hp.eps, hp.residual_scale);
@@ -671,6 +671,7 @@ impl RoutedRow for GraniteVk<'_> {
                     &m.ssm_in,
                     &self.work.norm,
                     Bind::all(&self.work.zxbcdt),
+                    1,
                 )?;
                 self.mamba_step(dev, rec, m, eps)?;
             }
@@ -679,7 +680,14 @@ impl RoutedRow for GraniteVk<'_> {
         if rs != 0.0 {
             self.scale(dev, rec, &self.work.out, e, rs)?;
         }
-        self.add(dev, rec, &self.work.out, &self.work.x, &self.work.residual)?;
+        self.add(
+            dev,
+            rec,
+            &self.work.out,
+            &self.work.x,
+            &self.work.residual,
+            1,
+        )?;
         rmsnorm(
             dev.vk,
             rec,
@@ -697,7 +705,14 @@ impl RoutedRow for GraniteVk<'_> {
                 if rs != 0.0 {
                     self.scale(dev, rec, &self.work.ffn, e, rs)?;
                 }
-                self.add(dev, rec, &self.work.ffn, &self.work.residual, &self.work.x)?;
+                self.add(
+                    dev,
+                    rec,
+                    &self.work.ffn,
+                    &self.work.residual,
+                    &self.work.x,
+                    1,
+                )?;
                 Ok(false)
             }
             GrFfn::Moe(m) => {
@@ -707,6 +722,7 @@ impl RoutedRow for GraniteVk<'_> {
                     &m.router,
                     &self.work.norm,
                     Bind::all(&self.work.router_logits),
+                    1,
                 )?;
                 let route = need(&dev.pipes.route_lfm2, "route_lfm2")?;
                 d(
@@ -727,7 +743,7 @@ impl RoutedRow for GraniteVk<'_> {
                 dev.vk.copy_range(
                     rec,
                     Bind::range(&self.work.route_ids, 0, bytes),
-                    Bind::range(self.work.route_host.buffer(), 0, bytes),
+                    Bind::range(self.work.route.host.buffer(), 0, bytes),
                     bytes,
                 );
                 dev.vk.barrier(rec);
@@ -741,26 +757,26 @@ impl RoutedRow for GraniteVk<'_> {
         dev: &Dev,
         rec: &mut Recorder,
         il: usize,
-        ids: &[usize],
-        held: &[(usize, &ExpertW)],
-        _first: bool,
-        last: bool,
+        batch: &Batch<'_>,
     ) -> Result<(), VkError> {
+        let last = batch.last;
         let hp = &self.model.hp;
         let (e, rs) = (hp.n_embd, hp.residual_scale);
         let GrFfn::Moe(m) = &self.layers[il].ffn else {
             return Err(err("a routed layer has no router"));
         };
-        let bufs = GatedBufs {
-            norm: &self.work.norm,
-            g: &self.work.g,
-            u: &self.work.u,
-            act: &self.work.act,
-            down_all: &self.work.down_all,
-        };
-        gated_experts(self, dev, rec, ids, held, &bufs, hp.n_ff)?;
+        let w = &self.work;
+        gated_experts(
+            self,
+            dev,
+            rec,
+            batch,
+            &w.norm,
+            [&w.g, &w.u, &w.act],
+            hp.n_ff,
+        )?;
         if last {
-            self.combine(dev, rec, &self.work.ffn, e)?;
+            self.combine(dev, rec, &self.work.ffn, e, 1)?;
             let scale_here = hp.expert_weights_scale;
             if scale_here != 0.0 && scale_here != 1.0 {
                 self.scale(dev, rec, &self.work.ffn, e, scale_here)?;
@@ -773,6 +789,7 @@ impl RoutedRow for GraniteVk<'_> {
                     &self.work.ffn,
                     &self.work.tmp,
                     &self.work.combined,
+                    1,
                 )?;
             } else {
                 // copy combined from ffn
@@ -795,6 +812,7 @@ impl RoutedRow for GraniteVk<'_> {
                 &self.work.combined,
                 &self.work.residual,
                 &self.work.x,
+                1,
             )?;
         }
         Ok(())

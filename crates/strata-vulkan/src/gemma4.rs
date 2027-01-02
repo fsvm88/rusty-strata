@@ -2,7 +2,8 @@
 //! NEOX RoPE with optional `rope_freqs` factors, sliding-window or full causal attention with score scale 1, a
 //! post-attention norm and residual, a dense GELU MLP and an optional parallel softmax-routed GELU expert branch with a
 //! per-expert down scale, the post-FFW norms, the residual and an optional per-layer output scale; CPU embedding lookup
-//! (scaled by sqrt(n_embd)), output norm/head and host logit soft-capping. One token at a time for now; slots use the
+//! (scaled by sqrt(n_embd)), output norm/head and host logit soft-capping. A token is one row, a prompt goes in pieces of
+//! up to 64 rows (S19-R192); slots use the
 //! CPU engine's `gemma4` kind (`Slot::encode_gemma4`). Matrix kinds: F32/F16/BF16, Q8_0, Q5_0 repack and
 //! Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL (the remaining IQ kinds are refused; Q5_1 is uploaded as f32). The fetched Gemma 4 26B file's head width of 512 is
 //! refused.
@@ -16,13 +17,17 @@ use strata_engine::rope::theta_scale;
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
-use crate::hybrid::{RoutedRow, RowParts};
-use crate::pooled::{ExpertTensor, ExpertW, Experts, LayerExperts, prepare_checked};
-use crate::qwen35::{ActScratch, Dev, Mat, Pipes, d, err, f32s, need, pc, rmsnorm, vec_f32, zero};
+use crate::hybrid::{
+    Batch, ROW_CHUNK, ROW_SLOTS, RouteBufs, RoutedRow, RowParts, for_experts, in_pieces,
+};
+use crate::pooled::{ExpertTensor, Experts, LayerExperts, prepare_checked};
+use crate::qwen35::{
+    ActScratch, Dev, Mat, Pipes, d, err, f32s, matvec_rows_shared, need, pc, rmsnorm, vec_f32, zero,
+};
 use crate::seq::{
     AttnKv, Head, MatShape, Role, download_attn, install_attn, load_role, validate_tokens,
 };
-use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
+use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
 
 fn load_mat_ex(
     vk: &Vulkan,
@@ -128,8 +133,7 @@ struct Work {
     router_logits: Buffer,
     route_probs: Buffer,
     route_ids: Buffer,
-    /// The route ids, copied here by each routed layer's block: the host reads them once that submission has finished.
-    route_host: HostBuffer,
+    route: RouteBufs,
     wts: Buffer,
     down_all: Buffer,
     routed: Buffer,
@@ -153,7 +157,9 @@ impl Work {
         ne: usize,
         k: usize,
     ) -> Result<Self, VkError> {
-        let b = |n: usize| -> Result<Buffer, VkError> { vk.buffer((4 * n.max(1)) as u64) };
+        // every buffer holds the rows of a piece, shared by the layers
+        let b =
+            |n: usize| -> Result<Buffer, VkError> { vk.buffer((4 * ROW_SLOTS * n.max(1)) as u64) };
         Ok(Self {
             x: b(e)?,
             norm: b(e)?,
@@ -176,7 +182,7 @@ impl Work {
             router_logits: b(ne.max(1))?,
             route_probs: b(ne.max(1))?,
             route_ids: b(k.max(1))?,
-            route_host: vk.host_readback_mapped((4 * k.max(1)) as u64)?,
+            route: RouteBufs::new(vk, ROW_SLOTS, e, k)?,
             wts: b(k.max(1))?,
             down_all: b(k.max(1) * e)?,
             routed: b(e)?,
@@ -345,7 +351,7 @@ impl<'a> Gemma4Vk<'a> {
             });
         }
         let max_cols = e.max(qdim_max).max(kvdim_max).max(hp.n_ff).max(hp.n_ff_exp);
-        let scratch = ActScratch::new(&vk, max_cols, 1)?;
+        let scratch = ActScratch::new(&vk, max_cols, ROW_SLOTS)?;
         let work = Work::new(
             &vk,
             e,
@@ -355,8 +361,8 @@ impl<'a> Gemma4Vk<'a> {
             hp.n_expert,
             hp.n_expert_used.max(1),
         )?;
-        let cs_swa = zero(&vk, (4 * hp.n_rot_swa.max(1)) as u64)?;
-        let cs_full = zero(&vk, (4 * hp.n_rot.max(1)) as u64)?;
+        let cs_swa = zero(&vk, (4 * ROW_SLOTS * hp.n_rot_swa.max(1)) as u64)?;
+        let cs_full = zero(&vk, (4 * ROW_SLOTS * hp.n_rot.max(1)) as u64)?;
         let ones = upload_f32(&vk, &vec![1.0; hd_max.max(1)])?;
         let neg_sinks = upload_f32(&vk, &vec![f32::NEG_INFINITY; nh])?;
         let out_name = if set.tensor_info("output.weight").is_some() {
@@ -474,10 +480,10 @@ impl<'a> Gemma4Vk<'a> {
         self.model.hp.n_expert
     }
 
-    /// Tokens one batched prefill piece takes (sequential token loop for now).
+    /// Tokens one prefill piece takes (S19-R192).
     #[must_use]
     pub fn chunk_rows(&self) -> usize {
-        1
+        ROW_CHUNK
     }
 
     /// KV bytes the sequence holds at its current position (f32 keys and values, per-layer widths).
@@ -550,19 +556,32 @@ impl<'a> Gemma4Vk<'a> {
         )
     }
 
-    /// Runs one token with one host wait per routed layer (ADR 0064, step A). The embedding and both rope tables are copied in
-    /// by the first submission, which also runs the first span. Each routed layer's expert batches run on its host-read route ids:
-    /// every batch but the last is a submission of its own, and the last also records the combine, the residual add and the
-    /// next span, or the head after the last layer. Position advances only after the last submission has finished.
-    fn run_token(&mut self, token: u32, want_logits: bool) -> Result<Vec<f32>, VkError> {
+    /// Runs `tokens` (at most [`ROW_CHUNK`]) with one host wait per routed layer (ADR 0064, step A). The embeddings and
+    /// both rope tables are copied in by the first submission, which also runs the first span. Each routed layer's expert
+    /// batches run on its host-read route ids: every batch but the last is a submission of its own, and the last also
+    /// records the combine, the residual add and the next span, or the head after the last layer. Position advances only
+    /// after the last submission has finished.
+    fn run_rows(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<f32>, VkError> {
         let hp = self.model.hp.clone();
-        let x = self
-            .model
-            .embed(token)
-            .map_err(|e| err(format!("embed: {e}")))?;
-        let pos = self.pos;
-        let swa = rope_table(pos, hp.n_rot_swa, hp.rope_base_swa, None);
-        let full = rope_table(pos, hp.n_rot, hp.rope_base, self.model.rope_freqs());
+        let (t, pos) = (tokens.len(), self.pos);
+        let mut x = Vec::with_capacity(t * hp.n_embd);
+        for &token in tokens {
+            x.extend(
+                self.model
+                    .embed(token)
+                    .map_err(|e| err(format!("embed: {e}")))?,
+            );
+        }
+        let (mut swa, mut full) = (Vec::new(), Vec::new());
+        for at in pos..pos + t {
+            swa.extend(rope_table(at, hp.n_rot_swa, hp.rope_base_swa, None));
+            full.extend(rope_table(
+                at,
+                hp.n_rot,
+                hp.rope_base,
+                self.model.rope_freqs(),
+            ));
+        }
         let (xb, swab, fullb) = (f32s(&x), f32s(&swa), f32s(&full));
         let parts: [(&Buffer, u64, &[u8]); 3] = [
             (&self.work.x, 0, xb.as_slice()),
@@ -573,7 +592,7 @@ impl<'a> Gemma4Vk<'a> {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        self.run_layers(&dev, pos, want_logits, &parts)?;
+        self.run_layers(&dev, pos, t, want_logits, &parts)?;
         let mut logits = if want_logits {
             self.head.read_logits()?
         } else {
@@ -583,7 +602,7 @@ impl<'a> Gemma4Vk<'a> {
             let c = hp.softcap;
             logits.iter_mut().for_each(|v| *v = (*v / c).tanh() * c);
         }
-        self.pos += 1;
+        self.pos += t;
         Ok(logits)
     }
 
@@ -593,20 +612,16 @@ impl<'a> Gemma4Vk<'a> {
     /// [`VkError`] for an out-of-vocabulary token, a full context, or a device failure.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(&[token])?;
-        self.run_token(token, true)
+        self.run_rows(&[token], true)
     }
 
-    /// Feeds a prompt sequentially and returns the logits after its last token.
+    /// Feeds a prompt in pieces and returns the logits after its last token.
     ///
     /// # Errors
     /// [`VkError`] for an empty list, an out-of-vocabulary token, a context overflow, or a device failure.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, VkError> {
         self.validate_tokens(tokens)?;
-        let mut last = Vec::new();
-        for (i, &token) in tokens.iter().enumerate() {
-            last = self.run_token(token, i + 1 == tokens.len())?;
-        }
-        Ok(last)
+        in_pieces(tokens, |part, last| self.run_rows(part, last))
     }
 
     /// The sequence as the CPU engine's state: one f32 KV cache per layer of that layer's row width.
@@ -673,7 +688,7 @@ impl RoutedRow for Gemma4Vk<'_> {
             set: self.set,
             experts: self.experts.as_ref(),
             scratch: &self.scratch,
-            route_host: &self.work.route_host,
+            route: &self.work.route,
             x: &self.work.x,
             head: &self.head,
             zero: &self.work.zero,
@@ -687,8 +702,9 @@ impl RoutedRow for Gemma4Vk<'_> {
         }
     }
 
-    /// Records layer `il` at `pos` over the row in `x`: the attention block, then the dense MLP, or (a routed layer) the
-    /// router and the route ids, which are copied to `route_host` for the host to read once this submission has finished.
+    /// Records layer `il` over the `t` rows in `x`, the first at `pos`: the attention block, then the dense MLP, or (a
+    /// routed layer) the router and the route ids, which are copied to `route.host` for the host to read once this
+    /// submission has finished.
     /// Returns whether the layer is routed. Nothing is submitted here.
     fn record_block(
         &self,
@@ -696,6 +712,7 @@ impl RoutedRow for Gemma4Vk<'_> {
         rec: &mut Recorder,
         il: usize,
         pos: usize,
+        t: usize,
     ) -> Result<bool, VkError> {
         let hp = self.model.hp.clone();
         let e = hp.n_embd;
@@ -716,34 +733,37 @@ impl RoutedRow for Gemma4Vk<'_> {
                 &layer.attn_norm,
                 &self.work.norm,
                 e,
-                1,
+                t,
                 eps,
             )?;
-            self.mv(
-                dev,
-                rec,
-                &layer.q,
-                &self.work.norm,
-                Bind::all(&self.work.qraw),
-            )?;
-            self.mv(
-                dev,
-                rec,
-                &layer.k,
-                &self.work.norm,
-                Bind::all(&self.work.kraw),
-            )?;
+            let w = &self.work;
             match &layer.v {
-                Some(wv) => self.mv(dev, rec, wv, &self.work.norm, Bind::all(&self.work.vraw))?,
+                Some(wv) => matvec_rows_shared(
+                    dev,
+                    &self.scratch,
+                    rec,
+                    &[(&layer.q, &w.qraw), (&layer.k, &w.kraw), (wv, &w.vraw)],
+                    &w.norm,
+                    t,
+                )?,
                 None => {
+                    matvec_rows_shared(
+                        dev,
+                        &self.scratch,
+                        rec,
+                        &[(&layer.q, &w.qraw), (&layer.k, &w.kraw)],
+                        &w.norm,
+                        t,
+                    )?;
                     let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
+                    let n = (t * kvdim) as u32;
                     d(
                         dev.vk,
                         rec,
                         copy,
-                        &[Bind::all(&self.work.kraw), Bind::all(&self.work.vraw)],
-                        &pc(&[kvdim as u32, kvdim as u32, 0]),
-                        [(kvdim as u32).div_ceil(256).max(1), 1, 1],
+                        &[Bind::all(&w.kraw), Bind::all(&w.vraw)],
+                        &pc(&[n, kvdim as u32, 0]),
+                        [n.div_ceil(256).max(1), 1, 1],
                     )?;
                 }
             }
@@ -755,7 +775,7 @@ impl RoutedRow for Gemma4Vk<'_> {
                 &layer.q_norm,
                 &self.work.q,
                 hd,
-                nh,
+                t * nh,
                 eps,
             )?;
             rmsnorm(
@@ -766,7 +786,7 @@ impl RoutedRow for Gemma4Vk<'_> {
                 &layer.k_norm,
                 &self.work.k,
                 hd,
-                nkv,
+                t * nkv,
                 eps,
             )?;
             rmsnorm(
@@ -777,7 +797,7 @@ impl RoutedRow for Gemma4Vk<'_> {
                 &self.ones,
                 &self.work.v,
                 hd,
-                nkv,
+                t * nkv,
                 eps,
             )?;
             let rope = need(&dev.pipes.rope, "rope_neox")?;
@@ -795,8 +815,8 @@ impl RoutedRow for Gemma4Vk<'_> {
                     Bind::all(cs),
                     Bind::all(&self.work.qrot),
                 ],
-                &pc(&[nh as u32, hd as u32, n_rot as u32, qdim as u32, 0, 1]),
-                [(qdim as u32).div_ceil(64).max(1), 1, 1],
+                &pc(&[nh as u32, hd as u32, n_rot as u32, qdim as u32, 0, t as u32]),
+                [((t * qdim) as u32).div_ceil(64).max(1), 1, 1],
             )?;
             d(
                 dev.vk,
@@ -809,9 +829,9 @@ impl RoutedRow for Gemma4Vk<'_> {
                     n_rot as u32,
                     kvdim as u32,
                     pos as u32,
-                    1,
+                    t as u32,
                 ]),
-                [(kvdim as u32).div_ceil(64).max(1), 1, 1],
+                [((t * kvdim) as u32).div_ceil(64).max(1), 1, 1],
             )?;
             let copy = need(&dev.pipes.copy_rows, "copy_rows")?;
             d(
@@ -819,8 +839,8 @@ impl RoutedRow for Gemma4Vk<'_> {
                 rec,
                 copy,
                 &[Bind::all(&self.work.v), Bind::all(&layer.vc)],
-                &pc(&[kvdim as u32, kvdim as u32, pos as u32]),
-                [(kvdim as u32).div_ceil(256).max(1), 1, 1],
+                &pc(&[(t * kvdim) as u32, kvdim as u32, pos as u32]),
+                [((t * kvdim) as u32).div_ceil(256).max(1), 1, 1],
             )?;
             let attn_pipe = if hd > 256 {
                 need(&dev.pipes.gptoss_attention_wide, "gemma4 wide attention")?
@@ -845,10 +865,10 @@ impl RoutedRow for Gemma4Vk<'_> {
                     hd as u32,
                     pos as u32,
                     1.0f32.to_bits(),
-                    1,
+                    t as u32,
                     window as u32,
                 ]),
-                [nh as u32, 1, 1],
+                [nh as u32, t as u32, 1],
             )?;
             self.mv(
                 dev,
@@ -856,6 +876,7 @@ impl RoutedRow for Gemma4Vk<'_> {
                 &layer.o,
                 &self.work.att,
                 Bind::all(&self.work.mixed),
+                t,
             )?;
             rmsnorm(
                 dev.vk,
@@ -865,10 +886,17 @@ impl RoutedRow for Gemma4Vk<'_> {
                 &layer.post_norm,
                 &self.work.post,
                 e,
-                1,
+                t,
                 eps,
             )?;
-            self.add(dev, rec, &self.work.post, &self.work.x, &self.work.attn_out)?;
+            self.add(
+                dev,
+                rec,
+                &self.work.post,
+                &self.work.x,
+                &self.work.attn_out,
+                t,
+            )?;
             rmsnorm(
                 dev.vk,
                 rec,
@@ -877,22 +905,16 @@ impl RoutedRow for Gemma4Vk<'_> {
                 &layer.ffn_norm,
                 &self.work.norm,
                 e,
-                1,
+                t,
                 eps,
             )?;
-            self.mv(
+            matvec_rows_shared(
                 dev,
+                &self.scratch,
                 rec,
-                &layer.gate,
-                &self.work.norm,
-                Bind::all(&self.work.g),
-            )?;
-            self.mv(
-                dev,
-                rec,
-                &layer.up,
-                &self.work.norm,
-                Bind::all(&self.work.u),
+                &[(&layer.gate, &w.g), (&layer.up, &w.u)],
+                &w.norm,
+                t,
             )?;
             self.gelu_mul(
                 dev,
@@ -900,7 +922,7 @@ impl RoutedRow for Gemma4Vk<'_> {
                 &self.work.g,
                 &self.work.u,
                 &self.work.act,
-                hp.n_ff,
+                t * hp.n_ff,
             )?;
             self.mv(
                 dev,
@@ -908,6 +930,7 @@ impl RoutedRow for Gemma4Vk<'_> {
                 &layer.down,
                 &self.work.act,
                 Bind::all(&self.work.mlp),
+                t,
             )?;
             if let Some(m) = &layer.moe {
                 rmsnorm(
@@ -918,7 +941,7 @@ impl RoutedRow for Gemma4Vk<'_> {
                     &m.router_norm,
                     &self.work.moe_in,
                     e,
-                    1,
+                    t,
                     eps,
                 )?;
                 self.mv(
@@ -927,8 +950,14 @@ impl RoutedRow for Gemma4Vk<'_> {
                     &m.router,
                     &self.work.moe_in,
                     Bind::all(&self.work.router_logits),
+                    t,
                 )?;
-                let route = need(&dev.pipes.route, "route_fast")?;
+                // one row keeps the token path's router; both renormalise
+                let (route, last_push, groups) = if t == 1 {
+                    (need(&dev.pipes.route, "route_fast")?, 0, 1)
+                } else {
+                    (need(&dev.pipes.route_t, "route_t")?, t as u32, t as u32)
+                };
                 d(
                     dev.vk,
                     rec,
@@ -939,14 +968,14 @@ impl RoutedRow for Gemma4Vk<'_> {
                         Bind::all(&self.work.route_ids),
                         Bind::all(&self.work.wts),
                     ],
-                    &pc(&[hp.n_expert as u32, hp.n_expert_used as u32, 1, 0]),
-                    [1, 1, 1],
+                    &pc(&[hp.n_expert as u32, hp.n_expert_used as u32, 1, last_push]),
+                    [groups, 1, 1],
                 )?;
-                let bytes = (4 * hp.n_expert_used) as u64;
+                let bytes = (4 * t * hp.n_expert_used) as u64;
                 dev.vk.copy_range(
                     rec,
                     Bind::range(&self.work.route_ids, 0, bytes),
-                    Bind::range(self.work.route_host.buffer(), 0, bytes),
+                    Bind::range(self.work.route.host.buffer(), 0, bytes),
                     bytes,
                 );
                 dev.vk.barrier(rec);
@@ -959,12 +988,19 @@ impl RoutedRow for Gemma4Vk<'_> {
                     &layer.post_ffw_norm,
                     &self.work.post,
                     e,
-                    1,
+                    t,
                     eps,
                 )?;
-                self.add(dev, rec, &self.work.post, &self.work.attn_out, &self.work.x)?;
+                self.add(
+                    dev,
+                    rec,
+                    &self.work.post,
+                    &self.work.attn_out,
+                    &self.work.x,
+                    t,
+                )?;
                 if let Some(sc) = layer.out_scale {
-                    self.scale(dev, rec, Bind::all(&self.work.x), e, sc)?;
+                    self.scale(dev, rec, Bind::all(&self.work.x), t * e, sc)?;
                 }
             }
             Ok(self.layers[il].moe.is_some())
@@ -976,115 +1012,93 @@ impl RoutedRow for Gemma4Vk<'_> {
         dev: &Dev,
         rec: &mut Recorder,
         il: usize,
-        ids: &[usize],
-        held: &[(usize, &ExpertW)],
-        first: bool,
-        last: bool,
+        batch: &Batch<'_>,
     ) -> Result<(), VkError> {
         let hp = &self.model.hp;
         let (e, eps) = (hp.n_embd, hp.eps);
         let nff = hp.n_ff_exp;
+        let t = batch.t;
         let layer = &self.layers[il];
         let Some(m) = &layer.moe else {
             return Err(err("a routed layer has no router"));
         };
-        if first {
+        let w = &self.work;
+        if batch.first {
             rmsnorm(
                 dev.vk,
                 rec,
                 &dev.pipes.rmsnorm,
-                &self.work.attn_out,
+                &w.attn_out,
                 &m.pre_norm_2,
-                &self.work.moe_in,
+                &w.moe_in,
                 e,
-                1,
+                t,
                 eps,
             )?;
         }
-        for &(id, ex) in held {
-            let slot = ids
-                .iter()
-                .position(|&i| i == id)
-                .ok_or_else(|| err(format!("expert {id} was not routed to")))?;
-            self.mv(
-                dev,
-                rec,
-                &ex.mats[0],
-                &self.work.moe_in,
-                Bind::all(&self.work.g),
-            )?;
-            self.mv(
-                dev,
-                rec,
-                &ex.mats[1],
-                &self.work.moe_in,
-                Bind::all(&self.work.u),
-            )?;
-            self.gelu_mul(dev, rec, &self.work.g, &self.work.u, &self.work.act, nff)?;
-            let off = (slot * e * 4) as u64;
-            let len = (e * 4) as u64;
-            self.mv(
-                dev,
-                rec,
-                &ex.mats[2],
-                &self.work.act,
-                Bind::range(&self.work.down_all, off, len),
-            )?;
-            if let Some(sc) = &m.down_scale {
-                self.scale(
+        for_experts(
+            &self.parts(),
+            dev,
+            rec,
+            batch,
+            &w.moe_in,
+            e,
+            |rec, id, ex, x, y, n| {
+                matvec_rows_shared(
                     dev,
+                    &self.scratch,
                     rec,
-                    Bind::range(&self.work.down_all, off, len),
-                    e,
-                    sc[id],
+                    &[(&ex.mats[0], &w.g), (&ex.mats[1], &w.u)],
+                    x,
+                    n,
                 )?;
-            }
-        }
-        if last {
-            self.combine(dev, rec, &self.work.routed, e)?;
+                self.gelu_mul(dev, rec, &w.g, &w.u, &w.act, n * nff)?;
+                self.mv(dev, rec, &ex.mats[2], &w.act, y, n)?;
+                if let Some(sc) = &m.down_scale {
+                    self.scale(dev, rec, y, n * e, sc[id])?;
+                }
+                Ok(())
+            },
+        )?;
+        if batch.last {
+            self.combine(dev, rec, &w.routed, e, t)?;
             rmsnorm(
                 dev.vk,
                 rec,
                 &dev.pipes.rmsnorm,
-                &self.work.mlp,
+                &w.mlp,
                 &m.post_norm_1,
-                &self.work.post1,
+                &w.post1,
                 e,
-                1,
+                t,
                 eps,
             )?;
             rmsnorm(
                 dev.vk,
                 rec,
                 &dev.pipes.rmsnorm,
-                &self.work.routed,
+                &w.routed,
                 &m.post_norm_2,
-                &self.work.post2,
+                &w.post2,
                 e,
-                1,
+                t,
                 eps,
             )?;
-            self.add(
-                dev,
-                rec,
-                &self.work.post1,
-                &self.work.post2,
-                &self.work.combined,
-            )?;
+            self.add(dev, rec, &w.post1, &w.post2, &w.combined, t)?;
             rmsnorm(
                 dev.vk,
                 rec,
                 &dev.pipes.rmsnorm,
-                &self.work.combined,
+                &w.combined,
                 &layer.post_ffw_norm,
-                &self.work.post,
+                &w.post,
                 e,
-                1,
+                t,
                 eps,
             )?;
-            self.add(dev, rec, &self.work.post, &self.work.attn_out, &self.work.x)?;
+            self.add(dev, rec, &w.post, &w.attn_out, &w.x, t)?;
             if let Some(sc) = layer.out_scale {
-                self.scale(dev, rec, Bind::all(&self.work.x), e, sc)?;
+                self.scale(dev, rec, Bind::all(&w.x), t * e, sc)?;
             }
         }
         Ok(())
@@ -1206,6 +1220,14 @@ mod tests {
         assert_eq!(argmax(&next), argmax(&want_next));
         assert!(worst(&next, &want_next) < 2e-4);
     }
+
+    crate::hybrid::chunk_tests!(gemma4_chunks, Gemma4Vk, model_bytes(), false);
+    crate::hybrid::chunk_tests!(
+        gemma4_q8_chunks,
+        Gemma4Vk,
+        testkit::tiny_gemma4_q8(11),
+        false
+    );
 
     #[test]
     fn synthetic_gemma4_step_has_one_wait_per_routed_layer() {

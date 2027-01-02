@@ -80,6 +80,9 @@ Extend these instead of adding inline conditions:
 - `strata-vulkan/src/hybrid.rs` (`RoutedRow`): the one-row matrix product, residual add, head and routed-layer
   submissions of `granite`, `nemotron`, `lfm2`, `gemma4` and `bailingmoe3`; `mla.rs`: the latent-attention kernels
   (cache write, query split, score, softmax, value sum) of `deepseek2` and `bailingmoe3`; `mamba_row.rs`: the `Mamba2` mixer and attention of
+- `strata-vulkan/src/hybrid.rs` (`RoutedRow`): the matrix product, residual add, head, routed-layer submissions and
+  expert gather/scatter over `t` rows of `granite`, `nemotron`, `lfm2` and `gemma4` (one token is `t = 1`; a prompt
+  piece is up to 64, S19-R192); `mamba_row.rs`: the `Mamba2` mixer and attention of
   `granite` and `nemotron`; `row_state.rs`: sequence state of `granite`, `nemotron` and `lfm2`.
 - `strata-server/src/reply_route.rs` (`ReplyRoute`): reply text in, events out (reasoning, rescued calls, tool parser,
   stop strings).

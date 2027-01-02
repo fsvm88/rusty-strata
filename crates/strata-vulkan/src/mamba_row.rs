@@ -210,7 +210,7 @@ pub(crate) trait Mamba2Row: RoutedRow {
         } else {
             p.y
         };
-        self.mv(dev, rec, &m.out, ybuf, Bind::all(p.out))
+        self.mv(dev, rec, &m.out, ybuf, Bind::all(p.out), 1)
     }
 
     /// Attention at `pos` over the row in `norm`, into `out`.
@@ -301,6 +301,6 @@ pub(crate) trait Mamba2Row: RoutedRow {
             ]),
             [nh as u32, 1, 1],
         )?;
-        self.mv(dev, rec, &a.o, p.att, Bind::all(p.out))
+        self.mv(dev, rec, &a.o, p.att, Bind::all(p.out), 1)
     }
 }

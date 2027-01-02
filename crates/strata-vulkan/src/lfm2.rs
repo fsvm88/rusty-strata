@@ -12,15 +12,15 @@ use strata_engine::rope::{RopeScaling, rope_pair_cos_sin};
 use strata_engine::slotfile::Slot;
 use strata_gguf::GgufSet;
 
-use crate::hybrid::{GatedBufs, RoutedRow, RowParts, gated_experts};
-use crate::pooled::{ExpertW, Experts, LayerExperts, prepare_checked};
+use crate::hybrid::{Batch, RouteBufs, RoutedRow, RowParts, gated_experts};
+use crate::pooled::{Experts, LayerExperts, prepare_checked};
 use crate::qwen35::matvec_rows_shared;
 use crate::qwen35::{
     ActScratch, Dev, Mat, Pipes, d, err, f32s, need, pc, rmsnorm, silu_mul_flat, vec_f32, zero,
 };
 use crate::row_state::{self, LayerBufs};
 use crate::seq::{Head, MatShape, Role, load_role, validate_tokens};
-use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
+use crate::{Bind, Buffer, Recorder, VkError, Vulkan};
 
 fn load_mat_ex(
     vk: &Vulkan,
@@ -118,8 +118,7 @@ struct Work {
     router_logits: Buffer,
     probs: Buffer,
     route_ids: Buffer,
-    /// The route ids, copied here by each routed layer's block: the host reads them once that submission has finished.
-    route_host: HostBuffer,
+    route: RouteBufs,
     wts: Buffer,
     down_all: Buffer,
     zero: Buffer,
@@ -161,7 +160,7 @@ impl Work {
             router_logits: b(ne)?,
             probs: b(ne)?,
             route_ids: b(k.max(1))?,
-            route_host: vk.host_readback_mapped((4 * k.max(1)) as u64)?,
+            route: RouteBufs::new(vk, 1, e, k)?,
             wts: b(k.max(1))?,
             down_all: b(k.max(1) * e)?,
             zero: zero(vk, (4 * e.max(1)) as u64)?,
@@ -471,6 +470,7 @@ impl<'a> Lfm2Vk<'a> {
                     &c.in_proj,
                     &self.work.norm,
                     Bind::all(&self.work.bcx),
+                    1,
                 )?;
                 let pipe = need(&dev.pipes.lfm2_conv, "lfm2_conv")?;
                 d(
@@ -492,6 +492,7 @@ impl<'a> Lfm2Vk<'a> {
                     &c.out_proj,
                     &self.work.yconv,
                     Bind::all(&self.work.mixed),
+                    1,
                 )
             }
             LfmMixer::Attn(a) => {
@@ -590,7 +591,14 @@ impl<'a> Lfm2Vk<'a> {
                     ]),
                     [nh as u32, 1, 1],
                 )?;
-                self.mv(dev, rec, &a.o, &self.work.att, Bind::all(&self.work.mixed))
+                self.mv(
+                    dev,
+                    rec,
+                    &a.o,
+                    &self.work.att,
+                    Bind::all(&self.work.mixed),
+                    1,
+                )
             }
         }
     }
@@ -618,7 +626,7 @@ impl<'a> Lfm2Vk<'a> {
             vk: &self.vk,
             pipes: &self.pipes,
         };
-        self.run_layers(&dev, pos, want_logits, &parts)?;
+        self.run_layers(&dev, pos, 1, want_logits, &parts)?;
         let logits = if want_logits {
             self.head.read_logits()?
         } else {
@@ -709,7 +717,7 @@ impl RoutedRow for Lfm2Vk<'_> {
             set: self.set,
             experts: self.experts.as_ref(),
             scratch: &self.scratch,
-            route_host: &self.work.route_host,
+            route: &self.work.route,
             x: &self.work.x,
             head: &self.head,
             zero: &self.work.zero,
@@ -732,6 +740,7 @@ impl RoutedRow for Lfm2Vk<'_> {
         rec: &mut Recorder,
         il: usize,
         pos: usize,
+        _t: usize,
     ) -> Result<bool, VkError> {
         let hp = &self.model.hp;
         let (e, eps) = (hp.n_embd, hp.eps);
@@ -754,6 +763,7 @@ impl RoutedRow for Lfm2Vk<'_> {
             &self.work.mixed,
             &self.work.x,
             &self.work.residual,
+            1,
         )?;
         rmsnorm(
             dev.vk,
@@ -768,8 +778,15 @@ impl RoutedRow for Lfm2Vk<'_> {
         )?;
         match &layer.ffn {
             LfmFfn::Dense(d) => {
-                self.mv(dev, rec, &d.gate, &self.work.norm, Bind::all(&self.work.g))?;
-                self.mv(dev, rec, &d.up, &self.work.norm, Bind::all(&self.work.u))?;
+                self.mv(
+                    dev,
+                    rec,
+                    &d.gate,
+                    &self.work.norm,
+                    Bind::all(&self.work.g),
+                    1,
+                )?;
+                self.mv(dev, rec, &d.up, &self.work.norm, Bind::all(&self.work.u), 1)?;
                 silu_mul_flat(
                     dev,
                     rec,
@@ -778,8 +795,22 @@ impl RoutedRow for Lfm2Vk<'_> {
                     &self.work.act,
                     hp.n_ff,
                 )?;
-                self.mv(dev, rec, &d.down, &self.work.act, Bind::all(&self.work.ffn))?;
-                self.add(dev, rec, &self.work.residual, &self.work.ffn, &self.work.x)?;
+                self.mv(
+                    dev,
+                    rec,
+                    &d.down,
+                    &self.work.act,
+                    Bind::all(&self.work.ffn),
+                    1,
+                )?;
+                self.add(
+                    dev,
+                    rec,
+                    &self.work.residual,
+                    &self.work.ffn,
+                    &self.work.x,
+                    1,
+                )?;
                 Ok(false)
             }
             LfmFfn::Moe(m) => {
@@ -789,6 +820,7 @@ impl RoutedRow for Lfm2Vk<'_> {
                     &m.router,
                     &self.work.norm,
                     Bind::all(&self.work.router_logits),
+                    1,
                 )?;
                 let route = need(&dev.pipes.route_lfm2, "route_lfm2")?;
                 d(
@@ -815,7 +847,7 @@ impl RoutedRow for Lfm2Vk<'_> {
                 dev.vk.copy_range(
                     rec,
                     Bind::range(&self.work.route_ids, 0, bytes),
-                    Bind::range(self.work.route_host.buffer(), 0, bytes),
+                    Bind::range(self.work.route.host.buffer(), 0, bytes),
                     bytes,
                 );
                 dev.vk.barrier(rec);
@@ -829,24 +861,31 @@ impl RoutedRow for Lfm2Vk<'_> {
         dev: &Dev,
         rec: &mut Recorder,
         _il: usize,
-        ids: &[usize],
-        held: &[(usize, &ExpertW)],
-        _first: bool,
-        last: bool,
+        batch: &Batch<'_>,
     ) -> Result<(), VkError> {
+        let last = batch.last;
         let hp = &self.model.hp;
         let e = hp.n_embd;
-        let bufs = GatedBufs {
-            norm: &self.work.norm,
-            g: &self.work.g,
-            u: &self.work.u,
-            act: &self.work.act,
-            down_all: &self.work.down_all,
-        };
-        gated_experts(self, dev, rec, ids, held, &bufs, hp.n_ff_exp)?;
+        let w = &self.work;
+        gated_experts(
+            self,
+            dev,
+            rec,
+            batch,
+            &w.norm,
+            [&w.g, &w.u, &w.act],
+            hp.n_ff_exp,
+        )?;
         if last {
-            self.combine(dev, rec, &self.work.ffn, e)?;
-            self.add(dev, rec, &self.work.residual, &self.work.ffn, &self.work.x)?;
+            self.combine(dev, rec, &self.work.ffn, e, 1)?;
+            self.add(
+                dev,
+                rec,
+                &self.work.residual,
+                &self.work.ffn,
+                &self.work.x,
+                1,
+            )?;
         }
         Ok(())
     }
