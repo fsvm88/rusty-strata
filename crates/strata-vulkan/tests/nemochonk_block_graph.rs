@@ -6,6 +6,7 @@ use strata_testkit as common;
 use common::moe_engine::with_bytes;
 use strata_engine::model::LayerState;
 use strata_engine::nemochonk::NemoChonk;
+use strata_engine::offload::OffloadStats;
 use strata_engine::ops::{axpy, rms_norm_weighted};
 use strata_vulkan::nemochonk::{BlockGraph, stream_probe};
 use strata_vulkan::topk::TopK;
@@ -93,12 +94,17 @@ fn a_stream_kernels_at_the_real_width_have_the_cpu_bits() {
     bits(&got_streams, &want, e, "stream write");
 }
 
-/// The graph of `blocks` (and the head) against the CPU engine, chunk after chunk, with the states carried.
-fn chain(bytes: &[u8], blocks: &[usize], head: bool) {
+/// The graph of `blocks` (and the head) against the CPU engine, chunk after chunk, with the states carried. With `store`
+/// experts at most in a store on the graph's device, the routed blocks run from it; its counters are returned.
+fn chain(bytes: &[u8], blocks: &[usize], head: bool, store: Option<u64>) -> Option<OffloadStats> {
+    let mut stats = None;
     with_bytes(bytes, |set| {
         let m = NemoChonk::load(set).unwrap();
         let Some(vk) = device() else { return };
         let mut g = BlockGraph::new(vk, &m, blocks, head).unwrap();
+        if let Some(most) = store {
+            g.add_expert_store(64 << 20, 0, most).unwrap();
+        }
         let (e, ns, vocab) = (m.hp.n_embd, m.hp.n_stream, m.hp.n_vocab);
         let top = 5.min(vocab);
         if head {
@@ -110,8 +116,12 @@ fn chain(bytes: &[u8], blocks: &[usize], head: bool) {
         for n in [1, 1, 2, 31, 32, 1] {
             let mut streams = random(n * ns * e, 2.0, &mut seed);
             g.set_streams(&streams).unwrap();
-            g.run_with(&mut |il, logits, latent| m.moe_host_reference(il, logits, latent))
-                .unwrap();
+            if store.is_some() {
+                g.run_stored(&m).unwrap();
+            } else {
+                g.run_with(&mut |il, logits, latent| m.moe_host_reference(il, logits, latent))
+                    .unwrap();
+            }
             let what = |s: &str| format!("blocks {blocks:?}, {n} tokens: {s}");
             for (i, &il) in blocks.iter().enumerate() {
                 m.block_reference(il, pos, &mut st.layers[il], &mut streams);
@@ -159,38 +169,94 @@ fn chain(bytes: &[u8], blocks: &[usize], head: bool) {
             }
             pos += n;
         }
+        stats = g.expert_stats();
     });
+    stats
+}
+
+// covers S27-R036: every expert fits, so after the first choice of one it runs on the card
+#[test]
+fn i_routed_blocks_with_every_expert_in_the_store_have_the_cpu_bits() {
+    let Some(s) = chain(
+        &common::tiny_nemochonk_mxfp4(7),
+        &[3],
+        false,
+        Some(u64::MAX),
+    ) else {
+        return;
+    };
+    assert!(s.expert_hits > 0 && s.expert_misses == 0, "{s:?}");
+    assert_eq!(s.failed_calls, 0, "{s:?}");
+}
+
+// covers S27-R036: fewer slots than experts, so the card and the CPU share the items of one launch
+#[test]
+fn j_routed_blocks_with_part_of_the_experts_in_the_store_have_the_cpu_bits() {
+    let Some(s) = chain(
+        &common::tiny_nemochonk_dense_mxfp4(13, 64),
+        &[0, 1, 3, 5],
+        true,
+        Some(4),
+    ) else {
+        return;
+    };
+    assert!(s.expert_hits > 0 && s.expert_misses > 0, "{s:?}");
+    assert!(s.experts_resident <= 4 && s.failed_calls == 0, "{s:?}");
+}
+
+// covers S27-R036: stacks the store does not take (a latent width of 24) are all computed on the CPU
+#[test]
+fn k_experts_the_store_does_not_take_run_on_the_cpu() {
+    let Some(s) = chain(
+        &common::tiny_nemochonk_dense(13, 64),
+        &[3],
+        false,
+        Some(u64::MAX),
+    ) else {
+        return;
+    };
+    assert!(s.expert_hits == 0 && s.expert_misses > 0, "{s:?}");
 }
 
 // covers S27-R033: one dense block on its own, so a failure names its kind
 #[test]
 fn b_a_dense_block_has_the_cpu_bits() {
-    chain(&common::tiny_nemochonk_dense(7, 64), &[0], false);
+    chain(&common::tiny_nemochonk_dense(7, 64), &[0], false, None);
 }
 
 // covers S27-R033
 #[test]
 fn c_blocks_without_an_ffn_and_the_head_have_the_cpu_bits() {
-    chain(&common::tiny_nemochonk_dense(7, 64), &[1], false);
-    chain(&common::tiny_nemochonk_dense(9, 64), &[], true);
+    chain(&common::tiny_nemochonk_dense(7, 64), &[1], false, None);
+    chain(&common::tiny_nemochonk_dense(9, 64), &[], true, None);
 }
 
 // covers S27-R033: several blocks in one submission (2 and 4 are attention blocks: both sides leave them out)
 #[test]
 fn d_a_chain_of_blocks_and_the_head_has_the_cpu_bits() {
-    chain(&common::tiny_nemochonk_dense(11, 128), &[0, 1, 5], true);
+    chain(
+        &common::tiny_nemochonk_dense(11, 128),
+        &[0, 1, 5],
+        true,
+        None,
+    );
 }
 
 // covers S27-R035: an F32 router, a Q8_0 latent projection and a Q8_0 projection back (latent width 32, MXFP4 experts)
 #[test]
 fn f_a_routed_block_has_the_cpu_bits() {
-    chain(&common::tiny_nemochonk_mxfp4(7), &[3], false);
+    chain(&common::tiny_nemochonk_mxfp4(7), &[3], false, None);
 }
 
 // covers S27-R035: a latent width of 24, so the projection back is F32; routed and dense blocks in one run, and the head
 #[test]
 fn g_dense_and_routed_blocks_chain_with_the_cpu_bits() {
-    chain(&common::tiny_nemochonk_dense(13, 64), &[0, 1, 3, 5], true);
+    chain(
+        &common::tiny_nemochonk_dense(13, 64),
+        &[0, 1, 3, 5],
+        true,
+        None,
+    );
 }
 
 // covers S27-R035

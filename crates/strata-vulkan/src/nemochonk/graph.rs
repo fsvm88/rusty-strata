@@ -2,15 +2,18 @@
 //! `output_norm`, output product and top-K. Streams are the CPU engine's `[token][stream][n_embd]`. Without routed blocks a
 //! run is one submission; a routed block ends a submission, because the host selects and computes its experts.
 
+use std::sync::Arc;
+
 use strata_engine::deltanet::LinearState;
 use strata_engine::nemochonk::{FfnParts, HcParts, NemoChonk, RELU_CLAMP};
-use strata_engine::offload::{BATCH_MAX, Stored};
+use strata_engine::offload::{BATCH_MAX, Counters, OffloadStats, StoreState, Stored};
 use strata_gguf::GgmlType;
 
 use super::{
     Dims, GdpScratch, GdpWeights, Mat, Pipes, Quantised, bytes, check_dims, code, filled, floats,
     matrix, push, record_mixer, word,
 };
+use crate::experts::Store;
 use crate::topk::{Top, TopK};
 use crate::{Bind, Buffer, Pipeline, Recorder, VkError, Vulkan};
 
@@ -221,8 +224,21 @@ struct DenseScratch {
     hidden_x: Quantised,
 }
 
+/// The expert store on the graph's device and what it counted (S27-R036).
+struct GraphStore {
+    store: Store,
+    counters: Counters,
+}
+
+impl Drop for GraphStore {
+    fn drop(&mut self) {
+        self.store.release(&self.counters);
+    }
+}
+
 /// Some blocks of a `nemochonk` model and its head on the device. Field order: every buffer goes before the device.
 pub struct BlockGraph {
+    experts: Option<GraphStore>,
     pipes: Pipes,
     streams_pipes: StreamPipes,
     blocks: Vec<Block>,
@@ -242,7 +258,7 @@ pub struct BlockGraph {
     n: usize,
     /// Candidates the head selects in the submission (0: none).
     top: usize,
-    vk: Vulkan,
+    vk: Arc<Vulkan>,
 }
 
 impl BlockGraph {
@@ -391,7 +407,12 @@ impl BlockGraph {
         } else {
             None
         };
+        #[allow(
+            clippy::arc_with_non_send_sync,
+            reason = "shared with the expert store of this graph only"
+        )]
         Ok(Self {
+            experts: None,
             streams: floats_of(BATCH_MAX * ns * e)?,
             cur: floats_of(BATCH_MAX * e)?,
             ffn_out: floats_of(BATCH_MAX * e)?,
@@ -406,8 +427,57 @@ impl BlockGraph {
             ns,
             n: 0,
             top: 0,
-            vk,
+            vk: Arc::new(vk),
         })
+    }
+
+    /// Gives the graph an expert store of `budget` bytes at most on its device, holding `most` experts at most and leaving
+    /// `reserve` bytes of the card free (S27-R036). Its slots are taken at the first launch.
+    ///
+    /// # Errors
+    /// [`VkError`] when there is one already or on a device failure.
+    pub fn add_expert_store(
+        &mut self,
+        budget: u64,
+        reserve: u64,
+        most: u64,
+    ) -> Result<(), VkError> {
+        if self.experts.is_some() {
+            return Err(VkError::new("the graph has its expert store".into()));
+        }
+        let mut store = Store::on(Arc::clone(&self.vk), budget, reserve)?;
+        store.most = most;
+        let counters = Counters::default();
+        counters.set_store(StoreState::On);
+        self.experts = Some(GraphStore { store, counters });
+        Ok(())
+    }
+
+    /// What the expert store counted; `None` without one.
+    #[must_use]
+    pub fn expert_stats(&self) -> Option<OffloadStats> {
+        self.experts.as_ref().map(|x| x.counters.stats())
+    }
+
+    /// [`Self::run_with`] with the graph's own expert store (S27-R036): `model`, the one the graph was made of, routes, and
+    /// computes what the store does not hold.
+    ///
+    /// # Errors
+    /// As [`Self::run_with`], and [`VkError`] without a store.
+    pub fn run_stored(&mut self, model: &NemoChonk<'_>) -> Result<(), VkError> {
+        let Some(mut held) = self.experts.take() else {
+            return Err(VkError::new("the graph has no expert store".into()));
+        };
+        let done = self.run_with(&mut |il, logits, latent| {
+            let GraphStore { store, counters } = &mut held;
+            model.moe_device_reference(il, logits, latent, &mut |job, rest| {
+                let runs = store.run(job, rest, counters);
+                counters.experts(job.ids.len(), runs.as_ref());
+                runs
+            })
+        });
+        self.experts = Some(held);
+        done
     }
 
     /// The streams of `n` tokens (`1 <= n <= 32`), `[token][stream][n_embd]`.

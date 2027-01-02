@@ -2542,6 +2542,13 @@ pub fn tiny_nemochonk_mxfp4(seed: u64) -> Vec<u8> {
     tiny_nemochonk_experts(seed, &|_| GgmlType::Mxfp4)
 }
 
+/// [`tiny_nemochonk_dense`] with the expert stacks in MXFP4 and a latent width of 32.
+#[must_use]
+pub fn tiny_nemochonk_dense_mxfp4(seed: u64, width: u32) -> Vec<u8> {
+    let kind = |_: &str| GgmlType::Mxfp4;
+    tiny_nemochonk_bytes(seed, &[], true, Some(&kind), (8, 32), 2, width)
+}
+
 /// [`tiny_nemochonk_mxfp4`] with the metadata `extra`, as [`tiny_nemochonk_with`] takes it.
 #[must_use]
 pub fn tiny_nemochonk_mxfp4_with(seed: u64, extra: &[(&str, Value)]) -> Vec<u8> {

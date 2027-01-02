@@ -371,4 +371,10 @@ are GLSL (an ADR 0061 exception: they need `shaderFloat64`, and rust-gpu's capab
   back, the sum with the shared FFN and the stream write. The host takes the router logits and the latent vectors, selects,
   and computes **every** expert with the CPU kernels. Streams and state have the CPU engine's bits. Each routed block so
   ends a submission. Not built: expert hits on the device, and the flag and event round trip that replaces the fence wait.
-
+- **S27-R036 Routed blocks with the expert store on the graph's device.** `BlockGraph` can be given the expert store of
+  S27-R019 on its own device (`add_expert_store`), as allocations of its own. `run_stored` then routes on the host from the
+  device's router logits; the resident experts are computed on the card and the others with the CPU kernels, at the same
+  time. Streams and state have the CPU engine's bits whatever part the store holds, and the store's counters give the items
+  each side computed. Expert stacks the store does not take (not MXFP4, a latent width that is not a multiple of 32) are all
+  computed on the CPU. Not built: the hits' outputs still come back through the host before the weighted sum, and each routed
+  block still ends in a fence wait (no flag and event round trip).

@@ -832,8 +832,32 @@ fn with_experts_device(
     lat: &[f32],
     cpu: impl Fn(&[bool]) -> Vec<(usize, usize, Vec<f32>)>,
 ) -> Vec<(usize, usize, Vec<f32>)> {
-    let (Some(up), Some(down), true) = (m.up.stack(), m.down.stack(), crate::offload::active())
-    else {
+    if !crate::offload::active() {
+        return cpu(&[]);
+    }
+    with_experts_on(m, picks, lat, cpu, &mut |job, rest| {
+        crate::offload::try_experts(job, rest)
+    })
+}
+
+/// What runs the items of a launch that it holds, calling back for the others: [`crate::offload::try_experts`], or a device
+/// form's own store (S27-R036).
+#[doc(hidden)]
+pub type ExpertDevice<'d> = dyn FnMut(
+        &crate::offload::Experts<'_>,
+        &mut dyn FnMut(&[bool]),
+    ) -> Option<crate::offload::ExpertRuns>
+    + 'd;
+
+/// [`with_experts_device`] on `device`.
+fn with_experts_on(
+    m: &MoeFfn<'_>,
+    picks: &[(Vec<usize>, Vec<f32>)],
+    lat: &[f32],
+    cpu: impl Fn(&[bool]) -> Vec<(usize, usize, Vec<f32>)>,
+    device: &mut ExpertDevice<'_>,
+) -> Vec<(usize, usize, Vec<f32>)> {
+    let (Some(up), Some(down)) = (m.up.stack(), m.down.stack()) else {
         return cpu(&[]);
     };
     let at: Vec<(usize, usize)> = picks
@@ -853,7 +877,7 @@ fn with_experts_device(
         clamp: RELU_CLAMP,
     };
     let mut done = Vec::new();
-    match crate::offload::try_experts(&job, &mut |held| done = cpu(held)) {
+    match device(&job, &mut |held| done = cpu(held)) {
         None => done = cpu(&[]),
         Some((held, Some(out))) => {
             for ((&(t, slot), o), _) in at
@@ -1759,6 +1783,29 @@ impl<'a> NemoChonk<'a> {
         logits: &[f32],
         latent: &[f32],
     ) -> Option<(Vec<f32>, Vec<f32>)> {
+        self.moe_rows(il, logits, latent, None)
+    }
+
+    /// [`Self::moe_host_reference`] with the experts that `device` holds computed by it (S27-R036).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn moe_device_reference(
+        &self,
+        il: usize,
+        logits: &[f32],
+        latent: &[f32],
+        device: &mut ExpertDevice<'_>,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        self.moe_rows(il, logits, latent, Some(device))
+    }
+
+    fn moe_rows(
+        &self,
+        il: usize,
+        logits: &[f32],
+        latent: &[f32],
+        device: Option<&mut ExpertDevice<'_>>,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
         let Ffn::Moe(m) = &self.blocks.get(il)?.ffn else {
             return None;
         };
@@ -1769,7 +1816,12 @@ impl<'a> NemoChonk<'a> {
             return None;
         }
         let mut rows = vec![0f32; picks.len() * k * nl];
-        for (t, slot, o) in expert_runs_chunk(m, &picks, &lats, &[]) {
+        let cpu = |skip: &[bool]| expert_runs_chunk(m, &picks, &lats, skip);
+        let done = match device {
+            Some(device) => with_experts_on(m, &picks, latent, cpu, device),
+            None => cpu(&[]),
+        };
+        for (t, slot, o) in done {
             rows[(t * k + slot) * nl..][..nl].copy_from_slice(&o);
         }
         let weights = picks.into_iter().flat_map(|(_, w)| w).collect();

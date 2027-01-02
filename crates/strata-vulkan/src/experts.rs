@@ -4,6 +4,7 @@
 //! wait for the lock of the mixer's products (whether the card runs the two side by side is not known, S27-R019).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 use strata_engine::offload::{
@@ -62,7 +63,8 @@ pub(crate) struct Store {
     reserve: u64,
     /// The most experts it takes.
     pub(crate) most: u64,
-    vk: Vulkan,
+    /// Its own device, or the one of the graph that holds it (S27-R036).
+    vk: Arc<Vulkan>,
     /// A profile is a one-time warm start; a guard rebuild starts empty, as S27-R025 specifies.
     profile_done: bool,
 }
@@ -172,7 +174,16 @@ fn count(n: usize) -> Result<u32, VkError> {
 
 impl Store {
     pub(crate) fn new(budget: u64, reserve: u64) -> Result<Self, VkError> {
-        let vk = Vulkan::new()?;
+        #[allow(
+            clippy::arc_with_non_send_sync,
+            reason = "only this store holds it; `Send` for the store is argued above"
+        )]
+        let vk = Arc::new(Vulkan::new()?);
+        Self::on(vk, budget, reserve)
+    }
+
+    /// A store on `vk`, which its holder may use between the store's calls.
+    pub(crate) fn on(vk: Arc<Vulkan>, budget: u64, reserve: u64) -> Result<Self, VkError> {
         let code = |name: &str| {
             shader(name).ok_or_else(|| VkError::new("built without shaders (no glslc)".into()))
         };
