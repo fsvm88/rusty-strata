@@ -9,8 +9,8 @@ use strata_gguf::GgufSet;
 
 use crate::pooled::{ExpertW, Experts, Routed};
 use crate::qwen35::{
-    ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_rows, matvec_rows_shared, need, pc,
-    rmsnorm, rope_pairs, silu_mul_flat, zero,
+    ActScratch, Dev, Mat, PAD_ROWS, Pipes, d, err, f32s, matvec_joined, matvec_rows,
+    matvec_rows_shared, need, pc, rmsnorm, rope_pairs, silu_mul_flat, zero,
 };
 use crate::seq::{AttnKv, Head, download_attn, install_attn, submit_with, validate_tokens};
 use crate::{Bind, Buffer, HostBuffer, Recorder, VkError, Vulkan};
@@ -55,6 +55,14 @@ pub(crate) struct AttnWeights {
     pub(crate) n_head_kv: usize,
     pub(crate) head_dim: usize,
     pub(crate) eps: f32,
+}
+
+/// The scratch of one routed choice when a single token is run: every choice has its own, so their dispatches overlap.
+pub(crate) struct Lane {
+    g: Buffer,
+    u: Buffer,
+    act: Buffer,
+    scratch: ActScratch,
 }
 
 /// The buffers of a shared expert (Qwen2-MoE): its output and its sigmoid gate, one value per row.
@@ -111,6 +119,8 @@ pub(crate) struct ChunkScratch {
     pub(crate) shared: Option<SharedBufs>,
     pub(crate) expert_x: Buffer,
     pub(crate) expert_out: Buffer,
+    /// One per routed choice.
+    pub(crate) lanes: Vec<Lane>,
     /// Written by the host (the row indices of each expert batch), never read back.
     pub(crate) expert_idx: HostBuffer,
     /// The route ids of the chunk, copied here by the prefix; the host reads them after that submission.
@@ -161,6 +171,16 @@ impl ChunkScratch {
             },
             expert_x: b(t * e)?,
             expert_out: b(t * e)?,
+            lanes: (0..k)
+                .map(|_| {
+                    Ok(Lane {
+                        g: b(s.ff)?,
+                        u: b(s.ff)?,
+                        act: b(s.ff)?,
+                        scratch: ActScratch::new(vk, s.ff.max(1), 1)?,
+                    })
+                })
+                .collect::<Result<_, VkError>>()?,
             // sized for at least one row: a dense layer has no routed experts, so `k` is 0 there
             expert_idx: vk.device_buffer_mapped((8 * t * k).max(8) as u64)?,
             route_host: vk.host_readback_mapped((4 * t * k).max(4) as u64)?,
@@ -653,6 +673,56 @@ impl RoutedLayer {
         Ok(ids.chunks(k).map(<[usize]>::to_vec).collect())
     }
 
+    /// The experts of one batch for a single token. They all read `norm2`, so gate and up share one quantisation, and
+    /// each choice has its own scratch and writes its own row of `down_all`: one barrier a stage instead of several an
+    /// expert. The same bits as the chunk path.
+    fn record_one_token_experts(
+        &self,
+        dev: &Dev,
+        rec: &mut Recorder,
+        routed: &Routed,
+        held: &[(usize, &ExpertW)],
+    ) -> Result<(), VkError> {
+        let r = self.routed()?;
+        let cs = &self.cs;
+        let (e, ff) = (r.e, r.ff);
+        let mut picked = Vec::with_capacity(held.len());
+        for &(id, ex) in held {
+            let choice = routed
+                .choice_of(id)
+                .ok_or_else(|| VkError::new(format!("expert {id} was not routed to once")))?;
+            let lane = cs
+                .lanes
+                .get(choice)
+                .ok_or_else(|| VkError::new("more routed experts than choices".into()))?;
+            picked.push((choice, ex, lane));
+        }
+        let gate_up: Vec<(&Mat, &Buffer)> = picked
+            .iter()
+            .flat_map(|&(_, ex, lane)| [(&ex.mats[0], &lane.g), (&ex.mats[1], &lane.u)])
+            .collect();
+        matvec_rows_shared(dev, &self.scratch, rec, &gate_up, &cs.norm2, 1)?;
+        for &(_, _, lane) in &picked {
+            dev.vk.dispatch(
+                rec,
+                &dev.pipes.silu_mul,
+                &[Bind::all(&lane.g), Bind::all(&lane.u), Bind::all(&lane.act)],
+                &pc(&[ff as u32]),
+                [(ff as u32).div_ceil(64).max(1), 1, 1],
+            )?;
+        }
+        dev.vk.barrier(rec);
+        let row = 4 * e as u64;
+        let downs: Vec<(&ActScratch, &Mat, &Buffer, Bind<'_>)> = picked
+            .iter()
+            .map(|&(choice, ex, lane)| {
+                let out = Bind::range(&cs.down_all, choice as u64 * row, row);
+                (&lane.scratch, &ex.mats[2], &lane.act, out)
+            })
+            .collect();
+        matvec_joined(dev, rec, &downs)
+    }
+
     /// The experts of one batch of a routed chunk, and the combine step with the last one (which writes `hidden`).
     #[allow(
         clippy::too_many_arguments,
@@ -673,7 +743,10 @@ impl RoutedLayer {
         let (e, k, ff) = (r.e, r.n_expert_used, r.ff);
         let total_uses = routed.uses();
         let rows = need(&dev.pipes.rows, "rows gather_scatter")?;
-        for &(id, ex) in held {
+        if t == 1 {
+            self.record_one_token_experts(dev, rec, routed, held)?;
+        }
+        for &(id, ex) in held.iter().filter(|_| t > 1) {
             let (cursor, n_rows) = routed.span(id);
             let n_vals = n_rows * e;
             d(

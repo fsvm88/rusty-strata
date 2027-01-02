@@ -985,7 +985,7 @@ pub(crate) fn matvec_rows(
 /// One-row products that have nothing in common but the recording: each has its own scratch, input and output. When all
 /// are k-quants the activation quantisations overlap and then the products; otherwise they run one at a time. The same
 /// bits either way.
-fn matvec_joined(
+pub(crate) fn matvec_joined(
     dev: &Dev,
     rec: &mut Recorder,
     items: &[(&ActScratch, &Mat, &Buffer, Bind<'_>)],

@@ -148,6 +148,14 @@ impl Routed {
         out
     }
 
+    /// The choice (rank among the token's experts) expert `id` has in a one-token chunk.
+    pub(crate) fn choice_of(&self, id: usize) -> Option<usize> {
+        match self.groups.iter().find(|(gid, _)| *gid == id)?.1.as_slice() {
+            &[(0, choice)] => Some(choice),
+            _ => None,
+        }
+    }
+
     /// `(first index, rows)` of expert `id` within [`Self::index_bytes`]'s halves.
     pub(crate) fn span(&self, id: usize) -> (usize, usize) {
         let mut at = 0;

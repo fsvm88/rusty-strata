@@ -177,7 +177,9 @@ chunk budget of 0.35 s instead of 0.5 (figures in S24-R031).
 Two alternating server runs of three rounds each, the same reply before and after. `qwen35moe` decode: every routed slot
 has its own scratch, so the experts of a layer share one activation quantise and four barriers instead of four each:
 Qwen3.6-35B IQ2_M 42.7-46.4 to 51.8-58.5 tok/s (mean +23%). `gpt-oss` all-resident decode: gate and up share a barrier,
-and their biases one: 124.7-130.6 to 134.4-135.1 tok/s (+5%). Left, not measured, each estimated at 2% or less: the
+and their biases one: 124.7-130.6 to 134.4-135.1 tok/s (+5%). The routed GQA engine does the same as `qwen35moe` for a
+single token (three alternations): `qwen3moe` 30B 37.5-40.9 to 50.7-53.8 tok/s (+33%), `qwen2moe` 89.1-89.9 to
+95.8-99.0 (+9%). Left, not measured, each estimated at 2% or less: the
 `qwen35` dense mixer (gates beside convolution), `deepseek2` device MoE, the barrier after a readback copy.
 
 ### P2, done 2027-01-01
