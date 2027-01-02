@@ -29,10 +29,11 @@ Only item 2 installs; later installs are the user's call.
 Ranked by effort, lowest first (the user's order; effort is a judgement). Re-ranked 2027-01-01. IDs: P and M in the
 execution audit, cleanups in ADR 0065, work items in `ai-docs/research/execution-plans.md`. Delete entries when done.
 
-Items 1-14 and 16 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
+Items 1-16 are done (branches deleted; `50dba1d5` installed; decode cost in ADR 0067; `deepseek2` cap in S24-R031).
 
-15. **ADR 0064 step B**: built for `qwen3moe`/`qwen2moe`/Mixtral (S19-R191), not run on a card. Next: the serial GPU tests
-    (`routed_gqa::`, `step_with_every_expert_resident`), then the profile; step A's one-token k-quant kernel changed too.
+Suspected, not reproduced (found by reading, 2027-01-02): `kquant_matvec_ids.comp` steps activations by `cols / 256` a
+slot, but `IQ4_NL` has 32-value blocks, so a `deepseek2` file with an `IQ4_NL` down matrix would read the wrong ones.
+
 17. **Work item 6** chunked prefill for `lfm2`, `granite`, `gemma4`, `nemotron` (start with `gemma4`).
 18. **KV cache window kept on the card** (`--kv-resident`, S07-R005; user: added). Spec first.
 19. **Work item 7** tiled k-quant prompt GEMM and large chunks (`qwen3`, `qwen2moe`, `qwen35`); after cleanup 8.

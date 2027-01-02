@@ -131,3 +131,11 @@ S19-R191, in `routed_gqa.rs`; compiled only, **not run on a card, gain unmeasure
 - Found on the way, not changed: `kquant_matvec_ids` (used by `deepseek2`) takes `cols / 256` activation blocks per slot
   for `per_slot`, but `IQ4_NL` has 32-value blocks, so an `IQ4_NL` down matrix would read the wrong activation for every
   slot but the first (from reading the shader; not reproduced).
+
+## Step B, built and measured (2027-01-02)
+
+For `qwen3moe`, `qwen2moe` and Mixtral (S19-R191). Server, three alternations, 200 tokens, the same reply: `qwen2moe`
+Q4_K_M (every expert resident) 94-98 to 136-140 tok/s (+42%); `qwen3moe` 30B (not resident, so step A, with its
+one-token k-quant experts on the id kernel now) 50.7-51.7 to 49.9-51.7. A governor shrink to no experts and back kept the
+reply and returned to full speed. The command buffer is recorded again for every token.
+
