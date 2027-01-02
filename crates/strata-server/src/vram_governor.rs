@@ -3,11 +3,11 @@
 //! device; the Vulkan Qwen4 engine (`vulkan.rs`) measures the card and applies the decisions with its in-place
 //! expert-cache resize (ADR 0021 D10, ADR 0061).
 
+#[cfg(feature = "vulkan")]
 use strata_engine::attention::KvFormat;
 pub use strata_engine::budget::{
     Verdict, grow_above_reserve, held_by_others, settle, to_reserve, up_to_reserve,
 };
-#[cfg(feature = "vulkan")]
 #[cfg(feature = "vulkan")]
 use strata_engine::mixtral::is_routed_expert_tensor;
 use strata_engine::offload::StoreState;
