@@ -20,7 +20,7 @@ no trial refactor was made.
 | 6 | `deepseek2`: `step_fast_mla` and `run_token` share `record_post_attention` | medium | synthetic tests reach both paths; real V2-Lite file gives the same figures before and after (prefill rel 4.648e-2, 4 tokens equal) | done |
 | 7 | Shared code for `granite`, `nemotron`, `lfm2`, `gemma4` (`hybrid.rs`, `mamba_row.rs`, `row_state.rs`, `seq::Head`; `granite` and `lfm2` share the gated-expert loop, `gemma4` and `nemotron` keep their own) | medium | real `granite` and `lfm2` files give the same figures before and after (prefill rel 1.239e-1 and 3.177e-1, 4 tokens equal); `nemotron` and `gemma4` synthetic only | done |
 | 8 | One routed GQA engine for `qwen2moe`, Mixtral, `qwen3` | large | diffs | done 2027-01-02 (`routed_gqa.rs`); same replies on real `qwen3-4b`, `qwen3moe`, `qwen2moe`, Mixtral synthetic |
-| 9 | `qwen4.rs` internal repetition (prefix and routed-expert recording, pipelined against plain `run_token`) | large, high risk | scan only, not read | open |
+| 9 | `qwen4.rs` internal repetition (prefix and routed-expert recording, pipelined against plain `run_token`) | large, high risk | scan only, not read | partly (2027-01-02, nine extractions, -101 lines; real Qwen4 replies unchanged) |
 
 Item 7 comes before chunked prefill (execution plans item 6), which targets the same four engines.
 
@@ -90,3 +90,9 @@ public type as a thin constructor that builds a description of the differences.
   step keeps all three public types and is committed alone.
 - Check: same bits as before on each engine's synthetic parity, slot and wait-count tests, and the real `qwen3-4b`,
   `qwen3moe` and `qwen2moe` files. The Mixtral file on disk is refused at load, so Mixtral stays synthetic. (Update 2027-01-02: the CPU engine loads that file's per-expert layout since S17d-R013; the Vulkan engine takes it since S17d-R014, not yet run on a GPU.)
+
+**Item 9, left** (2027-01-02): `layer_prefix` against `layer_chunk_prefix`, `mv_ref` against `mv_chunk_any_at`, the QSA
+sparse batch, the `moe_chunk_*` bodies; the three prefix pre-recording sites and the two CPU-miss branches differ in
+cleanup or error order. Seen there, not fixed: both CPU-miss error paths return with a recording or a submission still
+held.
+
