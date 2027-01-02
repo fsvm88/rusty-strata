@@ -58,3 +58,10 @@ it. `qwen35`/`qwen35moe` share the kernel and could follow. `N` is per layer and
 ## What would invalidate this
 A transfer cost too high for the use (then keep experts off the card instead, or a packed `--kv` format for these
 engines), or a model whose one-layer staging buffer does not fit (then the segmented form above).
+
+## Real file (2027-01-02)
+
+`qwen3-4b` Q4_K_M through the server, 8k context, a 1,880-token prompt: the same reply with `--kv-resident 512` as
+without; card use 5,360 MiB against 7,442; decode 23-24 against 30-38 tok/s; time to first token about the same
+(6.5-6.7 s against 6.2-6.3). Two alternations.
+
